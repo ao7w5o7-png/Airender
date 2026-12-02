@@ -88,12 +88,12 @@ public:
 
         // The frame as it came: the reflections read it while the output gets them.
         const rdg::TextureRef output = context.output;
-        const rdg::TextureRef copy = graph.CreateTexture(
-            {.format = rhi::Format::RGBA16_FLOAT,
-             .width = context.width,
-             .height = context.height,
-             .usage = rhi::TextureUsage::ShaderResource | rhi::TextureUsage::CopyDst,
-             .debugName = "Mirror.Frame"});
+        const rdg::TextureRef copy =
+            graph.CreateTexture({.format = rhi::Format::RGBA16_FLOAT,
+                                 .width = context.width,
+                                 .height = context.height,
+                                 .usage = rhi::TextureUsage::ShaderResource | rhi::TextureUsage::CopyDst,
+                                 .debugName = "Mirror.Frame"});
         graph.AddPass(
             "Mirror.Copy", rdg::PassFlags::Copy,
             [&](rdg::PassBuilder& b)

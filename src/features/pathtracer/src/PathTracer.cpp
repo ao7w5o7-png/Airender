@@ -46,8 +46,8 @@ bool SameImage(const PathTracerSettings& a, const PathTracerSettings& b)
            a.debugView == b.debugView && a.debugScale == b.debugScale && a.coatModel == b.coatModel &&
            a.subsurfaceModel == b.subsurfaceModel && a.denoiseDirect == b.denoiseDirect &&
            a.externalGi == b.externalGi && a.fireflyClamp == b.fireflyClamp && a.raster == b.raster &&
-           a.regularize == b.regularize && a.regularizeShare == b.regularizeShare && a.textureFilter == b.textureFilter &&
-           a.mirrorElsewhere == b.mirrorElsewhere;
+           a.regularize == b.regularize && a.regularizeShare == b.regularizeShare &&
+           a.textureFilter == b.textureFilter && a.mirrorElsewhere == b.mirrorElsewhere;
 }
 
 gpu::CameraData ToGpu(const renderer::Camera& camera, float aspect)
