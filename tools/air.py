@@ -228,7 +228,8 @@ def tidy(preset: str, paths: list[str]) -> bool:
         return record("tidy", False, "run-clang-tidy not found")
     if not build(preset):
         return False
-    regex = "|".join(re.escape(p) for p in paths) if paths else "(src|apps|tests)/"
+    # Anchored at the repository: third-party sources under .deps have src/ directories of their own.
+    regex = "|".join(re.escape(p) for p in paths) if paths else f"^{re.escape(ROOT.as_posix())}/(src|apps|tests)/"
     return run_step("tidy", [runner, "-p", str(build_dir(preset)), "-quiet", regex], tail=80)
 
 

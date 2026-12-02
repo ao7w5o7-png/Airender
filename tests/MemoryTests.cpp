@@ -54,9 +54,12 @@ TEST(Memory_CountsEveryThread)
     std::thread worker(
         []
         {
+            // Through a volatile pointer: an optimizer may drop a new-expression whose pointer goes nowhere.
+            static int* volatile sink = nullptr;
             for (int i = 0; i < 100; ++i)
             {
-                delete new int(i);
+                sink = new int(i);
+                delete sink;
             }
         });
     worker.join();
