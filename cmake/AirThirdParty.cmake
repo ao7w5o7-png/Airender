@@ -462,6 +462,7 @@ if(AIR_WITH_MODEL_FILES)
 #include "stb_image.h"
 ]])
         configure_file("${implementation}.in" "${implementation}" COPYONLY)
+        enable_language(C) # ufbx.c; C is otherwise enabled only by mimalloc, which the sanitizers turn off
         add_library(air_model_files STATIC "${ufbxDir}/ufbx.c" "${implementation}")
         target_include_directories(air_model_files SYSTEM PUBLIC "${ufbxDir}" "${cgltfDir}" "${stbDir}")
         target_compile_definitions(air_model_files PUBLIC AIR_WITH_MODEL_FILES=1)

@@ -6,6 +6,7 @@
 
 #include "air/renderer/SceneFiles.h"
 
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
