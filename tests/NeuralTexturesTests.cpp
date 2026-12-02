@@ -86,8 +86,10 @@ TEST(NeuralTextures_SceneUploadsLatentsAndCoarseCopy)
         EXPECT(scene.Get().neuralTextures);
         renderer::Scene plain(*device, airtest::BuiltinScene("textured"));
         EXPECT(!plain.Get().neuralTextures);
-        // 512 x 512 RGBA8 twice replaced by the latents, the data and a 128 x 128 coarse copy.
-        EXPECT(scene.GetGeometryBytes() + 2 * 512 * 512 * 4 - 2 * 128 * 128 * 4 - (2 * (256 + 64) + 400) ==
+        // 512 x 512 RGBA8 twice and the normals' spread (R8), with all their mip levels (filtered texturing),
+        // replaced by the latents, the data and a 128 x 128 coarse copy.
+        constexpr u64 kMipTexels = 349525; // 512^2 + 256^2 + ... + 1
+        EXPECT(scene.GetGeometryBytes() + 9 * kMipTexels - 2 * 128 * 128 * 4 - (2 * (256 + 64) + 400) ==
                plain.GetGeometryBytes());
     }
     auto broken = std::make_shared<renderer::NeuralTextureGpuData>(*desc.textureSets[0].neural);

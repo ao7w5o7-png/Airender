@@ -31,6 +31,8 @@ u64 AlignUp(u64 value, u64 alignment)
     return alignment == 0 ? value : (value + alignment - 1) / alignment * alignment;
 }
 
+constexpr u64 kShrinkSlack = 64ull << 20; // a heap at least this much larger than the frames need may shrink
+
 } // namespace
 
 TransientResourcePool::TransientResourcePool(rhi::Device& device, Config config) : mDevice(device), mConfig(config) {}
@@ -39,12 +41,47 @@ TransientResourcePool::~TransientResourcePool()
 {
     for (Heap& heap : mHeaps)
     {
-        for (Entry& entry : heap.entries)
+        if (heap.heap.IsValid())
         {
-            Release(entry);
+            for (Entry& entry : heap.entries)
+            {
+                Release(entry);
+            }
+            mDevice.DestroyHeap(heap.heap);
         }
-        mDevice.DestroyHeap(heap.heap);
     }
+}
+
+u32 TransientResourcePool::CreateHeap(u64 size)
+{
+    Heap heap;
+    heap.size = size;
+    heap.heap = mDevice.CreateHeap(heap.size, rhi::MemoryLocation::DeviceLocal, "RDG Transient Pool");
+    AIR_CHECK(heap.heap.IsValid(), "failed to allocate a {} byte transient heap", heap.size);
+    ++mCounters.heapsCreated;
+    // Slots stay where they are (a graph holds its slot until EndFrame): a released heap's slot is reused.
+    for (u32 i = 0; i < mHeaps.size(); ++i)
+    {
+        if (!mHeaps[i].heap.IsValid())
+        {
+            mHeaps[i] = std::move(heap);
+            return i;
+        }
+    }
+    mHeaps.push_back(std::move(heap));
+    return u32(mHeaps.size() - 1);
+}
+
+void TransientResourcePool::ReleaseHeap(Heap& heap)
+{
+    for (Entry& entry : heap.entries)
+    {
+        Release(entry);
+        ++mCounters.resourcesReleased;
+    }
+    mDevice.DestroyHeap(heap.heap); // deferred by the device until the GPU has finished the frames using it
+    heap = Heap{};
+    ++mCounters.heapsReleased;
 }
 
 u32 TransientResourcePool::AcquireHeap(u64 bytes, bool* created)
@@ -53,30 +90,59 @@ u32 TransientResourcePool::AcquireHeap(u64 bytes, bool* created)
     {
         *created = false;
     }
+    // The most recently used heap that fits, a resident one before an evicted one: consecutive frames
+    // share it (laid out like the frame before when the frame does not change), without waiting for the
+    // GPU to finish the earlier frame (see the header).
     u32 best = ~0u;
     for (u32 i = 0; i < mHeaps.size(); ++i)
     {
         const Heap& heap = mHeaps[i];
-        if (heap.inUse || heap.size < bytes || !mDevice.IsFenceComplete(rhi::QueueType::Graphics, heap.fence))
+        if (!heap.heap.IsValid() || heap.inUse || heap.size < bytes)
         {
             continue;
         }
-        // A resident heap before an evicted one, then the least recently used.
         if (best == ~0u || heap.resident > mHeaps[best].resident ||
-            (heap.resident == mHeaps[best].resident && heap.lastUsed < mHeaps[best].lastUsed))
+            (heap.resident == mHeaps[best].resident && heap.lastUsed > mHeaps[best].lastUsed))
         {
             best = i;
         }
     }
+    const u64 fitted = AlignUp(std::max<u64>(bytes, 1), mConfig.heapGranularity);
+    bool shrink = false;
+    if (best != ~0u && mConfig.shrinkAfterFrames != 0)
+    {
+        // Far too large for many frames in a row (the resolution went down, a feature was switched off):
+        // replaced by one that fits; sooner under pressure.
+        Heap& heap = mHeaps[best];
+        const bool oversized = heap.size > 2 * fitted && heap.size - fitted >= kShrinkSlack;
+        heap.oversizedFrames = oversized ? heap.oversizedFrames + 1 : 0;
+        if (oversized && heap.oversizedFrames >= Delay(mConfig.shrinkAfterFrames))
+        {
+            ReleaseHeap(heap);
+            best = ~0u;
+            shrink = true;
+        }
+    }
     if (best == ~0u)
     {
-        Heap heap;
-        heap.size = AlignUp(bytes, mConfig.heapGranularity);
-        heap.heap = mDevice.CreateHeap(heap.size, rhi::MemoryLocation::DeviceLocal, "RDG Transient Pool");
-        AIR_CHECK(heap.heap.IsValid(), "failed to allocate a {} byte transient heap", heap.size);
-        mHeaps.push_back(std::move(heap));
-        best = u32(mHeaps.size() - 1);
-        ++mCounters.heapsCreated;
+        // Outgrown: some headroom, so that a frame growing step by step (a window being resized) does
+        // not make a heap every frame; less under pressure, none over the budget. The idle heaps
+        // smaller than the new one only hold frames it holds.
+        bool outgrown = false;
+        for (const Heap& heap : mHeaps)
+        {
+            outgrown = outgrown || heap.heap.IsValid();
+        }
+        const u64 headroom = bytes * mPressure.Scale(mConfig.growthPercent) / 100;
+        const u64 size = outgrown && !shrink ? AlignUp(bytes + headroom, mConfig.heapGranularity) : fitted;
+        for (Heap& heap : mHeaps)
+        {
+            if (heap.heap.IsValid() && !heap.inUse && heap.size < size)
+            {
+                ReleaseHeap(heap);
+            }
+        }
+        best = CreateHeap(size);
         if (created)
         {
             *created = true;
@@ -89,6 +155,11 @@ u32 TransientResourcePool::AcquireHeap(u64 bytes, bool* created)
         mDevice.MakeResident({&heap.heap, 1});
         heap.resident = true;
         ++mCounters.heapsMadeResident;
+    }
+    if (heap.idle)
+    {
+        mDevice.SetResidencyPriority({&heap.heap, 1}, rhi::ResidencyPriority::InUse);
+        heap.idle = false;
     }
     heap.inUse = true;
     heap.lastUsed = mFrame;
@@ -158,6 +229,54 @@ void TransientResourcePool::SetFinalState(u32 slot, u32 entry, rhi::Access state
     mHeaps[slot].entries[entry].state = state;
 }
 
+size_t TransientResourcePool::InfoKeyHash::operator()(const InfoKey& key) const
+{
+    u64 hash = 1469598103934665603ull ^ key.size; // FNV-1a over the fields
+    for (const u32 field : key.fields)
+    {
+        hash = (hash ^ field) * 1099511628211ull;
+    }
+    return size_t(hash);
+}
+
+rhi::AllocationInfo TransientResourcePool::CachedAllocationInfo(const InfoKey& key, const rhi::TextureDesc* textureDesc,
+                                                                const rhi::BufferDesc* bufferDesc)
+{
+    auto [it, inserted] = mInfos.try_emplace(key);
+    if (inserted)
+    {
+        it->second.info =
+            textureDesc ? mDevice.GetTextureAllocationInfo(*textureDesc) : mDevice.GetBufferAllocationInfo(*bufferDesc);
+    }
+    it->second.lastUsed = mFrame;
+    return it->second.info;
+}
+
+rhi::AllocationInfo TransientResourcePool::GetAllocationInfo(const rhi::TextureDesc& desc)
+{
+    InfoKey key;
+    key.fields[0] = 1; // texture
+    key.fields[1] = u32(desc.dimension) | (u32(desc.format) << 8);
+    key.fields[2] = desc.width;
+    key.fields[3] = desc.height;
+    key.fields[4] = desc.depthOrArraySize;
+    key.fields[5] = desc.mipLevels;
+    key.fields[6] = desc.sampleCount;
+    key.fields[7] = u32(desc.usage);
+    return CachedAllocationInfo(key, &desc, nullptr);
+}
+
+rhi::AllocationInfo TransientResourcePool::GetAllocationInfo(const rhi::BufferDesc& desc)
+{
+    InfoKey key;
+    key.size = desc.size;
+    key.fields[0] = 2; // buffer
+    key.fields[1] = desc.stride;
+    key.fields[2] = u32(desc.usage);
+    key.fields[3] = u32(desc.memory);
+    return CachedAllocationInfo(key, nullptr, &desc);
+}
+
 void TransientResourcePool::Release(Entry& entry)
 {
     if (entry.isTexture)
@@ -182,10 +301,20 @@ void TransientResourcePool::EndFrame(u32 slot, u64 graphicsFence)
             entry.inUse = false;
         }
     }
+    // What the memory kept for later frames may cost, from the budget after the frame before.
+    mPressure = mDevice.GetVideoMemoryBudget().Pressure();
     // Release what has been idle for long: a resource that stopped being placed (a pass went away, a
-    // resize), then a heap no frame fitted in (the frame shrank, or grew past it).
-    ReleaseIdle(mConfig.retireAfterFrames);
+    // resize), then a heap no frame fitted in (the frame shrank, or grew past it); heaps sooner under
+    // pressure.
+    ReleaseIdle(Delay(mConfig.retireAfterFrames), mConfig.retireAfterFrames);
+    MarkIdle();
     EvictIdle();
+    // Descriptions no frame asked for in a while (sizes a window went through while it was resized).
+    if (mFrame % 64 == 0)
+    {
+        std::erase_if(mInfos,
+                      [&](const auto& item) { return mFrame - item.second.lastUsed >= mConfig.retireAfterFrames; });
+    }
     ++mFrame;
 
     mStats = mCounters;
@@ -195,7 +324,7 @@ void TransientResourcePool::EndFrame(u32 slot, u64 graphicsFence)
 
 void TransientResourcePool::Trim(u32 unusedFrames)
 {
-    ReleaseIdle(unusedFrames);
+    ReleaseIdle(unusedFrames, unusedFrames);
     mStats.heapsReleased += std::exchange(mCounters.heapsReleased, 0u);
     mStats.resourcesReleased += std::exchange(mCounters.resourcesReleased, 0u);
     UpdateTotals();
@@ -209,6 +338,10 @@ void TransientResourcePool::UpdateTotals()
     mStats.evictedBytes = 0;
     for (const Heap& heap : mHeaps)
     {
+        if (!heap.heap.IsValid())
+        {
+            continue;
+        }
         ++mStats.heaps;
         mStats.heapBytes += heap.size;
         mStats.resources += u32(heap.entries.size());
@@ -216,16 +349,38 @@ void TransientResourcePool::UpdateTotals()
     }
 }
 
+u32 TransientResourcePool::Delay(u32 relaxedFrames) const
+{
+    return std::max(mPressure.Scale(relaxedFrames), mDevice.GetFramesInFlight() + 1);
+}
+
+void TransientResourcePool::MarkIdle()
+{
+    // A heap the frame did not take waits for later frames: until then, the first of the process's
+    // memory the OS may page out.
+    for (Heap& heap : mHeaps)
+    {
+        if (heap.heap.IsValid() && !heap.inUse && !heap.idle && heap.lastUsed < mFrame)
+        {
+            mDevice.SetResidencyPriority({&heap.heap, 1}, rhi::ResidencyPriority::Idle);
+            heap.idle = true;
+        }
+    }
+}
+
 void TransientResourcePool::EvictIdle()
 {
-    if (mConfig.evictAfterFrames == 0)
+    // While the budget is relaxed an idle heap stays resident until its release: paging it out would
+    // only cost a page-in if a frame takes it again.
+    if (mConfig.evictAfterFrames == 0 || mPressure.IsRelaxed())
     {
         return;
     }
+    const u32 frames = std::max(mPressure.Scale(mConfig.evictAfterFrames), 1u);
     std::vector<rhi::HeapHandle> idle;
     for (Heap& heap : mHeaps)
     {
-        if (heap.resident && !heap.inUse && mFrame - heap.lastUsed >= mConfig.evictAfterFrames)
+        if (heap.heap.IsValid() && heap.resident && !heap.inUse && mFrame - heap.lastUsed >= frames)
         {
             heap.resident = false;
             idle.push_back(heap.heap);
@@ -238,15 +393,24 @@ void TransientResourcePool::EvictIdle()
     }
 }
 
-void TransientResourcePool::ReleaseIdle(u32 unusedFrames)
+void TransientResourcePool::ReleaseIdle(u32 heapFrames, u32 entryFrames)
 {
-    const auto idle = [&](u64 lastUsed) { return mFrame - lastUsed >= unusedFrames; };
     for (Heap& heap : mHeaps)
     {
+        // A heap a graph holds keeps its entries where they are: the graph refers to them by index.
+        if (!heap.heap.IsValid() || heap.inUse)
+        {
+            continue;
+        }
+        if (mFrame - heap.lastUsed >= heapFrames)
+        {
+            ReleaseHeap(heap);
+            continue;
+        }
         std::erase_if(heap.entries,
                       [&](Entry& entry)
                       {
-                          if (!idle(entry.lastUsed))
+                          if (mFrame - entry.lastUsed < entryFrames)
                           {
                               return false;
                           }
@@ -255,22 +419,6 @@ void TransientResourcePool::ReleaseIdle(u32 unusedFrames)
                           return true;
                       });
     }
-    std::erase_if(mHeaps,
-                  [&](Heap& heap)
-                  {
-                      if (heap.inUse || !idle(heap.lastUsed))
-                      {
-                          return false;
-                      }
-                      for (Entry& entry : heap.entries)
-                      {
-                          Release(entry);
-                          ++mCounters.resourcesReleased;
-                      }
-                      mDevice.DestroyHeap(heap.heap);
-                      ++mCounters.heapsReleased;
-                      return true;
-                  });
 }
 
 } // namespace air::rdg

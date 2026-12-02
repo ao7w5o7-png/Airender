@@ -48,7 +48,13 @@ AIR_CONST uint kDebugExternalGi = 15;
 // references.
 AIR_CONST uint kDebugGiIrradiance = 16;
 AIR_CONST uint kDebugGiSpecular = 17;
-AIR_CONST uint kDebugViewCount = 18;
+// Clustered meshes (docs/architecture.md §8.22) at the first hit, lit by a fixed light so their shapes read: each
+// cluster in its own colour, the level of detail it comes from (its group's depth: 0 the original triangles,
+// blue, to red at 8 and beyond), each triangle in its own colour. Other meshes are grey (by triangle in the last).
+AIR_CONST uint kDebugClusters = 18;
+AIR_CONST uint kDebugClusterLevels = 19;
+AIR_CONST uint kDebugTriangles = 20;
+AIR_CONST uint kDebugViewCount = 21;
 
 AIR_CONST uint kFlagFurnace = 1u;      // every material white, emitters off: an energy-conserving image is uniform
 AIR_CONST uint kFlagReset = 2u;        // discard the accumulated samples
@@ -86,7 +92,37 @@ AIR_CONST uint kFlagDirectSignals = 32768u;
 // the first surface's BSDF sample, keeping only what it reaches of the emitters and the sun's disc
 // (weighed against NEE as always), not the sky.
 AIR_CONST uint kFlagExternalGi = 65536u;
+// The first surface is rasterized (PrimaryRaster, docs/architecture.md §8.23): TraceClosest takes the
+// camera ray's hit from TraceConstants::rasterVisibility, and the sun lights that surface through the
+// cascaded shadow maps of FrameData::raster where they cover it.
+AIR_CONST uint kFlagRaster = 131072u;
+// Real time: the camera's first surface reads its textures filtered over the pixel's footprint (a ray cone), the
+// normal map's spread within it as roughness (Integrator.hlsli LoadSurface); else level 0, the samples filter.
+AIR_CONST uint kFlagTextureFilter = 262144u;
+// A feature after the denoiser draws the mirrors' reflections (slots::kMirrorSurfaces): the first surface of a mirror
+// material (MaterialData::mirror) keeps its diffuse base alone (BsdfMaterial::mirror).
+AIR_CONST uint kFlagMirrorElsewhere = 524288u;
 AIR_CONST float kMissReflectionDistance = 1000.0f; // a reflected ray that leaves the scene, metres
+
+AIR_CONST uint kRasterMaxCascades = 4u;
+
+// The sun's cascaded shadow maps (kFlagRaster): orthographic views along the sun, each over a slice of the
+// camera's view distance, rendered with reversed depth (1 towards the sun).
+struct RasterData
+{
+    uint cascadeCount;  // 0: the sun's shadows are traced
+    float sunTanRadius; // tan of the sun disc's angular radius: a penumbra is this x 2 x the blocker distance
+    float filterRadius; // the largest penumbra searched for, in metres from receiver to blocker
+    // How far casters (a clustered mesh's coarser cut, slots::kClusterShadowError) and receivers may lie apart
+    // per metre of view distance, in metres: part of the bias.
+    float casterError;
+    float4 cascadeEnd; // the camera's view distance (along its forward axis) where each cascade ends
+    // World -> (u, v, depth) of cascade c: rows 3c, 3c + 1, 3c + 2 (dot with float4(p, 1)).
+    float4 cascadeRows[12];
+    // Per cascade: x metres per texel, y metres per unit of depth, z the map's size in texels, w 1 where the points
+    // its filter finds partly lit are traced (RasterSettings::traceShadowEdges), else 0.
+    float4 cascadeScale[4];
+};
 
 // The neural coat's parameters as float4s (NeuralCoat.hlsli kNeuralCoatParameters / 4), the size of its
 // constant buffer before padding to 256 bytes (FrameData::neuralCoat).
@@ -148,6 +184,13 @@ struct FrameData
     // Real time: a sample's indirect light (paths of two bounces or more, ReSTIR GI's) is scaled down to this
     // exposed luminance at most (fireflies a denoiser without history cannot spread); 0: no limit.
     float fireflyClamp;
+    // Path regularization (IntegratorParams::regularization); 0: none. Then padding that keeps RasterData
+    // 16-byte aligned.
+    float regularization;
+    float regularizationPad0;
+    float regularizationPad1;
+    float regularizationPad2;
+    RasterData raster; // with kFlagRaster
 };
 
 // Root constants of PathTracer.Trace: bindless indices only.
@@ -178,6 +221,11 @@ struct TraceConstants
     // RWTexture2D<float4>, with kFlagGuides when someone reads it (else kInvalidIndex): the first
     // sample's emission at its first hit, exposed and through the air (slots::kEmission).
     uint emission;
+    // With kFlagRaster: the visibility buffer (Texture2D<uint2>: scene instance + 1, 0 for nothing; the
+    // primitive as HitInfo::primitive) and the sun's shadow maps (Texture2DArray<float>, kInvalidIndex:
+    // none).
+    uint rasterVisibility;
+    uint rasterShadows;
 };
 
 struct ResolveConstants
@@ -194,7 +242,8 @@ struct ResolveConstants
 
 #ifdef __cplusplus
 static_assert(sizeof(CameraData) == 64);
-static_assert(sizeof(FrameData) == 672);
+static_assert(sizeof(RasterData) == 288);
+static_assert(sizeof(FrameData) == 976);
 static_assert(sizeof(TraceConstants) <= 128, "push constants are limited to 128 bytes");
 static_assert(sizeof(ResolveConstants) <= 128, "push constants are limited to 128 bytes");
 } // namespace air::pt::gpu

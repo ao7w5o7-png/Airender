@@ -11,8 +11,10 @@
 // pass, so enabling the profiler is enough to see what each thread did. Cost when disabled: one
 // relaxed atomic load per scope.
 //
-// Threading: all functions are thread-safe. Each thread records into its own buffer; EndFrame()
-// collects the buffers under their locks.
+// Threading: all functions are thread-safe. Each thread records into its own buffer without a lock
+// or an allocation per scope (names are copied into fixed slots, 63 characters at most); EndFrame()
+// reads the buffers behind their threads (single producer, single consumer). The only lock guards
+// the list of threads and the collected frame (once per thread and per frame).
 
 #include "air/core/Types.h"
 
@@ -105,11 +107,14 @@ private:
 #define AIR_PROFILE_CONCAT(a, b) AIR_PROFILE_CONCAT_INNER(a, b)
 #define AIR_PROFILE_SCOPE(name) ::air::ProfileScope AIR_PROFILE_CONCAT(airProfileScope, __LINE__)(name)
 
-// Process memory as the OS reports it (working set / resident set size).
+// Process memory as the OS reports it (working set / resident set size; on Windows also the commit charge,
+// what the process allocated whether resident or paged out: a mapped file's pages count as resident only).
 struct ProcessMemory
 {
     u64 residentBytes = 0;
     u64 peakResidentBytes = 0;
+    u64 committedBytes = 0;
+    u64 peakCommittedBytes = 0;
 };
 ProcessMemory GetProcessMemory();
 

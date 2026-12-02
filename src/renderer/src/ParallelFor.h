@@ -1,36 +1,25 @@
 #pragma once
 
-// A parallel loop over all hardware threads for the renderer's CPU precomputation (sky tables, cloud
-// volumes), which runs before any TaskSystem exists. Internal to the renderer module.
+// A parallel loop for the renderer's CPU precomputation (sky tables, cloud volumes, volume bricks,
+// texture decoding), which is handed no TaskSystem: it runs on the scheduler of the calling worker, or
+// on TaskSystem::Global() from any other thread. Inside Background work (a scene rebuilt off the
+// frame thread) its helpers stay Background, so they never hold up frame work. Internal to the
+// renderer module.
 
-#include <algorithm>
-#include <thread>
-#include <vector>
+#include "air/core/TaskSystem.h"
 
 namespace air::renderer::detail
 {
 
-// Runs body(i) for i in [0, count), rows interleaved across the threads.
+// Runs body(i) for i in [0, count) on the calling thread and the workers, in batches sized to the
+// number of threads; returns once every index ran.
 template <typename F> void ParallelFor(int count, F&& body)
 {
-    const int threads = std::max(1, std::min(int(std::thread::hardware_concurrency()), count));
-    std::vector<std::thread> pool;
-    pool.reserve(size_t(threads));
-    for (int t = 0; t < threads; ++t)
+    if (count <= 0)
     {
-        pool.emplace_back(
-            [&, t]
-            {
-                for (int i = t; i < count; i += threads)
-                {
-                    body(i);
-                }
-            });
+        return;
     }
-    for (std::thread& thread : pool)
-    {
-        thread.join();
-    }
+    TaskSystem::Current().ParallelFor(u32(count), [&](u32 i) { body(int(i)); }, 0);
 }
 
 } // namespace air::renderer::detail

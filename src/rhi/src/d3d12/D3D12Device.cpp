@@ -56,6 +56,7 @@ DXGI_FORMAT ToDxgi(Format format)
     case Format::R10G10B10A2_UNORM: return DXGI_FORMAT_R10G10B10A2_UNORM;
     case Format::D32_FLOAT: return DXGI_FORMAT_D32_FLOAT;
     case Format::D24_UNORM_S8_UINT: return DXGI_FORMAT_D24_UNORM_S8_UINT;
+    case Format::R8_UINT: return DXGI_FORMAT_R8_UINT;
     }
     return DXGI_FORMAT_UNKNOWN;
 }
@@ -91,18 +92,6 @@ DXGI_FORMAT SrvFormat(Format format)
 DXGI_FORMAT UavFormat(Format format)
 {
     return format == Format::RGBA8_SRGB ? DXGI_FORMAT_R8G8B8A8_UNORM : ToDxgi(format);
-}
-
-u32 MemoryTypeKey(MemoryLocation location, HeapCategory category)
-{
-    return u32(location) * 4 + u32(category);
-}
-
-HeapCategory TextureCategory(const TextureDesc& desc)
-{
-    return Any(desc.usage & (TextureUsage::RenderTarget | TextureUsage::DepthStencil))
-               ? HeapCategory::RenderTargetTexture
-               : HeapCategory::Texture;
 }
 
 // D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT: a texture that is no render target or depth buffer, whose
@@ -191,7 +180,19 @@ std::string ToUtf8(const wchar_t* text)
 
 std::string HResultToString(HRESULT hr)
 {
-    return std::format("HRESULT 0x{:08X}", u32(hr));
+    const char* name = nullptr;
+    switch (hr)
+    {
+    case DXGI_ERROR_DEVICE_REMOVED: name = "DXGI_ERROR_DEVICE_REMOVED"; break;
+    case DXGI_ERROR_DEVICE_HUNG: name = "DXGI_ERROR_DEVICE_HUNG"; break;
+    case DXGI_ERROR_DEVICE_RESET: name = "DXGI_ERROR_DEVICE_RESET"; break;
+    case DXGI_ERROR_DRIVER_INTERNAL_ERROR: name = "DXGI_ERROR_DRIVER_INTERNAL_ERROR"; break;
+    case DXGI_ERROR_INVALID_CALL: name = "DXGI_ERROR_INVALID_CALL"; break;
+    case E_OUTOFMEMORY: name = "E_OUTOFMEMORY"; break;
+    case E_INVALIDARG: name = "E_INVALIDARG"; break;
+    default: break;
+    }
+    return name ? std::format("{} (0x{:08X})", name, u32(hr)) : std::format("HRESULT 0x{:08X}", u32(hr));
 }
 
 D3D12_RESOURCE_STATES ToStates(Access access)
@@ -241,12 +242,13 @@ public:
         desc.SizeInBytes = size;
         desc.Properties.Type = mDevice.HeapTypeFor(location);
         desc.Alignment = kPlacementAlignment;
-        switch (HeapCategory(memoryTypeKey % 4))
+        switch (HeapCategoryOf(memoryTypeKey))
         {
         case HeapCategory::Buffer: desc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS; break;
         case HeapCategory::RenderTargetTexture: desc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES; break;
         case HeapCategory::Texture: desc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES; break;
-        case HeapCategory::All: desc.Flags = D3D12_HEAP_FLAG_ALLOW_ALL_BUFFERS_AND_TEXTURES; break;
+        case HeapCategory::All:
+        case HeapCategory::Heap: desc.Flags = D3D12_HEAP_FLAG_ALLOW_ALL_BUFFERS_AND_TEXTURES; break;
         }
         if (location == MemoryLocation::DeviceLocal)
         {
@@ -262,16 +264,7 @@ public:
         }
         if (location == MemoryLocation::DeviceLocal || location == MemoryLocation::DeviceLocalHost)
         {
-            // Ask the OS to keep our heaps in video memory when other processes (graphics debuggers,
-            // IDEs) have filled it: otherwise new heaps may be placed in system memory and every pass
-            // runs at PCIe bandwidth. Their idle allocations get paged out instead.
-            ComPtr<ID3D12Device1> device1;
-            if (SUCCEEDED(mDevice.Native()->QueryInterface(IID_PPV_ARGS(&device1))))
-            {
-                ID3D12Pageable* pageable = heap;
-                const D3D12_RESIDENCY_PRIORITY priority = D3D12_RESIDENCY_PRIORITY_HIGH;
-                device1->SetResidencyPriority(1, &pageable, &priority);
-            }
+            mDevice.SetPagePriority(heap, /*idle*/ false);
         }
         GpuHeap result;
         result.native = heap;
@@ -282,6 +275,23 @@ public:
     void DestroyHeap(u32, const GpuHeap& heap) override { static_cast<ID3D12Heap*>(heap.native)->Release(); }
     void Evict(u32, const GpuHeap& heap) override { mDevice.PageOut(static_cast<ID3D12Heap*>(heap.native)); }
     void MakeResident(u32, const GpuHeap& heap) override { mDevice.PageIn(static_cast<ID3D12Heap*>(heap.native)); }
+    void SetIdle(u32, const GpuHeap& heap, bool idle) override
+    {
+        mDevice.SetPagePriority(static_cast<ID3D12Heap*>(heap.native), idle);
+    }
+    u64 GetBudgetRoom(MemoryLocation location) override
+    {
+        if (location != MemoryLocation::DeviceLocal && location != MemoryLocation::DeviceLocalHost)
+        {
+            return ~0ull; // system memory: no budget we follow
+        }
+        const MemoryBudget vram = mDevice.QueryVideoMemory(); // now, not as of the last frame: loading adds a lot
+        if (vram.budgetBytes == 0)
+        {
+            return ~0ull;
+        }
+        return vram.budgetBytes > vram.usageBytes ? vram.budgetBytes - vram.usageBytes : 0;
+    }
 
 private:
     D3D12Device& mDevice;
@@ -299,13 +309,21 @@ D3D12Device::~D3D12Device()
     {
         WaitIdle();
     }
+    ReleaseCrashDumps();
     if (mInfoQueue && mInfoQueueCookie)
     {
         mInfoQueue->UnregisterMessageCallback(mInfoQueueCookie);
     }
     for (Queue& queue : mQueues)
     {
-        queue.contexts.clear();
+        for (std::unique_ptr<CommandAllocator>& allocator : queue.allocators.slots)
+        {
+            allocator.reset();
+        }
+        for (std::unique_ptr<NativeCommandList>& list : queue.lists.slots)
+        {
+            list.reset();
+        }
     }
     mTimestampFrames.clear();
     for (PackedPool& pool : mPackedPools)
@@ -330,6 +348,13 @@ bool D3D12Device::Initialize()
     }
     mHeapProvider = std::make_unique<HeapProvider>(*this);
     mAllocator = std::make_unique<GpuMemoryAllocator>(*mHeapProvider);
+    if (FAILED(mAdapter.As(&mAdapter3)))
+    {
+        mAdapter3 = nullptr;
+    }
+    const MemoryBudget vram = QueryVideoMemory();
+    mVideoMemoryBudget.store(vram.budgetBytes, std::memory_order_relaxed);
+    mVideoMemoryUsage.store(vram.usageBytes, std::memory_order_relaxed);
 
     // Timestamp storage: one slot per frame that can be in flight, plus the one being recorded.
     u64 frequency = 0;
@@ -359,13 +384,29 @@ bool D3D12Device::Initialize()
     }
 
     AIR_LOG(Info, "D3D12",
-            "device '{}' ({} MiB VRAM, SM {}.{}, ray tracing tier {}.{}, SER {}, linear algebra {}, GPU upload heap "
-            "{}, tight "
-            "alignment {})",
+            "device '{}' ({} MiB VRAM, SM {}.{}, ray tracing tier {}.{}, SER {}, linear algebra {}, clustered "
+            "geometry {}, GPU upload heap {}, tight alignment {})",
             mCaps.adapterName, mCaps.dedicatedVideoMemory >> 20, mCaps.shaderModel >> 4, mCaps.shaderModel & 0xF,
             mCaps.rayTracingTier / 10, mCaps.rayTracingTier % 10, mCaps.shaderExecutionReordering ? "yes" : "no",
-            mCaps.linearAlgebra ? "yes" : "no", mGpuUploadHeap ? "yes" : "no",
+            mCaps.linearAlgebra ? "yes" : "no", mCaps.clusteredGeometry ? "yes" : "no", mGpuUploadHeap ? "yes" : "no",
             mTightAlignment ? "yes" : "no (small buffers packed)");
+    if (!mCaps.crashDumps)
+    {
+        AIR_LOG(Info, "D3D12",
+                "crash dumps unavailable: this Windows writes no DirectX dump files (Windows 11 24H2 / 25H2 "
+                "builds 26100.8524 / 26200.8524 and later do)");
+    }
+    else if (mDesc.crashDumps == CrashDumps::Off)
+    {
+        AIR_LOG(Info, "D3D12", "crash dumps off (driver tier {})", mCaps.crashDumpDriverTier);
+    }
+    else
+    {
+        AIR_LOG(Info, "D3D12", "crash dumps {} (driver tier {}), kept in {}", ToString(mDesc.crashDumps),
+                mCaps.crashDumpDriverTier,
+                mDesc.crashDumpDirectory.empty() ? std::string("%LOCALAPPDATA%\\CrashDumps")
+                                                 : mDesc.crashDumpDirectory.string());
+    }
     return true;
 }
 
@@ -409,7 +450,11 @@ bool D3D12Device::CreateDeviceAndQueues()
         {
             AIR_LOG(Warning, "D3D12", "debug layer unavailable (install the Graphics Tools optional feature)");
         }
-        // Device removed extended data: breadcrumbs + page fault info in GetDeviceRemovedReason logs.
+    }
+    if (mDesc.enableValidation || mDesc.crashDumps == CrashDumps::Full)
+    {
+        // Device removed extended data: breadcrumbs and page fault data in the log of a lost device and
+        // in its crash dump. Process-wide, before the device is created; it costs a little on the CPU.
         ComPtr<ID3D12DeviceRemovedExtendedDataSettings> dred;
         if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dred))))
         {
@@ -462,8 +507,17 @@ bool D3D12Device::CreateDeviceAndQueues()
     bool experimental = false;
     if (mDesc.experimentalShaderModels)
     {
+#if AIR_D3D12_CLUSTERS
+        // DXR clustered geometry is a preview feature of its own; a runtime without it takes the shader
+        // models alone.
+        if (mDesc.clusteredGeometry)
+        {
+            UUID withClusters[] = {D3D12ExperimentalShaderModels, D3D12RaytracingPreview};
+            experimental = SUCCEEDED(D3D12EnableExperimentalFeatures(2, withClusters, nullptr, nullptr));
+        }
+#endif
         UUID features[] = {D3D12ExperimentalShaderModels};
-        experimental = SUCCEEDED(D3D12EnableExperimentalFeatures(1, features, nullptr, nullptr));
+        experimental = experimental || SUCCEEDED(D3D12EnableExperimentalFeatures(1, features, nullptr, nullptr));
         if (!experimental)
         {
             AIR_LOG(Info, "D3D12",
@@ -487,13 +541,14 @@ bool D3D12Device::CreateDeviceAndQueues()
         return false;
     }
     SetName(mDevice.Get(), "Airender");
+    mDevice.As(&mDevice16); // CheckFeatureSupport1 (Agility SDK 1.620); absent on older runtimes
 
     // Bindless (SM 6.6 ResourceDescriptorHeap) is not optional: every shader uses it.
     D3D12_FEATURE_DATA_SHADER_MODEL shaderModel = {D3D_SHADER_MODEL_6_6};
     D3D12_FEATURE_DATA_D3D12_OPTIONS options = {};
-    if (FAILED(mDevice->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &shaderModel, sizeof(shaderModel))) ||
+    if (FAILED(CheckFeature(D3D12_FEATURE_SHADER_MODEL, &shaderModel, sizeof(shaderModel))) ||
         shaderModel.HighestShaderModel < D3D_SHADER_MODEL_6_6 ||
-        FAILED(mDevice->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options))) ||
+        FAILED(CheckFeature(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options))) ||
         options.ResourceBindingTier < D3D12_RESOURCE_BINDING_TIER_3 ||
         options.ResourceHeapTier < D3D12_RESOURCE_HEAP_TIER_2)
     {
@@ -504,6 +559,7 @@ bool D3D12Device::CreateDeviceAndQueues()
         return false;
     }
 
+    ConfigureCrashDumps(); // before the queues and command lists (the driver's annotation mode)
     if (mDesc.enableValidation && SUCCEEDED(mDevice.As(&mInfoQueue)))
     {
         EnableInfoQueueCallback();
@@ -512,6 +568,7 @@ bool D3D12Device::CreateDeviceAndQueues()
     static constexpr D3D12_COMMAND_LIST_TYPE kTypes[] = {D3D12_COMMAND_LIST_TYPE_DIRECT,
                                                          D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY};
     static constexpr const char* kNames[] = {"Graphics Queue", "Compute Queue", "Copy Queue"};
+    static constexpr const char* kFenceNames[] = {"Graphics Fence", "Compute Fence", "Copy Fence"};
     for (size_t i = 0; i < size_t(QueueType::Count); ++i)
     {
         D3D12_COMMAND_QUEUE_DESC desc = {};
@@ -519,8 +576,24 @@ bool D3D12Device::CreateDeviceAndQueues()
         AIR_D3D12_CHECK(mDevice->CreateCommandQueue(&desc, IID_PPV_ARGS(&mQueues[i].queue)));
         AIR_D3D12_CHECK(mDevice->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&mQueues[i].fence)));
         SetName(mQueues[i].queue.Get(), kNames[i]);
+        // Named after the queue: a crash dump lists fences with their completed values, which the crash
+        // context's submissions refer to.
+        SetName(mQueues[i].fence.Get(), kFenceNames[i]);
     }
     return true;
+}
+
+HRESULT D3D12Device::CheckFeature(D3D12_FEATURE feature, void* data, UINT size) const
+{
+    // The runtime reports what the SDK this executable announces knows of (D3D12SDKVersion,
+    // cmake/AirThirdParty.cmake), never capabilities a later runtime added.
+#if AIR_D3D12_PREVIEW_SDK
+    constexpr UINT kSdkVersion = D3D12_PREVIEW_SDK_VERSION;
+#else
+    constexpr UINT kSdkVersion = D3D12_SDK_VERSION;
+#endif
+    return mDevice16 ? mDevice16->CheckFeatureSupport1(feature, data, size, kSdkVersion)
+                     : mDevice->CheckFeatureSupport(feature, data, size);
 }
 
 void D3D12Device::EnableInfoQueueCallback()
@@ -547,16 +620,19 @@ bool D3D12Device::CreateRootSignature()
     constants.Constants.Num32BitValues = kRootConstantCount;
     constants.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
-    // s0 linear clamp, s1 point clamp, s2 linear wrap.
-    D3D12_STATIC_SAMPLER_DESC samplers[3] = {};
-    const D3D12_FILTER filters[3] = {D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_FILTER_MIN_MAG_MIP_POINT,
-                                     D3D12_FILTER_MIN_MAG_MIP_LINEAR};
-    for (u32 i = 0; i < 3; ++i)
+    // s0 linear clamp, s1 point clamp, s2 linear wrap, s3 anisotropic wrap (16 taps: material textures filtered
+    // over a pixel's footprint, given its texture-coordinate derivatives).
+    constexpr u32 kSamplers = 4;
+    D3D12_STATIC_SAMPLER_DESC samplers[kSamplers] = {};
+    const D3D12_FILTER filters[kSamplers] = {D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_FILTER_MIN_MAG_MIP_POINT,
+                                             D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_FILTER_ANISOTROPIC};
+    for (u32 i = 0; i < kSamplers; ++i)
     {
         const D3D12_TEXTURE_ADDRESS_MODE mode =
-            i == 2 ? D3D12_TEXTURE_ADDRESS_MODE_WRAP : D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            i >= 2 ? D3D12_TEXTURE_ADDRESS_MODE_WRAP : D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
         samplers[i].Filter = filters[i];
         samplers[i].AddressU = samplers[i].AddressV = samplers[i].AddressW = mode;
+        samplers[i].MaxAnisotropy = filters[i] == D3D12_FILTER_ANISOTROPIC ? 16u : 1u;
         samplers[i].MaxLOD = D3D12_FLOAT32_MAX;
         samplers[i].ShaderRegister = i;
         samplers[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -566,7 +642,7 @@ bool D3D12Device::CreateRootSignature()
     desc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
     desc.Desc_1_1.NumParameters = 1;
     desc.Desc_1_1.pParameters = &constants;
-    desc.Desc_1_1.NumStaticSamplers = 3;
+    desc.Desc_1_1.NumStaticSamplers = kSamplers;
     desc.Desc_1_1.pStaticSamplers = samplers;
     desc.Desc_1_1.Flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
 
@@ -609,8 +685,14 @@ bool D3D12Device::CreateDescriptorHeaps()
     rtv.NumDescriptors = kRtvCapacity;
     AIR_D3D12_CHECK(mDevice->CreateDescriptorHeap(&rtv, IID_PPV_ARGS(&mRtvHeap)));
 
+    D3D12_DESCRIPTOR_HEAP_DESC dsv = {};
+    dsv.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+    dsv.NumDescriptors = kDsvCapacity;
+    AIR_D3D12_CHECK(mDevice->CreateDescriptorHeap(&dsv, IID_PPV_ARGS(&mDsvHeap)));
+
     mDescriptorSize = mDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     mRtvDescriptorSize = mDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    mDsvDescriptorSize = mDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
     return true;
 }
 
@@ -619,20 +701,19 @@ void D3D12Device::QueryCapabilities()
     mCaps.bindless = true; // checked in CreateDeviceAndQueues
 
     D3D12_FEATURE_DATA_D3D12_OPTIONS5 options5 = {};
-    if (SUCCEEDED(mDevice->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options5, sizeof(options5))))
+    if (SUCCEEDED(CheckFeature(D3D12_FEATURE_D3D12_OPTIONS5, &options5, sizeof(options5))))
     {
         mCaps.rayTracing = options5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1;
         mCaps.rayTracingTier = u32(options5.RaytracingTier);
     }
     D3D12_FEATURE_DATA_SHADER_MODEL shaderModel = {D3D_HIGHEST_SHADER_MODEL}; // returns the highest supported
-    if (SUCCEEDED(mDevice->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &shaderModel, sizeof(shaderModel))))
+    if (SUCCEEDED(CheckFeature(D3D12_FEATURE_SHADER_MODEL, &shaderModel, sizeof(shaderModel))))
     {
         mCaps.shaderModel = u32(shaderModel.HighestShaderModel);
     }
     D3D12_FEATURE_DATA_D3D12_OPTIONS22 options22 = {};
-    const bool serReorders =
-        SUCCEEDED(mDevice->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS22, &options22, sizeof(options22))) &&
-        options22.ShaderExecutionReorderingActuallyReorders;
+    const bool serReorders = SUCCEEDED(CheckFeature(D3D12_FEATURE_D3D12_OPTIONS22, &options22, sizeof(options22))) &&
+                             options22.ShaderExecutionReorderingActuallyReorders;
     mCaps.shaderExecutionReordering = mCaps.shaderModel >= u32(D3D_SHADER_MODEL_6_9) &&
                                       mCaps.rayTracingTier >= u32(D3D12_RAYTRACING_TIER_1_2) && serReorders;
 #if AIR_D3D12_LINEAR_ALGEBRA
@@ -640,15 +721,11 @@ void D3D12Device::QueryCapabilities()
     // transposed), float16 outer products accumulated into float32 matrices in a buffer.
     D3D12_FEATURE_DATA_LINEAR_ALGEBRA_SUPPORT linearAlgebra = {};
     if (mCaps.shaderModel >= u32(D3D_SHADER_MODEL_6_10) &&
-        SUCCEEDED(mDevice->CheckFeatureSupport(D3D12_FEATURE_LINEAR_ALGEBRA_SUPPORT, &linearAlgebra,
-                                               sizeof(linearAlgebra))) &&
+        SUCCEEDED(CheckFeature(D3D12_FEATURE_LINEAR_ALGEBRA_SUPPORT, &linearAlgebra, sizeof(linearAlgebra))) &&
         linearAlgebra.LinearAlgebraTier >= D3D12_LINEAR_ALGEBRA_TIER_1_0 && SUCCEEDED(mDevice.As(&mDevicePreview)))
     {
         auto query = [&](D3D12_FEATURE_DATA_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT& op)
-        {
-            return SUCCEEDED(mDevice->CheckFeatureSupport(
-                D3D12_FEATURE_LINEAR_ALGEBRA_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT, &op, sizeof(op)));
-        };
+        { return SUCCEEDED(CheckFeature(D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT, &op, sizeof(op))); };
         D3D12_FEATURE_DATA_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT multiply = {};
         multiply.OperationType = D3D12_LINEAR_ALGEBRA_OPERATION_TYPE_THREAD_VECTOR_MATRIX_MULTIPLY;
         multiply.ThreadVectorMatrixMultiply.VectorInputType = D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT16;
@@ -675,20 +752,44 @@ void D3D12Device::QueryCapabilities()
         mDevicePreview.Reset();
     }
 #endif
+#if AIR_D3D12_CLUSTERS
+    D3D12_FEATURE_DATA_D3D12_OPTIONS_RAYTRACING2 raytracing2 = {};
+    mCaps.clusteredGeometry =
+        mDesc.clusteredGeometry && mCaps.rayTracing &&
+        SUCCEEDED(CheckFeature(D3D12_FEATURE_D3D12_OPTIONS_RAYTRACING2, &raytracing2, sizeof(raytracing2))) &&
+        raytracing2.ClustersAndPTLASSupported && SUCCEEDED(mDevice.As(&mRaytracing2));
+    if (!mCaps.clusteredGeometry)
+    {
+        mRaytracing2.Reset();
+    }
+#endif
     D3D12_FEATURE_DATA_D3D12_OPTIONS7 options7 = {};
-    if (SUCCEEDED(mDevice->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &options7, sizeof(options7))))
+    if (SUCCEEDED(CheckFeature(D3D12_FEATURE_D3D12_OPTIONS7, &options7, sizeof(options7))))
     {
         mCaps.meshShaders = options7.MeshShaderTier >= D3D12_MESH_SHADER_TIER_1;
     }
+    if (mCaps.meshShaders)
+    {
+        // Indirect mesh dispatches change no root arguments either.
+        D3D12_INDIRECT_ARGUMENT_DESC dispatchMesh = {};
+        dispatchMesh.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH;
+        D3D12_COMMAND_SIGNATURE_DESC signature = {};
+        signature.ByteStride = sizeof(D3D12_DISPATCH_MESH_ARGUMENTS);
+        signature.NumArgumentDescs = 1;
+        signature.pArgumentDescs = &dispatchMesh;
+        if (FAILED(mDevice->CreateCommandSignature(&signature, nullptr, IID_PPV_ARGS(&mDispatchMeshSignature))))
+        {
+            mCaps.meshShaders = false;
+        }
+    }
     D3D12_FEATURE_DATA_D3D12_OPTIONS16 options16 = {};
-    if (SUCCEEDED(mDevice->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, &options16, sizeof(options16))))
+    if (SUCCEEDED(CheckFeature(D3D12_FEATURE_D3D12_OPTIONS16, &options16, sizeof(options16))))
     {
         mGpuUploadHeap = options16.GPUUploadHeapSupported != FALSE;
     }
     mCaps.rebar = mGpuUploadHeap;
     D3D12_FEATURE_DATA_TIGHT_ALIGNMENT tightAlignment = {};
-    if (SUCCEEDED(
-            mDevice->CheckFeatureSupport(D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT, &tightAlignment, sizeof(tightAlignment))))
+    if (SUCCEEDED(CheckFeature(D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT, &tightAlignment, sizeof(tightAlignment))))
     {
         mTightAlignment = mDesc.tightAlignment && tightAlignment.SupportTier >= D3D12_TIGHT_ALIGNMENT_TIER_1;
     }
@@ -870,7 +971,7 @@ std::optional<D3D12Device::PackedAllocation> D3D12Device::AllocatePacked(PackedP
     const bool accelStruct = kind == kPackedAccelStruct;
     const u64 blockSize = std::min(kPackedMaxBlockSize, kPackedFirstBlockSize << std::min(live, 8u));
     auto heap =
-        mAllocator->Allocate({MemoryTypeKey(location, HeapCategory::Buffer), location, blockSize, kPlacementAlignment});
+        mAllocator->Allocate({MemoryTypeKey(location, kPlacedCategory), location, blockSize, kPlacementAlignment});
     if (!heap)
     {
         AIR_LOG(Error, "D3D12", "out of {} memory for a block of small buffers ('{}')", ToString(location), name);
@@ -996,8 +1097,8 @@ BufferHandle D3D12Device::CreateBuffer(const BufferDesc& desc)
         return mBuffers.Allocate(std::move(buffer));
     }
     const AllocationInfo info = GetBufferAllocationInfo(desc);
-    auto allocation = mAllocator->Allocate(
-        {MemoryTypeKey(desc.memory, HeapCategory::Buffer), desc.memory, info.size, info.alignment});
+    auto allocation =
+        mAllocator->Allocate({MemoryTypeKey(desc.memory, kPlacedCategory), desc.memory, info.size, info.alignment});
     if (!allocation)
     {
         AIR_LOG(Error, "D3D12", "out of {} memory for buffer '{}' ({} bytes)", ToString(desc.memory), desc.debugName,
@@ -1015,6 +1116,10 @@ TextureHandle D3D12Device::FinishTexture(const TextureDesc& desc, const GpuAlloc
     texture.allocation = allocation;
     texture.ownsAllocation = ownsAllocation;
     texture.uavs.assign(desc.mipLevels, kInvalidBindless);
+    if (Any(desc.usage & TextureUsage::DepthStencil))
+    {
+        texture.dsvs.assign(size_t(desc.depthOrArraySize) * 2, ~0u); // sized up front: views publish lock-free
+    }
     const D3D12_RESOURCE_DESC rd = MakeTextureResourceDesc(desc);
     D3D12_CLEAR_VALUE clear = {};
     const D3D12_CLEAR_VALUE* clearPtr = nullptr;
@@ -1049,7 +1154,7 @@ TextureHandle D3D12Device::FinishTexture(const TextureDesc& desc, const GpuAlloc
 TextureHandle D3D12Device::CreateTexture(const TextureDesc& desc)
 {
     const AllocationInfo info = GetTextureAllocationInfo(desc);
-    auto allocation = mAllocator->Allocate({MemoryTypeKey(MemoryLocation::DeviceLocal, TextureCategory(desc)),
+    auto allocation = mAllocator->Allocate({MemoryTypeKey(MemoryLocation::DeviceLocal, kPlacedCategory),
                                             MemoryLocation::DeviceLocal, info.size, info.alignment});
     if (!allocation)
     {
@@ -1109,8 +1214,14 @@ void D3D12Device::DestroyTexture(TextureHandle handle)
             }
             if (texture->rtv != ~0u)
             {
-                std::lock_guard lock(mDescriptorMutex);
-                mFreeRtvs.push_back(texture->rtv);
+                mRtvs.Free(texture->rtv);
+            }
+            for (u32 dsv : texture->dsvs)
+            {
+                if (dsv != ~0u)
+                {
+                    mDsvs.Free(dsv);
+                }
             }
             texture->resource.Reset();
             if (texture->ownsAllocation)
@@ -1142,7 +1253,7 @@ void* D3D12Device::GetMappedPointer(BufferHandle handle)
 HeapHandle D3D12Device::CreateHeap(u64 size, MemoryLocation location, std::string_view debugName)
 {
     auto allocation = mAllocator->Allocate(
-        {MemoryTypeKey(location, HeapCategory::All), location, size, kPlacementAlignment, /*forceDedicated*/ true});
+        {MemoryTypeKey(location, HeapCategory::Heap), location, size, kPlacementAlignment, /*forceDedicated*/ true});
     if (!allocation)
     {
         return {};
@@ -1264,6 +1375,72 @@ bool D3D12Device::IsResident(HeapHandle handle)
     return resident;
 }
 
+void D3D12Device::SetResidencyPriority(std::span<const HeapHandle> heaps, ResidencyPriority priority)
+{
+    const bool idle = priority == ResidencyPriority::Idle;
+    for (HeapHandle handle : heaps)
+    {
+        ID3D12Pageable* object = nullptr;
+        std::string name;
+        const bool live =
+            mHeaps.Modify(handle,
+                          [&](D3D12Heap& heap)
+                          {
+                              AIR_CHECK(!heap.destroyed, "SetResidencyPriority on destroyed heap '{}'", heap.name);
+                              if (heap.idle != idle)
+                              {
+                                  heap.idle = idle;
+                                  object = static_cast<ID3D12Heap*>(heap.allocation.nativeHeap);
+                                  name = heap.name;
+                              }
+                          });
+        AIR_CHECK(live, "SetResidencyPriority on stale heap handle");
+        if (!object)
+        {
+            continue;
+        }
+        if (CaptureEnabled())
+        {
+            std::lock_guard lock(mCaptureMutex);
+            mCaptured.push_back(std::format("[Residency] Priority of heap '{}': {}", name, idle ? "idle" : "in use"));
+        }
+        SetPagePriority(object, idle);
+    }
+}
+
+void D3D12Device::SetPagePriority(ID3D12Pageable* object, bool idle)
+{
+    // In use: high, so that the OS keeps the heaps the frames use in video memory when other processes
+    // (graphics debuggers, IDEs) have filled it; otherwise new heaps may be placed in system memory and
+    // every pass runs at PCIe bandwidth. Idle (kept for reuse): the first of ours it pages out instead.
+    const D3D12_RESIDENCY_PRIORITY priority = idle ? D3D12_RESIDENCY_PRIORITY_MINIMUM : D3D12_RESIDENCY_PRIORITY_HIGH;
+    const HRESULT hr = mDevice->SetResidencyPriority(1, &object, &priority);
+    if (FAILED(hr))
+    {
+        AIR_LOG(Warning, "D3D12", "SetResidencyPriority failed: {}", HResultToString(hr));
+    }
+}
+
+MemoryBudget D3D12Device::QueryVideoMemory(MemoryBudget* nonLocal) const
+{
+    MemoryBudget local;
+    DXGI_QUERY_VIDEO_MEMORY_INFO info = {};
+    if (mAdapter3 && SUCCEEDED(mAdapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)))
+    {
+        local = {info.Budget, info.CurrentUsage};
+        if (mDesc.videoMemoryBudget != 0)
+        {
+            local.budgetBytes = std::min<u64>(local.budgetBytes, mDesc.videoMemoryBudget);
+        }
+    }
+    if (nonLocal && mAdapter3 &&
+        SUCCEEDED(mAdapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &info)))
+    {
+        *nonLocal = {info.Budget, info.CurrentUsage};
+    }
+    return local;
+}
+
 void D3D12Device::PageOut(ID3D12Pageable* object)
 {
     const HRESULT hr = mDevice->Evict(1, &object);
@@ -1339,25 +1516,17 @@ BufferHandle D3D12Device::CreatePlacedBuffer(const BufferDesc& desc, HeapHandle 
 
 BindlessIndex D3D12Device::AllocateDescriptor()
 {
-    std::lock_guard lock(mDescriptorMutex);
-    if (!mFreeDescriptors.empty())
-    {
-        const BindlessIndex index = mFreeDescriptors.back();
-        mFreeDescriptors.pop_back();
-        return index;
-    }
-    AIR_CHECK(mNextDescriptor < kBindlessCapacity, "bindless heap full ({} descriptors)", kBindlessCapacity);
-    return mNextDescriptor++;
+    const u32 index = mDescriptors.Allocate();
+    AIR_CHECK(index != IndexAllocator::kNone, "bindless heap full ({} descriptors)", kBindlessCapacity);
+    return index;
 }
 
 void D3D12Device::ReleaseDescriptor(BindlessIndex index)
 {
-    if (index == kInvalidBindless)
+    if (index != kInvalidBindless)
     {
-        return;
+        mDescriptors.Free(index);
     }
-    std::lock_guard lock(mDescriptorMutex);
-    mFreeDescriptors.push_back(index);
 }
 
 D3D12_CPU_DESCRIPTOR_HANDLE D3D12Device::CpuHandle(BindlessIndex index) const
@@ -1378,40 +1547,38 @@ BindlessIndex D3D12Device::GetBindlessSRV(TextureHandle handle)
 {
     D3D12Texture* t = mTextures.Get(handle);
     AIR_CHECK(t, "GetBindlessSRV: invalid texture");
-    std::lock_guard lock(mViewMutex);
-    if (t->srv == kInvalidBindless)
-    {
-        D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
-        srv.Format = SrvFormat(t->desc.format);
-        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        switch (t->desc.dimension)
-        {
-        case TextureDimension::Tex2D:
-            if (t->desc.depthOrArraySize > 1)
-            {
-                srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
-                srv.Texture2DArray.MipLevels = t->desc.mipLevels;
-                srv.Texture2DArray.ArraySize = t->desc.depthOrArraySize;
-            }
-            else
-            {
-                srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-                srv.Texture2D.MipLevels = t->desc.mipLevels;
-            }
-            break;
-        case TextureDimension::Tex3D:
-            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
-            srv.Texture3D.MipLevels = t->desc.mipLevels;
-            break;
-        case TextureDimension::TexCube:
-            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
-            srv.TextureCube.MipLevels = t->desc.mipLevels;
-            break;
-        }
-        t->srv = AllocateDescriptor();
-        mDevice->CreateShaderResourceView(t->resource.Get(), &srv, CpuHandle(t->srv));
-    }
-    return t->srv;
+    return LazyView(t->srv,
+                    [&](BindlessIndex index)
+                    {
+                        D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
+                        srv.Format = SrvFormat(t->desc.format);
+                        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                        switch (t->desc.dimension)
+                        {
+                        case TextureDimension::Tex2D:
+                            if (t->desc.depthOrArraySize > 1)
+                            {
+                                srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                                srv.Texture2DArray.MipLevels = t->desc.mipLevels;
+                                srv.Texture2DArray.ArraySize = t->desc.depthOrArraySize;
+                            }
+                            else
+                            {
+                                srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                                srv.Texture2D.MipLevels = t->desc.mipLevels;
+                            }
+                            break;
+                        case TextureDimension::Tex3D:
+                            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+                            srv.Texture3D.MipLevels = t->desc.mipLevels;
+                            break;
+                        case TextureDimension::TexCube:
+                            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+                            srv.TextureCube.MipLevels = t->desc.mipLevels;
+                            break;
+                        }
+                        mDevice->CreateShaderResourceView(t->resource.Get(), &srv, CpuHandle(index));
+                    });
 }
 
 BindlessIndex D3D12Device::GetBindlessUAV(TextureHandle handle, u32 mip)
@@ -1421,65 +1588,61 @@ BindlessIndex D3D12Device::GetBindlessUAV(TextureHandle handle, u32 mip)
     AIR_CHECK(Any(t->desc.usage & TextureUsage::UnorderedAccess), "texture '{}' lacks UnorderedAccess usage",
               t->desc.debugName);
     AIR_CHECK(mip < t->desc.mipLevels, "texture '{}' has no mip {}", t->desc.debugName, mip);
-    std::lock_guard lock(mViewMutex);
-    if (t->uavs[mip] == kInvalidBindless)
-    {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC uav = {};
-        uav.Format = UavFormat(t->desc.format);
-        if (t->desc.dimension == TextureDimension::Tex3D)
-        {
-            uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
-            uav.Texture3D.MipSlice = mip;
-            uav.Texture3D.WSize = ~0u;
-        }
-        else if (t->desc.depthOrArraySize > 1 || t->desc.dimension == TextureDimension::TexCube)
-        {
-            uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
-            uav.Texture2DArray.MipSlice = mip;
-            uav.Texture2DArray.ArraySize = t->desc.dimension == TextureDimension::TexCube ? 6 * t->desc.depthOrArraySize
-                                                                                          : t->desc.depthOrArraySize;
-        }
-        else
-        {
-            uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-            uav.Texture2D.MipSlice = mip;
-        }
-        const BindlessIndex index = AllocateDescriptor();
-        mDevice->CreateUnorderedAccessView(t->resource.Get(), nullptr, &uav, CpuHandle(index));
-        mDevice->CreateUnorderedAccessView(t->resource.Get(), nullptr, &uav, GetUavCpuMirror(index));
-        t->uavs[mip] = index;
-    }
-    return t->uavs[mip];
+    return LazyView(t->uavs[mip],
+                    [&](BindlessIndex index)
+                    {
+                        D3D12_UNORDERED_ACCESS_VIEW_DESC uav = {};
+                        uav.Format = UavFormat(t->desc.format);
+                        if (t->desc.dimension == TextureDimension::Tex3D)
+                        {
+                            uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+                            uav.Texture3D.MipSlice = mip;
+                            uav.Texture3D.WSize = ~0u;
+                        }
+                        else if (t->desc.depthOrArraySize > 1 || t->desc.dimension == TextureDimension::TexCube)
+                        {
+                            uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+                            uav.Texture2DArray.MipSlice = mip;
+                            uav.Texture2DArray.ArraySize = t->desc.dimension == TextureDimension::TexCube
+                                                               ? 6 * t->desc.depthOrArraySize
+                                                               : t->desc.depthOrArraySize;
+                        }
+                        else
+                        {
+                            uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                            uav.Texture2D.MipSlice = mip;
+                        }
+                        mDevice->CreateUnorderedAccessView(t->resource.Get(), nullptr, &uav, CpuHandle(index));
+                        mDevice->CreateUnorderedAccessView(t->resource.Get(), nullptr, &uav, GetUavCpuMirror(index));
+                    });
 }
 
 BindlessIndex D3D12Device::GetBindlessSRV(BufferHandle handle)
 {
     D3D12Buffer* b = mBuffers.Get(handle);
     AIR_CHECK(b, "GetBindlessSRV: invalid buffer");
-    std::lock_guard lock(mViewMutex);
-    if (b->srv == kInvalidBindless)
-    {
-        D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
-        srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        if (b->desc.stride > 0)
-        {
-            srv.Format = DXGI_FORMAT_UNKNOWN;
-            srv.Buffer.FirstElement = b->packed.offset / b->desc.stride;
-            srv.Buffer.NumElements = UINT(b->desc.size / b->desc.stride);
-            srv.Buffer.StructureByteStride = b->desc.stride;
-        }
-        else
-        {
-            srv.Format = DXGI_FORMAT_R32_TYPELESS;
-            srv.Buffer.FirstElement = b->packed.offset / 4;
-            srv.Buffer.NumElements = UINT(AlignUp(b->desc.size, 4) / 4);
-            srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
-        }
-        b->srv = AllocateDescriptor();
-        mDevice->CreateShaderResourceView(b->resource.Get(), &srv, CpuHandle(b->srv));
-    }
-    return b->srv;
+    return LazyView(b->srv,
+                    [&](BindlessIndex index)
+                    {
+                        D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
+                        srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                        if (b->desc.stride > 0)
+                        {
+                            srv.Format = DXGI_FORMAT_UNKNOWN;
+                            srv.Buffer.FirstElement = b->packed.offset / b->desc.stride;
+                            srv.Buffer.NumElements = UINT(b->desc.size / b->desc.stride);
+                            srv.Buffer.StructureByteStride = b->desc.stride;
+                        }
+                        else
+                        {
+                            srv.Format = DXGI_FORMAT_R32_TYPELESS;
+                            srv.Buffer.FirstElement = b->packed.offset / 4;
+                            srv.Buffer.NumElements = UINT(AlignUp(b->desc.size, 4) / 4);
+                            srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+                        }
+                        mDevice->CreateShaderResourceView(b->resource.Get(), &srv, CpuHandle(index));
+                    });
 }
 
 BindlessIndex D3D12Device::GetBindlessCBV(BufferHandle handle)
@@ -1490,16 +1653,14 @@ BindlessIndex D3D12Device::GetBindlessCBV(BufferHandle handle)
         Any(b->desc.usage & BufferUsage::Constant) && b->desc.size % 256 == 0 && b->desc.size <= 65536,
         "buffer '{}' needs Constant usage and a size of a multiple of 256 up to 64 KiB for a constant buffer view",
         b->desc.debugName);
-    std::lock_guard lock(mViewMutex);
-    if (b->cbv == kInvalidBindless)
-    {
-        D3D12_CONSTANT_BUFFER_VIEW_DESC cbv = {};
-        cbv.BufferLocation = b->address;
-        cbv.SizeInBytes = UINT(b->desc.size);
-        b->cbv = AllocateDescriptor();
-        mDevice->CreateConstantBufferView(&cbv, CpuHandle(b->cbv));
-    }
-    return b->cbv;
+    return LazyView(b->cbv,
+                    [&](BindlessIndex index)
+                    {
+                        D3D12_CONSTANT_BUFFER_VIEW_DESC cbv = {};
+                        cbv.BufferLocation = b->address;
+                        cbv.SizeInBytes = UINT(b->desc.size);
+                        mDevice->CreateConstantBufferView(&cbv, CpuHandle(index));
+                    });
 }
 
 BindlessIndex D3D12Device::GetBindlessUAV(BufferHandle handle)
@@ -1508,28 +1669,26 @@ BindlessIndex D3D12Device::GetBindlessUAV(BufferHandle handle)
     AIR_CHECK(b, "GetBindlessUAV: invalid buffer");
     AIR_CHECK(Any(b->desc.usage & BufferUsage::UnorderedAccess), "buffer '{}' lacks UnorderedAccess usage",
               b->desc.debugName);
-    std::lock_guard lock(mViewMutex);
-    if (b->uav == kInvalidBindless)
-    {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC uav = {};
-        uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-        if (b->desc.stride > 0)
-        {
-            uav.Format = DXGI_FORMAT_UNKNOWN;
-            uav.Buffer.NumElements = UINT(b->desc.size / b->desc.stride);
-            uav.Buffer.StructureByteStride = b->desc.stride;
-        }
-        else
-        {
-            uav.Format = DXGI_FORMAT_R32_TYPELESS;
-            uav.Buffer.NumElements = UINT(AlignUp(b->desc.size, 4) / 4);
-            uav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-        }
-        b->uav = AllocateDescriptor();
-        mDevice->CreateUnorderedAccessView(b->resource.Get(), nullptr, &uav, CpuHandle(b->uav));
-        mDevice->CreateUnorderedAccessView(b->resource.Get(), nullptr, &uav, GetUavCpuMirror(b->uav));
-    }
-    return b->uav;
+    return LazyView(b->uav,
+                    [&](BindlessIndex index)
+                    {
+                        D3D12_UNORDERED_ACCESS_VIEW_DESC uav = {};
+                        uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+                        if (b->desc.stride > 0)
+                        {
+                            uav.Format = DXGI_FORMAT_UNKNOWN;
+                            uav.Buffer.NumElements = UINT(b->desc.size / b->desc.stride);
+                            uav.Buffer.StructureByteStride = b->desc.stride;
+                        }
+                        else
+                        {
+                            uav.Format = DXGI_FORMAT_R32_TYPELESS;
+                            uav.Buffer.NumElements = UINT(AlignUp(b->desc.size, 4) / 4);
+                            uav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+                        }
+                        mDevice->CreateUnorderedAccessView(b->resource.Get(), nullptr, &uav, CpuHandle(index));
+                        mDevice->CreateUnorderedAccessView(b->resource.Get(), nullptr, &uav, GetUavCpuMirror(index));
+                    });
 }
 
 BindlessIndex D3D12Device::AllocateBindlessSlot()
@@ -1556,32 +1715,78 @@ D3D12_CPU_DESCRIPTOR_HANDLE D3D12Device::GetRtv(TextureHandle handle)
     AIR_CHECK(t, "render target: invalid texture");
     AIR_CHECK(Any(t->desc.usage & TextureUsage::RenderTarget), "texture '{}' lacks RenderTarget usage",
               t->desc.debugName);
-    std::lock_guard lock(mViewMutex);
-    if (t->rtv == ~0u)
+    const auto handleOf = [&](u32 index)
     {
-        {
-            std::lock_guard freeLock(mDescriptorMutex);
-            if (!mFreeRtvs.empty())
-            {
-                t->rtv = mFreeRtvs.back();
-                mFreeRtvs.pop_back();
-            }
-            else
-            {
-                AIR_CHECK(mNextRtv < kRtvCapacity, "RTV heap full");
-                t->rtv = mNextRtv++;
-            }
-        }
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu = CpuHeapStart(mRtvHeap.Get());
+        cpu.ptr += SIZE_T(index) * mRtvDescriptorSize;
+        return cpu;
+    };
+    // Lock-free like LazyView: the first view published wins.
+    std::atomic_ref<u32> view(t->rtv);
+    u32 index = view.load(std::memory_order_acquire);
+    if (index == ~0u)
+    {
+        const u32 fresh = mRtvs.Allocate();
+        AIR_CHECK(fresh != IndexAllocator::kNone, "RTV heap full ({} views)", kRtvCapacity);
         D3D12_RENDER_TARGET_VIEW_DESC rtv = {};
         rtv.Format = ToDxgi(t->desc.format);
         rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-        D3D12_CPU_DESCRIPTOR_HANDLE cpu = CpuHeapStart(mRtvHeap.Get());
-        cpu.ptr += SIZE_T(t->rtv) * mRtvDescriptorSize;
-        mDevice->CreateRenderTargetView(t->resource.Get(), &rtv, cpu);
+        mDevice->CreateRenderTargetView(t->resource.Get(), &rtv, handleOf(fresh));
+        if (view.compare_exchange_strong(index, fresh, std::memory_order_acq_rel, std::memory_order_acquire))
+        {
+            index = fresh;
+        }
+        else
+        {
+            mRtvs.Free(fresh);
+        }
     }
-    D3D12_CPU_DESCRIPTOR_HANDLE cpu = CpuHeapStart(mRtvHeap.Get());
-    cpu.ptr += SIZE_T(t->rtv) * mRtvDescriptorSize;
-    return cpu;
+    return handleOf(index);
+}
+
+D3D12_CPU_DESCRIPTOR_HANDLE D3D12Device::GetDsv(TextureHandle handle, u32 layer, bool readOnly)
+{
+    D3D12Texture* t = mTextures.Get(handle);
+    AIR_CHECK(t, "depth target: invalid texture");
+    AIR_CHECK(Any(t->desc.usage & TextureUsage::DepthStencil) && layer < t->desc.depthOrArraySize,
+              "texture '{}' has no depth target view {} (usage DepthStencil, {} layers)", t->desc.debugName, layer,
+              t->desc.depthOrArraySize);
+    const auto handleOf = [&](u32 index)
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu = CpuHeapStart(mDsvHeap.Get());
+        cpu.ptr += SIZE_T(index) * mDsvDescriptorSize;
+        return cpu;
+    };
+    std::atomic_ref<u32> view(t->dsvs[size_t(layer) * 2 + (readOnly ? 1 : 0)]);
+    u32 index = view.load(std::memory_order_acquire);
+    if (index == ~0u)
+    {
+        const u32 fresh = mDsvs.Allocate();
+        AIR_CHECK(fresh != IndexAllocator::kNone, "DSV heap full ({} views)", kDsvCapacity);
+        D3D12_DEPTH_STENCIL_VIEW_DESC dsv = {};
+        dsv.Format = ToDxgi(t->desc.format);
+        dsv.Flags = readOnly ? D3D12_DSV_FLAG_READ_ONLY_DEPTH : D3D12_DSV_FLAG_NONE;
+        if (t->desc.depthOrArraySize > 1)
+        {
+            dsv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+            dsv.Texture2DArray.FirstArraySlice = layer;
+            dsv.Texture2DArray.ArraySize = 1;
+        }
+        else
+        {
+            dsv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+        }
+        mDevice->CreateDepthStencilView(t->resource.Get(), &dsv, handleOf(fresh));
+        if (view.compare_exchange_strong(index, fresh, std::memory_order_acq_rel, std::memory_order_acquire))
+        {
+            index = fresh;
+        }
+        else
+        {
+            mDsvs.Free(fresh);
+        }
+    }
+    return handleOf(index);
 }
 
 // ---------------------------------------------------------------------------
@@ -1628,35 +1833,77 @@ std::unique_ptr<CommandList> D3D12Device::CreateCommandList(QueueType queue)
     return std::make_unique<D3D12CommandList>(*this, queue);
 }
 
-std::unique_ptr<CommandContext> D3D12Device::AcquireContext(QueueType type)
+namespace
 {
-    Queue& queue = mQueues[size_t(type)];
-    {
-        std::lock_guard lock(queue.poolMutex);
-        const u64 completed = queue.fence->GetCompletedValue();
-        for (auto it = queue.contexts.begin(); it != queue.contexts.end(); ++it)
-        {
-            if ((*it)->fence <= completed)
-            {
-                std::unique_ptr<CommandContext> context = std::move(*it);
-                queue.contexts.erase(it);
-                return context;
-            }
-        }
-    }
-    static constexpr D3D12_COMMAND_LIST_TYPE kTypes[] = {D3D12_COMMAND_LIST_TYPE_DIRECT,
+constexpr D3D12_COMMAND_LIST_TYPE kCommandListTypes[] = {D3D12_COMMAND_LIST_TYPE_DIRECT,
                                                          D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY};
-    auto context = std::make_unique<CommandContext>();
-    AIR_D3D12_CHECK(mDevice->CreateCommandAllocator(kTypes[size_t(type)], IID_PPV_ARGS(&context->allocator)));
-    AIR_D3D12_CHECK(mDevice->CreateCommandList1(0, kTypes[size_t(type)], D3D12_COMMAND_LIST_FLAG_NONE,
-                                                IID_PPV_ARGS(&context->list)));
+
+// A new slot of `pool` (the caller fills it); checks the pool's capacity.
+template <typename T> u32 NewSlot(ObjectPool<T>& pool, QueueType type, const char* what)
+{
+    const u32 slot = pool.created.fetch_add(1, std::memory_order_relaxed);
+    AIR_CHECK(slot < ObjectPool<T>::kCapacity, "more than {} {} on the {} queue", ObjectPool<T>::kCapacity, what,
+              ToString(type));
+    return slot;
+}
+} // namespace
+
+std::unique_ptr<CommandAllocator> D3D12Device::AcquireAllocator(QueueType type)
+{
+    ObjectPool<CommandAllocator>& pool = mQueues[size_t(type)].allocators;
+    u32 slot = pool.ready.Pop();
+    if (slot == IndexStack::kNone)
+    {
+        // Move the released allocators the GPU is done with to `ready` (the others go back).
+        const u64 completed = mQueues[size_t(type)].fence->GetCompletedValue();
+        for (u32 index = pool.released.TakeAll(); index != IndexStack::kNone;)
+        {
+            const u32 next = pool.released.Next(index);
+            (pool.slots[index]->fence <= completed ? pool.ready : pool.released).Push(index);
+            index = next;
+        }
+        slot = pool.ready.Pop();
+    }
+    if (slot != IndexStack::kNone)
+    {
+        return std::move(pool.slots[slot]);
+    }
+    auto allocator = std::make_unique<CommandAllocator>();
+    allocator->slot = NewSlot(pool, type, "command allocators in flight");
+    AIR_D3D12_CHECK(
+        mDevice->CreateCommandAllocator(kCommandListTypes[size_t(type)], IID_PPV_ARGS(&allocator->allocator)));
+    return allocator;
+}
+
+std::unique_ptr<NativeCommandList> D3D12Device::AcquireList(QueueType type)
+{
+    ObjectPool<NativeCommandList>& pool = mQueues[size_t(type)].lists;
+    if (const u32 slot = pool.ready.Pop(); slot != IndexStack::kNone)
+    {
+        return std::move(pool.slots[slot]);
+    }
+    auto list = std::make_unique<NativeCommandList>();
+    list->slot = NewSlot(pool, type, "command lists recording at once");
+    // Created closed: Begin() resets it onto its allocator.
+    AIR_D3D12_CHECK(mDevice->CreateCommandList1(0, kCommandListTypes[size_t(type)], D3D12_COMMAND_LIST_FLAG_NONE,
+                                                IID_PPV_ARGS(&list->list)));
+    if (mCaps.meshShaders && type == QueueType::Graphics)
+    {
+        list->list.As(&list->list6);
+    }
 #if AIR_D3D12_LINEAR_ALGEBRA
     if (mCaps.linearAlgebra && type != QueueType::Copy)
     {
-        context->list.As(&context->preview);
+        list->list.As(&list->preview);
     }
 #endif
-    return context;
+#if AIR_D3D12_CLUSTERS
+    if (mCaps.clusteredGeometry && type != QueueType::Copy)
+    {
+        list->list.As(&list->raytracing2);
+    }
+#endif
+    return list;
 }
 
 u64 D3D12Device::GetMatrixSize(u32 rows, u32 columns, MatrixType type, MatrixLayout layout, u32 stride)
@@ -1677,26 +1924,41 @@ u64 D3D12Device::GetMatrixSize(u32 rows, u32 columns, MatrixType type, MatrixLay
     return PackedMatrixSize(rows, columns, type, layout, stride);
 }
 
-void D3D12Device::ReleaseContext(QueueType type, std::unique_ptr<CommandContext> context)
+void D3D12Device::ReleaseAllocator(QueueType type, std::unique_ptr<CommandAllocator> allocator)
 {
-    Queue& queue = mQueues[size_t(type)];
-    std::lock_guard lock(queue.poolMutex);
-    queue.contexts.push_back(std::move(context));
+    ObjectPool<CommandAllocator>& pool = mQueues[size_t(type)].allocators;
+    const u32 slot = allocator->slot;
+    pool.slots[slot] = std::move(allocator); // the slot is ours until its index is pushed
+    pool.released.Push(slot);
+}
+
+void D3D12Device::ReleaseList(QueueType type, std::unique_ptr<NativeCommandList> list)
+{
+    ObjectPool<NativeCommandList>& pool = mQueues[size_t(type)].lists;
+    const u32 slot = list->slot;
+    pool.slots[slot] = std::move(list);
+    pool.ready.Push(slot); // a submitted list may be reset at once
 }
 
 u64 D3D12Device::Submit(QueueType type, std::span<CommandList* const> lists)
 {
     Queue& queue = mQueues[size_t(type)];
-    std::vector<std::unique_ptr<CommandContext>> contexts;
-    std::vector<ID3D12CommandList*> native;
+    // Lists of the calling thread, kept from submission to submission (Submit is thread-safe: a thread's
+    // own, no lock): a steady frame submits without allocating.
+    thread_local std::vector<D3D12CommandList::Recording> recordings;
+    thread_local std::vector<ID3D12CommandList*> native;
+    thread_local std::vector<std::string_view> passes;
+    recordings.clear();
+    native.clear();
+    passes.clear();
     std::vector<std::string> captured;
     for (CommandList* list : lists)
     {
         AIR_CHECK(list->GetQueueType() == type, "command list submitted to the wrong queue");
         auto* d3dList = static_cast<D3D12CommandList*>(list);
-        contexts.push_back(d3dList->DetachContext());
-        AIR_CHECK(contexts.back(), "Submit: command list was not recorded (Begin/End)");
-        native.push_back(contexts.back()->list.Get());
+        recordings.push_back(d3dList->DetachRecording());
+        AIR_CHECK(recordings.back().list, "Submit: command list was not recorded (Begin/End)");
+        native.push_back(recordings.back().list->list.Get());
         if (TimestampFrame* timestamps = d3dList->Timestamps())
         {
             AppendTimestampScopes(timestamps, d3dList->TimestampScopes(), type);
@@ -1707,23 +1969,35 @@ u64 D3D12Device::Submit(QueueType type, std::span<CommandList* const> lists)
             captured.push_back(std::format("[{}] {}", kQueueNames[size_t(type)], line));
         }
         d3dList->Captured().clear();
+        // The list's passes, in its pooled object until ReleaseList below.
+        const NativeCommandList& recorded = *recordings.back().list;
+        u32 begin = 0;
+        for (const u32 end : recorded.passEnds)
+        {
+            passes.push_back(std::string_view(recorded.passNames).substr(begin, end - begin));
+            begin = end;
+        }
     }
 
     u64 value = 0;
+    HRESULT hr = S_OK;
     {
         std::lock_guard lock(queue.mutex);
         queue.queue->ExecuteCommandLists(UINT(native.size()), native.data());
         value = ++queue.lastSignaled;
-        const HRESULT hr = queue.queue->Signal(queue.fence.Get(), value);
-        if (FAILED(hr))
-        {
-            LogDeviceRemoved(hr, "Signal");
-        }
+        hr = queue.queue->Signal(queue.fence.Get(), value);
+        mCrashContext.RecordSubmission(type, value, mFrameIndex.load(), passes);
     }
-    for (auto& context : contexts)
+    if (FAILED(hr))
     {
-        context->fence = value;
-        ReleaseContext(type, std::move(context));
+        LogDeviceRemoved(hr, "Signal");
+    }
+    // The list objects may record again at once; their allocators once the GPU passed `value`.
+    for (D3D12CommandList::Recording& recording : recordings)
+    {
+        ReleaseList(type, std::move(recording.list));
+        recording.allocator->fence = value;
+        ReleaseAllocator(type, std::move(recording.allocator));
     }
     if (!captured.empty() && CaptureEnabled())
     {
@@ -1739,13 +2013,15 @@ u64 D3D12Device::Submit(QueueType type, std::span<CommandList* const> lists)
 void D3D12Device::QueueWait(QueueType waiter, QueueType signaler, u64 value)
 {
     Queue& queue = mQueues[size_t(waiter)];
+    HRESULT hr = S_OK;
     {
         std::lock_guard lock(queue.mutex); // ordered with this queue's submissions
-        const HRESULT hr = queue.queue->Wait(mQueues[size_t(signaler)].fence.Get(), value);
-        if (FAILED(hr))
-        {
-            LogDeviceRemoved(hr, "Wait");
-        }
+        hr = queue.queue->Wait(mQueues[size_t(signaler)].fence.Get(), value);
+        mCrashContext.RecordWait(waiter, signaler, value);
+    }
+    if (FAILED(hr))
+    {
+        LogDeviceRemoved(hr, "Wait");
     }
     if (CaptureEnabled())
     {
@@ -1756,22 +2032,25 @@ void D3D12Device::QueueWait(QueueType waiter, QueueType signaler, u64 value)
 
 bool D3D12Device::IsFenceComplete(QueueType type, u64 value)
 {
-    return mQueues[size_t(type)].fence->GetCompletedValue() >= value;
+    const u64 completed = mQueues[size_t(type)].fence->GetCompletedValue();
+    mCrashContext.RecordCompleted(type, completed);
+    return completed >= value;
 }
 
 void D3D12Device::WaitForFence(QueueType type, u64 value)
 {
-    Queue& queue = mQueues[size_t(type)];
-    if (queue.fence->GetCompletedValue() >= value)
+    if (IsFenceComplete(type, value))
     {
         return;
     }
     // A null event blocks until the fence reaches the value.
-    const HRESULT hr = queue.fence->SetEventOnCompletion(value, nullptr);
+    const HRESULT hr = mQueues[size_t(type)].fence->SetEventOnCompletion(value, nullptr);
     if (FAILED(hr))
     {
         LogDeviceRemoved(hr, "WaitForFence");
+        return;
     }
+    mCrashContext.RecordCompleted(type, value);
 }
 
 void D3D12Device::WaitIdle()
@@ -1826,6 +2105,12 @@ void D3D12Device::EndFrame()
     }
     mFrameIndex.fetch_add(1);
     RetireCompletedFrames(/*waitForOldest*/ false);
+    // The budget once per frame (a cheap kernel query): the memory kept for reuse follows it. The
+    // allocator pages out and releases the empty blocks its pools keep.
+    const MemoryBudget vram = QueryVideoMemory();
+    mVideoMemoryBudget.store(vram.budgetBytes, std::memory_order_relaxed);
+    mVideoMemoryUsage.store(vram.usageBytes, std::memory_order_relaxed);
+    mAllocator->Tick(vram.Pressure());
 }
 
 void D3D12Device::RetireCompletedFrames(bool waitForOldest)
@@ -1874,8 +2159,10 @@ void D3D12Device::RetireCompletedFrames(bool waitForOldest)
 
 void D3D12Device::DeferDelete(std::function<void()> fn)
 {
-    std::lock_guard lock(mDeferredMutex);
-    mDeferred.push_back({mFrameIndex.load(), std::move(fn)});
+    auto* node = new DeferredNode;
+    node->frame = mFrameIndex.load();
+    node->fn = std::move(fn);
+    mDeferredIncoming.Push(node); // lock-free: any thread destroys resources
 }
 
 void D3D12Device::FlushDeferredDeletes(u64 completedFrame)
@@ -1883,6 +2170,16 @@ void D3D12Device::FlushDeferredDeletes(u64 completedFrame)
     std::vector<std::function<void()>> ready;
     {
         std::lock_guard lock(mDeferredMutex);
+        // Take over what was pushed since the last flush, oldest first.
+        const size_t first = mDeferred.size();
+        for (DeferredNode* node = mDeferredIncoming.TakeAll(); node;)
+        {
+            DeferredNode* next = node->next;
+            mDeferred.push_back({node->frame, std::move(node->fn)});
+            delete node;
+            node = next;
+        }
+        std::reverse(mDeferred.begin() + std::ptrdiff_t(first), mDeferred.end());
         auto it = std::stable_partition(mDeferred.begin(), mDeferred.end(),
                                         [&](const DeferredDelete& d) { return d.frame > completedFrame; });
         for (auto r = it; r != mDeferred.end(); ++r)
@@ -2020,28 +2317,18 @@ MemoryStats D3D12Device::GetMemoryStats()
         stats.perLocation[i] = mAllocator->GetStats(MemoryLocation(i));
     }
     stats.pools = mAllocator->GetPoolStats();
-    ComPtr<IDXGIAdapter3> adapter3;
-    if (SUCCEEDED(mAdapter.As(&adapter3)))
-    {
-        DXGI_QUERY_VIDEO_MEMORY_INFO info = {};
-        if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)))
-        {
-            stats.local = {info.Budget, info.CurrentUsage};
-        }
-        if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &info)))
-        {
-            stats.nonLocal = {info.Budget, info.CurrentUsage};
-        }
-    }
+    stats.local = QueryVideoMemory(&stats.nonLocal);
     stats.liveBuffers = mBuffers.LiveCount();
     stats.liveTextures = mTextures.LiveCount();
     stats.liveAccelStructs = mAccelStructs.LiveCount();
     stats.livePipelines = mPipelines.LiveCount();
     mAccelStructs.ForEach([&](AccelStructHandle, const D3D12AccelStruct& as)
                           { stats.accelStructBytes += as.allocation.size; });
+    stats.bindlessDescriptors = mDescriptors.InUse();
+    for (const Queue& queue : mQueues)
     {
-        std::lock_guard lock(mDescriptorMutex);
-        stats.bindlessDescriptors = mNextDescriptor - u32(mFreeDescriptors.size());
+        stats.commandAllocators += queue.allocators.created.load(std::memory_order_relaxed);
+        stats.commandLists += queue.lists.created.load(std::memory_order_relaxed);
     }
     return stats;
 }
@@ -2140,34 +2427,106 @@ void D3D12Device::ReportValidation(std::string message)
 
 void D3D12Device::LogDeviceRemoved(HRESULT hr, std::string_view where)
 {
+    if (mLost.exchange(true))
+    {
+        return; // reported (and its crash dump waited for) by the first call that saw it
+    }
     const HRESULT reason = mDevice->GetDeviceRemovedReason();
-    AIR_LOG(Error, "D3D12", "{} failed: {} (device removed reason: {})", where, HResultToString(hr),
-            HResultToString(reason));
+    const D3D12_DEVICE_ERROR_CODE error = mDumpFile ? mDumpFile->GetDeviceErrorCode() : D3D12_DEVICE_ERROR_NONE;
+    std::string text = HResultToString(FAILED(reason) ? reason : hr);
+    if (error != D3D12_DEVICE_ERROR_NONE)
+    {
+        text += std::format(", device error: {}", DeviceErrorName(error));
+    }
+    {
+        std::lock_guard lock(mLostMutex);
+        mLostReason = text;
+        mLostError = error;
+    }
+    AIR_LOG(Error, "D3D12", "device lost: {} failed with {}; {}", where, HResultToString(hr), text);
+    for (const std::string& line : mCrashContext.DescribeInFlight())
+    {
+        AIR_LOG(Error, "D3D12", "  in flight: {}", line);
+    }
     ComPtr<ID3D12DeviceRemovedExtendedData1> dred;
-    if (FAILED(mDevice.As(&dred)))
+    if (SUCCEEDED(mDevice.As(&dred)))
+    {
+        D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT1 breadcrumbs = {};
+        if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput1(&breadcrumbs)))
+        {
+            for (const D3D12_AUTO_BREADCRUMB_NODE1* node = breadcrumbs.pHeadAutoBreadcrumbNode; node;
+                 node = node->pNext)
+            {
+                const u32 done = node->pLastBreadcrumbValue ? *node->pLastBreadcrumbValue : 0;
+                if (done < node->BreadcrumbCount)
+                {
+                    AIR_LOG(Error, "D3D12", "  unfinished: list '{}' on queue '{}', {} of {} operations completed",
+                            node->pCommandListDebugNameA ? node->pCommandListDebugNameA : "?",
+                            node->pCommandQueueDebugNameA ? node->pCommandQueueDebugNameA : "?", done,
+                            node->BreadcrumbCount);
+                }
+            }
+        }
+        D3D12_DRED_PAGE_FAULT_OUTPUT1 pageFault = {};
+        if (SUCCEEDED(dred->GetPageFaultAllocationOutput1(&pageFault)) && pageFault.PageFaultVA)
+        {
+            AIR_LOG(Error, "D3D12", "  page fault at GPU VA 0x{:X}", u64(pageFault.PageFaultVA));
+        }
+    }
+    if (mDesc.crashDumps == CrashDumps::Off || !mCaps.crashDumps)
     {
         return;
     }
-    D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT1 breadcrumbs = {};
-    if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput1(&breadcrumbs)))
+    const std::filesystem::path dump = WaitForCrashDump(error != D3D12_DEVICE_ERROR_NONE);
+    if (dump.empty())
     {
-        for (const D3D12_AUTO_BREADCRUMB_NODE1* node = breadcrumbs.pHeadAutoBreadcrumbNode; node; node = node->pNext)
+        AIR_LOG(Warning, "D3D12", "  no crash dump was written");
+    }
+    else
+    {
+        AIR_LOG(Error, "D3D12", "  crash dump: {} (read it with: python3 tools/air.py dxdmp \"{}\")", dump.string(),
+                dump.string());
+    }
+}
+
+void D3D12Device::SetCrashContext(const std::string& key, json::Value value)
+{
+    mCrashContext.Set(key, std::move(value));
+}
+
+json::Value D3D12Device::DescribeCrashContext()
+{
+    return json::Parse(mCrashContext.Serialize()).value_or(json::Value()); // as a crash dump carries it
+}
+
+DeviceLost D3D12Device::GetDeviceLost()
+{
+    if (!mLost.load())
+    {
+        const HRESULT reason = mDevice->GetDeviceRemovedReason();
+        if (SUCCEEDED(reason))
         {
-            const u32 done = node->pLastBreadcrumbValue ? *node->pLastBreadcrumbValue : 0;
-            if (done < node->BreadcrumbCount)
-            {
-                AIR_LOG(Error, "D3D12", "  unfinished: list '{}' on queue '{}', {} of {} operations completed",
-                        node->pCommandListDebugNameA ? node->pCommandListDebugNameA : "?",
-                        node->pCommandQueueDebugNameA ? node->pCommandQueueDebugNameA : "?", done,
-                        node->BreadcrumbCount);
-            }
+            return {};
         }
+        LogDeviceRemoved(reason, "GetDeviceRemovedReason");
     }
-    D3D12_DRED_PAGE_FAULT_OUTPUT1 pageFault = {};
-    if (SUCCEEDED(dred->GetPageFaultAllocationOutput1(&pageFault)) && pageFault.PageFaultVA)
+    DeviceLost lost;
+    lost.lost = true;
+    D3D12_DEVICE_ERROR_CODE error = D3D12_DEVICE_ERROR_NONE;
     {
-        AIR_LOG(Error, "D3D12", "  page fault at GPU VA 0x{:X}", u64(pageFault.PageFaultVA));
+        std::lock_guard lock(mLostMutex);
+        lost.reason = mLostReason;
+        error = mLostError;
     }
+    if (lost.reason.empty()) // another thread is reporting it right now
+    {
+        lost.reason = HResultToString(mDevice->GetDeviceRemovedReason());
+    }
+    if (mDesc.crashDumps != CrashDumps::Off && mCaps.crashDumps)
+    {
+        lost.crashDump = WaitForCrashDump(error != D3D12_DEVICE_ERROR_NONE); // returns at once once written
+    }
+    return lost;
 }
 
 } // namespace air::rhi::d3d12

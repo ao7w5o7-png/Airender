@@ -29,6 +29,37 @@ ProbeRayJitter ProbeJitter(GiFrame f, uint probe)
     return j;
 }
 
+// A wave's worth of rays a frame (kProbeTracedCells of the cells): the cells k, k + 9, k + 18 and k + 27 are not
+// traced, k another for each of the 3 x 3 probes around (so the ray filter takes their light from those, the
+// probes' rays per direction, ProbeRayFilter.hlsl) and each frame. On a 32-wide wave a probe's group of 36 threads ran
+// a second wave for 4 rays: as long as the first, and with probes on 32-pixel tiles twice the waves the GPU holds at
+// once (the trace 0.15 ms against 0.09 at 960 x 540).
+static const uint kProbeTracedCells = 32u;
+static const uint kProbeSkipStride = kScreenProbeTexels * kScreenProbeTexels / (kScreenProbeTexels * kScreenProbeTexels - kProbeTracedCells);
+
+uint ProbeSkip(GiFrame f, uint probe)
+{
+    uint x = probe % f.probesX;
+    uint y = probe / f.probesX;
+    return (x + 3u * y) % kProbeSkipStride;
+}
+
+// The cell a thread of a probe's group traces: the first kProbeTracedCells threads the traced cells in order, the
+// others the skipped ones.
+uint ProbeLaneCell(uint lane, uint skip)
+{
+    if (lane >= kProbeTracedCells)
+    {
+        return skip + kProbeSkipStride * (lane - kProbeTracedCells);
+    }
+    uint cell = lane;
+    [unroll] for (uint j = 0u; j < kScreenProbeTexels * kScreenProbeTexels - kProbeTracedCells; ++j)
+    {
+        cell += cell >= skip + kProbeSkipStride * j ? 1u : 0u;
+    }
+    return cell;
+}
+
 float3 ProbeRayDirection(Basis basis, uint2 cell, float2 jitter)
 {
     float2 e = (float2(cell) + jitter) / float(kScreenProbeTexels) * 2.0f - 1.0f;

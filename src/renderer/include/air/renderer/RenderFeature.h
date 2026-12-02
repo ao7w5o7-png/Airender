@@ -94,6 +94,40 @@ inline constexpr std::string_view kEmission = "guide.emission";
 // of sceneColor then leaves it out and sets this value to 1: sceneColor holds the emission and the direct
 // light of the emitters and the sun (next event estimation, and what the BSDF's sample reaches of them).
 inline constexpr std::string_view kExternalGi = "gi.external";
+// Consumed by a feature that adds the first surface's specular indirect light itself (ssr, docs/architecture.md
+// §8.24) where an external GI adds the rest: the GI then leaves its specular lobe out and sets this value to 1, and
+// kIndirectIrradiance to its diffuse irradiance (RGBA16F, rgb not exposed, times the value
+// kIndirectIrradianceScale; possibly at a fraction of the render size, a texel per pixels in proportion), a stand-in
+// for the light where nothing better is known.
+inline constexpr std::string_view kExternalSpecular = "gi.externalSpecular";
+// Consumed by a feature that draws the reflections of mirrors (renderer::Material::mirror) after the denoiser (mirror,
+// docs/architecture.md §8.26): the producer of sceneColor then leaves the first surface's specular lobes out where it
+// is a mirror (its diffuse base stays), and its specular albedo guide there is 0.
+inline constexpr std::string_view kMirrorSurfaces = "mirror.surfaces";
+inline constexpr std::string_view kIndirectIrradiance = "gi.irradiance";
+inline constexpr std::string_view kIndirectIrradianceScale = "gi.irradianceScale";
+// An auxiliary view (docs/architecture.md §8.21, probe_gi's depth source): consumed by a feature that wants to see
+// more of the scene than the camera does. The producer of the guides renders one view a frame like the frame, at a
+// low resolution, square and unjittered: in turn the faces of a cube around the camera (renderer::AuxViewCamera) and,
+// under a sun, a view from far towards the sun back at the camera (what the sun lights, nearly orthographic). It sets
+// this value to 1 + the view's number (0: none this frame), kAuxPositionX.. kAuxFov to its camera (as
+// renderer::Camera) and kAuxResolution to its side. Textures as the frame's guides of the same names (view depth along
+// the view's axis), and kAuxColor: the light the view shows (RGBA32F, rgb nits, not exposed: the emission and the
+// direct light, as sceneColor under kExternalGi); kAuxEmission not exposed either.
+inline constexpr std::string_view kAuxView = "aux.view";
+inline constexpr std::string_view kAuxPositionX = "aux.positionX";
+inline constexpr std::string_view kAuxPositionY = "aux.positionY";
+inline constexpr std::string_view kAuxPositionZ = "aux.positionZ";
+inline constexpr std::string_view kAuxYaw = "aux.yaw";
+inline constexpr std::string_view kAuxPitch = "aux.pitch";
+inline constexpr std::string_view kAuxFov = "aux.fov"; // vertical, radians
+inline constexpr std::string_view kAuxResolution = "aux.resolution";
+inline constexpr std::string_view kAuxColor = "aux.color";
+inline constexpr std::string_view kAuxViewDepth = "aux.viewDepth";
+inline constexpr std::string_view kAuxNormalRoughness = "aux.normalRoughness";
+inline constexpr std::string_view kAuxDiffuseAlbedo = "aux.diffuseAlbedo";
+inline constexpr std::string_view kAuxSpecularAlbedo = "aux.specularAlbedo";
+inline constexpr std::string_view kAuxEmission = "aux.emission";
 // Values.
 inline constexpr std::string_view kJitterX = "camera.jitterX"; // sub-pixel offset of the frame's samples, pixels
 inline constexpr std::string_view kJitterY = "camera.jitterY";
@@ -110,32 +144,123 @@ inline constexpr std::string_view kHistoryReset = "history.reset";
 inline constexpr std::string_view kRealTime = "frame.realTime";
 // 1 when the output is already display-referred (debug views): no tone curve.
 inline constexpr std::string_view kOutputIsDisplay = "output.isDisplay";
+// 1 when sceneColor holds a feature's view of its own light instead of the frame (probe_gi's irradiance, its GI
+// alone: still radiance, unlike kOutputIsDisplay, and denoised as the frame would be): later features that add
+// light to the frame (ssr) add none, their own views aside.
+inline constexpr std::string_view kFrameIsView = "frame.isView";
 // Set by the producer of kDiffuseSignal / kSpecularSignal for a view of one of them: a denoiser of the
 // signals then shows that signal alone, denoised and divided by its albedo (as if the surfaces were white,
 // exposed like sceneColor) instead of the frame: 1 the diffuse, 2 the specular; absent or 0 the frame.
 inline constexpr std::string_view kSignalView = "signal.view";
+// Buffers.
+// A scene that builds its TLAS on the GPU every frame (clustered meshes, GpuScene::framePasses) sets this:
+// a token its building pass writes. Passes that trace the scene on the compute queue (PassFlags::AsyncCompute)
+// declare reading it (Access::SRVCompute), so that the graph makes them wait for this frame's TLAS; the
+// graphics queue's passes come after the build anyway.
+inline constexpr std::string_view kSceneTlasBuilt = "scene.tlasBuilt";
+// Buffers, of a scene with clustered meshes (docs/architecture.md §8.22): the frame's clusters, the same
+// as its TLAS's, for raster views (StructuredBuffer<uint2>: scene instance, slot of the instance's slot
+// table, InstanceData::vertexBuffer), and their count (StructuredBuffer<uint>: [0], clamp it to the list's
+// elements); without a reader they are not made. Readers of the clusters' data declare the tables the
+// scene updates this frame: the groups (StructuredBuffer<gpu::ClusterGroupData>, indexed by
+// ClusterSlotData::group; their spheres bound their clusters in object space), the slots
+// (StructuredBuffer<gpu::ClusterSlotData>) and the geometry pool (ByteAddressBuffer of ClusterVertex and
+// 8-bit triangles), all read as Access::SRVCompute (mesh and compute shaders).
+inline constexpr std::string_view kClusterDrawList = "clusters.drawList";
+inline constexpr std::string_view kClusterDrawCount = "clusters.drawCount";
+inline constexpr std::string_view kClusterDrawCapacity = "clusters.drawCapacity"; // value: the list's elements
+// The same for shadow maps: the cut at ClusterSettings::shadowLodPixels (coarser), with as many elements; and
+// how far its casters and the camera cut's receivers may lie apart per metre of distance from the camera
+// (value, metres: the sum of the cuts' errors), for the maps' bias.
+inline constexpr std::string_view kClusterShadowDrawList = "clusters.shadowDrawList";
+inline constexpr std::string_view kClusterShadowDrawCount = "clusters.shadowDrawCount";
+inline constexpr std::string_view kClusterShadowError = "clusters.shadowError";
+inline constexpr std::string_view kClusterGroups = "clusters.groups";
+inline constexpr std::string_view kClusterSlots = "clusters.slots";
+inline constexpr std::string_view kClusterGeometry = "clusters.geometry";
 } // namespace slots
 
-// Per-frame named exchange between features. Lives for one RenderFrame().
+// Per-frame named exchange between features: what is set holds for one RenderFrame(). FrameRunner keeps
+// one and clears it between frames; a slot keeps its entry (and its name's memory) from frame to frame,
+// so a steady frame sets its slots without allocating.
 class Blackboard
 {
 public:
-    void SetTexture(std::string_view name, rdg::TextureRef texture) { mTextures[std::string(name)] = texture; }
+    void SetTexture(std::string_view name, rdg::TextureRef texture)
+    {
+        Entry& entry = Slot(name);
+        entry.texture = texture;
+        entry.hasTexture = true;
+    }
     std::optional<rdg::TextureRef> FindTexture(std::string_view name) const
     {
-        const auto it = mTextures.find(name);
-        return it == mTextures.end() ? std::nullopt : std::optional(it->second);
+        const Entry* entry = Find(name);
+        return entry && entry->hasTexture ? std::optional(entry->texture) : std::nullopt;
     }
-    void SetValue(std::string_view name, double value) { mValues[std::string(name)] = value; }
+    void SetBuffer(std::string_view name, rdg::BufferRef buffer)
+    {
+        Entry& entry = Slot(name);
+        entry.buffer = buffer;
+        entry.hasBuffer = true;
+    }
+    std::optional<rdg::BufferRef> FindBuffer(std::string_view name) const
+    {
+        const Entry* entry = Find(name);
+        return entry && entry->hasBuffer ? std::optional(entry->buffer) : std::nullopt;
+    }
+    void SetValue(std::string_view name, double value)
+    {
+        Entry& entry = Slot(name);
+        entry.value = value;
+        entry.hasValue = true;
+    }
     double GetValue(std::string_view name, double fallback = 0.0) const
     {
-        const auto it = mValues.find(name);
-        return it == mValues.end() ? fallback : it->second;
+        const Entry* entry = Find(name);
+        return entry && entry->hasValue ? entry->value : fallback;
+    }
+    // Unsets every slot (the next frame starts empty); the entries stay for the slots to come back.
+    void Clear()
+    {
+        for (Entry& entry : mEntries)
+        {
+            entry.hasTexture = entry.hasValue = entry.hasBuffer = false;
+        }
     }
 
 private:
-    std::map<std::string, rdg::TextureRef, std::less<>> mTextures;
-    std::map<std::string, double, std::less<>> mValues;
+    struct Entry
+    {
+        std::string name;
+        rdg::TextureRef texture;
+        rdg::BufferRef buffer;
+        double value = 0.0;
+        bool hasTexture = false;
+        bool hasValue = false;
+        bool hasBuffer = false;
+    };
+    // A frame uses a few dozen slots: a linear search beats a tree.
+    const Entry* Find(std::string_view name) const
+    {
+        for (const Entry& entry : mEntries)
+        {
+            if (entry.name == name)
+            {
+                return &entry;
+            }
+        }
+        return nullptr;
+    }
+    Entry& Slot(std::string_view name)
+    {
+        if (const Entry* entry = Find(name))
+        {
+            return const_cast<Entry&>(*entry);
+        }
+        return mEntries.emplace_back(Entry{std::string(name)});
+    }
+
+    std::vector<Entry> mEntries;
 };
 
 struct FrameContext

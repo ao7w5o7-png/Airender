@@ -35,6 +35,12 @@ option(AIR_SHADER_OPTIMIZE "Optimize shaders (off: -Od, every variable kept for 
 option(AIR_WITH_MODEL_FILES "Scenes made from downloaded model files (ufbx, cgltf, stb_image)" ON)
 option(AIR_ENABLE_ASAN "Build with AddressSanitizer" OFF)
 option(AIR_ENABLE_TSAN "Build with ThreadSanitizer" OFF)
+# The engine's general allocator (src/core/include/air/core/Memory.h): mimalloc, or the C runtime's. The
+# sanitizers watch the C runtime's allocations: off with them.
+option(AIR_MIMALLOC "General-purpose allocator: mimalloc (off: the C runtime's)" ON)
+if(AIR_ENABLE_ASAN OR AIR_ENABLE_TSAN)
+    set(AIR_MIMALLOC OFF)
+endif()
 
 if(AIR_RHI_D3D12 AND NOT WIN32)
     message(FATAL_ERROR "AIR_RHI_D3D12 requires Windows")

@@ -131,33 +131,53 @@ void RenderGraph::CheckThread() const
               "RenderGraph is built on one thread; record parallel work inside pass lambdas instead");
 }
 
-TextureRef RenderGraph::CreateTexture(const rhi::TextureDesc& desc)
+std::string_view RenderGraph::ArenaString(std::string_view a, std::string_view b)
+{
+    if (b.empty())
+    {
+        return mArena.CopyString(a);
+    }
+    char* text = mArena.AllocateArray<char>(a.size() + b.size());
+    std::memcpy(text, a.data(), a.size());
+    std::memcpy(text + a.size(), b.data(), b.size());
+    return {text, a.size() + b.size()};
+}
+
+TextureRef RenderGraph::CreateTexture(rhi::TextureDesc desc)
 {
     CheckThread();
     AIR_CHECK(!mCompiled, "CreateTexture after Compile()");
     AIR_CHECK(desc.format != rhi::Format::Unknown, "texture '{}' has no format", desc.debugName);
+    if (desc.debugName.empty())
+    {
+        desc.debugName = std::format("Texture{}", mResources.size());
+    }
     Resource r;
     r.kind = ResourceKind::Texture;
-    r.name = desc.debugName.empty() ? std::format("Texture{}", mResources.size()) : desc.debugName;
-    r.textureDesc = desc;
-    r.textureDesc.debugName = r.name;
-    mResources.push_back(std::move(r));
+    const rhi::TextureDesc* stored = mArena.New<rhi::TextureDesc>(std::move(desc));
+    r.textureDesc = stored;
+    r.name = stored->debugName;
+    mResources.push_back(r);
     return {u32(mResources.size() - 1)};
 }
 
-BufferRef RenderGraph::CreateBuffer(const rhi::BufferDesc& desc)
+BufferRef RenderGraph::CreateBuffer(rhi::BufferDesc desc)
 {
     CheckThread();
     AIR_CHECK(!mCompiled, "CreateBuffer after Compile()");
     AIR_CHECK(desc.size > 0, "buffer '{}' has zero size", desc.debugName);
     AIR_CHECK(desc.memory == rhi::MemoryLocation::DeviceLocal, "transient buffer '{}' must be DeviceLocal",
               desc.debugName);
+    if (desc.debugName.empty())
+    {
+        desc.debugName = std::format("Buffer{}", mResources.size());
+    }
     Resource r;
     r.kind = ResourceKind::Buffer;
-    r.name = desc.debugName.empty() ? std::format("Buffer{}", mResources.size()) : desc.debugName;
-    r.bufferDesc = desc;
-    r.bufferDesc.debugName = r.name;
-    mResources.push_back(std::move(r));
+    const rhi::BufferDesc* stored = mArena.New<rhi::BufferDesc>(std::move(desc));
+    r.bufferDesc = stored;
+    r.name = stored->debugName;
+    mResources.push_back(r);
     return {u32(mResources.size() - 1)};
 }
 
@@ -172,7 +192,7 @@ BufferRef RenderGraph::UploadBuffer(rhi::BufferDesc desc, const void* data, u64 
 {
     desc.size = std::max(desc.size, size);
     desc.usage |= BufferUsage::CopyDst;
-    const BufferRef buffer = CreateBuffer(desc);
+    const BufferRef buffer = CreateBuffer(std::move(desc));
     UploadToBuffer(buffer, 0, data, size);
     return buffer;
 }
@@ -182,15 +202,15 @@ void RenderGraph::UploadToBuffer(BufferRef buffer, u64 offset, const void* data,
     CheckThread();
     AIR_CHECK(buffer.id < mResources.size() && mResources[buffer.id].kind == ResourceKind::Buffer,
               "UploadToBuffer: invalid ref");
-    const std::string name = mResources[buffer.id].name;
-    AIR_CHECK(size > 0 && offset + size <= mResources[buffer.id].bufferDesc.size,
-              "UploadToBuffer: {} bytes at {} are out of the bounds of '{}' ({} bytes)", size, offset, name,
-              mResources[buffer.id].bufferDesc.size);
+    const std::string_view name = mResources[buffer.id].name;
+    const u64 bytes = mResources[buffer.id].bufferDesc->size;
+    AIR_CHECK(size > 0 && offset + size <= bytes,
+              "UploadToBuffer: {} bytes at {} are out of the bounds of '{}' ({} bytes)", size, offset, name, bytes);
     const UploadAllocator::Allocation source = AllocateUpload(size, 16);
     std::memcpy(source.cpu, data, size);
     ++mUploadCount;
     AddPass(
-        "Upload " + name, PassFlags::Copy, [&](PassBuilder& b) { b.Write(buffer, Access::CopyDst); },
+        ArenaString("Upload ", name), PassFlags::Copy, [&](PassBuilder& b) { b.Write(buffer, Access::CopyDst); },
         [source, buffer, offset](PassContext& ctx)
         { ctx.cmd.CopyBuffer(ctx.Get(buffer), offset, source.buffer, source.offset, source.size); });
 }
@@ -200,12 +220,13 @@ TextureRef RenderGraph::UploadTexture(rhi::TextureDesc desc, const void* texels)
     CheckThread();
     desc.usage |= TextureUsage::CopyDst;
     desc.mipLevels = 1;
-    const TextureRef texture = CreateTexture(desc);
-    const bool volume = desc.dimension == rhi::TextureDimension::Tex3D;
-    const u32 layers = volume ? 1u : desc.depthOrArraySize;
-    const u64 rows = u64(desc.height) * (volume ? desc.depthOrArraySize : 1u);
-    const u64 rowBytes = u64(desc.width) * rhi::FormatBytesPerPixel(desc.format);
-    const u64 pitch = rhi::TextureCopyRowPitch(desc.format, desc.width);
+    const TextureRef texture = CreateTexture(std::move(desc));
+    const rhi::TextureDesc& stored = *mResources[texture.id].textureDesc;
+    const bool volume = stored.dimension == rhi::TextureDimension::Tex3D;
+    const u32 layers = volume ? 1u : stored.depthOrArraySize;
+    const u64 rows = u64(stored.height) * (volume ? stored.depthOrArraySize : 1u);
+    const u64 rowBytes = u64(stored.width) * rhi::FormatBytesPerPixel(stored.format);
+    const u64 pitch = rhi::TextureCopyRowPitch(stored.format, stored.width);
     // Each layer starts 512-byte aligned (D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT).
     const u64 layerBytes = AlignUp(pitch * rows, 512);
     const UploadAllocator::Allocation source = AllocateUpload(layerBytes * layers, 512);
@@ -220,7 +241,7 @@ TextureRef RenderGraph::UploadTexture(rhi::TextureDesc desc, const void* texels)
     }
     ++mUploadCount;
     AddPass(
-        "Upload " + mResources[texture.id].name, PassFlags::Copy,
+        ArenaString("Upload ", mResources[texture.id].name), PassFlags::Copy,
         [&](PassBuilder& b) { b.Write(texture, Access::CopyDst); },
         [source, texture, layers, layerBytes](PassContext& ctx)
         {
@@ -240,13 +261,13 @@ TextureRef RenderGraph::ImportTexture(rhi::TextureHandle texture, Access current
     AIR_CHECK(desc, "ImportTexture: invalid handle");
     Resource r;
     r.kind = ResourceKind::Texture;
+    r.textureDesc = desc; // the device's: valid while the texture is, through the frame
     r.name = desc->debugName;
-    r.textureDesc = *desc;
     r.imported = true;
     r.initialAccess = current;
     r.finalAccess = final;
     r.texture = texture;
-    mResources.push_back(std::move(r));
+    mResources.push_back(r);
     return {u32(mResources.size() - 1)};
 }
 
@@ -257,13 +278,13 @@ BufferRef RenderGraph::ImportBuffer(rhi::BufferHandle buffer, Access current, Ac
     AIR_CHECK(desc, "ImportBuffer: invalid handle");
     Resource r;
     r.kind = ResourceKind::Buffer;
+    r.bufferDesc = desc; // the device's: valid while the buffer is, through the frame
     r.name = desc->debugName;
-    r.bufferDesc = *desc;
     r.imported = true;
     r.initialAccess = current;
     r.finalAccess = final;
     r.buffer = buffer;
-    mResources.push_back(std::move(r));
+    mResources.push_back(r);
     return {u32(mResources.size() - 1)};
 }
 
@@ -291,17 +312,16 @@ void RenderGraph::ExtractBuffer(BufferRef buffer, Access final, rhi::BufferHandl
     r.extractBufferOut = out;
 }
 
-u32 RenderGraph::AddPassInternal(std::string name, PassFlags flags, std::function<void(PassContext&)> execute)
+u32 RenderGraph::AddPassInternal(std::string_view name, PassFlags flags, PassExecute execute)
 {
     CheckThread();
     AIR_CHECK(!mCompiled, "AddPass('{}') after Compile()", name);
     AIR_CHECK(!Any(flags & PassFlags::AsyncCompute) || !Any(flags & PassFlags::Raster),
               "pass '{}': AsyncCompute cannot be a raster pass (the compute queue does not rasterize)", name);
-    Pass pass;
-    pass.name = std::move(name);
+    Pass& pass = mPasses.emplace_back(mArena);
+    pass.name = ArenaString(name);
     pass.flags = flags;
-    pass.execute = std::move(execute);
-    mPasses.push_back(std::move(pass));
+    pass.execute = execute;
     return u32(mPasses.size() - 1);
 }
 
@@ -326,7 +346,7 @@ void RenderGraph::AddAccess(u32 passIndex, u32 id, ResourceKind kind, Access acc
               "pass '{}' is AsyncCompute but uses '{}' as {}, which the compute queue does not support", pass.name,
               r.name, rhi::ToString(access));
     const bool supported =
-        kind == ResourceKind::Texture ? TextureSupports(r.textureDesc, access) : BufferSupports(r.bufferDesc, access);
+        kind == ResourceKind::Texture ? TextureSupports(*r.textureDesc, access) : BufferSupports(*r.bufferDesc, access);
     AIR_CHECK(supported, "pass '{}': '{}' is not created with the usage flags needed for {}", pass.name, r.name,
               rhi::ToString(access));
 
@@ -388,7 +408,8 @@ void RenderGraph::Compile()
 
 void RenderGraph::CullPasses()
 {
-    std::vector<bool> needed(mResources.size(), false);
+    ArenaVector<u8> needed = MakeList<u8>();
+    needed.resize(mResources.size());
     for (u32 i = 0; i < mResources.size(); ++i)
     {
         needed[i] = mResources[i].imported || mResources[i].extracted;
@@ -413,6 +434,7 @@ void RenderGraph::CullPasses()
         }
     }
     mLivePasses.clear();
+    mLivePasses.reserve(mPasses.size());
     for (u32 p = 0; p < mPasses.size(); ++p)
     {
         if (!mPasses[p].culled)
@@ -429,7 +451,7 @@ void RenderGraph::CullPasses()
 void RenderGraph::BuildBatches()
 {
     mBatches.clear();
-    mBatches.push_back({}); // the graphics prologue
+    mBatches.emplace_back(mArena); // the graphics prologue
     for (u32 live = 0; live < mLivePasses.size(); ++live)
     {
         Pass& pass = mPasses[mLivePasses[live]];
@@ -438,11 +460,10 @@ void RenderGraph::BuildBatches()
         mStats.asyncComputePassCount += async ? 1u : 0u;
         if (mBatches.size() == 1 || mBatches.back().queue != pass.queue)
         {
-            Batch batch;
+            Batch& batch = mBatches.emplace_back(mArena);
             batch.queue = pass.queue;
             batch.begin = live;
             batch.end = live;
-            mBatches.push_back(std::move(batch));
         }
         pass.batch = u32(mBatches.size() - 1);
         mBatches.back().end = live + 1;
@@ -540,7 +561,8 @@ void RenderGraph::AllocateTransientMemory()
         u32 resource;
         u64 begin, end;
     };
-    std::vector<u32> order;
+    ArenaVector<u32> order = MakeList<u32>();
+    order.reserve(mResources.size());
     for (u32 i = 0; i < mResources.size(); ++i)
     {
         Resource& r = mResources[i];
@@ -548,8 +570,17 @@ void RenderGraph::AllocateTransientMemory()
         {
             continue;
         }
-        r.allocation = r.kind == ResourceKind::Texture ? mDevice.GetTextureAllocationInfo(r.textureDesc)
-                                                       : mDevice.GetBufferAllocationInfo(r.bufferDesc);
+        // The pool remembers what the device answered for a description (a driver call each).
+        if (r.kind == ResourceKind::Texture)
+        {
+            r.allocation =
+                mPool ? mPool->GetAllocationInfo(*r.textureDesc) : mDevice.GetTextureAllocationInfo(*r.textureDesc);
+        }
+        else
+        {
+            r.allocation =
+                mPool ? mPool->GetAllocationInfo(*r.bufferDesc) : mDevice.GetBufferAllocationInfo(*r.bufferDesc);
+        }
         mStats.transientBytesUnaliased += r.allocation.size;
         ++mStats.transientResourceCount;
         order.push_back(i);
@@ -558,40 +589,51 @@ void RenderGraph::AllocateTransientMemory()
     std::stable_sort(order.begin(), order.end(),
                      [&](u32 a, u32 b) { return mResources[a].allocation.size > mResources[b].allocation.size; });
 
-    std::vector<Placed> placed;
+    ArenaVector<Placed> placed = MakeList<Placed>();
+    placed.reserve(order.size());
+    // Memory of the placed resources alive at the same time as one.
+    ArenaVector<std::pair<u64, u64>> busy = MakeList<std::pair<u64, u64>>();
+    busy.reserve(order.size());
     u64 heapSize = 0;
     for (u32 index : order)
     {
         Resource& r = mResources[index];
+        const u64 size = r.allocation.size;
+        const u64 alignment = r.allocation.alignment;
         u64 offset = 0;
         if (mConfig.enableAliasing)
         {
-            // First fit: bump past every placed resource that is alive at the same time and overlaps.
-            bool moved = true;
-            while (moved)
+            // Sharing memory needs every use of one to end before any use of the other starts: pass order
+            // on one queue, the cross-queue waits between queues. First fit: the lowest offset where this
+            // one overlaps none of the resources alive at the same time (the first gap they leave that
+            // holds it, above them all when none does).
+            busy.clear();
+            for (const Placed& p : placed)
             {
-                moved = false;
-                for (const Placed& p : placed)
+                if (!Precedes(p.resource, index) && !Precedes(index, p.resource))
                 {
-                    // Sharing memory needs every use of one to end before any use of the other
-                    // starts: pass order on one queue, the cross-queue waits between queues.
-                    const bool timeOverlap = !Precedes(p.resource, index) && !Precedes(index, p.resource);
-                    const bool memOverlap = p.begin < offset + r.allocation.size && offset < p.end;
-                    if (timeOverlap && memOverlap)
-                    {
-                        offset = AlignUp(p.end, r.allocation.alignment);
-                        moved = true;
-                    }
+                    busy.push_back({p.begin, p.end});
                 }
             }
+            std::sort(busy.begin(), busy.end());
+            u64 cursor = 0; // the end of the busy ranges below
+            for (const auto& [begin, end] : busy)
+            {
+                if (AlignUp(cursor, alignment) + size <= begin)
+                {
+                    break; // the gap below this range holds it
+                }
+                cursor = std::max(cursor, end);
+            }
+            offset = AlignUp(cursor, alignment);
         }
         else
         {
-            offset = AlignUp(heapSize, r.allocation.alignment);
+            offset = AlignUp(heapSize, alignment);
         }
         r.heapOffset = offset;
-        placed.push_back({index, offset, offset + r.allocation.size});
-        heapSize = std::max(heapSize, offset + r.allocation.size);
+        placed.push_back({index, offset, offset + size});
+        heapSize = std::max(heapSize, offset + size);
     }
     mStats.transientHeapSize = heapSize;
 }
@@ -608,15 +650,17 @@ Barrier RenderGraph::MakeBarrier(const Resource& r, Access before, Access after,
 
 void RenderGraph::BuildBarriers()
 {
-    std::vector<Access> state(mResources.size());
-    std::vector<bool> touched(mResources.size(), false);
+    ArenaVector<Access> state = MakeList<Access>();
+    state.resize(mResources.size());
+    ArenaVector<u8> touched = MakeList<u8>();
+    touched.resize(mResources.size());
     for (u32 i = 0; i < mResources.size(); ++i)
     {
         state[i] = mResources[i].imported ? mResources[i].initialAccess : Access::None;
     }
 
     // Handles are only known at Execute(); remember which resource each barrier is for.
-    auto add = [](std::vector<Barrier>& barriers, std::vector<u32>& resources, Barrier b, u32 resource)
+    auto add = [](ArenaVector<Barrier>& barriers, ArenaVector<u32>& resources, Barrier b, u32 resource)
     {
         barriers.push_back(b);
         resources.push_back(resource);
@@ -625,8 +669,10 @@ void RenderGraph::BuildBarriers()
     // Per resource, the batch of its last write or change of state (any queue; 0 is the prologue, ~0u
     // none yet), and the last batch of every queue that read it since then.
     constexpr size_t kQueues = size_t(rhi::QueueType::Count);
-    std::vector<u32> lastChange(mResources.size(), ~0u);
-    std::vector<std::array<u32, kQueues>> readsSince(mResources.size());
+    ArenaVector<u32> lastChange = MakeList<u32>();
+    lastChange.resize(mResources.size(), ~0u);
+    ArenaVector<std::array<u32, kQueues>> readsSince = MakeList<std::array<u32, kQueues>>();
+    readsSince.resize(mResources.size());
     for (std::array<u32, kQueues>& reads : readsSince)
     {
         reads.fill(~0u);
@@ -745,7 +791,7 @@ void RenderGraph::BuildBarriers()
     if (lastCompute != ~0u &&
         (holder->queue != rhi::QueueType::Graphics || holder->waitFor[size_t(rhi::QueueType::Compute)] != lastCompute))
     {
-        Batch epilogue;
+        Batch epilogue(mArena);
         epilogue.begin = epilogue.end = u32(mLivePasses.size());
         epilogue.waitFor[size_t(rhi::QueueType::Compute)] = lastCompute;
         mBatches.push_back(std::move(epilogue));
@@ -795,11 +841,11 @@ void RenderGraph::RecordRange(rhi::CommandList& cmd, u32 begin, u32 end)
         cmd.Barriers(pass.barriersBefore);
         cmd.BeginEvent(pass.name);
         PassContext context(cmd, mDevice, *this, passIndex);
-        if (pass.execute)
+        if (pass.execute.invoke)
         {
             AIR_PROFILE_SCOPE(pass.name);
             const auto start = std::chrono::steady_clock::now();
-            pass.execute(context);
+            pass.execute.invoke(pass.execute.callable, context);
             pass.cpuMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         }
         cmd.EndEvent();
@@ -812,7 +858,7 @@ std::vector<RenderGraph::PassTiming> RenderGraph::GetPassTimings() const
     timings.reserve(mLivePasses.size());
     for (u32 p : mLivePasses)
     {
-        timings.push_back({mPasses[p].name, mPasses[p].cpuMs});
+        timings.push_back({std::string(mPasses[p].name), mPasses[p].cpuMs});
     }
     return timings;
 }
@@ -854,11 +900,11 @@ u64 RenderGraph::Execute()
         {
             if (r.kind == ResourceKind::Texture)
             {
-                r.texture = mDevice.CreateTexture(r.textureDesc);
+                r.texture = mDevice.CreateTexture(*r.textureDesc);
             }
             else
             {
-                r.buffer = mDevice.CreateBuffer(r.bufferDesc);
+                r.buffer = mDevice.CreateBuffer(*r.bufferDesc);
             }
         }
         else if (mPool)
@@ -866,8 +912,8 @@ u64 RenderGraph::Execute()
             const rhi::QueueType firstQueue = mPasses[r.firstPass].queue;
             const TransientResourcePool::Placement placement =
                 r.kind == ResourceKind::Texture
-                    ? mPool->AcquireTexture(mPoolSlot, r.heapOffset, r.textureDesc, firstQueue)
-                    : mPool->AcquireBuffer(mPoolSlot, r.heapOffset, r.bufferDesc, firstQueue);
+                    ? mPool->AcquireTexture(mPoolSlot, r.heapOffset, *r.textureDesc, firstQueue)
+                    : mPool->AcquireBuffer(mPoolSlot, r.heapOffset, *r.bufferDesc, firstQueue);
             r.texture = placement.texture;
             r.buffer = placement.buffer;
             r.currentAccess = placement.state;
@@ -878,11 +924,11 @@ u64 RenderGraph::Execute()
         {
             if (r.kind == ResourceKind::Texture)
             {
-                r.texture = mDevice.CreatePlacedTexture(r.textureDesc, mTransientHeap, r.heapOffset);
+                r.texture = mDevice.CreatePlacedTexture(*r.textureDesc, mTransientHeap, r.heapOffset);
             }
             else
             {
-                r.buffer = mDevice.CreatePlacedBuffer(r.bufferDesc, mTransientHeap, r.heapOffset);
+                r.buffer = mDevice.CreatePlacedBuffer(*r.bufferDesc, mTransientHeap, r.heapOffset);
             }
             ++mStats.transientResourcesCreated;
         }
@@ -890,10 +936,10 @@ u64 RenderGraph::Execute()
                   "failed to create resource '{}'", r.name);
     }
 
-    // 2. Resolve barrier resource ids to RHI handles. A transient's first barrier (discard) starts
-    //    from the state its resource is really in: none for a new one, where an earlier frame left
-    //    a pooled one.
-    auto resolve = [&](std::vector<Barrier>& barriers, const std::vector<u32>& resources)
+    // 2. Barrier resource ids become RHI handles, in the recording of the chunk that holds them (step 3).
+    //    A transient's first barrier (discard) starts from the state its resource is really in: none for a
+    //    new one, where an earlier frame left a pooled one.
+    auto resolve = [this](ArenaVector<Barrier>& barriers, const ArenaVector<u32>& resources)
     {
         for (size_t i = 0; i < barriers.size(); ++i)
         {
@@ -906,25 +952,18 @@ u64 RenderGraph::Execute()
             }
         }
     };
-    for (u32 p : mLivePasses)
-    {
-        resolve(mPasses[p].barriersBefore, mPasses[p].barrierResources);
-    }
-    for (Batch& batch : mBatches)
-    {
-        resolve(batch.barriersAfter, batch.barriersAfterResources);
-    }
-    resolve(mFinalBarriers, mFinalBarrierResources);
 
-    // 3. Record. Each batch splits into chunks of passes, one command list each; every chunk of every
-    //    batch records in parallel. A batch's hand-over (and the final) barriers end its last chunk.
+    // 3. Record. Each batch splits into chunks of passes, one command list each; every chunk records as a
+    //    task of its own (High priority), resolving its barriers first. A batch's hand-over (and the
+    //    final) barriers end its last chunk.
     struct Chunk
     {
         u32 batch;
         u32 begin, end; // range in mLivePasses
         bool last;
     };
-    std::vector<Chunk> chunks;
+    ArenaVector<Chunk> chunks = MakeList<Chunk>();
+    chunks.reserve(mBatches.size() + mLivePasses.size() / std::max(1u, mConfig.passesPerCommandList) + 1);
     const u32 chunkSize = mConfig.passesPerCommandList;
     for (u32 b = 0; b < mBatches.size(); ++b)
     {
@@ -943,7 +982,8 @@ u64 RenderGraph::Execute()
             chunks.push_back({b, begin, end, end == batch.end});
         }
     }
-    std::vector<std::unique_ptr<rhi::CommandList>> lists(chunks.size());
+    ArenaVector<std::unique_ptr<rhi::CommandList>> lists = MakeList<std::unique_ptr<rhi::CommandList>>();
+    lists.resize(chunks.size());
     for (size_t c = 0; c < chunks.size(); ++c)
     {
         lists[c] = mDevice.CreateCommandList(mBatches[chunks[c].batch].queue);
@@ -951,7 +991,20 @@ u64 RenderGraph::Execute()
     auto recordChunk = [&](u32 c)
     {
         const Chunk& chunk = chunks[c];
-        const Batch& batch = mBatches[chunk.batch];
+        Batch& batch = mBatches[chunk.batch];
+        for (u32 i = chunk.begin; i < chunk.end; ++i)
+        {
+            Pass& pass = mPasses[mLivePasses[i]];
+            resolve(pass.barriersBefore, pass.barrierResources);
+        }
+        if (chunk.last)
+        {
+            resolve(batch.barriersAfter, batch.barriersAfterResources);
+            if (batch.finalBarriers)
+            {
+                resolve(mFinalBarriers, mFinalBarrierResources);
+            }
+        }
         rhi::CommandList& cmd = *lists[c];
         cmd.Begin();
         RecordRange(cmd, chunk.begin, chunk.end);
@@ -965,29 +1018,43 @@ u64 RenderGraph::Execute()
         }
         cmd.End();
     };
-    if (mConfig.parallelRecording && mTasks && chunks.size() > 1)
+    const bool parallel = mConfig.parallelRecording && mTasks && chunks.size() > 1;
+    ArenaVector<TaskHandle> recorded = MakeList<TaskHandle>();
+    recorded.resize(parallel ? chunks.size() : 0);
+    for (u32 c = 0; c < recorded.size(); ++c)
     {
-        mTasks->ParallelFor(u32(chunks.size()), recordChunk);
+        recorded[c] = mTasks->Launch("RDG.Record", [&recordChunk, c] { recordChunk(c); }, {}, TaskPriority::High);
     }
-    else
+    struct WaitForRecording // every task is done before the chunks and lists it uses go, whatever happens
     {
-        for (u32 c = 0; c < chunks.size(); ++c)
-        {
-            recordChunk(c);
-        }
-    }
+        ArenaVector<TaskHandle>& tasks;
+        ~WaitForRecording() { TaskHandle::WaitAll(tasks); }
+    } waitForRecording{recorded};
     mStats.commandListCount = u32(chunks.size());
 
-    // 4. Submit batch by batch in declaration order; a batch first waits (on the GPU) for the batches
-    //    of the other queue it depends on, which were all submitted before it.
-    std::vector<u64> fences(mBatches.size(), 0);
+    // 4. Submit batch by batch in declaration order, each as soon as its chunks are recorded: the GPU
+    //    starts on the first batches while workers still record later ones, and waiting for a chunk no
+    //    worker took yet records it here. A batch first waits (on the GPU) for the batches of the other
+    //    queue it depends on, which were all submitted before it.
+    ArenaVector<u64> fences = MakeList<u64>();
+    fences.resize(mBatches.size(), 0);
+    ArenaVector<rhi::CommandList*> raw = MakeList<rhi::CommandList*>();
+    raw.reserve(chunks.size());
     u64 fence = 0;
     size_t next = 0;
     for (u32 b = 0; b < mBatches.size(); ++b)
     {
-        std::vector<rhi::CommandList*> raw;
+        raw.clear();
         while (next < chunks.size() && chunks[next].batch == b)
         {
+            if (parallel)
+            {
+                recorded[next].Wait();
+            }
+            else
+            {
+                recordChunk(u32(next));
+            }
             raw.push_back(lists[next++].get());
         }
         if (raw.empty())
@@ -1272,16 +1339,16 @@ json::Value RenderGraph::DumpJson() const
         if (r.kind == ResourceKind::Texture)
         {
             item["kind"] = "texture";
-            item["format"] = rhi::ToString(r.textureDesc.format);
-            item["width"] = r.textureDesc.width;
-            item["height"] = r.textureDesc.height;
-            item["depthOrArraySize"] = r.textureDesc.depthOrArraySize;
-            item["mips"] = r.textureDesc.mipLevels;
+            item["format"] = rhi::ToString(r.textureDesc->format);
+            item["width"] = r.textureDesc->width;
+            item["height"] = r.textureDesc->height;
+            item["depthOrArraySize"] = r.textureDesc->depthOrArraySize;
+            item["mips"] = r.textureDesc->mipLevels;
         }
         else
         {
             item["kind"] = "buffer";
-            item["bytes"] = r.bufferDesc.size;
+            item["bytes"] = r.bufferDesc->size;
         }
         if (r.used)
         {

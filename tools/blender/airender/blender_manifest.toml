@@ -1,0 +1,14 @@
+schema_version = "1.0.0"
+
+id = "airender"
+version = "0.1.0"
+name = "Airender"
+tagline = "Render scenes with Airender and keep its editor in sync"
+maintainer = "Airender"
+type = "add-on"
+tags = ["Render", "Import-Export"]
+blender_version_min = "4.2.0"
+license = ["SPDX:MIT"]
+
+[permissions]
+files = "Export the scene and read the renderer's images"

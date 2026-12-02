@@ -5,7 +5,10 @@
 #include "TestHelpers.h"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
+#include <thread>
 
 using namespace air;
 using namespace airtest;
@@ -218,6 +221,56 @@ TEST(Scene_CloudResourcesFollowEdits)
         scene.SetClouds(clouds);
         scene.Update();
         EXPECT(scene.Get().clouds.enabled == 0 && !scene.Get().cloudBase.IsValid());
+    }
+    device->WaitIdle();
+    EXPECT(device->GetMemoryStats().liveBuffers == 0 && device->GetMemoryStats().liveTextures == 0);
+}
+
+// With async rebuilds the frame thread never bakes: Update() hands the sky, the clouds and the volumes
+// to Background tasks and keeps the previous ones until they finished, then swaps them in. The scene
+// ends where synchronous rebuilds end.
+TEST(Scene_AsyncRebuildsSwapInWhatFinishedAndEndLikeSynchronousOnes)
+{
+    auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
+    {
+        renderer::Scene sync(*device, *renderer::MakeBuiltinScene("smoke"));
+        renderer::Scene async(*device, *renderer::MakeBuiltinScene("smoke"));
+        async.SetAsyncRebuilds(true);
+        renderer::Sky sky = sync.Desc().sky;
+        sky.physical = true;
+        sky.sunElevation = 25.0f;
+        const renderer::Clouds clouds{.enabled = true};
+        renderer::Volume volume = sync.Desc().volumes[0];
+        volume.albedo = 0.5f;
+        for (renderer::Scene* scene : {&sync, &async})
+        {
+            scene->SetSky(sky);
+            scene->SetClouds(clouds);
+            scene->SetVolume(0, volume);
+            scene->Update();
+        }
+        const u32 oldDensity = async.Get().volumes.empty() ? 0u : async.Get().volumes[0].density;
+        EXPECT(async.Get().clouds.enabled == 0); // drawing what it had until Update() swaps the bake in
+        while (async.IsRebuilding())
+        {
+            std::this_thread::yield();
+        }
+        async.Update(); // swaps in what finished
+        EXPECT(!async.IsRebuilding());
+        const renderer::GpuScene& a = async.Get();
+        const renderer::GpuScene& s = sync.Get();
+        EXPECT(a.clouds.enabled == 1 && a.cloudBase.IsValid() && a.cloudDetail.IsValid());
+        // The same bake, made on another thread: identical bits.
+        const auto bits = [](const auto& value) { return std::bit_cast<std::array<u8, sizeof(value)>>(value); };
+        EXPECT(bits(a.clouds) == bits(s.clouds));
+        EXPECT(bits(a.sky) == bits(s.sky));
+        EXPECT(a.volumes.size() == 1 && s.volumes.size() == 1 && a.volumes[0].density != oldDensity);
+        EXPECT(a.volumes[0].albedo == 0.5f && a.volumes[0].albedo == s.volumes[0].albedo &&
+               a.volumes[0].sizeX == s.volumes[0].sizeX && a.volumes[0].extinction == s.volumes[0].extinction);
+        // Nothing left to do: the next Update() changes nothing.
+        const u64 version = a.version;
+        async.Update();
+        EXPECT(a.version == version && !async.IsRebuilding());
     }
     device->WaitIdle();
     EXPECT(device->GetMemoryStats().liveBuffers == 0 && device->GetMemoryStats().liveTextures == 0);

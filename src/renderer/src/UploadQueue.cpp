@@ -31,13 +31,6 @@ UploadQueue::UploadQueue(rhi::Device& device, Config config) : mDevice(device), 
 {
     AIR_CHECK(mConfig.stagingBytes >= 1 << 20, "UploadQueue: a staging ring of {} bytes is too small",
               mConfig.stagingBytes);
-    mStaging = mDevice.CreateBuffer({.size = mConfig.stagingBytes,
-                                     .usage = rhi::BufferUsage::CopySrc,
-                                     .memory = rhi::MemoryLocation::Upload,
-                                     .debugName = "UploadQueue.Staging"});
-    AIR_CHECK(mStaging.IsValid(), "UploadQueue: out of memory creating {} bytes of staging", mConfig.stagingBytes);
-    mStagingCpu = static_cast<u8*>(mDevice.GetMappedPointer(mStaging));
-    AIR_CHECK(mStagingCpu, "UploadQueue: the staging ring is not mapped");
 }
 
 UploadQueue::~UploadQueue()
@@ -49,7 +42,48 @@ UploadQueue::~UploadQueue()
     {
         mDevice.DestroyBuffer(d.buffer);
     }
-    mDevice.DestroyBuffer(mStaging);
+    if (mStaging.IsValid())
+    {
+        mDevice.DestroyBuffer(mStaging);
+    }
+}
+
+void UploadQueue::CreateStagingLocked()
+{
+    mStaging = mDevice.CreateBuffer({.size = mConfig.stagingBytes,
+                                     .usage = rhi::BufferUsage::CopySrc,
+                                     .memory = rhi::MemoryLocation::Upload,
+                                     .debugName = "UploadQueue.Staging"});
+    AIR_CHECK(mStaging.IsValid(), "UploadQueue: out of memory creating {} bytes of staging", mConfig.stagingBytes);
+    mStagingCpu = static_cast<u8*>(mDevice.GetMappedPointer(mStaging));
+    AIR_CHECK(mStagingCpu, "UploadQueue: the staging ring is not mapped");
+    mHead = 0;
+    ++mStats.stagingCreated;
+}
+
+void UploadQueue::Trim()
+{
+    std::lock_guard lock(mMutex);
+    RetireLocked();
+    if (!mStaging.IsValid() || mConfig.releaseAfterIdleFrames == 0)
+    {
+        return;
+    }
+    // Idle: nothing staged waits for its batch, and every batch that used the ring is done.
+    if (!mRegions.empty() || !mPending.empty())
+    {
+        mIdleFrames = 0;
+        return;
+    }
+    if (++mIdleFrames < mConfig.releaseAfterIdleFrames)
+    {
+        return;
+    }
+    mDevice.DestroyBuffer(mStaging); // the copy queue has finished with it (no live region)
+    mStaging = {};
+    mStagingCpu = nullptr;
+    mIdleFrames = 0;
+    ++mStats.stagingReleased;
 }
 
 bool UploadQueue::PlaceLocked(u64 size, u64 alignment, u64* offset)
@@ -115,6 +149,11 @@ u8* UploadQueue::StageLocked(u64 size, u64 alignment, rhi::BufferHandle* buffer,
         *offset = 0;
         return static_cast<u8*>(mDevice.GetMappedPointer(dedicated));
     }
+    if (!mStaging.IsValid())
+    {
+        CreateStagingLocked();
+    }
+    mIdleFrames = 0;
     for (;;)
     {
         RetireLocked();
@@ -352,7 +391,9 @@ void UploadQueue::WaitOnGpu(QueueType queue, Ticket ticket)
 UploadQueue::Stats UploadQueue::GetStats() const
 {
     std::lock_guard lock(mMutex);
-    return mStats;
+    Stats stats = mStats;
+    stats.stagingLive = mStaging.IsValid();
+    return stats;
 }
 
 } // namespace air::renderer

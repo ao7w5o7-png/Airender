@@ -60,6 +60,18 @@ float MaxComponent(float3 c)
     return max(c.x, max(c.y, c.z));
 }
 
+// Irradiance kept for a surface's normal (the texels' light, kGiNormalDetail) at another normal n: by the gradient of its
+// luminance over the normal, its first order held within these of the light (a normal leaning far from the surface's
+// leaves what the first order describes).
+static const float kLeastNormalDetail = 0.25f;
+static const float kMostNormalDetail = 3.0f;
+
+float3 IrradianceAtNormal(float3 light, float3 gradient, float3 keptFor, float3 n)
+{
+    float factor = 1.0f + dot(gradient, n - keptFor) / max(Luminance(light), 1e-9f);
+    return light * clamp(factor, kLeastNormalDetail, kMostNormalDetail);
+}
+
 // --- Frames and sampling --------------------------------------------------------------------------
 
 struct Basis
@@ -266,6 +278,22 @@ float3 PixelPosition(GiFrame f, uint2 pixel, float viewDepth, out float3 directi
 float PixelFootprint(GiFrame f, float z)
 {
     return 2.0f * f.camera.position.w * z / float(f.height);
+}
+
+// The pixels' light (kGiHalfRes): pixels a texel of it spans each way, its size, and the pixel a texel stands for.
+uint GiStep(GiFrame f)
+{
+    return (f.flags & kGiQuarterRes) != 0u ? 4u : ((f.flags & kGiHalfRes) != 0u ? 2u : 1u);
+}
+
+uint2 GiSize(GiFrame f)
+{
+    return (uint2(f.width, f.height) + GiStep(f) - 1u) / GiStep(f);
+}
+
+uint2 GiPixel(GiFrame f, uint2 texel)
+{
+    return min(texel * GiStep(f), uint2(f.width, f.height) - 1u);
 }
 
 // --- Sky -------------------------------------------------------------------------------------------

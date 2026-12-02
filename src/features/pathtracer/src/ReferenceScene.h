@@ -150,6 +150,8 @@ Params MakeParams(const SceneTables& tables, const ReferenceSettings& settings, 
     params.nrcSpread = 0.0f; // the CPU renderers have no radiance cache
     params.nrcSlot = 0;
     params.nrcRecords = 0;
+    params.regularization = settings.regularization;
+    params.pixelSpread = 0.0f; // the textures at level 0, as accumulating
     return params;
 }
 
@@ -168,8 +170,19 @@ struct SceneHooks
     uint LoadInstanceLight(uint instance) const { return tables.instanceLights[instance]; }
     uint LoadIndex(InstanceData instance, uint index) const { return tables.indices[instance.indexBuffer][index]; }
     Vertex LoadVertex(InstanceData instance, uint index) const { return tables.vertices[instance.vertexBuffer][index]; }
+    // The CPU tables hold meshes only: clustered meshes are drawn by the GPU (ClusterScene).
+    void LoadTriangle(InstanceData instance, uint primitive, Vertex& v0, Vertex& v1, Vertex& v2, uint& material) const
+    {
+        v0 = LoadVertex(instance, LoadIndex(instance, primitive * 3u));
+        v1 = LoadVertex(instance, LoadIndex(instance, primitive * 3u + 1u));
+        v2 = LoadVertex(instance, LoadIndex(instance, primitive * 3u + 2u));
+        material = instance.materialIndex;
+    }
     MaterialData LoadMaterial(uint material) const { return tables.materials[material]; }
-    TextureSetData LoadTextureSet(uint /*table*/, uint set) const { return {set * 2, set * 2 + 1, 0, 0}; }
+    TextureSetData LoadTextureSet(uint /*table*/, uint set) const
+    {
+        return {set * 2, set * 2 + 1, 0, 0, air::gpu::kInvalidIndex}; // no spread: level 0, as when accumulating
+    }
     float4 MaterialTextureSample(uint texture, float2 uv) const
     {
         const renderer::MaterialTextures& t = *tables.textureSets[texture / 2];
@@ -177,6 +190,12 @@ struct SceneHooks
         return renderer::SampleTexture2DWrapRGBA8(color ? t.color.data() : t.surface.data(), t.width, t.height, color,
                                                   uv.x, uv.y);
     }
+    // Filtered texturing is the GPU's in real time (kFlagTextureFilter): here level 0, as when accumulating.
+    float4 MaterialTextureSampleGrad(uint texture, float2 uv, float2 /*dx*/, float2 /*dy*/) const
+    {
+        return MaterialTextureSample(texture, uv);
+    }
+    float MaterialNormalSpread(uint /*texture*/, float2 /*uv*/, float2 /*dx*/, float2 /*dy*/) const { return 0.0f; }
     LightTriangle LoadLight(uint light) const { return tables.lights[light]; }
     LightTreeNode LoadLightNode(uint node) const { return tables.lightTree[node]; }
     float3 SkyTableLoad(uint texel) const
@@ -229,6 +248,11 @@ struct SceneHooks
         HitInfo hit{};
         const CutoutTest cutout = [this](u32 i, u32 p, float2 b) { return AlphaCutsOut(0, i, p, b); };
         return !tables.bvh->Intersect(origin, direction, tMax, true, hit, 0.0f, kInvalidIndex, &cutout);
+    }
+    // The shadow maps of the rasterized first surface are the GPU's: the reference traces the sun's shadow.
+    float SunVisibility(float3 origin, float3 direction, float3 /*normal*/, uint /*bounce*/)
+    {
+        return TraceVisible(origin, direction, 1e30f) ? 1.0f : 0.0f;
     }
 };
 

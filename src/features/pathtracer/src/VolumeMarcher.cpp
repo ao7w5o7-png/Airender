@@ -197,6 +197,10 @@ void VolumeMarcher::BeginFrame(rdg::RenderGraph& graph, const renderer::GpuScene
                 b.Write(b0, Access::UAVCompute);
                 b.Write(moments, Access::UAVCompute);
                 b.Write(occluders, Access::UAVCompute);
+                if (mTlasBuilt)
+                {
+                    b.Read(*mTlasBuilt, Access::SRVCompute); // traces this frame's TLAS
+                }
             },
             [=](rdg::PassContext& ctx) mutable
             {
@@ -293,6 +297,10 @@ void VolumeMarcher::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene&
                 b.Read(b0, kRest);
                 b.Read(moments, kRest);
                 b.Write(probes, Access::UAVCompute);
+                if (mTlasBuilt)
+                {
+                    b.Read(*mTlasBuilt, Access::SRVCompute); // traces this frame's TLAS
+                }
             },
             [=](rdg::PassContext& ctx) mutable
             {

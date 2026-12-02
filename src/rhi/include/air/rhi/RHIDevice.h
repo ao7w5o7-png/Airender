@@ -14,6 +14,7 @@
 //     Whoever submits copies keeps their resources alive until the copies are done (renderer::UploadQueue
 //     waits for its own before releasing anything).
 
+#include "air/core/Json.h"
 #include "air/rhi/GpuMemoryAllocator.h"
 #include "air/rhi/RHITypes.h"
 
@@ -61,6 +62,13 @@ public:
 
     virtual void BuildBlas(AccelStructHandle blas, BufferHandle scratch) = 0;
     virtual void BuildTlas(AccelStructHandle tlas, std::span<const TlasInstance> instances, BufferHandle scratch) = 0;
+    // Builds `tlas` from `count` instances the GPU wrote (kTlasInstanceBytes each, in Access::SRVCompute)
+    // at byte `offset` of `instances`.
+    virtual void BuildTlasFromBuffer(AccelStructHandle tlas, BufferHandle instances, u64 offset, u32 count,
+                                     BufferHandle scratch) = 0;
+    // Clustered geometry (DeviceCaps::clusteredGeometry; ClusterOperation). Each result and scratch buffer
+    // gets a UAV barrier afterwards, so the next command of the pass may use them.
+    virtual void ExecuteClusterOperations(std::span<const ClusterOperation> operations) = 0;
 
     // Copies matrices into other layouts / types (DeviceCaps::linearAlgebra; see MatrixConversion).
     virtual void ConvertMatrices(std::span<const MatrixConversion> conversions) = 0;
@@ -69,6 +77,16 @@ public:
     // viewport and scissor. clearColor == nullptr keeps the contents.
     virtual void BeginRenderPass(TextureHandle target, const float* clearColor) = 0;
     virtual void EndRenderPass() = 0;
+    // Raster passes of pipelines from CreateGraphicsPipeline: the targets stay bound until EndRendering().
+    virtual void BeginRendering(const RenderingDesc& desc) = 0;
+    virtual void EndRendering() = 0;
+    // A triangle list of `vertexCount` vertices per instance; the vertex shader fetches them (SV_VertexID).
+    virtual void Draw(u32 vertexCount, u32 instanceCount, u32 firstVertex, u32 firstInstance) = 0;
+    // Mesh shader thread groups (DeviceCaps::meshShaders).
+    virtual void DispatchMesh(u32 groupsX, u32 groupsY, u32 groupsZ) = 0;
+    // The group counts read on the GPU: three u32 at byte `offset` (a multiple of 4) of `args`, a buffer with
+    // BufferUsage::Indirect in Access::IndirectArgs.
+    virtual void DispatchMeshIndirect(BufferHandle args, u64 offset) = 0;
 
     // Debug markers, visible in PIX / RenderDoc / Nsight.
     virtual void BeginEvent(std::string_view name) = 0;
@@ -122,6 +140,22 @@ struct DescriptorHandles
     u64 gpu = 0;
 };
 
+// What a GPU crash (a hang the OS times out, a page fault) leaves behind. D3D12: DirectX dump files
+// (.dxdmp), which PIX opens and its DxDmp tools read from the command line (docs/architecture.md §9.3).
+enum class CrashDumps : u8
+{
+    Off, // the runtime's defaults: it writes a dump and deletes it again
+    // The dump is kept (DeviceDesc::crashDumpDirectory) with the device's account of its recent
+    // submissions (Device::DescribeCrashContext); the driver adds what it collects at no cost.
+    On,
+    // Also what the driver can track at a cost (its high overhead level, shader registers, resources,
+    // event markers), DRED's breadcrumbs and page faults, and PIX's events handed to the driver so that
+    // the dump has them: slower, for reproducing a crash.
+    Full,
+};
+
+const char* ToString(CrashDumps dumps);
+
 struct DeviceDesc
 {
     Backend backend = Backend::Null;
@@ -130,6 +164,9 @@ struct DeviceDesc
     // D3D12 with the preview Agility SDK: enable experimental shader models (Shader Model 6.10 linear
     // algebra) where Windows allows it (Developer Mode). Falls back to none if the device fails.
     bool experimentalShaderModels = true;
+    // Clustered geometry (DeviceCaps::clusteredGeometry) where the device has it. Ray queries and ray
+    // tracing pipelines then allow clustered BLAS everywhere, which may cost a little traversal speed.
+    bool clusteredGeometry = true;
     // D3D12: load PIX's GPU capturer (WinPixGpuCapturer.dll of the newest PIX under Program Files)
     // before the device is created, so that PIX can attach to the running process and capture it.
     bool loadPixCapturer = false;
@@ -139,6 +176,22 @@ struct DeviceDesc
     bool tightAlignment = true;
     bool preferHighPerformanceAdapter = true;
     u32 framesInFlight = 2;
+    CrashDumps crashDumps = CrashDumps::On;
+    // Where kept crash dumps are copied (created with the first one). Empty: the runtime keeps them in
+    // its own folder (D3D12: %LOCALAPPDATA%\CrashDumps).
+    std::filesystem::path crashDumpDirectory;
+    // Caps the video memory budget the device works with (the OS's when that is smaller; 0: the OS's):
+    // leaves room for other applications, and shows how the memory kept for reuse follows the budget
+    // on a GPU with room to spare (docs/architecture.md §4.5).
+    u64 videoMemoryBudget = 0;
+};
+
+// Whether the device was lost (D3D12: removed), why, and the crash dump it left.
+struct DeviceLost
+{
+    bool lost = false;
+    std::string reason;              // e.g. "DXGI_ERROR_DEVICE_HUNG (0x887A0006), device error: hung"
+    std::filesystem::path crashDump; // empty when none was written
 };
 
 // What the OS says about video memory (DXGI QueryVideoMemoryInfo / VK_EXT_memory_budget).
@@ -146,6 +199,16 @@ struct MemoryBudget
 {
     u64 budgetBytes = 0; // how much the process may use before the OS starts demoting
     u64 usageBytes = 0;  // what the process uses right now (all allocations, not just ours)
+
+    MemoryPressure Pressure() const { return MemoryPressure::Of(usageBytes, budgetBytes); }
+};
+
+// Which heaps the OS should page out first when it must page out some of the process's video memory
+// (over the budget): those kept for reuse before those the frames use.
+enum class ResidencyPriority : u8
+{
+    Idle, // kept for reuse: the first to go
+    InUse
 };
 
 struct MemoryStats
@@ -160,6 +223,10 @@ struct MemoryStats
     u32 livePipelines = 0;
     u64 accelStructBytes = 0;
     u32 bindlessDescriptors = 0; // allocated slots in the bindless heap
+    // Pooled recording objects created so far, all queues: allocators come back once the GPU finished
+    // their submission, command list objects right after submission (about lists recorded at once).
+    u32 commandAllocators = 0;
+    u32 commandLists = 0;
 };
 
 // One live GPU resource, for memory inspection.
@@ -245,6 +312,11 @@ public:
     virtual void Evict(std::span<const HeapHandle> heaps) = 0;
     virtual void MakeResident(std::span<const HeapHandle> heaps) = 0;
     virtual bool IsResident(HeapHandle heap) = 0;
+    // Heaps start InUse (D3D12: residency priority high).
+    virtual void SetResidencyPriority(std::span<const HeapHandle> heaps, ResidencyPriority priority) = 0;
+    // The video memory budget and what the process uses of it, as of the last EndFrame() (cheap: what
+    // memory kept for reuse decides with, MemoryBudget::Pressure()). Capped by DeviceDesc::videoMemoryBudget.
+    virtual MemoryBudget GetVideoMemoryBudget() const = 0;
 
     // Bindless views. Indices stay valid until the resource is destroyed.
     virtual BindlessIndex GetBindlessSRV(TextureHandle texture) = 0;
@@ -267,6 +339,13 @@ public:
     virtual AccelStructHandle CreateTlas(const TlasDesc& desc) = 0;
     virtual void DestroyAccelStruct(AccelStructHandle as) = 0;
     virtual u64 GetAccelStructScratchSize(AccelStructHandle as) = 0;
+    // The memory operations within `limits` need (DeviceCaps::clusteredGeometry).
+    virtual ClusterOpSizes GetClusterOperationSizes(const ClusterOpLimits& limits) = 0;
+    // A buffer's GPU virtual address, for arguments the GPU reads (cluster operations, TLAS instances).
+    // The Null backend makes up stable addresses.
+    virtual u64 GetGpuAddress(BufferHandle buffer) = 0;
+    // A BLAS's, for TLAS instances the GPU writes (BuildTlasFromBuffer).
+    virtual u64 GetGpuAddress(AccelStructHandle blas) = 0;
 
     // Bytes a rows x columns matrix of `type` takes in `layout` (stride: bytes between the rows or
     // columns of the row / column major layouts, 0 for the optimal ones). Without
@@ -276,6 +355,7 @@ public:
     // Pipelines
     virtual PipelineHandle CreateComputePipeline(const ComputePipelineDesc& desc) = 0;
     virtual PipelineHandle CreateRayTracingPipeline(const RayTracingPipelineDesc& desc) = 0;
+    virtual PipelineHandle CreateGraphicsPipeline(const GraphicsPipelineDesc& desc) = 0;
     virtual void DestroyPipeline(PipelineHandle pipeline) = 0;
 
     // Presentation
@@ -307,6 +387,11 @@ public:
 
     virtual MemoryStats GetMemoryStats() = 0;
     virtual std::vector<ResourceInfo> GetResourceList() = 0;
+    // Releases memory kept for reuse now instead of after its delay: the empty blocks the allocator's
+    // pools keep (GpuMemoryAllocator::Config::emptyHeapFrames). EndFrame() already releases them sooner
+    // the closer the process is to its video memory budget (docs/architecture.md §4.5); this is for a
+    // caller that knows better (an application going to the background). Returns the bytes released.
+    virtual u64 ReleaseUnusedMemory() = 0;
 
     // GPU profiling: when enabled, every BeginEvent/EndEvent pair also writes GPU timestamps.
     // GetGpuTimings() returns the latest frame whose GPU work has completed (a few frames behind
@@ -317,7 +402,8 @@ public:
     // Command capture for debugging and tests (and for an AI agent inspecting what a frame did).
     // When enabled, every submitted command becomes one human readable line, e.g.
     //   "[Graphics] Barrier tex 'SceneColor' UAVCompute -> SRVCompute"
-    // Backends that validate state also emit "VALIDATION: ..." lines.
+    // Backends that validate state also emit "VALIDATION: ..." lines, captured or not: they are
+    // always collected (TakeCapturedCommands returns them), only the command lines cost recording time.
     virtual void SetCommandCapture(bool enabled) = 0;
     virtual std::vector<std::string> TakeCapturedCommands() = 0;
 
@@ -326,6 +412,18 @@ public:
     // (up to the presents that end them) into `path` (.wpix); false where nothing captures.
     virtual bool CanCaptureGpuFrames() const = 0;
     virtual bool CaptureGpuFrames(const std::filesystem::path& path, u32 frames) = 0;
+
+    // GPU crash diagnostics (DeviceDesc::crashDumps). The device keeps an account of its latest
+    // submissions: per queue the fence value each one signals, the passes in it (its command lists'
+    // outermost events) and the waits before it, and the last fence values it saw completed. A crash
+    // dump carries that account as JSON with the values set here (the scene, the feature chain, the
+    // command line): SetCrashContext replaces the value of `key`; values are small, the whole account
+    // stays below 2 MiB. DescribeCrashContext returns what a crash dump would carry now. Thread-safe.
+    virtual void SetCrashContext(const std::string& key, json::Value value) = 0;
+    virtual json::Value DescribeCrashContext() = 0;
+    // Whether the device was lost. Once it was, the first call waits (at most about a minute) until the
+    // crash dump is written, so that `crashDump` names it.
+    virtual DeviceLost GetDeviceLost() = 0;
 };
 
 std::unique_ptr<Device> CreateDevice(const DeviceDesc& desc);

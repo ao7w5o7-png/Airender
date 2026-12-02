@@ -158,12 +158,14 @@ float3 SubsurfaceAxis(Frame f, uint axis)
 bool SubsurfaceFacesAlong(HitInfo hit, float3 o, float3 d, float3 n)
 {
     InstanceData instance = LoadInstance(hit.instance);
-    float3 p0 = LoadVertex(instance, LoadIndex(instance, hit.primitive * 3u)).position;
-    float3 p1 = LoadVertex(instance, LoadIndex(instance, hit.primitive * 3u + 1u)).position;
-    float3 p2 = LoadVertex(instance, LoadIndex(instance, hit.primitive * 3u + 2u)).position;
-    float3 w0 = TransformRow3(instance.objectToWorld0, instance.objectToWorld1, instance.objectToWorld2, p0, 1.0f);
-    float3 w1 = TransformRow3(instance.objectToWorld0, instance.objectToWorld1, instance.objectToWorld2, p1, 1.0f);
-    float3 w2 = TransformRow3(instance.objectToWorld0, instance.objectToWorld1, instance.objectToWorld2, p2, 1.0f);
+    Vertex v0;
+    Vertex v1;
+    Vertex v2;
+    uint material;
+    LoadTriangle(instance, hit.primitive, v0, v1, v2, material);
+    float3 w0 = TransformRow3(instance.objectToWorld0, instance.objectToWorld1, instance.objectToWorld2, v0.position, 1.0f);
+    float3 w1 = TransformRow3(instance.objectToWorld0, instance.objectToWorld1, instance.objectToWorld2, v1.position, 1.0f);
+    float3 w2 = TransformRow3(instance.objectToWorld0, instance.objectToWorld1, instance.objectToWorld2, v2.position, 1.0f);
     return dot(cross(w1 - w0, w2 - w0), n) > 0.0f;
 }
 

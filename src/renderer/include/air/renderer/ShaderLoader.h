@@ -34,4 +34,22 @@ private:
     bool mAvailable = false;
 };
 
+// The same for a raster pipeline: `desc` without its shaders, which are <dir>/<stem>.dxil|spv (entry
+// point Main) for the stems given: a vertex shader (stem ending in ".vs") or a mesh shader (".ms"), and a
+// pixel shader (".ps", none: depth only).
+class LazyGraphicsPipeline
+{
+public:
+    void Load(const rhi::Device& device, const std::filesystem::path& dir, rhi::GraphicsPipelineDesc desc,
+              const std::string& vertexOrMeshStem, const std::string& pixelStem);
+    bool IsAvailable() const { return mAvailable; }
+    rhi::PipelineHandle Get(rhi::Device& device);
+    void Destroy(rhi::Device& device);
+
+private:
+    rhi::GraphicsPipelineDesc mDesc;
+    rhi::PipelineHandle mPipeline;
+    bool mAvailable = false;
+};
+
 } // namespace air::renderer

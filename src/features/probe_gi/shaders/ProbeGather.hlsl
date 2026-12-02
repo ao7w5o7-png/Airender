@@ -1,21 +1,26 @@
 // Probe GI: every pixel's light from the screen probes (ProbeGiShared.h). The four probes of the tiles
-// around the pixel, bilinearly, weighed by how close each lies to the pixel's plane (the depth buffer's, not a
-// normal map's: ProbeFit.hlsli) and how alike their
-// normals are, give the irradiance for the pixel's normal and the specular light along its reflection (the
-// probes' radiance convolved with a lobe as wide as its roughness: a rough lobe only; harmonics up to band 2
-// hold no sharp reflections). Where none fits (an edge, a small object between probes) the nearest probes
-// that fit in the 3 x 3 tiles around, then the radiance cache's irradiance at the pixel.
+// around the pixel, bilinearly, weighed by how close each lies to the pixel's plane and how alike their normals are
+// (the surface's own, the depth buffer's, for the pixel as for the probes: ProbeFit.hlsli's SurfaceNormal), give its
+// irradiance: the probes' harmonics summed by their weights and evaluated once, for the surface's normal, with the
+// gradient of their luminance over the normal there (kGiNormalDetail: the composite moves the light to every pixel's
+// own normal, a normal map's, by it: a texel here stands for 2 x 2 or 4 x 4 pixels, each with its own); and the
+// specular light along its reflection (the probes' radiance convolved with a lobe as wide as its roughness: a rough
+// lobe only; harmonics up to band 2 hold no sharp reflections). Where none fits (an edge, a small object between
+// probes) the nearest probes that fit in the 3 x 3 tiles around, then the radiance cache's irradiance at the pixel.
 //   GiConstants: input0 view depth, input1 normal + roughness, input2 the probes' rays (filtered, ProbeRayFilter.hlsl),
 //   input3 probes, input4 harmonics, input6 the traced reflections (ReflectionResolve.hlsl; kInvalidIndex: none), input7
 //   the tiles' adaptive probes (StructuredBuffer<uint4>, ProbeAdapt.hlsl; kInvalidIndex: none),
 //   output irradiance (RWTexture2D<float4>, rgb: irradiance in nits * sr, a: 1 where one of the 4 probes around fitted,
 //   0.75 where the search found one, 0 the cache),
-//   input5 specular (RWTexture2D<float4>, rgb: radiance in nits).
+//   input5 specular (RWTexture2D<float4>, rgb: radiance in nits), input8 the gradient (RWTexture2D<float4>, rgb: the
+//   irradiance's luminance per unit of the normal). With kGiHalfRes a texel of the outputs per 2 x 2 pixels, the light
+//   of its top left one.
 
 #include "VoxelTrace.hlsli"
 #include "ProbeFit.hlsli"
 #include "ProbeRays.hlsli"
 #include "ReflectionCommon.hlsli"
+#include "GiOcclusion.hlsli"
 
 [[vk::push_constant]] ConstantBuffer<GiConstants> g : register(b0);
 
@@ -24,12 +29,35 @@ static const float kSkyDepth = 65000.0f;
 // lobe was off there as well (cornell_box's specular light +14.5% against -5.9%).
 static const uint kSpecularSamples = 2u;
 
-
-// The irradiance for normal n from a probe of normal probeNormal: exact at the probe's normal (its rays'
-// quadrature), plus the harmonics' change from there to n.
-float3 ProbeIrradiance(ProbeSh sh, float3 n, float3 probeNormal)
+// sum += sh * w: the probes' harmonics are summed and evaluated once (each holds for any normal, ProbeSh.hlsl).
+void ShAdd(inout ProbeSh sum, ProbeSh sh, float w)
 {
-    return max(sh.normalIrradiance.xyz + ShEvaluate(sh, n) - ShEvaluate(sh, probeNormal), 0.0f);
+    sum.c0 += sh.c0 * w;
+    sum.c1 += sh.c1 * w;
+    sum.c2 += sh.c2 * w;
+    sum.c3 += sh.c3 * w;
+    sum.c4 += sh.c4 * w;
+    sum.c5 += sh.c5 * w;
+    sum.c6 += sh.c6 * w;
+}
+
+// The gradient over the normal of the harmonics' luminance at n (of ShBasis' polynomials in space): how the
+// irradiance changes as the normal leans away from n, to the first order.
+float3 ShLuminanceGradient(ProbeSh sh, float3 n)
+{
+    float l1 = Luminance(float3(sh.c0.w, sh.c1.x, sh.c1.y));
+    float l2 = Luminance(float3(sh.c1.z, sh.c1.w, sh.c2.x));
+    float l3 = Luminance(float3(sh.c2.y, sh.c2.z, sh.c2.w));
+    float l4 = Luminance(sh.c3.xyz);
+    float l5 = Luminance(float3(sh.c3.w, sh.c4.x, sh.c4.y));
+    float l6 = Luminance(float3(sh.c4.z, sh.c4.w, sh.c5.x));
+    float l7 = Luminance(float3(sh.c5.y, sh.c5.z, sh.c5.w));
+    float l8 = Luminance(sh.c6);
+    float3 gradient = 0.488603f * float3(l3, l1, l2);
+    gradient += 1.092548f * (l4 * float3(n.y, n.x, 0.0f) + l5 * float3(0.0f, n.z, n.y) + l7 * float3(n.z, 0.0f, n.x));
+    gradient += float3(0.0f, 0.0f, 6.0f * 0.315392f * l6 * n.z);
+    gradient += 2.0f * 0.546274f * l8 * float3(n.x, -n.y, 0.0f);
+    return gradient;
 }
 
 // The probe's radiance harmonics (its irradiance over the clamped cosine's bands) convolved with a lobe of
@@ -118,57 +146,81 @@ float3 ProbeSpecular(Texture2D<float4> rays, uint2 tile, ScreenProbe probe, Prob
 void Main(uint3 id : SV_DispatchThreadID)
 {
     GiFrame f = LoadFrame(g.frameData, g.frameOffset);
-    if (id.x >= f.width || id.y >= f.height)
+    if (any(id.xy >= GiSize(f)))
     {
         return;
     }
+    uint2 pixel = GiPixel(f, id.xy); // the pixel the texel stands for (kGiHalfRes)
     RWTexture2D<float4> irradianceOut = ResourceDescriptorHeap[g.output];
     RWTexture2D<float4> specularOut = ResourceDescriptorHeap[g.input5];
+    RWTexture2D<float4> gradientOut = ResourceDescriptorHeap[g.input8];
     Texture2D<float> depth = ResourceDescriptorHeap[g.input0];
     Texture2D<float4> normalRoughness = ResourceDescriptorHeap[g.input1];
-    float z = depth.Load(int3(id.xy, 0));
+    StructuredBuffer<ScreenProbe> probes = ResourceDescriptorHeap[g.input3];
+    StructuredBuffer<ProbeSh> harmonics = ResourceDescriptorHeap[g.input4];
+    Texture2D<float4> rays = ResourceDescriptorHeap[g.input2];
+    // The texel's depth and normal, its neighbours' depths (the surface's normal) and the four probes around, read
+    // together. (Their harmonics too, whichever would fit: 5% slower, 128 bytes each for nothing where a probe does
+    // not fit.)
+    float z = depth.Load(int3(pixel, 0));
+    float4 nr = normalRoughness.Load(int3(pixel, 0));
+    float4 neighbours = NeighbourDepths(f, depth, int2(pixel));
+    float2 tile = (float2(pixel) + 0.5f) / float(f.probeTile) - 0.5f;
+    int2 base = int2(floor(tile));
+    float2 w1 = tile - float2(base);
+    ScreenProbe around[4];
+    uint indices[4];
+    [unroll] for (uint c = 0u; c < 4u; ++c)
+    {
+        int2 q = clamp(base + int2(c & 1u, c >> 1), int2(0, 0), int2(f.probesX - 1u, f.probesY - 1u));
+        indices[c] = uint(q.y) * f.probesX + uint(q.x);
+        around[c] = probes[indices[c]];
+    }
     if (!(z < kSkyDepth) || z <= 0.0f)
     {
         irradianceOut[id.xy] = float4(0.0f, 0.0f, 0.0f, 0.0f);
         specularOut[id.xy] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        gradientOut[id.xy] = float4(0.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
     float3 view;
-    float3 p = PixelPosition(f, id.xy, z, view);
-    float4 nr = normalRoughness.Load(int3(id.xy, 0));
+    float3 p = PixelPosition(f, pixel, z, view);
     float3 n = dot(nr.xyz, nr.xyz) > 0.0f ? normalize(nr.xyz) : -view;
     float3 r = reflect(view, n);
     float footprint = PixelFootprint(f, z);
-    float3 plane = DepthNormal(f, depth, id.xy, p, z, view, n);
-    StructuredBuffer<ScreenProbe> probes = ResourceDescriptorHeap[g.input3];
-    StructuredBuffer<ProbeSh> harmonics = ResourceDescriptorHeap[g.input4];
-    Texture2D<float4> rays = ResourceDescriptorHeap[g.input2];
+    // The surface's own normal: the probes' (ProbePlace.hlsl), whatever a normal map does to each pixel's.
+    float3 plane = WorldDirection(f, ViewSurfaceNormal(f, float2(pixel), ViewPosition(f, float2(pixel), z), z,
+                                                       neighbours, ViewDirection(f, n)));
+    // The normal the texel's light is kept for: the surface's with kGiNormalDetail (the pixels' come in when the
+    // light is composed), else its pixel's.
+    bool detail = (f.flags & kGiNormalDetail) != 0u;
+    float3 at = detail ? plane : n;
     Basis pixelBasis = MakeBasis(n);
     float3 wo = ToLocal(pixelBasis, -view);
     wo.z = max(wo.z, 1e-4f);
     uint seed = Pcg(id.x + id.y * f.width ^ Pcg(f.frameIndex));
     float2 u = Rand2(seed);
-    float2 tile = (float2(id.xy) + 0.5f) / float(f.probeTile) - 0.5f;
-    int2 base = int2(floor(tile));
-    float2 w1 = tile - float2(base);
-    float3 irradiance = float3(0.0f, 0.0f, 0.0f);
+    ProbeSh sum = (ProbeSh)0;
     float3 specular = float3(0.0f, 0.0f, 0.0f);
     float weight = 0.0f;
+    bool lobes = (f.flags & kGiExternalSpecular) == 0u;
     for (uint k = 0u; k < 4u; ++k)
     {
         int2 corner = int2(k & 1u, k >> 1);
         int2 q = clamp(base + corner, int2(0, 0), int2(f.probesX - 1u, f.probesY - 1u));
-        uint index = uint(q.y) * f.probesX + uint(q.x);
         float2 wc = select(corner != 0, w1, 1.0f - w1);
-        ScreenProbe probe = probes[index];
-        float w = wc.x * wc.y * FitWeight(p, n, plane, footprint, probe);
+        ScreenProbe probe = around[k];
+        float w = wc.x * wc.y * FitWeight(p, plane, plane, footprint, probe);
         if (w <= 1e-4f)
         {
             continue;
         }
-        ProbeSh sh = harmonics[index];
-        irradiance += ProbeIrradiance(sh, n, UnpackNormal(probe.normal)) * w;
-        specular += ProbeSpecular(rays, uint2(q), probe, sh, pixelBasis, wo, r, nr.w, u) * w;
+        ProbeSh sh = harmonics[indices[k]];
+        ShAdd(sum, sh, w);
+        if (lobes)
+        {
+            specular += ProbeSpecular(rays, uint2(q), probe, sh, pixelBasis, wo, r, nr.w, u) * w;
+        }
         weight += w;
     }
     float fitted = 1.0f;
@@ -177,8 +229,8 @@ void Main(uint3 id : SV_DispatchThreadID)
         // The adaptive probes placed where the tiles' probes fit nothing (ProbeAdapt.hlsl), of this tile and the 8
         // around, by fit and distance in tiles.
         StructuredBuffer<uint4> headers = ResourceDescriptorHeap[g.input7];
-        int2 own = int2(id.xy / f.probeTile);
-        irradiance = float3(0.0f, 0.0f, 0.0f);
+        int2 own = int2(pixel / f.probeTile);
+        sum = (ProbeSh)0;
         specular = float3(0.0f, 0.0f, 0.0f);
         weight = 0.0f;
         for (int k = 0; k < 9; ++k)
@@ -192,16 +244,20 @@ void Main(uint3 id : SV_DispatchThreadID)
                 }
                 uint index = header[j] - 1u;
                 ScreenProbe probe = probes[index];
-                float2 at = float2(probe.pixel & 0xFFFFu, probe.pixel >> 16);
-                float w = FitWeight(p, n, plane, footprint, probe) / (1.0f + length(at - float2(id.xy)) / float(f.probeTile));
+                float2 at2 = float2(probe.pixel & 0xFFFFu, probe.pixel >> 16);
+                float w = FitWeight(p, plane, plane, footprint, probe) /
+                          (1.0f + length(at2 - float2(pixel)) / float(f.probeTile));
                 if (w <= 1e-3f)
                 {
                     continue;
                 }
                 ProbeSh sh = harmonics[index];
-                irradiance += ProbeIrradiance(sh, n, UnpackNormal(probe.normal)) * w;
-                specular += ProbeSpecular(rays, uint2(index % f.probesX, index / f.probesX), probe, sh, pixelBasis, wo,
-                                          r, nr.w, u) * w;
+                ShAdd(sum, sh, w);
+                if (lobes)
+                {
+                    specular += ProbeSpecular(rays, uint2(index % f.probesX, index / f.probesX), probe, sh, pixelBasis,
+                                              wo, r, nr.w, u) * w;
+                }
                 weight += w;
             }
         }
@@ -210,7 +266,7 @@ void Main(uint3 id : SV_DispatchThreadID)
     {
         // The probes around do not see this pixel's surface: the best fits nearby (a: 0.75).
         fitted = 0.75f;
-        irradiance = float3(0.0f, 0.0f, 0.0f);
+        sum = (ProbeSh)0;
         specular = float3(0.0f, 0.0f, 0.0f);
         weight = 0.0f;
         for (int y = -1; y <= 2; ++y)
@@ -224,30 +280,42 @@ void Main(uint3 id : SV_DispatchThreadID)
                 }
                 uint index = uint(q.y) * f.probesX + uint(q.x);
                 ScreenProbe probe = probes[index];
-                float w = FitWeight(p, n, plane, footprint, probe);
+                float w = FitWeight(p, plane, plane, footprint, probe);
                 if (w <= 1e-3f)
                 {
                     continue;
                 }
                 ProbeSh sh = harmonics[index];
-                irradiance += ProbeIrradiance(sh, n, UnpackNormal(probe.normal)) * w;
-                specular += ShSpecular(sh, r, nr.w) * w;
+                ShAdd(sum, sh, w);
+                if (lobes)
+                {
+                    specular += ShSpecular(sh, r, nr.w) * w;
+                }
                 weight += w;
             }
         }
     }
+    float3 irradiance;
+    float3 gradient = float3(0.0f, 0.0f, 0.0f);
     if (weight <= 1e-3f)
     {
+        // No probe at all: the radiance cache's irradiance (coarse; no gradient).
         fitted = 0.0f;
+        irradiance = float3(0.0f, 0.0f, 0.0f);
         float3 cache;
         uint first = FindCascade(f, p, kCascadeMargin);
         float voxel = first < f.cascadeCount ? f.cascades[first].voxelSize : 0.1f;
-        if (CacheIrradiance(f, p + n * voxel, n, cache))
+        if (CacheIrradiance(f, p + plane * voxel, at, cache))
         {
             irradiance = cache;
-            specular = cache * kInvPi;
+            specular = lobes ? cache * kInvPi : float3(0.0f, 0.0f, 0.0f);
         }
         weight = 1.0f;
+    }
+    else
+    {
+        irradiance = max(ShEvaluate(sum, at), 0.0f) / weight;
+        gradient = detail ? ShLuminanceGradient(sum, at) / weight : float3(0.0f, 0.0f, 0.0f);
     }
     specular /= weight;
     // Smooth surfaces: their own reflection rays (ReflectionResolve.hlsl), blended in from kMaxRoughnessToTrace down.
@@ -255,12 +323,13 @@ void Main(uint3 id : SV_DispatchThreadID)
     if (traced > 0.0f && g.input6 != kInvalidIndex)
     {
         Texture2D<float4> reflections = ResourceDescriptorHeap[g.input6];
-        float4 reflected = reflections.Load(int3(id.xy, 0));
+        float4 reflected = reflections.Load(int3(pixel, 0));
         if (reflected.w > 0.0f)
         {
             specular = lerp(specular, reflected.xyz / kHalfLightScale, traced);
         }
     }
-    irradianceOut[id.xy] = float4(irradiance / weight * kHalfLightScale, fitted);
+    irradianceOut[id.xy] = float4(irradiance * kHalfLightScale, fitted);
     specularOut[id.xy] = float4(specular * kHalfLightScale, fitted);
+    gradientOut[id.xy] = float4(gradient * kHalfLightScale, 0.0f);
 }

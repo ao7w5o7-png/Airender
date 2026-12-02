@@ -82,6 +82,10 @@ private:
     // Memory window.
     rhi::MemoryStats mMemory;
     ProcessMemory mProcess;
+    renderer::CpuMemoryFrame mCpuMemory; // the frame's general allocations
+    rdg::TransientResourcePool::Stats mTransientPool;
+    rdg::RenderGraph::Stats mGraphStats;
+    History mAllocationsPerFrame;
     std::vector<rhi::ResourceInfo> mResources;
     u64 mResourcesFrame = ~0ull;
     char mResourceFilter[64] = {};

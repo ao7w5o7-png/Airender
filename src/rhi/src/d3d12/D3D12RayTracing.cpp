@@ -5,9 +5,12 @@
 #include "air/core/Assert.h"
 #include "air/core/Log.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <format>
+#include <memory>
+#include <vector>
 
 namespace air::rhi::d3d12
 {
@@ -119,7 +122,7 @@ bool D3D12Device::CreateAccelStructStorage(D3D12AccelStruct& as, u64 size, const
     }
     const BufferDesc storage = {.size = size, .usage = BufferUsage::AccelStructStorage, .debugName = name};
     const AllocationInfo info = GetBufferAllocationInfo(storage);
-    auto allocation = mAllocator->Allocate({u32(MemoryLocation::DeviceLocal) * 4 + u32(HeapCategory::Buffer),
+    auto allocation = mAllocator->Allocate({MemoryTypeKey(MemoryLocation::DeviceLocal, kPlacedCategory),
                                             MemoryLocation::DeviceLocal, info.size, info.alignment});
     if (!allocation)
     {
@@ -202,17 +205,15 @@ BindlessIndex D3D12Device::GetBindlessSRV(AccelStructHandle handle)
 {
     D3D12AccelStruct* as = mAccelStructs.Get(handle);
     AIR_CHECK(as && as->isTlas, "GetBindlessSRV: invalid TLAS");
-    std::lock_guard lock(mViewMutex);
-    if (as->srv == kInvalidBindless)
-    {
-        D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
-        srv.ViewDimension = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE;
-        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        srv.RaytracingAccelerationStructure.Location = as->address;
-        as->srv = AllocateDescriptor();
-        mDevice->CreateShaderResourceView(nullptr, &srv, CpuHandle(as->srv));
-    }
-    return as->srv;
+    return LazyView(as->srv,
+                    [&](BindlessIndex index)
+                    {
+                        D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
+                        srv.ViewDimension = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE;
+                        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                        srv.RaytracingAccelerationStructure.Location = as->address;
+                        mDevice->CreateShaderResourceView(nullptr, &srv, CpuHandle(index));
+                    });
 }
 
 void D3D12CommandList::BuildBlas(AccelStructHandle handle, BufferHandle scratchHandle)
@@ -239,7 +240,7 @@ void D3D12CommandList::BuildBlas(AccelStructHandle handle, BufferHandle scratchH
     barriers[0].UAV.pResource = as->resource.Get();
     barriers[1].UAV.pResource = scratch->resource.Get();
     mList->ResourceBarrier(2, barriers);
-    Capture(std::format("BuildBlas '{}'", as->blas.debugName));
+    Capture("BuildBlas '{}'", as->blas.debugName);
 }
 
 void D3D12CommandList::BuildTlas(AccelStructHandle handle, std::span<const TlasInstance> instances,
@@ -288,7 +289,218 @@ void D3D12CommandList::BuildTlas(AccelStructHandle handle, std::span<const TlasI
     barriers[0].UAV.pResource = as->resource.Get();
     barriers[1].UAV.pResource = scratch->resource.Get();
     mList->ResourceBarrier(2, barriers);
-    Capture(std::format("BuildTlas '{}' instances {}", as->tlas.debugName, instances.size()));
+    Capture("BuildTlas '{}' instances {}", as->tlas.debugName, instances.size());
+}
+
+void D3D12CommandList::BuildTlasFromBuffer(AccelStructHandle handle, BufferHandle instancesHandle, u64 offset,
+                                           u32 count, BufferHandle scratchHandle)
+{
+    D3D12AccelStruct* as = mDevice.AccelStruct(handle);
+    D3D12Buffer* instances = mDevice.Buffer(instancesHandle);
+    D3D12Buffer* scratch = mDevice.Buffer(scratchHandle);
+    AIR_CHECK(as && as->isTlas, "BuildTlasFromBuffer: invalid TLAS");
+    AIR_CHECK(count <= as->tlas.maxInstances, "TLAS '{}': {} instances > maxInstances {}", as->tlas.debugName, count,
+              as->tlas.maxInstances);
+    AIR_CHECK(instances && offset % 16 == 0 && offset + u64(count) * kTlasInstanceBytes <= instances->desc.size,
+              "TLAS '{}': the instance buffer does not hold {} instances at offset {}", as->tlas.debugName, count,
+              offset);
+    AIR_CHECK(scratch && scratch->desc.size >= as->scratchSize, "BuildTlasFromBuffer '{}': scratch buffer too small",
+              as->tlas.debugName);
+    static_assert(sizeof(D3D12_RAYTRACING_INSTANCE_DESC) == kTlasInstanceBytes);
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build = {};
+    build.DestAccelerationStructureData = as->address;
+    build.ScratchAccelerationStructureData = scratch->address;
+    build.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+    build.Inputs.Flags = BuildFlags(as->tlas.allowUpdate, true);
+    build.Inputs.NumDescs = count;
+    build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+    build.Inputs.InstanceDescs = instances->address + offset;
+    mList->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+    D3D12_RESOURCE_BARRIER barriers[2] = {};
+    barriers[0].Type = barriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    barriers[0].UAV.pResource = as->resource.Get();
+    barriers[1].UAV.pResource = scratch->resource.Get();
+    mList->ResourceBarrier(2, barriers);
+    Capture("BuildTlasFromBuffer '{}' instances {} from '{}'+{}", as->tlas.debugName, count, instances->desc.debugName,
+            offset);
+}
+
+// ---------------------------------------------------------------------------
+// Clustered geometry
+// ---------------------------------------------------------------------------
+
+#if AIR_D3D12_CLUSTERS
+namespace
+{
+
+static_assert(sizeof(D3D12_RTAS_OPERATION_BUILD_CLAS_FROM_TRIANGLES_ARGS) == kClusterBuildArgsBytes);
+static_assert(sizeof(D3D12_RTAS_OPERATION_BUILD_BLAS_FROM_CLAS_ARGS) == kBlasFromClasArgsBytes);
+static_assert(D3D12_RAYTRACING_CLAS_BYTE_ALIGNMENT == kClasAlignment);
+
+D3D12_RTAS_OPERATION_MODE ToD3D12(ClusterOpMode mode)
+{
+    switch (mode)
+    {
+    case ClusterOpMode::ImplicitDestinations: return D3D12_RTAS_OPERATION_MODE_IMPLICIT_DESTINATIONS;
+    case ClusterOpMode::ExplicitDestinations: return D3D12_RTAS_OPERATION_MODE_EXPLICIT_DESTINATIONS;
+    case ClusterOpMode::GetSizes: return D3D12_RTAS_OPERATION_MODE_GET_SIZES;
+    }
+    return D3D12_RTAS_OPERATION_MODE_IMPLICIT_DESTINATIONS;
+}
+
+// The CPU-side descriptions of an operation, kept together so their pointers stay valid.
+struct OperationInputs
+{
+    D3D12_RTAS_CLUSTER_TRIANGLES_INPUTS_DESC triangles = {};
+    D3D12_RTAS_CLAS_INPUTS_DESC clas = {};
+    D3D12_RTAS_OPERATION_INPUTS inputs = {};
+
+    explicit OperationInputs(const ClusterOpLimits& l)
+    {
+        const D3D12_RTAS_OPERATION_FLAGS flags =
+            l.fastTrace ? D3D12_RTAS_OPERATION_FLAG_FAST_TRACE : D3D12_RTAS_OPERATION_FLAG_FAST_OPERATION;
+        if (l.type == ClusterOpType::BuildClas)
+        {
+            triangles.ClusterLimits.MaxArgCount = l.maxArgs;
+            triangles.ClusterLimits.MaxGeometryIndexValue = l.maxGeometryIndex;
+            triangles.ClusterLimits.MaxUniqueGeometryIndexAndFlagsCountPerCluster = 1;
+            triangles.ClusterLimits.MaxTriangleCountPerCluster = l.maxTrianglesPerCluster;
+            triangles.ClusterLimits.MaxUniqueVertexIndexCountPerCluster = l.maxVerticesPerCluster;
+            triangles.ClusterLimits.MaxTotalTriangleCount = l.maxTotalTriangles;
+            triangles.ClusterLimits.MaxSumOfUniqueVertexIndexCounts = l.maxTotalVertices;
+            triangles.Flags = flags;
+            triangles.Mode = ToD3D12(l.mode);
+            triangles.VertexFormat = D3D12_VERTEX_FORMAT_FLOAT32_3;
+            triangles.IndexFormat = D3D12_INDEX_FORMAT_UINT8;
+            triangles.GeometryIndexAndFlagsIndexFormat = D3D12_INDEX_FORMAT_NONE;
+            triangles.OpacityMicromapIndexFormat = D3D12_INDEX_FORMAT_NONE;
+            triangles.MinPositionTruncateBitCount = l.minPositionTruncateBits;
+            inputs.Type = D3D12_RTAS_OPERATION_TYPE_BUILD_CLAS_FROM_TRIANGLES;
+            inputs.pClusterTrianglesDesc = &triangles;
+        }
+        else
+        {
+            clas.Flags = flags;
+            clas.MaxArgCount = l.maxArgs;
+            clas.Mode = ToD3D12(l.mode);
+            clas.MaxTotalClasCount = l.maxTotalClas;
+            clas.MaxClasCountPerArg = l.maxClasPerBlas;
+            inputs.Type = D3D12_RTAS_OPERATION_TYPE_BUILD_BLAS_FROM_CLAS;
+            inputs.pClasDesc = &clas;
+        }
+    }
+    OperationInputs(const OperationInputs&) = delete;
+    OperationInputs& operator=(const OperationInputs&) = delete;
+};
+
+} // namespace
+#endif
+
+ClusterOpSizes D3D12Device::GetClusterOperationSizes(const ClusterOpLimits& limits)
+{
+    AIR_CHECK(mCaps.clusteredGeometry, "GetClusterOperationSizes needs DeviceCaps::clusteredGeometry");
+    ClusterOpSizes sizes;
+#if AIR_D3D12_CLUSTERS
+    const OperationInputs op(limits);
+    D3D12_RTAS_OPERATION_PREBUILD_INFO info = {};
+    mRaytracing2->GetRTASOperationPrebuildInfo(&op.inputs, &info);
+    sizes.resultBytes = info.ResultDataMaxSizeInBytes;
+    sizes.scratchBytes = AlignUp(info.ScratchDataSizeInBytes, 256);
+#else
+    (void)limits;
+#endif
+    return sizes;
+}
+
+u64 D3D12Device::GetGpuAddress(BufferHandle handle)
+{
+    D3D12Buffer* buffer = mBuffers.Get(handle);
+    AIR_CHECK(buffer, "GetGpuAddress: invalid buffer");
+    return buffer->address;
+}
+
+u64 D3D12Device::GetGpuAddress(AccelStructHandle handle)
+{
+    D3D12AccelStruct* as = mAccelStructs.Get(handle);
+    AIR_CHECK(as, "GetGpuAddress: invalid acceleration structure");
+    return as->address;
+}
+
+void D3D12CommandList::ExecuteClusterOperations(std::span<const ClusterOperation> operations)
+{
+#if AIR_D3D12_CLUSTERS
+    AIR_CHECK(mNative->raytracing2, "ExecuteClusterOperations needs DeviceCaps::clusteredGeometry");
+    auto address = [&](const BufferSpan& span, bool required, const char* what) -> D3D12_GPU_VIRTUAL_ADDRESS
+    {
+        if (!span.buffer.IsValid())
+        {
+            AIR_CHECK(!required, "ExecuteClusterOperations: no {} buffer", what);
+            return 0;
+        }
+        D3D12Buffer* buffer = mDevice.Buffer(span.buffer);
+        AIR_CHECK(buffer && span.offset < buffer->desc.size, "ExecuteClusterOperations: invalid {} buffer", what);
+        return buffer->address + span.offset;
+    };
+    std::vector<std::unique_ptr<OperationInputs>> inputs;
+    std::vector<D3D12_RTAS_BATCHED_OPERATION_DATA> data(operations.size());
+    std::vector<D3D12_RTAS_OPERATION_DESC> descs(operations.size());
+    std::vector<ID3D12Resource*> written;
+    for (size_t i = 0; i < operations.size(); ++i)
+    {
+        const ClusterOperation& op = operations[i];
+        inputs.push_back(std::make_unique<OperationInputs>(op.limits));
+        const bool implicit = op.limits.mode == ClusterOpMode::ImplicitDestinations;
+        const bool sizesOnly = op.limits.mode == ClusterOpMode::GetSizes;
+        D3D12_RTAS_BATCHED_OPERATION_DATA& d = data[i];
+        d.BatchResultData = implicit ? address(op.result, true, "result") : 0;
+        d.BatchScratchData = address(op.scratch, true, "scratch");
+        d.ResultAddressArray = {sizesOnly ? 0 : address(op.addresses, true, "address"), op.addresses.stride};
+        d.ResultSizeArray = {address(op.sizes, sizesOnly, "size"), op.sizes.stride};
+        d.IndirectArgumentArray = {address(op.args, true, "argument"), op.args.stride};
+        d.IndirectArgumentArraySize = address(op.argCount, false, "argument count");
+        descs[i].Inputs = inputs.back()->inputs;
+        descs[i].pBatchedOperationData = &d;
+        // What the operation writes: its results, scratch, sizes and (placed by the device) addresses.
+        for (const BufferSpan* span : {&op.result, &op.scratch, implicit ? &op.addresses : nullptr, &op.sizes})
+        {
+            D3D12Buffer* buffer = span && span->buffer.IsValid() ? mDevice.Buffer(span->buffer) : nullptr;
+            if (buffer && !buffer->hostVisible &&
+                Any(buffer->desc.usage & (BufferUsage::UnorderedAccess | BufferUsage::AccelStructStorage)))
+            {
+                written.push_back(buffer->resource.Get());
+            }
+        }
+    }
+    mNative->raytracing2->ExecuteIndirectRTASOperations(UINT(descs.size()), descs.data(),
+                                                        D3D12_EXECUTE_INDIRECT_RTAS_OPERATIONS_FLAG_NONE);
+    std::sort(written.begin(), written.end());
+    written.erase(std::unique(written.begin(), written.end()), written.end());
+    std::vector<D3D12_RESOURCE_BARRIER> barriers(written.size());
+    for (size_t i = 0; i < written.size(); ++i)
+    {
+        barriers[i].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        barriers[i].UAV.pResource = written[i];
+    }
+    if (!barriers.empty())
+    {
+        mList->ResourceBarrier(UINT(barriers.size()), barriers.data());
+    }
+    if (mCapture)
+    {
+        for (const ClusterOperation& op : operations)
+        {
+            Capture("ClusterOperation {} {} args {}",
+                    op.limits.type == ClusterOpType::BuildClas ? "BuildClas" : "BuildBlasFromClas",
+                    op.limits.mode == ClusterOpMode::ImplicitDestinations   ? "implicit"
+                    : op.limits.mode == ClusterOpMode::ExplicitDestinations ? "explicit"
+                                                                            : "sizes",
+                    op.limits.maxArgs);
+        }
+    }
+#else
+    (void)operations;
+    AIR_CHECK(false, "ExecuteClusterOperations: built without the preview Agility SDK's clustered geometry");
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -307,12 +519,154 @@ PipelineHandle D3D12Device::CreateComputePipeline(const ComputePipelineDesc& des
     D3D12_COMPUTE_PIPELINE_STATE_DESC pso = {};
     pso.pRootSignature = mRootSignature.Get();
     pso.CS = {desc.shader.bytecode.data(), desc.shader.bytecode.size()};
+#if AIR_D3D12_CLUSTERS
+    // Ray queries of shaders before Shader Model 6.9 meet clustered BLAS only where the pipeline allows
+    // it (later shaders say so in their RayQuery's flags).
+    if (mCaps.clusteredGeometry)
+    {
+        pso.Flags |= D3D12_PIPELINE_STATE_FLAG_RAYQUERY_ALLOW_CLUSTERED_GEOMETRY_ON_PRE_SM69_SHADERS;
+    }
+#endif
     D3D12Pipeline pipeline;
     pipeline.name = desc.debugName;
     const HRESULT hr = mDevice->CreateComputePipelineState(&pso, IID_PPV_ARGS(&pipeline.pso));
     if (FAILED(hr))
     {
         AIR_LOG(Error, "D3D12", "compute pipeline '{}': CreateComputePipelineState failed: {}", desc.debugName,
+                HResultToString(hr));
+        return {};
+    }
+    pipeline.pso->SetName(Widen(desc.debugName).c_str());
+    return mPipelines.Allocate(std::move(pipeline));
+}
+
+namespace
+{
+
+// A pipeline state stream (ID3D12Device2::CreatePipelineState) of the subobjects a description has: each
+// subobject is its type followed by its value, aligned to a pointer.
+class PipelineStream
+{
+public:
+    template <D3D12_PIPELINE_STATE_SUBOBJECT_TYPE Type, typename T> void Add(const T& value)
+    {
+        struct alignas(void*) Subobject
+        {
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
+            T value;
+        };
+        const Subobject subobject{Type, value};
+        const size_t offset = (mBytes.size() + alignof(void*) - 1) / alignof(void*) * alignof(void*);
+        mBytes.resize(offset + sizeof(Subobject));
+        std::memcpy(mBytes.data() + offset, &subobject, sizeof(Subobject));
+    }
+    D3D12_PIPELINE_STATE_STREAM_DESC Desc() { return {mBytes.size(), mBytes.data()}; }
+
+private:
+    std::vector<u8> mBytes; // new[] aligns it for any subobject
+};
+
+D3D12_COMPARISON_FUNC ToD3D12(CompareOp op)
+{
+    switch (op)
+    {
+    case CompareOp::Never: return D3D12_COMPARISON_FUNC_NEVER;
+    case CompareOp::Less: return D3D12_COMPARISON_FUNC_LESS;
+    case CompareOp::LessEqual: return D3D12_COMPARISON_FUNC_LESS_EQUAL;
+    case CompareOp::Equal: return D3D12_COMPARISON_FUNC_EQUAL;
+    case CompareOp::GreaterEqual: return D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+    case CompareOp::Greater: return D3D12_COMPARISON_FUNC_GREATER;
+    case CompareOp::Always: return D3D12_COMPARISON_FUNC_ALWAYS;
+    }
+    return D3D12_COMPARISON_FUNC_ALWAYS;
+}
+
+} // namespace
+
+PipelineHandle D3D12Device::CreateGraphicsPipeline(const GraphicsPipelineDesc& desc)
+{
+    const bool mesh = !desc.mesh.bytecode.empty();
+    const bool vertex = !desc.vertex.bytecode.empty();
+    if (mesh == vertex)
+    {
+        AIR_LOG(Error, "D3D12", "graphics pipeline '{}': {} (were the shaders compiled?)", desc.debugName,
+                mesh ? "both a vertex and a mesh shader" : "no vertex or mesh shader bytecode");
+        return {};
+    }
+    if (mesh && !mCaps.meshShaders)
+    {
+        AIR_LOG(Error, "D3D12", "graphics pipeline '{}': the device has no mesh shaders", desc.debugName);
+        return {};
+    }
+    AIR_CHECK(desc.pushConstantBytes <= kRootConstantCount * 4, "pipeline '{}': {} push constant bytes > {}",
+              desc.debugName, desc.pushConstantBytes, kRootConstantCount * 4);
+    AIR_CHECK(desc.colorFormats.size() <= D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT, "pipeline '{}': {} render targets",
+              desc.debugName, desc.colorFormats.size());
+    auto bytecode = [](const ShaderBlob& blob)
+    { return D3D12_SHADER_BYTECODE{blob.bytecode.data(), blob.bytecode.size()}; };
+
+    PipelineStream stream;
+    stream.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE>(mRootSignature.Get());
+    if (mesh)
+    {
+        if (!desc.amplification.bytecode.empty())
+        {
+            stream.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS>(bytecode(desc.amplification));
+        }
+        stream.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS>(bytecode(desc.mesh));
+    }
+    else
+    {
+        stream.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS>(bytecode(desc.vertex));
+        stream.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY>(D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+    }
+    if (!desc.pixel.bytecode.empty())
+    {
+        stream.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS>(bytecode(desc.pixel));
+    }
+    D3D12_RASTERIZER_DESC rasterizer = {};
+    rasterizer.FillMode = D3D12_FILL_MODE_SOLID;
+    rasterizer.CullMode = desc.cull == CullMode::Back    ? D3D12_CULL_MODE_BACK
+                          : desc.cull == CullMode::Front ? D3D12_CULL_MODE_FRONT
+                                                         : D3D12_CULL_MODE_NONE;
+    rasterizer.FrontCounterClockwise = desc.frontCounterClockwise;
+    rasterizer.DepthBias = desc.depthBias;
+    rasterizer.DepthBiasClamp = desc.depthBiasClamp;
+    rasterizer.SlopeScaledDepthBias = desc.depthBiasSlope;
+    rasterizer.DepthClipEnable = desc.depthClip;
+    stream.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER>(rasterizer);
+    D3D12_DEPTH_STENCIL_DESC depth = {};
+    depth.DepthEnable = desc.depthFormat != Format::Unknown;
+    depth.DepthWriteMask =
+        depth.DepthEnable && desc.depthWrite ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+    depth.DepthFunc = ToD3D12(desc.depthCompare);
+    stream.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL>(depth);
+    D3D12_BLEND_DESC blend = {};
+    for (D3D12_RENDER_TARGET_BLEND_DESC& target : blend.RenderTarget)
+    {
+        target.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    }
+    stream.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND>(blend);
+    stream.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK>(UINT_MAX);
+    D3D12_RT_FORMAT_ARRAY formats = {};
+    formats.NumRenderTargets = UINT(desc.colorFormats.size());
+    for (size_t i = 0; i < desc.colorFormats.size(); ++i)
+    {
+        formats.RTFormats[i] = ToDxgi(desc.colorFormats[i]);
+    }
+    stream.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS>(formats);
+    stream.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT>(
+        desc.depthFormat == Format::Unknown ? DXGI_FORMAT_UNKNOWN : ToDxgi(desc.depthFormat));
+    stream.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC>(DXGI_SAMPLE_DESC{1, 0});
+
+    D3D12Pipeline pipeline;
+    pipeline.graphics = true;
+    pipeline.name = desc.debugName;
+    const D3D12_PIPELINE_STATE_STREAM_DESC streamDesc = stream.Desc();
+    const HRESULT hr = mDevice->CreatePipelineState(&streamDesc, IID_PPV_ARGS(&pipeline.pso));
+    if (FAILED(hr))
+    {
+        AIR_LOG(Error, "D3D12", "graphics pipeline '{}': CreatePipelineState failed: {}", desc.debugName,
                 HResultToString(hr));
         return {};
     }
@@ -371,7 +725,22 @@ PipelineHandle D3D12Device::CreateRayTracingPipeline(const RayTracingPipelineDes
     subobjects.push_back({D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE, &globalRoot});
 
     D3D12_RAYTRACING_PIPELINE_CONFIG pipelineConfig = {desc.maxRecursionDepth};
-    subobjects.push_back({D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &pipelineConfig});
+#if AIR_D3D12_CLUSTERS
+    // Traces (TraceRay) and the ray queries of shaders before Shader Model 6.9 may meet clustered BLAS.
+    D3D12_RAYTRACING_PIPELINE_CONFIG1 pipelineConfig1 = {desc.maxRecursionDepth,
+                                                         D3D12_RAYTRACING_PIPELINE_FLAG_ALLOW_CLUSTERED_GEOMETRY};
+    D3D12_STATE_OBJECT_CONFIG stateConfig = {
+        D3D12_STATE_OBJECT_FLAG_RAYQUERY_ALLOW_CLUSTERED_GEOMETRY_ON_PRE_SM69_SHADERS};
+    if (mCaps.clusteredGeometry)
+    {
+        subobjects.push_back({D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG1, &pipelineConfig1});
+        subobjects.push_back({D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG, &stateConfig});
+    }
+    else
+#endif
+    {
+        subobjects.push_back({D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &pipelineConfig});
+    }
 
     D3D12_STATE_OBJECT_DESC stateDesc = {};
     stateDesc.Type = D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE;

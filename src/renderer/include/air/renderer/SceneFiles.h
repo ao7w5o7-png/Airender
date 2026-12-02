@@ -12,7 +12,13 @@
 //              textures, normal maps and cutout foliage under the sky through the open roof
 //   helmets    the flight (CC0), damaged (CC BY 4.0) and sci-fi (CC0) helmets of the glTF sample
 //              assets: physically based texture sets side by side
+//   zorah      the geometry export of NVIDIA's RTX Kit Zorah sample (MIT): a palace courtyard of 1.6
+//              billion triangles as clustered meshes (ImportClusteredModel, docs/architecture.md §8.22);
+//              zorah_courtyard leaves its mountains out
+//   harbor     a town on the terraced slope of a bay at the end of the day, built in Blender by
+//              tools/blender/scenes/harbor.py: the file is the whole scene (MakeModelScene, §8.25)
 
+#include "air/core/Json.h"
 #include "air/renderer/Scene.h"
 
 #include <filesystem>
@@ -57,12 +63,58 @@ struct ImportedModel
     u32 instanceCount = 0;
     float3 boundsMin{};
     float3 boundsMax{};
+    // What a glTF file holds besides its geometry, for a scene made of the file alone (MakeScene with a
+    // path; docs/architecture.md §8.25): the camera its scene's extras name (tools/blender's add-on names
+    // the active one), else its first; the direction towards its first directional light (the sun) and
+    // that light's extras; and its scene's `extras.airender` (the add-on's settings: exposure, sky,
+    // clouds). Its point, spot and area lights are emissive instances among the model's.
+    std::optional<Camera> camera;
+    std::optional<float3> sun;
+    json::Value sunSettings;
+    json::Value settings;
 };
 
 // Appends the model's meshes, materials, texture sets and instances to `scene`. nullopt with `error`
 // when it cannot be read (or the build has no model libraries: AIR_WITH_MODEL_FILES).
 std::optional<ImportedModel> ImportModel(SceneDesc& scene, const std::filesystem::path& file,
                                          const ImportOptions& options, std::string* error);
+
+// Whether `name` is a model file ImportModel reads (by its extension), which MakeScene takes as a scene.
+bool IsModelFile(std::string_view name);
+// A scene of one model file and what it says (ImportedModel): its camera, else a view of its bounds; its
+// sun under the physical sky, else the uniform environment its settings give; its exposure, sky and clouds.
+std::optional<SceneDesc> MakeModelScene(const std::filesystem::path& file, std::string* error);
+
+// A glTF file whose meshes are far larger than video memory, imported as clustered meshes
+// (ClusterGeometry.h, docs/architecture.md §8.22): every mesh is clustered at many levels of detail (in
+// parallel; minutes for a billion triangles) into a cache file next to it, which later imports map in
+// place of the file. Reads EXT_meshopt_compression and buffers over 4 GiB, which it maps into memory too.
+struct ClusterImportOptions
+{
+    float transform[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
+    // A material by its name in the file, replacing the file's (which may have nothing but its name).
+    std::function<Material(std::string_view name)> materialFor;
+    std::function<bool(std::string_view name)> skipNode;
+    std::filesystem::path cache; // empty: next to the file, its name + ".clusters"
+    // Triangles being clustered at once (bounds the memory of the build: about 230 bytes of commit each, Zorah's
+    // build peaked at 18.5 GB with 80 million; a mesh that runs out of memory beside others is built again alone).
+    u64 buildTriangleBudget = 100'000'000;
+    // For measuring the builder: cluster only these meshes, in memory (the others stay empty, no cache).
+    std::vector<u32> onlyMeshes;
+};
+
+struct ImportedClusters
+{
+    u32 firstInstance = 0; // SceneDesc::clusterInstances
+    u32 instanceCount = 0;
+    float3 boundsMin{};
+    float3 boundsMax{};
+    bool built = false; // the cache was (re)built rather than loaded
+};
+
+// Sets scene.clusterGeometry (a scene has one clustered model) and appends its instances and materials.
+std::optional<ImportedClusters> ImportClusteredModel(SceneDesc& scene, const std::filesystem::path& file,
+                                                     const ClusterImportOptions& options, std::string* error);
 
 // Packs a material's textures into a MaterialTextures (Scene.h's layout): base colour (sRGB, alpha in
 // the colour texture's alpha), tangent-space normal (x, y as stored for increasing u and v, so a glTF
@@ -86,7 +138,8 @@ std::vector<std::string> FileSceneNames();
 // A file scene; nullopt with `error` saying what is missing and how to fetch it.
 std::optional<SceneDesc> MakeFileScene(std::string_view name, std::string* error);
 
-// Every scene by name: the built-in ones (Scene.h) and the file scenes.
+// Every scene by name: the built-in ones (Scene.h) and the file scenes. MakeScene also takes the path of a
+// model file (MakeModelScene).
 std::vector<std::string> SceneNames();
 std::optional<SceneDesc> MakeScene(std::string_view name, std::string* error = nullptr);
 

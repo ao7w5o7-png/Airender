@@ -4,6 +4,7 @@
 #include "air/renderer/SceneFiles.h"
 
 #include "ParallelFor.h"
+#include "SceneBuilders.h"
 
 #include <algorithm>
 #include <array>
@@ -14,7 +15,8 @@
 #include <fstream>
 #include <map>
 #include <memory>
-#include <mutex>
+#include <numbers>
+#include <span>
 
 #if AIR_WITH_MODEL_FILES
 #include "cgltf.h"
@@ -150,10 +152,16 @@ struct PendingMaterial
     bool HasTextures() const { return !color.empty() || !normal.empty() || !roughness.empty() || !metallic.empty(); }
 };
 
+std::optional<TextureImage> DecodeTextureImage(std::span<const unsigned char> bytes, const std::string& name,
+                                               std::string* error);
+
+// Images stored in a model file's own buffers (a .glb), by the name AddMaterials knows them by.
+using EmbeddedImages = std::map<std::filesystem::path, std::span<const unsigned char>>;
+
 // Decodes the materials' images (each once, in parallel), packs their texture sets and adds the
 // materials to the scene; returns their indices.
 std::optional<std::vector<u32>> AddMaterials(SceneDesc& scene, std::vector<PendingMaterial>& pending, u32 maxSize,
-                                             std::string* error)
+                                             std::string* error, const EmbeddedImages& embedded = {})
 {
     std::map<std::filesystem::path, std::optional<TextureImage>> images;
     for (const PendingMaterial& p : pending)
@@ -171,26 +179,28 @@ std::optional<std::vector<u32>> AddMaterials(SceneDesc& scene, std::vector<Pendi
     {
         work.push_back(&entry);
     }
-    std::mutex problems;
-    std::string firstProblem;
+    // Every image owns its slot (no lock), and the problem reported is the first in path order.
+    std::vector<std::string> problems(work.size());
     detail::ParallelFor(int(work.size()),
                         [&](int i)
                         {
-                            std::string problem;
-                            work[size_t(i)]->second = LoadTextureImage(work[size_t(i)]->first, &problem);
-                            if (!work[size_t(i)]->second)
-                            {
-                                const std::lock_guard lock(problems);
-                                firstProblem = firstProblem.empty() ? problem : firstProblem;
-                            }
+                            const std::filesystem::path& file = work[size_t(i)]->first;
+                            const auto inside = embedded.find(file);
+                            work[size_t(i)]->second =
+                                inside != embedded.end()
+                                    ? DecodeTextureImage(inside->second, file.string(), &problems[size_t(i)])
+                                    : LoadTextureImage(file, &problems[size_t(i)]);
                         });
-    if (!firstProblem.empty())
+    for (size_t i = 0; i < work.size(); ++i)
     {
-        if (error)
+        if (!work[i]->second)
         {
-            *error = firstProblem;
+            if (error)
+            {
+                *error = problems[i];
+            }
+            return std::nullopt;
         }
-        return std::nullopt;
     }
     auto image = [&](const std::filesystem::path& file) -> const TextureImage*
     { return file.empty() ? nullptr : &*images.at(file); };
@@ -484,6 +494,90 @@ std::optional<ImportedModel> ImportUfbx(SceneDesc& scene, const std::filesystem:
     return model;
 }
 
+// The `airender` object of a glTF element's extras, where tools/blender's add-on writes what glTF has no
+// place for (docs/architecture.md §8.25); null when there is none.
+json::Value AirenderExtras(const cgltf_extras& extras)
+{
+    if (!extras.data || !std::strstr(extras.data, "\"airender\""))
+    {
+        return {};
+    }
+    const std::optional<json::Value> parsed = json::Parse(extras.data);
+    const json::Value* air = parsed ? parsed->Find("airender") : nullptr;
+    return air ? *air : json::Value();
+}
+
+float ReadFloat(const json::Value& object, const char* key, float fallback)
+{
+    const json::Value* v = object.Find(key);
+    return v ? float(v->AsNumber(fallback)) : fallback;
+}
+
+float3 ReadFloat3(const json::Value& object, const char* key, float3 fallback)
+{
+    const json::Value* v = object.Find(key);
+    if (!v || v->AsArray().size() != 3)
+    {
+        return fallback;
+    }
+    const json::Value::Array& a = v->AsArray();
+    return float3(float(a[0].AsNumber()), float(a[1].AsNumber()), float(a[2].AsNumber()));
+}
+
+// The material values the add-on writes (Blender's Principled BSDF beyond glTF's material, its emission in
+// nits): each replaces what the glTF material said.
+void ApplyMaterialExtras(Material& m, const json::Value& air)
+{
+    if (!air.IsObject())
+    {
+        return;
+    }
+    m.emissionNits = std::max(ReadFloat(air, "emissionNits", m.emissionNits), 0.0f);
+    m.emissionColor = ReadFloat3(air, "emissionColor", m.emissionColor);
+    m.subsurfaceRadius = hlsl::max(ReadFloat3(air, "subsurfaceRadius", m.subsurfaceRadius), float3(0.0f));
+    m.subsurfaceAnisotropy = std::clamp(ReadFloat(air, "subsurfaceAnisotropy", m.subsurfaceAnisotropy), 0.0f, 0.9f);
+    if (const json::Value* coat = air.Find("coat"))
+    {
+        m.coat = coat->AsBool();
+    }
+    if (const json::Value* mirror = air.Find("mirror"))
+    {
+        m.mirror = mirror->AsBool() || mirror->AsNumber() != 0.0;
+    }
+    m.coatRoughness = std::clamp(ReadFloat(air, "coatRoughness", m.coatRoughness), 0.0f, 1.0f);
+    m.coatColor = hlsl::saturate(ReadFloat3(air, "coatColor", m.coatColor));
+    m.flakes = std::clamp(ReadFloat(air, "flakes", m.flakes), 0.0f, 1.0f);
+    m.flakeRoughness = std::clamp(ReadFloat(air, "flakeRoughness", m.flakeRoughness), 0.0f, 1.0f);
+    m.flakeColor = hlsl::saturate(ReadFloat3(air, "flakeColor", m.flakeColor));
+    // Light beneath the surface is the renderer's only for a dielectric without a coat (Blender's Principled
+    // BSDF mixes them): a metal keeps its metal, else the subsurface light wins over the coat.
+    if (std::max({m.subsurfaceRadius.x, m.subsurfaceRadius.y, m.subsurfaceRadius.z}) > 0.0f)
+    {
+        if (m.metallic > 0.0f)
+        {
+            m.subsurfaceRadius = float3(0.0f);
+        }
+        else
+        {
+            m.coat = false;
+        }
+    }
+}
+
+// A node's world transform (cgltf: column-major 4x4) as an object-to-world one in metres.
+void NodeToWorld(const cgltf_node& node, float scale, float out[3][4])
+{
+    float world[16];
+    cgltf_node_transform_world(&node, world);
+    for (int r = 0; r < 3; ++r)
+    {
+        for (int c = 0; c < 4; ++c)
+        {
+            out[r][c] = world[c * 4 + r] * scale;
+        }
+    }
+}
+
 std::optional<ImportedModel> ImportGltf(SceneDesc& scene, const std::filesystem::path& file,
                                         const ImportOptions& options, std::string* error)
 {
@@ -510,14 +604,22 @@ std::optional<ImportedModel> ImportGltf(SceneDesc& scene, const std::filesystem:
     }
     const float scale = options.metresPerUnit > 0.0f ? options.metresPerUnit : 1.0f;
     const std::filesystem::path folder = file.parent_path();
+    EmbeddedImages embedded;
     auto imageFile = [&](const cgltf_texture_view& view) -> std::filesystem::path
     {
-        if (!view.texture || !view.texture->image || !view.texture->image->uri ||
-            std::strncmp(view.texture->image->uri, "data:", 5) == 0)
+        const cgltf_image* image = view.texture ? view.texture->image : nullptr;
+        if (image && image->buffer_view && cgltf_buffer_view_data(image->buffer_view))
+        {
+            // In the file's buffers (a .glb): named by the file and the image's index.
+            std::filesystem::path name = std::format("{}#image{}", path, cgltf_image_index(data.get(), image));
+            embedded.emplace(name, std::span(cgltf_buffer_view_data(image->buffer_view), image->buffer_view->size));
+            return name;
+        }
+        if (!image || !image->uri || std::strncmp(image->uri, "data:", 5) == 0)
         {
             return {};
         }
-        std::string uri = view.texture->image->uri;
+        std::string uri = image->uri;
         cgltf_decode_uri(uri.data());
         uri.resize(std::strlen(uri.c_str()));
         return FindTexture(folder, uri);
@@ -569,6 +671,18 @@ std::optional<ImportedModel> ImportGltf(SceneDesc& scene, const std::filesystem:
                 p.material.coat = true;
                 p.material.coatRoughness = std::clamp(m.clearcoat.clearcoat_roughness_factor, 0.0f, 1.0f);
             }
+            // KHR_texture_transform: its scale repeats the material's textures (all of them, by the
+            // first transformed one's; offsets and turns are left out).
+            for (const cgltf_texture_view* view : {&m.pbr_metallic_roughness.base_color_texture, &m.normal_texture,
+                                                   &m.pbr_metallic_roughness.metallic_roughness_texture})
+            {
+                if (view->texture && view->has_transform && view->transform.scale[0] > 0.0f)
+                {
+                    p.material.uvScale = view->transform.scale[0];
+                    break;
+                }
+            }
+            ApplyMaterialExtras(p.material, AirenderExtras(m.extras));
         }
         skipped.push_back(options.skipMaterial && options.skipMaterial(p.material.name));
         pending.push_back(std::move(p));
@@ -682,6 +796,8 @@ std::optional<ImportedModel> ImportGltf(SceneDesc& scene, const std::filesystem:
             }
         }
     }
+    std::vector<const cgltf_node*> cameras;
+    std::vector<const cgltf_node*> lights; // KHR_lights_punctual, and the add-on's area lights
     while (!stack.empty())
     {
         const cgltf_node* node = stack.back();
@@ -689,6 +805,14 @@ std::optional<ImportedModel> ImportGltf(SceneDesc& scene, const std::filesystem:
         for (size_t c = 0; c < node->children_count; ++c)
         {
             stack.push_back(node->children[c]);
+        }
+        if (node->camera && node->camera->type == cgltf_camera_type_perspective)
+        {
+            cameras.push_back(node);
+        }
+        if (node->light || AirenderExtras(node->extras).Find("area"))
+        {
+            lights.push_back(node);
         }
         if (!node->mesh)
         {
@@ -717,7 +841,8 @@ std::optional<ImportedModel> ImportGltf(SceneDesc& scene, const std::filesystem:
     {
         pending.pop_back();
     }
-    const std::optional<std::vector<u32>> materials = AddMaterials(scene, pending, options.maxTextureSize, error);
+    const std::optional<std::vector<u32>> materials =
+        AddMaterials(scene, pending, options.maxTextureSize, error, embedded);
     if (!materials)
     {
         return std::nullopt;
@@ -752,29 +877,134 @@ std::optional<ImportedModel> ImportGltf(SceneDesc& scene, const std::filesystem:
         }
         scene.instances.push_back(std::move(instance));
     }
+
+    // Lights in the order of the file's nodes: the first directional one is the sun; point and spot lights
+    // (spots without their cone) become spheres of the radius the add-on gives, emitting their intensity
+    // (candela: a sphere's radiance times its projected area); the add-on's area lights become quads or
+    // discs in the node's x-y plane emitting towards its -z.
+    auto byIndex = [&](const cgltf_node* a, const cgltf_node* b)
+    { return cgltf_node_index(data.get(), a) < cgltf_node_index(data.get(), b); };
+    std::sort(lights.begin(), lights.end(), byIndex);
+    std::sort(cameras.begin(), cameras.end(), byIndex);
+    u32 sphere = gpu::kInvalidIndex;
+    u32 quad = gpu::kInvalidIndex;
+    u32 disc = gpu::kInvalidIndex;
+    for (const cgltf_node* node : lights)
+    {
+        const json::Value air = AirenderExtras(node->extras);
+        float world[3][4];
+        NodeToWorld(*node, scale, world);
+        const json::Value* area = air.Find("area");
+        if (!area && node->light->type == cgltf_light_type_directional)
+        {
+            if (!model.sun)
+            {
+                float placed[3][4];
+                Compose(options.transform, world, placed);
+                // The light shines down its -z: its +z points at the sun.
+                model.sun = hlsl::normalize(float3(placed[0][2], placed[1][2], placed[2][2]));
+                model.sunSettings = air;
+            }
+            continue;
+        }
+        Material light{.name = node->name ? node->name : "Light", .baseColor = float3(0.0f), .roughness = 1.0f};
+        float shape[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
+        u32 mesh = 0;
+        if (area)
+        {
+            light.emissionColor = ReadFloat3(*area, "color", float3(1.0f));
+            light.emissionNits = ReadFloat(*area, "nits", 0.0f);
+            const json::Value* size = area->Find("size"); // x, y
+            auto extent = [&](size_t i, float fallback)
+            { return size && size->AsArray().size() > i ? float(size->AsArray()[i].AsNumber(fallback)) : fallback; };
+            shape[0][0] = extent(0, 1.0f);
+            shape[1][1] = extent(1, shape[0][0]);
+            const json::Value* kind = area->Find("shape");
+            const bool round = kind && (kind->AsString() == "disk" || kind->AsString() == "ellipse");
+            u32& unit = round ? disc : quad;
+            if (unit == gpu::kInvalidIndex)
+            {
+                unit = detail::AddMesh(
+                    scene, round ? detail::MakeDisc("AreaLight", float3(0.0f), {0.0f, 0.0f, -1.0f}, 0.5f, 32)
+                                 : MakeQuad("AreaLight", {-0.5f, -0.5f, 0.0f}, {0.5f, -0.5f, 0.0f}, {0.5f, 0.5f, 0.0f},
+                                            {-0.5f, 0.5f, 0.0f}, {0.0f, 0.0f, -1.0f}));
+            }
+            mesh = unit;
+        }
+        else
+        {
+            const float radius =
+                std::max(ReadFloat(air, "radius", ReadFloat(AirenderExtras(node->light->extras), "radius", 0.05f)),
+                         0.01f) *
+                scale;
+            const float3 color(node->light->color[0], node->light->color[1], node->light->color[2]);
+            light.emissionColor = color;
+            light.emissionNits =
+                node->light->intensity * Luminance(color) / (std::numbers::pi_v<float> * radius * radius);
+            // A sphere only moves with its node: its radius is the light's, not scaled by the node.
+            for (int r = 0; r < 3; ++r)
+            {
+                world[r][0] = world[r][1] = world[r][2] = 0.0f;
+                world[r][r] = radius;
+            }
+            if (sphere == gpu::kInvalidIndex)
+            {
+                sphere = detail::AddMesh(scene, MakeSphere("PointLight", 1.0f, 16));
+            }
+            mesh = sphere;
+        }
+        if (!(light.emissionNits > 0.0f) || Luminance(light.emissionColor) <= 0.0f)
+        {
+            continue;
+        }
+        float local[3][4];
+        Compose(world, shape, local);
+        Instance& instance = detail::AddInstance(scene, light.name, mesh, detail::AddMaterial(scene, light));
+        Compose(options.transform, local, instance.transform);
+        for (const gpu::Vertex& v : scene.meshes[mesh].vertices)
+        {
+            GrowBounds(model, TransformPoint(instance.transform, v.position));
+        }
+    }
     model.instanceCount = u32(scene.instances.size()) - model.firstInstance;
+
+    // The view: the camera the scene's settings name (the add-on: Blender's active one), else the first.
+    model.settings = gltfScene ? AirenderExtras(gltfScene->extras) : json::Value();
+    const json::Value* named = model.settings.Find("camera");
+    auto chosen = std::find_if(cameras.begin(), cameras.end(), [&](const cgltf_node* node)
+                               { return named && node->name && named->AsString() == node->name; });
+    if (chosen == cameras.end() && !cameras.empty())
+    {
+        chosen = cameras.begin();
+    }
+    if (chosen != cameras.end())
+    {
+        float world[3][4];
+        NodeToWorld(**chosen, scale, world);
+        float placed[3][4];
+        Compose(options.transform, world, placed);
+        const float3 eye(placed[0][3], placed[1][3], placed[2][3]);
+        const float3 forward(-placed[0][2], -placed[1][2], -placed[2][2]); // glTF cameras look down -z
+        Camera camera;
+        detail::LookAt(camera, eye, eye + hlsl::normalize(forward));
+        camera.verticalFov = (*chosen)->camera->data.perspective.yfov;
+        model.camera = camera;
+    }
     return model;
 }
 
-#endif
-
-} // namespace
-
-std::optional<TextureImage> LoadTextureImage(const std::filesystem::path& file, std::string* error)
+std::optional<TextureImage> DecodeTextureImage(std::span<const unsigned char> bytes, const std::string& name,
+                                               std::string* error)
 {
-#if AIR_WITH_MODEL_FILES
-    std::ifstream in(file, std::ios::binary);
-    std::vector<unsigned char> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     int w = 0;
     int h = 0;
     int channels = 0;
-    stbi_uc* pixels =
-        bytes.empty() ? nullptr : stbi_load_from_memory(bytes.data(), int(bytes.size()), &w, &h, &channels, 4);
+    stbi_uc* pixels = stbi_load_from_memory(bytes.data(), int(bytes.size()), &w, &h, &channels, 4);
     if (!pixels)
     {
         if (error)
         {
-            *error = std::format("{}: {}", file.string(), bytes.empty() ? "cannot read it" : stbi_failure_reason());
+            *error = std::format("{}: {}", name, stbi_failure_reason());
         }
         return std::nullopt;
     }
@@ -785,6 +1015,26 @@ std::optional<TextureImage> LoadTextureImage(const std::filesystem::path& file, 
     std::memcpy(image.texels.data(), pixels, image.texels.size() * 4);
     stbi_image_free(pixels);
     return image;
+}
+
+#endif
+
+} // namespace
+
+std::optional<TextureImage> LoadTextureImage(const std::filesystem::path& file, std::string* error)
+{
+#if AIR_WITH_MODEL_FILES
+    std::ifstream in(file, std::ios::binary);
+    const std::vector<unsigned char> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (bytes.empty())
+    {
+        if (error)
+        {
+            *error = std::format("{}: cannot read it", file.string());
+        }
+        return std::nullopt;
+    }
+    return DecodeTextureImage(bytes, file.string(), error);
 #else
     if (error)
     {
@@ -834,6 +1084,25 @@ MaterialTextures PackMaterialTextures(std::string name, const TextureImage* colo
     return t;
 }
 
+namespace
+{
+
+std::string LowerExtension(std::string_view name)
+{
+    std::string extension = std::filesystem::path(name).extension().string();
+    std::transform(extension.begin(), extension.end(), extension.begin(),
+                   [](unsigned char c) { return char(std::tolower(c)); });
+    return extension;
+}
+
+} // namespace
+
+bool IsModelFile(std::string_view name)
+{
+    const std::string extension = LowerExtension(name);
+    return extension == ".gltf" || extension == ".glb" || extension == ".fbx" || extension == ".obj";
+}
+
 std::optional<ImportedModel> ImportModel(SceneDesc& scene, const std::filesystem::path& file,
                                          const ImportOptions& options, std::string* error)
 {
@@ -847,9 +1116,7 @@ std::optional<ImportedModel> ImportModel(SceneDesc& scene, const std::filesystem
         }
         return std::nullopt;
     }
-    std::string extension = file.extension().string();
-    std::transform(extension.begin(), extension.end(), extension.begin(),
-                   [](unsigned char c) { return char(std::tolower(c)); });
+    const std::string extension = LowerExtension(file.string());
     if (extension == ".gltf" || extension == ".glb")
     {
         return ImportGltf(scene, file, options, error);

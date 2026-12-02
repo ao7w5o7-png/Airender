@@ -2,6 +2,7 @@
 
 #include "air/core/Assert.h"
 #include "air/core/Log.h"
+#include "air/core/Memory.h"
 #include "air/renderer/Diagnostics.h"
 #include "air/renderer/ShaderLoader.h"
 #include "air/renderer/shader/UpscaleShared.h"
@@ -30,6 +31,7 @@ json::Value FrameResult::ToJson() const
     json::Value out = json::Value::MakeObject();
     out["frame"] = frameIndex;
     out["cpuMs"] = cpuMilliseconds;
+    out["cpuWaitMs"] = cpuWaitMilliseconds;
     out["passes"] = graphStats.passCount;
     out["culledPasses"] = graphStats.culledPassCount;
     out["barriers"] = graphStats.barrierCount;
@@ -52,6 +54,10 @@ json::Value FrameResult::ToJson() const
     pool["evictedBytes"] = transientPool.evictedBytes;
     pool["heapsEvicted"] = transientPool.heapsEvicted;
     pool["heapsMadeResident"] = transientPool.heapsMadeResident;
+    json::Value& vram = out["videoMemory"];
+    vram["usageBytes"] = videoMemory.usageBytes;
+    vram["budgetBytes"] = videoMemory.budgetBytes;
+    vram["pressure"] = videoMemory.Pressure().ratio;
     json::Value& upload = out["uploadMemory"];
     upload["bytes"] = uploads.bytes;
     upload["allocations"] = uploads.allocations;
@@ -61,6 +67,13 @@ json::Value FrameResult::ToJson() const
     upload["pagesUsed"] = uploads.pagesUsed;
     upload["pagesCreated"] = uploads.pagesCreated;
     upload["pagesReleased"] = uploads.pagesReleased;
+    json::Value& cpu = out["cpuMemory"];
+    cpu["allocations"] = cpuMemory.allocations;
+    cpu["allocatedBytes"] = cpuMemory.allocatedBytes;
+    cpu["frameThreadAllocations"] = cpuMemory.frameThreadAllocations;
+    cpu["frameThreadBytes"] = cpuMemory.frameThreadBytes;
+    cpu["liveBytes"] = cpuMemory.liveBytes;
+    cpu["liveAllocations"] = cpuMemory.liveAllocations;
     json::Value errors = json::Value::MakeArray();
     for (const std::string& e : validationErrors)
     {
@@ -83,11 +96,6 @@ json::Value FrameResult::ToJson() const
         out["processMemory"] = renderer::ToJson(processMemory);
     }
     return out;
-}
-
-namespace
-{
-constexpr u64 kBudgetCheckFrames = 120; // frames between VRAM budget checks (QueryVideoMemoryInfo)
 }
 
 FrameRunner::FrameRunner(rhi::Device& device, TaskSystem& tasks, FrameRunnerDesc desc)
@@ -119,11 +127,13 @@ FrameRunner::FrameRunner(rhi::Device& device, TaskSystem& tasks, FrameRunnerDesc
              .debugName = "FrameRunner.Upscale"});
         AIR_CHECK(mUpscalePipeline.IsValid(), "failed to create the FrameRunner.Upscale pipeline");
     }
-    mDevice.SetCommandCapture(true); // always on: validation lines are collected every frame
     if (mDesc.profile)
     {
         mDevice.SetGpuProfiling(true);
     }
+    // A runner that keeps the command stream keeps its features' initialization commands too.
+    mDevice.SetCommandCapture(mDesc.captureCommands);
+    PublishCrashContext();
 }
 
 FrameRunner::~FrameRunner()
@@ -152,7 +162,22 @@ bool FrameRunner::AddFeature(const std::string& name, std::unique_ptr<RenderFeat
     const auto position =
         std::find_if(mFeatures.begin(), mFeatures.end(), [&](const Entry& e) { return e.feature->GetStage() > stage; });
     mFeatures.insert(position, {name, std::move(feature)});
+    PublishCrashContext();
     return true;
+}
+
+void FrameRunner::PublishCrashContext()
+{
+    json::Value context = json::Value::MakeObject();
+    json::Value& features = context["features"];
+    features = json::Value::MakeArray();
+    for (const Entry& e : mFeatures)
+    {
+        features.Push(e.name);
+    }
+    context["output"] = std::format("{}x{}", mDesc.width, mDesc.height);
+    context["render"] = std::format("{}x{}", mRenderWidth, mRenderHeight);
+    mDevice.SetCrashContext("frameRunner", std::move(context));
 }
 
 RenderFeature* FrameRunner::FindFeature(std::string_view name) const
@@ -195,6 +220,8 @@ FrameResult FrameRunner::RenderFrame(const GpuScene& scene, const Camera& camera
 {
     AIR_PROFILE_SCOPE("FrameRunner.RenderFrame");
     const auto start = std::chrono::steady_clock::now();
+    const memory::Stats processBefore = memory::GetStats();
+    const memory::Stats threadBefore = memory::GetThreadStats();
     FrameResult result;
     result.frameIndex = mFrameIndex;
     std::shared_ptr<FrameCapture> capture;
@@ -207,28 +234,41 @@ FrameResult FrameRunner::RenderFrame(const GpuScene& scene, const Camera& camera
         capture->renderWidth = mRenderWidth;
         capture->renderHeight = mRenderHeight;
     }
+    // The command stream only for frames that keep it: formatting every command would cost each
+    // recording thread more than recording it. Validation lines are collected either way.
+    mDevice.SetCommandCapture(mDesc.captureCommands || capture != nullptr);
 
-    mDevice.BeginFrame();
+    const auto waitStart = std::chrono::steady_clock::now();
+    mDevice.BeginFrame(); // waits while framesInFlight frames are still on the GPU
+    result.cpuWaitMilliseconds =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waitStart).count();
     {
         rdg::RenderGraph graph(mDevice, &mTasks, mDesc.graphConfig, mTransientPool.get(), mUploads.get());
         const rhi::Access finalAccess = rhi::Access::SRVCompute;
         rdg::TextureRef output = graph.ImportTexture(mOutput, mOutputAccess, finalAccess);
         mOutputAccess = finalAccess;
 
-        Blackboard blackboard;
-        FrameContext context{mDevice,    mTasks, graph,       scene,        camera,
-                             blackboard, output, mDesc.width, mDesc.height, mFrameIndex};
+        mBlackboard.Clear(); // the slots of the frame before go; their entries stay for this one
+        FrameContext context{mDevice,     mTasks, graph,       scene,        camera,
+                             mBlackboard, output, mDesc.width, mDesc.height, mFrameIndex};
         context.renderWidth = mRenderWidth;
         context.renderHeight = mRenderHeight;
         context.sceneColor = output;
-        // Asked every frame: a feature switched off by a parameter stops consuming.
-        mConsumedSlots.clear();
+        // Asked every frame: a feature switched off by a parameter stops consuming. The set is rebuilt
+        // only when the union changed (it rarely does).
+        mConsumedScratch.clear();
         for (const Entry& e : mFeatures)
         {
             for (std::string_view slot : e.feature->ConsumedSlots())
             {
-                mConsumedSlots.emplace(slot);
+                mConsumedScratch.push_back(slot);
             }
+        }
+        std::sort(mConsumedScratch.begin(), mConsumedScratch.end());
+        mConsumedScratch.erase(std::unique(mConsumedScratch.begin(), mConsumedScratch.end()), mConsumedScratch.end());
+        if (!std::equal(mConsumedScratch.begin(), mConsumedScratch.end(), mConsumedSlots.begin(), mConsumedSlots.end()))
+        {
+            mConsumedSlots = std::set<std::string, std::less<>>(mConsumedScratch.begin(), mConsumedScratch.end());
         }
         context.consumedSlots = &mConsumedSlots;
         const bool upscaling = mUpscalePipeline.IsValid();
@@ -240,6 +280,12 @@ FrameResult FrameRunner::RenderFrame(const GpuScene& scene, const Camera& camera
                                      .height = mRenderHeight,
                                      .usage = rhi::TextureUsage::UnorderedAccess | rhi::TextureUsage::ShaderResource,
                                      .debugName = "FrameRunner.SceneColor"});
+        }
+        if (scene.framePasses)
+        {
+            // The scene's own work comes first: clustered meshes stream and build this frame's TLAS.
+            AIR_PROFILE_SCOPE("FrameRunner.ScenePasses");
+            scene.framePasses->AddFramePasses(context, mDesc.shaderRoot);
         }
         {
             AIR_PROFILE_SCOPE("FrameRunner.AddPasses");
@@ -275,7 +321,7 @@ FrameResult FrameRunner::RenderFrame(const GpuScene& scene, const Camera& camera
         {
             result.passCpu = graph.GetPassTimings();
         }
-        if (mDesc.captureGraph)
+        if (mDesc.captureGraph || std::exchange(mGraphDumpRequested, false))
         {
             result.graphText = graph.DumpText();
             result.graphviz = graph.DumpGraphviz();
@@ -307,18 +353,11 @@ FrameResult FrameRunner::RenderFrame(const GpuScene& scene, const Camera& camera
         capture->memory = mDevice.GetMemoryStats();
         result.capture = std::move(capture);
     }
+    // The memory kept for reuse follows the budget by itself (docs/architecture.md §4.5): the device's
+    // allocator in EndFrame, the transient pool when the graph ends.
     mDevice.EndFrame();
     ++mFrameIndex;
-    // Near the VRAM budget, idle transient memory goes now rather than after the pool's retire delay.
-    if (mTransientPool && mFrameIndex % kBudgetCheckFrames == 0)
-    {
-        const rhi::MemoryBudget vram = mDevice.GetMemoryStats().local;
-        if (vram.budgetBytes > 0 && vram.usageBytes > vram.budgetBytes / 100 * 95)
-        {
-            mTransientPool->Trim(mDevice.GetFramesInFlight() + 1);
-            result.transientPool = mTransientPool->GetStats();
-        }
-    }
+    result.videoMemory = mDevice.GetVideoMemoryBudget();
     if (mDesc.profile)
     {
         result.gpu = mDevice.GetGpuTimings();
@@ -328,6 +367,14 @@ FrameResult FrameRunner::RenderFrame(const GpuScene& scene, const Camera& camera
 
     result.cpuMilliseconds =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    const memory::Stats processAfter = memory::GetStats();
+    const memory::Stats threadAfter = memory::GetThreadStats();
+    result.cpuMemory.allocations = processAfter.allocations - processBefore.allocations;
+    result.cpuMemory.allocatedBytes = processAfter.allocatedBytes - processBefore.allocatedBytes;
+    result.cpuMemory.frameThreadAllocations = threadAfter.allocations - threadBefore.allocations;
+    result.cpuMemory.frameThreadBytes = threadAfter.allocatedBytes - threadBefore.allocatedBytes;
+    result.cpuMemory.liveBytes = processAfter.LiveBytes();
+    result.cpuMemory.liveAllocations = processAfter.LiveAllocations();
     return result;
 }
 

@@ -5,8 +5,8 @@
 # variables below. Nothing is committed to the repository.
 #
 #   SDK                         Version         Override               Used by
-#   DirectX 12 Agility SDK      1.619.6         AIR_AGILITY_SDK_DIR    D3D12 backend (headers + D3D12Core.dll)
-#     preview (AIR_D3D12_PREVIEW) 1.721.3-preview                      the same, with SM 6.10 linear algebra
+#   DirectX 12 Agility SDK      1.620.1         AIR_AGILITY_SDK_DIR    D3D12 backend (headers + D3D12Core.dll)
+#     preview (AIR_D3D12_PREVIEW) 1.722.0-preview                      the same, with SM 6.10 linear algebra
 #   DirectX Shader Compiler     1.9.2609.5      AIR_DXC_EXECUTABLE     HLSL -> DXIL / SPIR-V at build time
 #     preview (AIR_D3D12_PREVIEW) 1.10.2605.37-preview AIR_DXC_PREVIEW_EXECUTABLE  cs_6_10 shaders only
 #   Dear ImGui (docking)        1.93.0          AIR_IMGUI_DIR          editor
@@ -16,6 +16,8 @@
 #   Microsoft WebView2 SDK      1.0.4314.35     AIR_WEBVIEW2_SDK_DIR   editor's HTML profiler panel (Windows)
 #   WinPixEventRuntime (pix3.h) 1.0.240308001   AIR_PIX_RUNTIME_DIR    D3D12 backend: PIX events, captures
 #   ufbx, cgltf, stb_image      0.23.1, 1.15                           scenes made from model files (FBX, OBJ, glTF)
+#   mimalloc                    3.5.3                                  the engine's general allocator (AIR_MIMALLOC)
+#   meshoptimizer               1.3                                    clustered geometry (cluster LOD), glTF meshopt decoding
 #
 # Targets / functions defined here:
 #   air_agility_sdk               INTERFACE: Agility SDK headers (must win over the Windows SDK ones)
@@ -27,17 +29,19 @@
 #   air_target_d3d12_runtime(t)   exports the Agility SDK version from executable t and copies the runtime DLLs
 #                                 (Agility SDK into D3D12\, WinPixEventRuntime.dll next to it)
 #   air_target_dlss_runtime(t)    copies the DLSS DLLs next to executable t
+#   air_mimalloc                  STATIC: mimalloc (AIR_MIMALLOC), linked by air_core
+#   air_meshoptimizer             STATIC: meshoptimizer and its cluster LOD builder (AIR_WITH_MESHOPTIMIZER=1)
 
 set(AIR_DEPS_DIR "${PROJECT_SOURCE_DIR}/.deps" CACHE PATH "Download cache for third-party SDKs")
 
-set(AIR_AGILITY_SDK_VERSION 1.619.6)
-set(AIR_AGILITY_SDK_SHA256 08f0489281401aa430fc37322d6c3fc98a8025175aacd714c10d562f4963f1e9)
+set(AIR_AGILITY_SDK_VERSION 1.620.1)
+set(AIR_AGILITY_SDK_SHA256 a8a494c3e5f687d9be0a465ec8248da70781ab689d888db8806b600422722be6)
 set(AIR_DXC_VERSION 1.9.2609.5)
 set(AIR_DXC_SHA256 73cfa082245918c2cc1ec6740250eb7377e83a757b3b3a3e16e0d71535bfbfc3)
 # Shader Model 6.10 (dx/linalg.h) is preview only: the preview runtime, an experimental feature that
 # needs Windows Developer Mode, and the preview compiler for the shaders that use it.
-set(AIR_AGILITY_SDK_PREVIEW_VERSION 1.721.3-preview)
-set(AIR_AGILITY_SDK_PREVIEW_SHA256 0131bce1e4bace3fc08c03018c29a09ede2570b263721c6449b0ec75762ab22d)
+set(AIR_AGILITY_SDK_PREVIEW_VERSION 1.722.0-preview)
+set(AIR_AGILITY_SDK_PREVIEW_SHA256 bf9915dbb39f7c97018d42b36e65469f11c864b805e3bc9a773eba364208cdc3)
 set(AIR_DXC_PREVIEW_VERSION 1.10.2605.37-preview)
 set(AIR_DXC_PREVIEW_SHA256 8cf5ec1a8abb832de43251bae1ffcec89b22240677c599c38d30a18dee2f4de6)
 set(AIR_IMGUI_TAG v1.93.0-docking)
@@ -55,6 +59,8 @@ set(AIR_WEBVIEW2_VERSION 1.0.4314.35)
 set(AIR_WEBVIEW2_SHA256 90778deb1b77e36292828b4b5833c9255c27533f40e0ddd55891ae718944edc4)
 set(AIR_PIX_RUNTIME_VERSION 1.0.240308001)
 set(AIR_PIX_RUNTIME_SHA256 726acc93d6968e2146261a1e415521747d50ad69894c2b42b5d0d4c29fd66ec4)
+set(AIR_MIMALLOC_TAG v3.5.3)
+set(AIR_MESHOPTIMIZER_TAG v1.3)
 
 # Downloads url to dest unless it already exists. Sets <outVar> to TRUE on success.
 function(air_download url dest outVar)
@@ -136,6 +142,13 @@ if(AIR_RHI_D3D12)
     message(STATUS "Airender: Agility SDK ${AIR_AGILITY_SDK_DIR}")
     add_library(air_agility_sdk INTERFACE)
     target_include_directories(air_agility_sdk BEFORE INTERFACE "${AIR_AGILITY_SDK_DIR}/build/native/include")
+    # Which runtime the headers belong to. Not D3D12_PREVIEW_SDK_VERSION: the retail headers define it too
+    # (the preview of the next release), while their runtime only takes D3D12_SDK_VERSION.
+    if(AIR_D3D12_PREVIEW)
+        target_compile_definitions(air_agility_sdk INTERFACE AIR_D3D12_PREVIEW_SDK=1)
+    else()
+        target_compile_definitions(air_agility_sdk INTERFACE AIR_D3D12_PREVIEW_SDK=0)
+    endif()
 
     # The Agility SDK is found through two symbols exported from the executable (not a DLL).
     set(AIR_AGILITY_EXPORTS "${CMAKE_BINARY_DIR}/generated/D3D12AgilityExports.cpp")
@@ -145,7 +158,7 @@ if(AIR_RHI_D3D12)
 #include <d3d12.h>
 extern "C"
 {
-#ifdef D3D12_PREVIEW_SDK_VERSION // a preview runtime announces its own version
+#if AIR_D3D12_PREVIEW_SDK // a preview runtime announces its own version
 __declspec(dllexport) extern const UINT D3D12SDKVersion = D3D12_PREVIEW_SDK_VERSION;
 #else
 __declspec(dllexport) extern const UINT D3D12SDKVersion = D3D12_SDK_VERSION;
@@ -462,6 +475,69 @@ if(AIR_WITH_MODEL_FILES)
     else()
         message(WARNING "Airender: could not download the model file libraries; building without file scenes")
         set(AIR_WITH_MODEL_FILES OFF CACHE BOOL "" FORCE)
+    endif()
+endif()
+
+# ---------------------------------------------------------------------------
+# meshoptimizer (Arseny Kapoulkine, MIT): its library and the cluster LOD builder of its demo
+# (clusterlod.h) make the clustered meshes (renderer/ClusterGeometry.cpp, docs/architecture.md §8.22),
+# and its decoders read glTF files compressed with EXT_meshopt_compression.
+# ---------------------------------------------------------------------------
+air_fetch_github_archive("https://github.com/zeux/meshoptimizer/archive/refs/tags/${AIR_MESHOPTIMIZER_TAG}.zip"
+                         meshoptimizer-${AIR_MESHOPTIMIZER_TAG} meshoptDir)
+if(meshoptDir AND EXISTS "${meshoptDir}/src/meshoptimizer.h" AND EXISTS "${meshoptDir}/demo/clusterlod.h")
+    file(GLOB meshoptSources "${meshoptDir}/src/*.cpp")
+    set(clodImplementation "${CMAKE_BINARY_DIR}/generated/ClusterLod.cpp")
+    file(WRITE "${clodImplementation}.in" [[
+// Generated by cmake/AirThirdParty.cmake: the implementation of meshoptimizer's cluster LOD builder.
+#include "meshoptimizer.h"
+#define CLUSTERLOD_IMPLEMENTATION
+#include "clusterlod.h"
+]])
+    configure_file("${clodImplementation}.in" "${clodImplementation}" COPYONLY)
+    add_library(air_meshoptimizer STATIC ${meshoptSources} "${clodImplementation}")
+    target_include_directories(air_meshoptimizer SYSTEM PUBLIC "${meshoptDir}/src" "${meshoptDir}/demo")
+    target_compile_definitions(air_meshoptimizer PUBLIC AIR_WITH_MESHOPTIMIZER=1)
+    if(MSVC)
+        target_compile_options(air_meshoptimizer PRIVATE /W0)
+    else()
+        target_compile_options(air_meshoptimizer PRIVATE -w)
+    endif()
+    set_target_properties(air_meshoptimizer PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    message(STATUS "Airender: meshoptimizer ${AIR_MESHOPTIMIZER_TAG}")
+else()
+    message(WARNING "Airender: could not download meshoptimizer; building without clustered geometry")
+endif()
+
+# ---------------------------------------------------------------------------
+# mimalloc (Microsoft, MIT): the backend of the engine's general allocator (src/core/src/Memory.cpp).
+# Built as one translation unit (its src/static.c), without overriding malloc: only the engine's
+# operator new / delete and memory::Allocate() use it.
+# ---------------------------------------------------------------------------
+if(AIR_MIMALLOC)
+    air_fetch_github_archive("https://github.com/microsoft/mimalloc/archive/refs/tags/${AIR_MIMALLOC_TAG}.zip"
+                             mimalloc-${AIR_MIMALLOC_TAG} mimallocDir)
+    if(mimallocDir AND EXISTS "${mimallocDir}/src/static.c")
+        enable_language(C)
+        add_library(air_mimalloc STATIC "${mimallocDir}/src/static.c")
+        target_include_directories(air_mimalloc SYSTEM PUBLIC "${mimallocDir}/include")
+        target_compile_definitions(air_mimalloc PRIVATE MI_STATIC_LIB MI_SECURE=0)
+        if(MSVC)
+            target_compile_options(air_mimalloc PRIVATE /W0)
+            target_link_libraries(air_mimalloc PUBLIC psapi shell32 user32 advapi32 bcrypt)
+        else()
+            target_compile_options(air_mimalloc PRIVATE -w)
+            find_package(Threads REQUIRED)
+            target_link_libraries(air_mimalloc PUBLIC Threads::Threads)
+            if(NOT WIN32)
+                target_link_libraries(air_mimalloc PUBLIC ${CMAKE_DL_LIBS})
+            endif()
+        endif()
+        set_target_properties(air_mimalloc PROPERTIES POSITION_INDEPENDENT_CODE ON)
+        message(STATUS "Airender: mimalloc ${AIR_MIMALLOC_TAG}")
+    else()
+        message(WARNING "Airender: could not download mimalloc; the C runtime's allocator instead")
+        set(AIR_MIMALLOC OFF)
     endif()
 endif()
 

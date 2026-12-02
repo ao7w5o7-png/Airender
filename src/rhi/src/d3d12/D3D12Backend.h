@@ -6,6 +6,7 @@
 //   D3D12CommandList.cpp   command recording and barrier translation
 //   D3D12RayTracing.cpp    acceleration structures, ray tracing state objects, shader tables
 //   D3D12Swapchain.cpp     DXGI flip-model swapchain
+//   D3D12CrashDumps.cpp    GPU crash dumps (DirectX dump files) and what they carry of ours
 //
 // Design:
 //   * Requires an SM 6.6 + resource binding tier 3 GPU (bindless via ResourceDescriptorHeap) and
@@ -29,10 +30,14 @@
 //     render target or depth buffer are placed at 4 KiB (D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT).
 //   * The debug layer reports errors through ID3D12InfoQueue1; they become "VALIDATION:" lines in
 //     the captured command stream, exactly like the Null backend's own checks.
+//   * A lost device is reported once (LogDeviceRemoved): the reason, the passes still in flight
+//     (CrashContext), DRED's breadcrumbs, and the crash dump the runtime writes, which it waits for.
 
 #include "../Backends.h"
+#include "../CrashContext.h"
 
 #include "air/core/HandlePool.h"
+#include "air/core/LockFree.h"
 
 #include <windows.h>
 
@@ -48,6 +53,8 @@
 
 #include <atomic>
 #include <deque>
+#include <filesystem>
+#include <format>
 #include <functional>
 #include <mutex>
 #include <optional>
@@ -62,6 +69,7 @@ using Microsoft::WRL::ComPtr;
 constexpr u32 kRootConstantCount = 32; // 128 bytes of push constants
 constexpr u32 kBindlessCapacity = 1u << 18;
 constexpr u32 kRtvCapacity = 1024;
+constexpr u32 kDsvCapacity = 256;
 constexpr u64 kPlacementAlignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
 // With tight alignment a placed buffer may start at any multiple of this (the constant buffer
 // view's alignment, which also covers raw views and acceleration structures).
@@ -106,14 +114,9 @@ DXGI_FORMAT ToDxgi(Format format);
 std::string ToUtf8(const wchar_t* text);
 std::string HResultToString(HRESULT hr);
 
-// Tier-1 heap categories, encoded in the allocator's memory type key as location * 4 + category.
-enum class HeapCategory : u32
-{
-    Buffer = 0,
-    RenderTargetTexture = 1,
-    Texture = 2,
-    All = 3
-};
+// Resource heap tier 2 (required, D3D12Device::CreateDeviceAndQueues): one allocator pool per location
+// holds the placed buffers and textures alike, so that no pool keeps a partly empty block per kind.
+constexpr HeapCategory kPlacedCategory = HeapCategory::All;
 
 // Where a packed resource lives: a range of one buffer of a D3D12Device::PackedPool.
 struct PackedRange
@@ -151,6 +154,7 @@ struct D3D12Texture
     BindlessIndex srv = kInvalidBindless;
     std::vector<BindlessIndex> uavs; // per mip
     u32 rtv = ~0u;                   // index in the RTV heap
+    std::vector<u32> dsvs;           // depth targets: per array slice, written then read-only, in the DSV heap
     bool destroyed = false;          // Destroy*() called, the release waits for the GPU (hidden from GetResourceList)
 };
 
@@ -162,6 +166,7 @@ struct D3D12Heap
     bool destroyed = false; // Destroy*() called, the release waits for the GPU (hidden from GetResourceList)
     bool resident = true;   // as the application sees it: false from Evict() until MakeResident()
     u64 evictRequest = 0;   // the Evict() whose deferred page-out may run; a later call supersedes it
+    bool idle = false;      // SetResidencyPriority(Idle)
 };
 
 struct D3D12AccelStruct
@@ -188,6 +193,7 @@ struct D3D12AccelStruct
 struct D3D12Pipeline
 {
     bool rayTracing = false;
+    bool graphics = false; // a raster pipeline: its root constants are the graphics root's
     std::string name;
     ComPtr<ID3D12PipelineState> pso;
     ComPtr<ID3D12StateObject> stateObject;
@@ -227,32 +233,71 @@ struct TimestampFrame
     u64 frame = ~0ull;
 };
 
-// A command allocator + command list pair. Recycled once the GPU has finished with it.
-// Built against the preview Agility SDK (AIR_D3D12_PREVIEW): Shader Model 6.10 linear algebra.
-#ifdef D3D12_PREVIEW_SDK_VERSION
+// Built against the preview Agility SDK (AIR_D3D12_PREVIEW): Shader Model 6.10 linear algebra. The
+// retail headers define D3D12_PREVIEW_SDK_VERSION as well, so the build says which SDK this is.
+#if AIR_D3D12_PREVIEW_SDK
 #define AIR_D3D12_LINEAR_ALGEBRA 1
 #else
 #define AIR_D3D12_LINEAR_ALGEBRA 0
 #endif
+// DXR clustered geometry (cluster level acceleration structures, partitioned TLAS) came with the 1.722
+// preview Agility SDK.
+#if AIR_D3D12_PREVIEW_SDK && D3D12_PREVIEW_SDK_VERSION >= 722
+#define AIR_D3D12_CLUSTERS 1
+#else
+#define AIR_D3D12_CLUSTERS 0
+#endif
 
-struct CommandContext
+// Recording memory and the command list objects that record into it are pooled per queue and come back
+// at different times (docs/architecture.md §3.3): a command allocator once the GPU has finished what was
+// recorded into it (it returns with its submission's fence), a command list object right after
+// ExecuteCommandLists (D3D12 lets a submitted list be reset while the GPU still runs it). No ring of
+// per-frame allocators: there are as many as lists are recorded at once and kept by the GPU.
+struct CommandAllocator
 {
     ComPtr<ID3D12CommandAllocator> allocator;
+    u64 fence = 0; // fence value on its queue that releases it
+    u32 slot = 0;  // in its queue's pool (Queue::allocators)
+};
+
+struct NativeCommandList
+{
     ComPtr<ID3D12GraphicsCommandList4> list;
+    ComPtr<ID3D12GraphicsCommandList6> list6; // DispatchMesh, with meshShaders (graphics queue)
 #if AIR_D3D12_LINEAR_ALGEBRA
     ComPtr<ID3D12GraphicsCommandListPreview> preview; // ConvertLinearAlgebraMatrix, with linearAlgebra
 #endif
-    u64 fence = 0; // fence value on its queue that releases it
+#if AIR_D3D12_CLUSTERS
+    ComPtr<ID3D12CommandListRaytracing2> raytracing2; // ExecuteIndirectRTASOperations, with clusteredGeometry
+#endif
+    u32 slot = 0; // in its queue's pool (Queue::lists)
+    // The outermost events recorded into it (the render graph's passes, for the crash context), their
+    // names back to back: kept with the pooled object, so a frame records them into the memory of the
+    // frames before.
+    std::string passNames;
+    std::vector<u32> passEnds; // where each name ends in passNames
+};
+
+// Pooled objects, recycled without a lock: a slot holds an object while it is idle, and its index sits on
+// `released` (allocators whose submission may still run on the GPU) or on `ready` (free to use). Whoever
+// holds an index owns the slot.
+template <typename T> struct ObjectPool
+{
+    static constexpr u32 kCapacity = 1024;
+    std::unique_ptr<T> slots[kCapacity];
+    IndexStack ready{kCapacity};
+    IndexStack released{kCapacity};
+    std::atomic<u32> created{0};
 };
 
 struct Queue
 {
     ComPtr<ID3D12CommandQueue> queue;
     ComPtr<ID3D12Fence> fence;
-    std::mutex mutex; // guards submission and lastSignaled
+    std::mutex mutex; // guards submission and lastSignaled: ExecuteCommandLists and Signal in one order
     u64 lastSignaled = 0;
-    std::mutex poolMutex;                                  // guards contexts
-    std::vector<std::unique_ptr<CommandContext>> contexts; // free contexts
+    ObjectPool<CommandAllocator> allocators;
+    ObjectPool<NativeCommandList> lists;
 };
 
 class D3D12Device;
@@ -282,24 +327,44 @@ public:
 
     void BuildBlas(AccelStructHandle blas, BufferHandle scratch) override;
     void BuildTlas(AccelStructHandle tlas, std::span<const TlasInstance> instances, BufferHandle scratch) override;
+    void BuildTlasFromBuffer(AccelStructHandle tlas, BufferHandle instances, u64 offset, u32 count,
+                             BufferHandle scratch) override;
+    void ExecuteClusterOperations(std::span<const ClusterOperation> operations) override;
     void ConvertMatrices(std::span<const MatrixConversion> conversions) override;
 
     void BeginRenderPass(TextureHandle target, const float* clearColor) override;
     void EndRenderPass() override;
+    void BeginRendering(const RenderingDesc& desc) override;
+    void EndRendering() override;
+    void Draw(u32 vertexCount, u32 instanceCount, u32 firstVertex, u32 firstInstance) override;
+    void DispatchMesh(u32 groupsX, u32 groupsY, u32 groupsZ) override;
+    void DispatchMeshIndirect(BufferHandle args, u64 offset) override;
     void BeginEvent(std::string_view name) override;
     void EndEvent() override;
     void* GetNativeHandle() override;
 
-    // Used by D3D12Device::Submit: hands over the recorded list, its captured text and its
-    // timestamp scopes.
-    std::unique_ptr<CommandContext> DetachContext();
+    // Used by D3D12Device::Submit: hands over the recorded list and its allocator, its captured text,
+    // its outermost events (the render graph's passes, for the crash context) and its timestamp scopes.
+    struct Recording
+    {
+        std::unique_ptr<CommandAllocator> allocator;
+        std::unique_ptr<NativeCommandList> list;
+    };
+    Recording DetachRecording();
     std::vector<std::string>& Captured() { return mCaptured; }
     TimestampFrame* Timestamps() const { return mTimestamps; }
     std::vector<TimestampScope>& TimestampScopes() { return mClosedScopes; }
 
 private:
     void BindRootState();
-    void Capture(std::string text);
+    // Formats the line only while capturing: formatting costs more than recording the command.
+    template <typename... Args> void Capture(std::format_string<Args...> format, Args&&... args)
+    {
+        if (mCapture)
+        {
+            mCaptured.push_back(std::format(format, std::forward<Args>(args)...));
+        }
+    }
     u32 AllocateTimestamp();
 
     struct OpenScope
@@ -310,13 +375,15 @@ private:
 
     D3D12Device& mDevice;
     QueueType mQueue;
-    std::unique_ptr<CommandContext> mContext;
+    std::unique_ptr<CommandAllocator> mAllocator;
+    std::unique_ptr<NativeCommandList> mNative;
     ID3D12GraphicsCommandList4* mList = nullptr;
     bool mRecording = false;
     bool mRootStateBound = false; // false after Begin() or after native code got the list
     bool mCapture = false;
     u32 mEventDepth = 0;
     const D3D12Pipeline* mRayTracingPipeline = nullptr;
+    bool mGraphicsPipeline = false; // the bound pipeline rasterizes: PushConstants sets the graphics root
     std::vector<std::string> mCaptured;
 
     // Profiling (graphics / compute queues only)
@@ -360,6 +427,11 @@ public:
     void Evict(std::span<const HeapHandle> heaps) override;
     void MakeResident(std::span<const HeapHandle> heaps) override;
     bool IsResident(HeapHandle heap) override;
+    void SetResidencyPriority(std::span<const HeapHandle> heaps, ResidencyPriority priority) override;
+    MemoryBudget GetVideoMemoryBudget() const override
+    {
+        return {mVideoMemoryBudget.load(std::memory_order_relaxed), mVideoMemoryUsage.load(std::memory_order_relaxed)};
+    }
 
     BindlessIndex GetBindlessSRV(TextureHandle texture) override;
     BindlessIndex GetBindlessUAV(TextureHandle texture, u32 mip) override;
@@ -375,10 +447,14 @@ public:
     AccelStructHandle CreateTlas(const TlasDesc& desc) override;
     void DestroyAccelStruct(AccelStructHandle as) override;
     u64 GetAccelStructScratchSize(AccelStructHandle as) override;
+    ClusterOpSizes GetClusterOperationSizes(const ClusterOpLimits& limits) override;
+    u64 GetGpuAddress(BufferHandle buffer) override;
+    u64 GetGpuAddress(AccelStructHandle blas) override;
     u64 GetMatrixSize(u32 rows, u32 columns, MatrixType type, MatrixLayout layout, u32 stride) override;
 
     PipelineHandle CreateComputePipeline(const ComputePipelineDesc& desc) override;
     PipelineHandle CreateRayTracingPipeline(const RayTracingPipelineDesc& desc) override;
+    PipelineHandle CreateGraphicsPipeline(const GraphicsPipelineDesc& desc) override;
     void DestroyPipeline(PipelineHandle pipeline) override;
 
     std::unique_ptr<Swapchain> CreateSwapchain(const SwapchainDesc& desc) override;
@@ -400,12 +476,16 @@ public:
 
     MemoryStats GetMemoryStats() override;
     std::vector<ResourceInfo> GetResourceList() override;
+    u64 ReleaseUnusedMemory() override { return mAllocator->ReleaseEmptyBlocks(); }
     void SetGpuProfiling(bool enabled) override;
     GpuFrameTimings GetGpuTimings() override;
     void SetCommandCapture(bool enabled) override;
     std::vector<std::string> TakeCapturedCommands() override;
     bool CanCaptureGpuFrames() const override;
     bool CaptureGpuFrames(const std::filesystem::path& path, u32 frames) override;
+    void SetCrashContext(const std::string& key, json::Value value) override;
+    json::Value DescribeCrashContext() override;
+    DeviceLost GetDeviceLost() override;
 
     // --- backend internals ----------------------------------------------------------------------
     ID3D12Device5* Native() const { return mDevice.Get(); }
@@ -413,6 +493,7 @@ public:
     Queue& GetQueue(QueueType type) { return mQueues[size_t(type)]; }
     ID3D12RootSignature* RootSignature() const { return mRootSignature.Get(); }
     ID3D12CommandSignature* DispatchSignature() const { return mDispatchSignature.Get(); }
+    ID3D12CommandSignature* DispatchMeshSignature() const { return mDispatchMeshSignature.Get(); }
     ID3D12DescriptorHeap* BindlessHeap() const { return mBindlessHeap.Get(); }
     bool AllowTearing() const { return mAllowTearing; }
     bool CaptureEnabled() const { return mCapture.load(std::memory_order_relaxed); }
@@ -422,10 +503,17 @@ public:
     D3D12AccelStruct* AccelStruct(AccelStructHandle h) { return mAccelStructs.Get(h); }
     D3D12Pipeline* Pipeline(PipelineHandle h) { return mPipelines.Get(h); }
 
-    std::unique_ptr<CommandContext> AcquireContext(QueueType queue);
-    void ReleaseContext(QueueType queue, std::unique_ptr<CommandContext> context);
+    // An allocator whose earlier submission the GPU has finished (or a new one), and a command list
+    // object (reusable as soon as it was submitted). Lock-free.
+    std::unique_ptr<CommandAllocator> AcquireAllocator(QueueType queue);
+    std::unique_ptr<NativeCommandList> AcquireList(QueueType queue);
+    // `allocator->fence` says when the GPU is done with it (0 or a completed value: at once).
+    void ReleaseAllocator(QueueType queue, std::unique_ptr<CommandAllocator> allocator);
+    void ReleaseList(QueueType queue, std::unique_ptr<NativeCommandList> list);
 
     D3D12_CPU_DESCRIPTOR_HANDLE GetRtv(TextureHandle texture);
+    // A depth target's view of array slice `layer`, writable or read-only (created on first use).
+    D3D12_CPU_DESCRIPTOR_HANDLE GetDsv(TextureHandle texture, u32 layer, bool readOnly);
     // CPU-only copy of a bindless UAV descriptor (ClearUnorderedAccessView needs one).
     D3D12_CPU_DESCRIPTOR_HANDLE GetUavCpuMirror(BindlessIndex index) const;
 
@@ -437,12 +525,15 @@ public:
     void AppendTimestampScopes(TimestampFrame* frame, std::vector<TimestampScope>& scopes, QueueType queue);
 
     void ReportValidation(std::string message);
+    // Reports a lost device once (`hr` is what the call `where` returned): see the header comment.
     void LogDeviceRemoved(HRESULT hr, std::string_view where);
 
     // Pages a heap out of video memory (the GPU must be done with it) or back in; later work on
     // every queue waits on the GPU for a page-in. Used by the allocator's heap provider.
     void PageOut(ID3D12Pageable* object);
     void PageIn(ID3D12Pageable* object);
+    // Residency priority: idle memory (kept for reuse) is the first the OS pages out over the budget.
+    void SetPagePriority(ID3D12Pageable* object, bool idle);
 
 private:
     struct DeferredDelete
@@ -460,7 +551,12 @@ private:
     bool CreateRootSignature();
     bool CreateDescriptorHeaps();
     void QueryCapabilities();
+    // ID3D12Device::CheckFeatureSupport, clamped to our SDK version where the runtime can (Device16).
+    HRESULT CheckFeature(D3D12_FEATURE feature, void* data, UINT size) const;
     void EnableInfoQueueCallback();
+    // DirectX dump files (D3D12CrashDumps.cpp): after the device exists, before its queues.
+    void ConfigureCrashDumps();
+    void ReleaseCrashDumps();
 
     D3D12_RESOURCE_DESC MakeBufferResourceDesc(const BufferDesc& desc) const;
     D3D12_RESOURCE_DESC MakeTextureResourceDesc(const TextureDesc& desc) const;
@@ -518,18 +614,45 @@ private:
     BindlessIndex AllocateDescriptor();
     void ReleaseDescriptor(BindlessIndex index);
     D3D12_CPU_DESCRIPTOR_HANDLE CpuHandle(BindlessIndex index) const;
+    // The view `slot` holds (a D3D12Buffer/Texture/AccelStruct view index), made on first use by
+    // create(index) in a fresh descriptor. Lock-free: recording threads ask for views all the time; the
+    // first thread to publish its view wins and a thread that lost the race frees its descriptor.
+    template <typename Create> BindlessIndex LazyView(BindlessIndex& slot, Create&& create)
+    {
+        std::atomic_ref<BindlessIndex> view(slot);
+        BindlessIndex index = view.load(std::memory_order_acquire);
+        if (index != kInvalidBindless)
+        {
+            return index;
+        }
+        const BindlessIndex fresh = AllocateDescriptor();
+        create(fresh);
+        if (view.compare_exchange_strong(index, fresh, std::memory_order_acq_rel, std::memory_order_acquire))
+        {
+            return fresh;
+        }
+        ReleaseDescriptor(fresh); // the same view, made by another thread first
+        return index;
+    }
 
     void DeferDelete(std::function<void()> fn);
     void FlushDeferredDeletes(u64 completedFrame);
     void RetireCompletedFrames(bool waitForOldest);
     void ReadTimestamps(u64 frame);
+    // QueryVideoMemoryInfo (local and non-local), the local budget capped by DeviceDesc::videoMemoryBudget.
+    MemoryBudget QueryVideoMemory(MemoryBudget* nonLocal = nullptr) const;
 
     DeviceDesc mDesc;
     DeviceCaps mCaps;
     ComPtr<IDXGIFactory6> mFactory;
     ComPtr<IDXGIAdapter1> mAdapter;
+    ComPtr<IDXGIAdapter3> mAdapter3; // QueryVideoMemoryInfo; null where the OS has no budgets
+    // As of the last EndFrame() (GetVideoMemoryBudget).
+    std::atomic<u64> mVideoMemoryBudget{0};
+    std::atomic<u64> mVideoMemoryUsage{0};
     ComPtr<ID3D12Device5> mDevice;
     ComPtr<ID3D12Device3> mDevice3;      // EnqueueMakeResident; null on runtimes without it
+    ComPtr<ID3D12Device16> mDevice16;    // CheckFeatureSupport1; null on runtimes without it
     ComPtr<ID3D12Fence> mResidencyFence; // signalled by EnqueueMakeResident, waited for by every queue
     std::mutex mPageInMutex;             // guards mPageInValue
     u64 mPageInValue = 0;                // last value a page-in signals mResidencyFence with
@@ -537,9 +660,18 @@ private:
     u64 mEvictRequests = 0;              // D3D12Heap::evictRequest counter
 #if AIR_D3D12_LINEAR_ALGEBRA
     ComPtr<ID3D12DevicePreview> mDevicePreview; // with mCaps.linearAlgebra
+#if AIR_D3D12_CLUSTERS
+    ComPtr<ID3D12DeviceRaytracing2> mRaytracing2; // GetRTASOperationPrebuildInfo, with mCaps.clusteredGeometry
+#endif
 #endif
     ComPtr<ID3D12InfoQueue1> mInfoQueue;
     DWORD mInfoQueueCookie = 0;
+    ComPtr<ID3D12DeviceDumpFile> mDumpFile; // with DeviceDesc::crashDumps on, where the runtime has it
+    CrashContext mCrashContext;
+    std::atomic<bool> mLost{false}; // LogDeviceRemoved has reported the loss
+    std::mutex mLostMutex;          // guards mLostReason, mLostError
+    std::string mLostReason;
+    D3D12_DEVICE_ERROR_CODE mLostError = D3D12_DEVICE_ERROR_NONE;
     bool mGpuUploadHeap = false;
     // D3D12_TIGHT_ALIGNMENT_TIER_1 (and DeviceDesc::tightAlignment): resources ask for
     // D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT, so a small buffer takes its own size in a heap rather
@@ -549,7 +681,8 @@ private:
     Queue mQueues[size_t(QueueType::Count)];
 
     ComPtr<ID3D12RootSignature> mRootSignature;
-    ComPtr<ID3D12CommandSignature> mDispatchSignature; // DispatchIndirect: one D3D12_DISPATCH_ARGUMENTS
+    ComPtr<ID3D12CommandSignature> mDispatchSignature;     // DispatchIndirect: one D3D12_DISPATCH_ARGUMENTS
+    ComPtr<ID3D12CommandSignature> mDispatchMeshSignature; // DispatchMeshIndirect (meshShaders)
 
     class HeapProvider;
     std::unique_ptr<HeapProvider> mHeapProvider;
@@ -565,16 +698,23 @@ private:
     ComPtr<ID3D12DescriptorHeap> mBindlessHeap;  // shader visible
     ComPtr<ID3D12DescriptorHeap> mUavMirrorHeap; // CPU only, same indices as mBindlessHeap
     ComPtr<ID3D12DescriptorHeap> mRtvHeap;       // CPU only
+    ComPtr<ID3D12DescriptorHeap> mDsvHeap;       // CPU only
     u32 mDescriptorSize = 0;
     u32 mRtvDescriptorSize = 0;
-    std::mutex mViewMutex;       // guards lazy view creation (D3D12Buffer/Texture/AccelStruct view indices)
-    std::mutex mDescriptorMutex; // guards the free lists below
-    u32 mNextDescriptor = 0;
-    std::vector<BindlessIndex> mFreeDescriptors;
-    u32 mNextRtv = 0;
-    std::vector<u32> mFreeRtvs;
+    u32 mDsvDescriptorSize = 0;
+    // Lock-free slots of mBindlessHeap (and mUavMirrorHeap), mRtvHeap and mDsvHeap; views publish their
+    // index with an atomic compare-exchange (LazyView).
+    IndexAllocator mDescriptors{kBindlessCapacity};
+    IndexAllocator mRtvs{kRtvCapacity};
+    IndexAllocator mDsvs{kDsvCapacity};
 
-    std::mutex mDeferredMutex; // guards mDeferred and mPendingFrames
+    // DeferDelete() pushes from any thread without a lock; the frame's retirement takes them over.
+    struct DeferredNode : DeferredDelete
+    {
+        DeferredNode* next = nullptr;
+    };
+    MpscStack<DeferredNode> mDeferredIncoming;
+    std::mutex mDeferredMutex; // guards mDeferred and mPendingFrames (retirement, once per frame)
     std::vector<DeferredDelete> mDeferred;
     std::deque<FrameRecord> mPendingFrames;
     std::atomic<u64> mFrameIndex{0};
@@ -612,10 +752,22 @@ inline D3D12_LINEAR_ALGEBRA_DATATYPE ToD3D12(MatrixType type)
 }
 #endif
 
+// GPU crash dumps (D3D12CrashDumps.cpp). After the device was lost: waits until the runtime has written
+// the dump it is writing, if dumps are on and the OS writes them, and returns its path (empty: none).
+// `dumpExpected`: the OS reported a device error (a timeout, a page fault), so a dump is on its way.
+std::filesystem::path WaitForCrashDump(bool dumpExpected);
+// Before a failed check ends the process: gives a crash dump being written the time to finish.
+void WaitForPendingCrashDump(HRESULT hr);
+const char* DeviceErrorName(D3D12_DEVICE_ERROR_CODE error);
+
 #define AIR_D3D12_CHECK(expr, ...)                                                                                     \
     do                                                                                                                 \
     {                                                                                                                  \
         const HRESULT air_hr_ = (expr);                                                                                \
+        if (FAILED(air_hr_)) [[unlikely]]                                                                              \
+        {                                                                                                              \
+            ::air::rhi::d3d12::WaitForPendingCrashDump(air_hr_);                                                       \
+        }                                                                                                              \
         AIR_CHECK(SUCCEEDED(air_hr_), "{} failed: {}", #expr, ::air::rhi::d3d12::HResultToString(air_hr_));            \
     } while (false)
 

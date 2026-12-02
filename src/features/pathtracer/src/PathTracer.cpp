@@ -9,6 +9,7 @@
 
 #include "CloudMarcher.h"
 #include "PathTracerShared.h"
+#include "PrimaryRaster.h"
 #include "RadianceCache.h"
 #include "ReSTIR.h"
 #include "ReSTIRShared.h"
@@ -44,7 +45,9 @@ bool SameImage(const PathTracerSettings& a, const PathTracerSettings& b)
            a.nrc == b.nrc && a.volumeMarch == b.volumeMarch && cloudMarch == b.cloudMarch && a.furnace == b.furnace &&
            a.debugView == b.debugView && a.debugScale == b.debugScale && a.coatModel == b.coatModel &&
            a.subsurfaceModel == b.subsurfaceModel && a.denoiseDirect == b.denoiseDirect &&
-           a.externalGi == b.externalGi && a.fireflyClamp == b.fireflyClamp;
+           a.externalGi == b.externalGi && a.fireflyClamp == b.fireflyClamp && a.raster == b.raster &&
+           a.regularize == b.regularize && a.regularizeShare == b.regularizeShare && a.textureFilter == b.textureFilter &&
+           a.mirrorElsewhere == b.mirrorElsewhere;
 }
 
 gpu::CameraData ToGpu(const renderer::Camera& camera, float aspect)
@@ -200,9 +203,12 @@ bool PathTracer::Initialize(const std::filesystem::path& shaderDir)
     mVolumeMarcher->Initialize(shaderDir);
     mCloudMarcher = std::make_unique<CloudMarcher>(mDevice);
     mCloudMarcher->Initialize(shaderDir);
+    mRaster = std::make_unique<PrimaryRaster>(mDevice);
+    mRaster->Initialize(shaderDir);
 
     mFrameRingSize = mDevice.GetFramesInFlight() + 1;
-    mFrameRing = mDevice.CreateBuffer({.size = mFrameRingSize * sizeof(gpu::FrameData),
+    // Per frame in flight the frame's data, then the auxiliary view's (slots::kAuxView).
+    mFrameRing = mDevice.CreateBuffer({.size = 2 * mFrameRingSize * sizeof(gpu::FrameData),
                                        .stride = sizeof(gpu::FrameData),
                                        .usage = rhi::BufferUsage::ShaderResource,
                                        .memory = rhi::MemoryLocation::DeviceLocalHost,
@@ -282,7 +288,11 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     const bool cameraChanged = !mLastCamera || !(*mLastCamera == camera);
     const bool historyInvalid =
         !mLastCamera || scene.version != mLastSceneVersion || !SameImage(mSettings, mLastSettings);
-    if (cameraChanged || historyInvalid || !mSettings.accumulate)
+    // Clustered meshes streaming (their level of detail) restart an accumulated image, not the reuse of earlier
+    // frames (GpuScene::geometryVersion).
+    const bool geometryChanged = scene.geometryVersion != mLastGeometryVersion;
+    mLastGeometryVersion = scene.geometryVersion;
+    if (cameraChanged || historyInvalid || geometryChanged || !mSettings.accumulate)
     {
         ResetAccumulation();
     }
@@ -467,15 +477,24 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
                           : std::min(mSettings.coatModel, kCoatModelApproximate) + 1;
     frame.neuralCoat = mNeuralCoat.IsValid() ? mDevice.GetBindlessCBV(mNeuralCoat) : 0u;
     frame.subsurfaceModel = std::min(mSettings.subsurfaceModel, 2u);
-    if (!mSettings.accumulate)
+    // The rasterized first surface (pathtracer.raster): where the device and the scene allow it.
+    const bool raster = mSettings.raster.enabled && spp > 0 && mRaster->IsAvailable(scene);
+    if (!mSettings.accumulate && IsDisplayDebugView(mSettings.debugView))
+    {
+        // A debug view of the surfaces is shown as it is (DLSS and TAA let display views pass): unjittered, or
+        // its edges shake by the jitter's sub-pixel steps (the clusters' and triangles' views changed 8-14% of
+        // their pixels from frame to frame with the camera still).
+        frame.jitter = {0.0f, 0.0f};
+    }
+    else if (!mSettings.accumulate)
     {
         const u32 phase = u32(mFrameIndex % std::max(mSettings.jitterPhases, 1u)) + 1;
         frame.jitter = {Halton(phase, 2) - 0.5f, Halton(phase, 3) - 0.5f};
     }
-    else if (march)
+    else if (march || raster)
     {
-        // The march follows the trace's camera rays: all of a frame's samples take the frame's jitter,
-        // which runs through the Halton sequence as samples accumulate.
+        // The march and the raster follow the trace's camera rays: all of a frame's samples take the frame's
+        // jitter, which runs through the Halton sequence as samples accumulate.
         frame.jitter = {Halton(mAccumulatedSamples + 1, 2) - 0.5f, Halton(mAccumulatedSamples + 1, 3) - 0.5f};
     }
     blackboard.SetValue(slots::kJitterX, frame.jitter.x);
@@ -494,7 +513,13 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
                   (restirGi ? gpu::kFlagReSTIRGI : 0u) | (nrc ? gpu::kFlagNrc : 0u) |
                   (march ? gpu::kFlagVolumeMarch | gpu::kFlagGlobalJitter : 0u) | (signals ? gpu::kFlagSignals : 0u) |
                   (signals && mSettings.denoiseDirect && !lobeView ? gpu::kFlagDirectSignals : 0u) |
-                  (cloudMarch ? gpu::kFlagCloudMaps : 0u) | (externalGi ? gpu::kFlagExternalGi : 0u);
+                  (cloudMarch ? gpu::kFlagCloudMaps : 0u) | (externalGi ? gpu::kFlagExternalGi : 0u) |
+                  (mSettings.mirrorElsewhere ? gpu::kFlagMirrorElsewhere : 0u) |
+                  (raster ? gpu::kFlagRaster | gpu::kFlagGlobalJitter : 0u) |
+                  (mSettings.textureFilter == kReSTIRAlways ||
+                           (mSettings.textureFilter == kReSTIRRealTime && !mSettings.accumulate)
+                       ? gpu::kFlagTextureFilter
+                       : 0u);
     frame.lightTreeBounces = mSettings.lightTreeBounces;
     frame.width = mSettings.width;
     frame.height = mSettings.height;
@@ -504,6 +529,9 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     frame.debugView = mSettings.debugView;
     frame.debugScale = std::max(mSettings.debugScale, 1e-6f);
     frame.fireflyClamp = mSettings.accumulate ? 0.0f : mSettings.fireflyClamp;
+    const bool regularize =
+        mSettings.regularize == kReSTIRAlways || (mSettings.regularize == kReSTIRRealTime && !mSettings.accumulate);
+    frame.regularization = regularize ? mSettings.regularizeShare : 0.0f;
     if (nrc)
     {
         mRadianceCache->BeginFrame(graph, scene, mSettings.nrc, nrcLinearAlgebra, mSettings.width, mSettings.height,
@@ -511,6 +539,7 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     }
     if (march && spp > 0)
     {
+        mVolumeMarcher->SetTlasBuilt(blackboard.FindBuffer(slots::kSceneTlasBuilt));
         mVolumeMarcher->BeginFrame(graph, scene, mSettings.volumeMarch, frame.volumeShadows);
     }
     frame.cloudLayer = air::gpu::kInvalidIndex;
@@ -518,6 +547,13 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     if (cloudMarch && spp > 0)
     {
         mCloudMarcher->BeginFrame(scene, mSettings.width, mSettings.height, !historyInvalid, frame);
+    }
+
+    PrimaryRaster::Output rasterOutput;
+    if (raster)
+    {
+        rasterOutput = mRaster->AddPasses(graph, scene, blackboard, frame.camera, frame.jitter, mSettings.width,
+                                          mSettings.height, frame.sky, mSettings.raster, frame.raster);
     }
 
     const u32 slot = frame.frameIndex % mFrameRingSize;
@@ -544,6 +580,8 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     constants.bsdfLut = mDevice.GetBindlessSRV(mBsdfLut);
     constants.skyTable = mDevice.GetBindlessSRV(scene.skyTable);
     constants.emission = air::gpu::kInvalidIndex;
+    constants.rasterVisibility = air::gpu::kInvalidIndex;
+    constants.rasterShadows = air::gpu::kInvalidIndex;
 
     // Under real-time volumes with a denoiser: the trace's samples and the frame resolved without the
     // volumes (slots::kColorBeforeTransparency).
@@ -681,10 +719,22 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
                 {
                     cache->DeclareTrace(b);
                 }
+                if (raster)
+                {
+                    PrimaryRaster::DeclareReads(b, rasterOutput);
+                }
             },
             [=](rdg::PassContext& ctx) mutable
             {
                 constants.accumulation = ctx.UAV(target);
+                if (raster)
+                {
+                    constants.rasterVisibility = ctx.SRV(rasterOutput.visibility);
+                    if (rasterOutput.shadowMaps.IsValid())
+                    {
+                        constants.rasterShadows = ctx.SRV(rasterOutput.shadowMaps);
+                    }
+                }
                 if (guides.diffuseAlbedo.IsValid())
                 {
                     constants.diffuseAlbedo = ctx.UAV(guides.diffuseAlbedo);
@@ -721,6 +771,112 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
                     ctx.cmd.DispatchRays(width, height, 1);
                 }
             });
+
+        // An auxiliary view for another feature (slots::kAuxView): a face of a cube around the camera a frame, traced
+        // like the frame's first surface (its emission and direct light, the guides), at a low resolution, unjittered
+        // and not exposed.
+        if (mSettings.auxView && externalGi)
+        {
+            // The cube's six faces, then (under a sun) the view from the sun: from kAuxSunDistance away towards it,
+            // narrow enough to be nearly orthographic, over auxSunExtent metres around the camera.
+            const hlsl::float3 sun = frame.sky.sunDirection;
+            const bool sunView = (frame.flags & gpu::kFlagFurnace) == 0u &&
+                                 frame.sky.sunRadiance.x + frame.sky.sunRadiance.y + frame.sky.sunRadiance.z > 0.0f;
+            const u32 face = u32(frame.frameIndex % (sunView ? 7 : 6));
+            const u32 side = std::max(mSettings.auxResolution, 1u);
+            renderer::Camera auxCamera = renderer::AuxViewCamera(camera.position, face);
+            if (face == 6)
+            {
+                constexpr float kAuxSunDistance = 2000.0f;
+                auxCamera.pitch = std::asin(std::clamp(-sun.y, -1.0f, 1.0f));
+                auxCamera.yaw = std::atan2(sun.x, sun.z); // Forward() = -sun
+                auxCamera.verticalFov = 2.0f * std::atan(mSettings.auxSunExtent / kAuxSunDistance);
+                // Centred on the camera to a whole texel across the view, so that its samples stay where they were as
+                // the camera moves: a reader that keeps what the views show (probe_gi's check points) took a new set of
+                // the view's coarse samples every frame of a move, and the surfaces they stood for beside edges piled
+                // up (docs/architecture.md §8.21).
+                const float texel = 2.0f * mSettings.auxSunExtent / float(side);
+                const hlsl::float3 right = auxCamera.Right();
+                const hlsl::float3 up = auxCamera.Up();
+                const float r = dot(camera.position, right);
+                const float u = dot(camera.position, up);
+                const hlsl::float3 centre = camera.position + right * (std::round(r / texel) * texel - r) +
+                                            up * (std::round(u / texel) * texel - u);
+                auxCamera.position = centre + sun * kAuxSunDistance;
+            }
+            gpu::FrameData aux = frame;
+            aux.camera = ToGpu(auxCamera, 1.0f);
+            aux.previousCamera = aux.camera;
+            aux.jitter = {0.0f, 0.0f};
+            aux.exposure = 1.0f;
+            aux.flags = (frame.flags & (gpu::kFlagFurnace | gpu::kFlagNoNee | gpu::kFlagExternalGi)) | gpu::kFlagReset |
+                        gpu::kFlagGuides | gpu::kFlagGlobalJitter;
+            aux.width = side;
+            aux.height = side;
+            aux.samplesPerPixel = 1;
+            aux.debugView = gpu::kDebugNone;
+            aux.fireflyClamp = 0.0f;
+            aux.cloudLayer = air::gpu::kInvalidIndex;
+            aux.cloudDepth = air::gpu::kInvalidIndex;
+            const u32 auxSlot = mFrameRingSize + slot;
+            std::memcpy(&ring[auxSlot], &aux, sizeof(aux));
+            auto make = [&](rhi::Format format, const char* name)
+            {
+                return graph.CreateTexture(
+                    {.format = format,
+                     .width = side,
+                     .height = side,
+                     .usage = rhi::TextureUsage::UnorderedAccess | rhi::TextureUsage::ShaderResource,
+                     .debugName = name});
+            };
+            const rdg::TextureRef auxColor = make(rhi::Format::RGBA32_FLOAT, "PathTracer.Aux.Color");
+            const rdg::TextureRef auxDepth = make(rhi::Format::R32_FLOAT, "PathTracer.Aux.ViewDepth");
+            const rdg::TextureRef auxNormal = make(rhi::Format::RGBA16_FLOAT, "PathTracer.Aux.NormalRoughness");
+            const rdg::TextureRef auxDiffuse = make(rhi::Format::RGBA16_FLOAT, "PathTracer.Aux.DiffuseAlbedo");
+            const rdg::TextureRef auxSpecular = make(rhi::Format::RGBA16_FLOAT, "PathTracer.Aux.SpecularAlbedo");
+            const rdg::TextureRef auxEmission = make(rhi::Format::RGBA16_FLOAT, "PathTracer.Aux.Emission");
+            const rdg::TextureRef auxMotion = make(rhi::Format::RG16_FLOAT, "PathTracer.Aux.MotionVectors");
+            gpu::TraceConstants auxConstants = constants;
+            auxConstants.frameSlot = auxSlot;
+            const rhi::PipelineHandle auxPipeline = mUsedNeuralKernels ? mTracePipelineNeural : mTracePipeline;
+            graph.AddPass(
+                "PathTracer.AuxView", rdg::PassFlags::RayTracing,
+                [&](rdg::PassBuilder& b)
+                {
+                    for (rdg::TextureRef t :
+                         {auxColor, auxDepth, auxNormal, auxDiffuse, auxSpecular, auxEmission, auxMotion})
+                    {
+                        b.Write(t, Access::UAVCompute);
+                    }
+                },
+                [=](rdg::PassContext& ctx) mutable
+                {
+                    auxConstants.accumulation = ctx.UAV(auxColor);
+                    auxConstants.viewDepth = ctx.UAV(auxDepth);
+                    auxConstants.normalRoughness = ctx.UAV(auxNormal);
+                    auxConstants.diffuseAlbedo = ctx.UAV(auxDiffuse);
+                    auxConstants.specularAlbedo = ctx.UAV(auxSpecular);
+                    auxConstants.emission = ctx.UAV(auxEmission);
+                    auxConstants.motionVectors = ctx.UAV(auxMotion);
+                    ctx.cmd.SetPipeline(auxPipeline);
+                    ctx.cmd.PushConstants(&auxConstants, sizeof(auxConstants));
+                    ctx.cmd.DispatchRays(side, side, 1);
+                });
+            blackboard.SetValue(slots::kAuxView, double(face + 1));
+            blackboard.SetValue(slots::kAuxPositionX, auxCamera.position.x);
+            blackboard.SetValue(slots::kAuxPositionY, auxCamera.position.y);
+            blackboard.SetValue(slots::kAuxPositionZ, auxCamera.position.z);
+            blackboard.SetValue(slots::kAuxYaw, auxCamera.yaw);
+            blackboard.SetValue(slots::kAuxPitch, auxCamera.pitch);
+            blackboard.SetValue(slots::kAuxFov, auxCamera.verticalFov);
+            blackboard.SetValue(slots::kAuxResolution, double(side));
+            blackboard.SetTexture(slots::kAuxColor, auxColor);
+            blackboard.SetTexture(slots::kAuxViewDepth, auxDepth);
+            blackboard.SetTexture(slots::kAuxNormalRoughness, auxNormal);
+            blackboard.SetTexture(slots::kAuxDiffuseAlbedo, auxDiffuse);
+            blackboard.SetTexture(slots::kAuxSpecularAlbedo, auxSpecular);
+            blackboard.SetTexture(slots::kAuxEmission, auxEmission);
+        }
 
         if (march)
         {

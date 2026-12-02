@@ -111,11 +111,8 @@ void Main(uint3 id : SV_DispatchThreadID)
     float frames = 0.0f;
     if (best >= 0)
     {
-        // Its irradiance at its own normal, moved to this probe's normal as the gather does for a pixel's.
+        // Its harmonics hold for any normal (the irradiance at its own in their constant term, ProbeSh.hlsl).
         history = past[uint(best)];
-        float3 m = UnpackNormal(pastProbes[uint(best)].normal);
-        history.normalIrradiance.xyz =
-            max(history.normalIrradiance.xyz + ShEvaluate(history, n) - ShEvaluate(history, m), 0.0f);
         frames = history.normalIrradiance.w;
     }
     frames = min(frames + 1.0f, kMaxProbeHistory);

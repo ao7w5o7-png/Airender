@@ -11,6 +11,7 @@
 //
 // Units: metres, radiance in nits (cd/m^2), camera exposure as EV100.
 
+#include "air/core/TaskSystem.h"
 #include "air/renderer/Clouds.h"
 #include "air/renderer/Sky.h"
 #include "air/renderer/UploadQueue.h"
@@ -18,6 +19,7 @@
 #include "air/renderer/shader/SceneShared.h"
 #include "air/rhi/RHIDevice.h"
 
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -46,6 +48,10 @@ struct Camera
     bool operator==(const Camera&) const = default;
 };
 
+// Face `face` (0 .. 5: +x, -x, +y, -y, +z, -z) of a cube of views around `position` (slots::kAuxView): 90 degrees,
+// for a square image.
+Camera AuxViewCamera(float3 position, u32 face);
+
 // Scale from radiance (nits) to the exposed linear value where 1.0 is the sensor's saturation:
 // 1 / (1.2 * 2^EV100) (saturation-based sensitivity, Lagarde & de Rousiers 2014).
 float ExposureScale(float ev100);
@@ -53,6 +59,7 @@ float ExposureScale(float ev100);
 inline constexpr u32 kNoTextures = ~0u;
 
 struct NeuralTextureGpuData; // NeuralTextures.h
+class ClusterGeometry;       // ClusterGeometry.h
 
 struct Material
 {
@@ -90,6 +97,11 @@ struct Material
     // a hole that rays pass through; 0: opaque. Its instances are non-opaque in the acceleration
     // structure, so it is fixed once the scene is uploaded (SetMaterial keeps it).
     float alphaCutoff = 0.0f;
+    // A mirror (docs/architecture.md §8.26): where a feature after the denoiser draws reflections (mirror,
+    // consuming slots::kMirrorSurfaces), the path tracer leaves the first surface's specular lobes to it and
+    // keeps the diffuse base, so the reflection is not denoised: still water, glass, polished metal. Taken as a
+    // perfect mirror there whatever its roughness; ignored with a coat or subsurface scattering.
+    bool mirror = false;
 
     gpu::MaterialData ToGpu() const;
     bool operator==(const Material&) const = default;
@@ -127,6 +139,16 @@ struct Instance
     float transform[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}; // row-major object-to-world
 };
 
+// An instance of a clustered mesh (ClusterGeometry.h, docs/architecture.md §8.22): drawn at the level of
+// detail its distance to the camera asks for, streamed in by groups.
+struct ClusterInstance
+{
+    std::string name;
+    u32 mesh = 0;         // SceneDesc::clusterGeometry->meshes
+    u32 materialBase = 0; // part p's material: materialBase + ClusteredMesh::partMaterials[p]
+    float transform[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}; // row-major object-to-world
+};
+
 struct SceneDesc
 {
     std::string name;
@@ -134,6 +156,10 @@ struct SceneDesc
     std::vector<Material> materials;
     std::vector<MaterialTextures> textureSets; // Material::textures indexes these
     std::vector<Instance> instances;
+    // Clustered meshes and their instances, after `instances` in the TLAS (InstanceData index
+    // instances.size() + i). The geometry is shared: copies of the description share one.
+    std::shared_ptr<const ClusterGeometry> clusterGeometry;
+    std::vector<ClusterInstance> clusterInstances;
     Camera camera;
     float3 environment = {0.0f, 0.0f, 0.0f}; // uniform environment radiance, nits (sky.physical: unused)
     Sky sky;                                 // physical sky and sun; replaces `environment`
@@ -179,6 +205,17 @@ SceneDesc MakeFurnaceScene();
 MaterialTextures MakeBrickTextures(u32 size);
 MaterialTextures MakeTileTextures(u32 size);
 MaterialTextures MakeMetalPlateTextures(u32 size);
+// A texture set's levels of detail, for filtering over a pixel's footprint (docs/architecture.md §8.15): each
+// level halves the one before by a box filter, down to 1 x 1 (the colour in linear values, the normals as
+// their mean direction, roughness and metallic as stored), and `spread` says per level how far the normal
+// map's normals spread within a texel: sqrt(1 - |mean of the unit normals|^2), scaled to 0..255 (0 at level 0).
+struct MaterialTextureMips
+{
+    std::vector<std::pair<u32, u32>> sizes;       // every level's, level 0 first
+    std::vector<std::vector<u32>> color, surface; // levels 1 and up, as MaterialTextures' (level 0 is the set's)
+    std::vector<std::vector<u8>> spread;          // every level's
+};
+MaterialTextureMips BuildMaterialTextureMips(const MaterialTextures& set);
 std::vector<std::string> BuiltinSceneNames();
 std::optional<SceneDesc> MakeBuiltinScene(std::string_view name);
 // Checks indices, references and values. Returns the first problem or an empty string.
@@ -203,8 +240,107 @@ std::vector<gpu::LightTreeNode> BuildLightTree(std::vector<gpu::LightTriangle>& 
 gpu::InstanceData MakeInstanceData(const Instance& instance, u32 vertexBuffer, u32 indexBuffer);
 float3 TransformPoint(const float transform[3][4], float3 p);
 
+// How clustered meshes are drawn and streamed (docs/architecture.md §8.22).
+struct ClusterSettings
+{
+    // The error a level of detail may show, in pixels of the render height (FrameContext::renderHeight, below
+    // the output's under an upscaler) at the distance from the camera, in the view; outside it (what rays leaving
+    // the view see: reflections, shadows, indirect light) offscreenLodScale times that. Both grow alike when the
+    // pools cannot hold the cut (ClusterStats::lodScale).
+    float lodPixels = 1.0f;
+    float offscreenLodScale = 4.0f;
+    // The same for shadow casters drawn into shadow maps (slots::kClusterShadowDrawList), in pixels of the output
+    // height and never finer than the camera's cut: a coarser cut, whose error the maps' lookups add to their bias.
+    float shadowLodPixels = 4.0f;
+    // Video memory of the resident groups' vertices and triangles, and of their cluster acceleration structures
+    // (about as much). 0: from the video memory budget the OS gives the process (ClusterPoolBytes).
+    u64 geometryBytes = 0;
+    u64 clasBytes = 0;
+    u32 maxSlots = 1u << 21;               // resident clusters
+    u32 maxSelected = 1u << 21;            // clusters a frame's level of detail may pick
+    u32 maxQueue = 1u << 21;               // traversal work per step
+    u64 streamBytesPerFrame = 64ull << 20; // groups' geometry uploaded per frame
+    u32 readsPerFrame = 4096;              // groups whose reading starts per frame
+    // Reads every frame's cluster BLAS arguments back and checks each instance's clusters against its mesh's
+    // resident ones (errors in the log; slow).
+    bool validate = false;
+    bool operator==(const ClusterSettings&) const = default;
+};
+
+struct ClusterStats
+{
+    u32 groups = 0; // of the scene
+    u32 residentGroups = 0;
+    u32 residentClusters = 0;
+    u64 residentTriangles = 0;
+    u64 geometryBytesUsed = 0;
+    u64 clasBytesUsed = 0;
+    u32 loading = 0;   // groups being read, uploaded or sized
+    u32 reading = 0;   // ...of which being read from the source
+    u32 uploading = 0; // ...read, waiting for their upload
+    u32 sizing = 0;    // ...uploaded, waiting for their CLAS sizes
+    u32 building = 0;  // ...sized, waiting for their CLAS builds
+    u32 requested = 0; // needed and not resident (the last feedback)
+    u32 loadedThisFrame = 0;
+    u32 evictedThisFrame = 0;
+    u64 uploadedBytesThisFrame = 0;
+    // The last feedback (a few frames old): clusters picked, instances traversed (the others drew their
+    // coarse BLAS), tree nodes visited, and whether a list ran out of room.
+    u32 selectedClusters = 0;
+    u32 traversedInstances = 0;
+    u32 nodesVisited = 0;
+    bool overflow = false;
+    bool coarseReady = false; // every coarsest group resident, the coarse BLAS built
+    u64 validationErrors = 0; // ClusterSettings::validate: clusters in the wrong BLAS, so far
+    // The memory-driven level of detail: how many times lodPixels (and shadowLodPixels) the cut's error is
+    // so that its groups fit the pools (1: as set), and the share of the fullest pool the groups the last
+    // feedback needed would take at the scale that frame used.
+    float lodScale = 1.0f;
+    float neededFill = 0.0f;
+};
+
+// The pools' sizes for a video memory budget (rhi::MemoryBudget::budgetBytes; 0: unknown): 45% of it split evenly
+// between the geometry and the CLAS pools, 2 - 6 GiB in all; without a budget 1.75 and 2 GiB. A set size stays.
+struct ClusterPoolSizes
+{
+    u64 geometryBytes = 0;
+    u64 clasBytes = 0;
+};
+ClusterPoolSizes ClusterPoolBytes(const ClusterSettings& settings, u64 budgetBytes);
+
+// The cuts' errors as the angles they may subtend at the camera (a world error over its distance, radians): the
+// camera's lodPixels of the render height, the shadow maps' shadowLodPixels of the output height but never less
+// than the camera's, both times the memory-driven scale (ClusterStats::lodScale).
+struct ClusterLodAngles
+{
+    float view = 0.0f;
+    float shadow = 0.0f;
+};
+ClusterLodAngles ClusterErrorAngles(const ClusterSettings& settings, float lodScale, float verticalFov,
+                                    u32 renderHeight, u32 outputHeight);
+
+// The memory-driven level of detail's next scale (ClusterStats::lodScale) from the current one, given a
+// feedback: the scale its frame used and the share of the fullest pool its needed groups would take. Above
+// 0.9 it grows (at most 1.25 times a frame) to the scale that would fill 0.8, the bytes going as 1 / scale^2,
+// and holds off shrinking for 60 frames (`holdUntil`, updated); below 0.65 it shrinks to that scale by at
+// most 2% a frame, never below 1.
+float NextClusterLodScale(float scale, float usedScale, double fill, u64 frame, u64& holdUntil);
+
+struct FrameContext; // RenderFeature.h
+
+// Work a scene does on the GPU every frame before the features: clustered meshes stream, pick their
+// level of detail and build this frame's TLAS (ClusterScene). FrameRunner calls it.
+class SceneFramePasses
+{
+public:
+    virtual ~SceneFramePasses() = default;
+    virtual void AddFramePasses(FrameContext& context, const std::filesystem::path& shaderRoot) = 0;
+};
+
 struct GpuScene
 {
+    // Set by a scene with clustered meshes, whose TLAS is built anew every frame.
+    SceneFramePasses* framePasses = nullptr;
     rhi::AccelStructHandle tlas;
     rhi::BufferHandle instances; // StructuredBuffer<gpu::InstanceData>, indexed by InstanceID()
     rhi::BufferHandle materials; // StructuredBuffer<gpu::MaterialData>
@@ -213,6 +349,7 @@ struct GpuScene
     rhi::BufferHandle textureSetTable;
     bool neuralTextures = false;      // some set is decoded on sample (TextureSetData::latents)
     bool coatedMaterials = false;     // some material wears a clear coat (Material::coat)
+    bool mirrorMaterials = false;     // some material is a mirror (Material::mirror)
     bool subsurfaceMaterials = false; // some material scatters beneath its surface (Material::subsurfaceRadius)
     // The description the scene was made from, kept current by its edits: for features that need the
     // materials on the CPU (the path tracer trains the neural coat for the coated ones).
@@ -260,6 +397,12 @@ struct GpuScene
     rhi::BufferHandle volumeMarchTable;
     rhi::BufferHandle volumeLevelTable;
     u64 version = 0; // bumped whenever anything that changes the image changes
+    // Bumped when clustered meshes' groups stream in or out (their level of detail changed): what is
+    // rendered from the geometry itself starts again (accumulated images, shadow maps), but not the reuse
+    // of earlier frames (ReSTIR, denoisers, radiance caches), whose per-pixel checks take a level of detail
+    // changing under them like any other motion. (As part of `version` it reset all of them in every frame a
+    // moving camera streamed: no temporal reuse at all, the image shimmering and a frame 14 ms slower.)
+    u64 geometryVersion = 0;
 };
 
 class Scene
@@ -268,7 +411,8 @@ public:
     // Streams geometry and textures to the GPU on the copy queue and builds the acceleration structures on
     // the graphics queue, which waits for the copies on the GPU: the CPU does not wait, and graphics work
     // submitted afterwards sees the whole scene. Update() streams what it rebuilds the same way.
-    Scene(rhi::Device& device, SceneDesc desc);
+    // `clusters`: how its clustered meshes (if any) stream; their pools are made with these sizes.
+    Scene(rhi::Device& device, SceneDesc desc, const ClusterSettings& clusters = {});
     ~Scene();
     Scene(const Scene&) = delete;
     Scene& operator=(const Scene&) = delete;
@@ -290,8 +434,27 @@ public:
     std::string_view VolumeError(size_t index) const;
     void Update();
 
+    // The sky table, the clouds and the volumes take 0.1 s to seconds of CPU work to rebuild. By default
+    // Update() rebuilds them before it returns (aircli and the tests see every edit in the next frame).
+    // With async rebuilds (the editor), Update() rebuilds them as Background tasks, off the frame thread,
+    // and the scene keeps the previous ones until a rebuild finished: each Update() swaps in what
+    // finished since the last one (uploading it on the copy queue as an edit does) and starts what still
+    // differs from the description. The first build of each is always made before Update() returns.
+    void SetAsyncRebuilds(bool async) { mAsyncRebuilds = async; }
+    // Something is being rebuilt off the frame thread.
+    bool IsRebuilding() const;
+
     u64 GetGeometryBytes() const { return mGeometryBytes; }
     u32 GetTriangleCount() const { return mTriangleCount; }
+
+    // Clustered meshes (SceneDesc::clusterGeometry): their level of detail and streaming. Settings take
+    // effect at the next frame (pool sizes only before the first).
+    void SetClusterSettings(const ClusterSettings& settings);
+    const ClusterSettings& GetClusterSettings() const { return mClusterSettings; }
+    ClusterStats GetClusterStats() const;
+    // Groups still being read, uploaded or built, or needed and waiting for them: the clustered meshes'
+    // detail is still coming in (an offline render waits for this to end before it accumulates).
+    bool IsStreamingClusters() const;
 
 private:
     void Upload();
@@ -363,10 +526,57 @@ private:
     void DestroyVolume(LoadedVolume& volume);
     std::vector<LoadedVolume> mVolumes;
     bool mVolumesBuilt = false;
+
+    // Rebuilding is split into pure CPU work, which may run on any thread (the Build* functions), and
+    // the uploads and the swap, which stay on the frame thread (Apply*). A rebuild's task writes only its
+    // result; the frame thread reads it once the task completed (the hand-over, no lock).
+    struct SkyBuild
+    {
+        Sky sky;
+        float3 environment{};
+        SkyTable table;
+    };
+    struct CloudBuild
+    {
+        Clouds clouds;
+        CloudVolume volume;
+    };
+    struct VolumeJob // one volume to build from its source
+    {
+        size_t index = 0; // in the description's volumes
+        Volume desc;
+        std::shared_ptr<const VolumeGrid> grid; // the voxels of a kept volume with the same source, if any
+        size_t gridFrom = ~size_t(0);           // else the job whose grid to share (same source), if any
+        std::optional<VolumeResources> built;   // none: disabled, or its source could not be read
+        std::string error;
+    };
+    struct VolumeBuild
+    {
+        std::vector<Volume> descs;
+        std::vector<VolumeJob> jobs;
+    };
+    template <typename T> struct Rebuild
+    {
+        TaskHandle task;
+        std::unique_ptr<T> result;
+        bool IsDone() const { return task.IsValid() && task.IsCompleted(); }
+    };
+    void ApplySky(SkyTable table, const Sky& sky);
+    void ApplyClouds(const CloudVolume& volume, const Clouds& clouds);
+    std::vector<VolumeJob> PlanVolumes(const std::vector<Volume>& descs) const;
+    static void BuildVolumeJobs(std::vector<VolumeJob>& jobs); // any thread: reads files, builds bricks
+    void ApplyVolumes(const std::vector<Volume>& descs, std::vector<VolumeJob>& jobs);
+    void WaitForRebuilds();
+    bool mAsyncRebuilds = false;
+    Rebuild<SkyBuild> mSkyRebuild;
+    Rebuild<CloudBuild> mCloudRebuild;
+    Rebuild<VolumeBuild> mVolumeRebuild;
     u32 mRingSlot = 0;
     bool mDirty = true;
     u64 mGeometryBytes = 0;
     u32 mTriangleCount = 0;
+    ClusterSettings mClusterSettings;
+    std::unique_ptr<class ClusterScene> mClusters; // with clustered meshes
 };
 
 } // namespace air::renderer

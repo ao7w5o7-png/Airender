@@ -114,29 +114,45 @@ TEST(UploadAllocator_GivesLargeAllocationsTheirOwnPage)
 
 TEST(UploadAllocator_AllocatesFromManyThreads)
 {
+    // Small pages, so threads keep finding the current page full at the same time; several frames, so
+    // pages come back from the pool too. Each thread collects its ranges in its own context (no lock).
     Fixture f;
     TaskSystem tasks(4);
     rdg::UploadAllocator uploads(*f.device, {.pageBytes = 64 * 1024});
-    std::mutex mutex;
-    std::vector<std::tuple<u32, u64, u64>> ranges; // page, begin, end
-    tasks.ParallelFor(2000,
-                      [&](u32 i)
-                      {
-                          const auto a = uploads.Allocate(100 + i % 7, 16);
-                          std::memset(a.cpu, int(i), a.size);
-                          std::lock_guard lock(mutex);
-                          ranges.emplace_back(a.buffer.index, a.offset, a.offset + a.size);
-                      });
-    std::sort(ranges.begin(), ranges.end());
-    bool disjoint = true;
-    for (size_t i = 1; i < ranges.size(); ++i)
+    for (u32 frame = 0; frame < 4; ++frame)
     {
-        const auto& [page, begin, end] = ranges[i];
-        disjoint = disjoint && (page != std::get<0>(ranges[i - 1]) || begin >= std::get<2>(ranges[i - 1]));
+        using Range = std::tuple<u32, u64, u64>; // page, begin, end
+        std::vector<std::vector<Range>> contexts;
+        tasks.ParallelForWithContext(
+            8000, contexts,
+            [&](std::vector<Range>& mine, u32 i)
+            {
+                const u64 alignment = i % 3 == 0 ? 256 : 16;
+                const auto a = uploads.Allocate(100 + i % 7 * 300, alignment);
+                std::memset(a.cpu, int(i), a.size);
+                if (a.offset % alignment != 0)
+                {
+                    mine.emplace_back(~0u, 0, 0); // flagged below
+                }
+                mine.emplace_back(a.buffer.index, a.offset, a.offset + a.size);
+            },
+            1);
+        std::vector<Range> ranges;
+        for (const std::vector<Range>& mine : contexts)
+        {
+            ranges.insert(ranges.end(), mine.begin(), mine.end());
+        }
+        std::sort(ranges.begin(), ranges.end());
+        bool disjoint = true;
+        for (size_t i = 1; i < ranges.size(); ++i)
+        {
+            const auto& [page, begin, end] = ranges[i];
+            disjoint = disjoint && (page != std::get<0>(ranges[i - 1]) || begin >= std::get<2>(ranges[i - 1]));
+        }
+        EXPECT(ranges.size() == 8000 && disjoint);
+        uploads.EndFrame(0);
+        EXPECT(uploads.GetStats().allocations == 8000);
     }
-    EXPECT(ranges.size() == 2000 && disjoint);
-    uploads.EndFrame(0);
-    EXPECT(uploads.GetStats().allocations == 2000);
 }
 
 // --- RenderGraph uploads ---------------------------------------------------------------------------
@@ -322,6 +338,42 @@ TEST(UploadQueue_StreamsOnTheCopyQueueAndHandsOver)
     EXPECT(!HasValidationErrors(commands));
     f.device->DestroyTexture(texture);
     f.device->DestroyBuffer(buffer);
+}
+
+// The staging ring exists while something streams: the first write makes it, Trim() releases it once it
+// has been idle for Config::releaseAfterIdleFrames calls, and the next write makes it again.
+TEST(UploadQueue_ReleasesItsStagingWhenIdle)
+{
+    Fixture f;
+    const BufferHandle buffer = f.device->CreateBuffer(ReadBuffer("Streamed", 4096));
+    const BufferHandle later = f.device->CreateBuffer(ReadBuffer("StreamedLater", 4096));
+    const u64 uploadBefore = f.device->GetMemoryStats().perLocation[size_t(MemoryLocation::Upload)].usedBytes;
+    {
+        renderer::UploadQueue uploads(*f.device, {.stagingBytes = 4 << 20, .releaseAfterIdleFrames = 3});
+        EXPECT(!uploads.GetStats().stagingLive); // nothing written yet: no staging memory
+        const std::vector<u8> bytes(4096, 7);
+        uploads.WriteBuffer(buffer, 0, bytes);
+        EXPECT(uploads.GetStats().stagingLive && uploads.GetStats().stagingCreated == 1);
+        uploads.Trim(); // the batch is not submitted yet: not idle
+        uploads.MakeAvailable(QueueType::Graphics, Access::SRVCompute);
+        for (int i = 0; i < 3; ++i)
+        {
+            EXPECT(uploads.GetStats().stagingLive);
+            uploads.Trim();
+        }
+        EXPECT(!uploads.GetStats().stagingLive && uploads.GetStats().stagingReleased == 1);
+        uploads.WriteBuffer(later, 0, bytes); // a resource that is idle (in Access::None), as writes need
+        EXPECT(uploads.GetStats().stagingLive && uploads.GetStats().stagingCreated == 2);
+        uploads.MakeAvailable(QueueType::Graphics, Access::SRVCompute);
+    }
+    for (u32 i = 0; i <= f.device->GetFramesInFlight(); ++i)
+    {
+        f.device->EndFrame(); // the releases are deferred past the frames in flight
+    }
+    EXPECT(f.device->GetMemoryStats().perLocation[size_t(MemoryLocation::Upload)].usedBytes <= uploadBefore);
+    EXPECT(!ContainsLine(f.device->TakeCapturedCommands(), "VALIDATION"));
+    f.device->DestroyBuffer(buffer);
+    f.device->DestroyBuffer(later);
 }
 
 TEST(UploadQueue_WritesImmutableBuffersOnlyOnTheCopyQueue)

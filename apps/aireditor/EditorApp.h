@@ -34,16 +34,24 @@
 namespace air::editor
 {
 
-// DLSS Ray Reconstruction modes: output / render ratio as in NGX (DLAA renders at the output size).
+// DLSS Ray Reconstruction modes: output / render ratio as in NGX (DLAA renders at the output size). Auto picks
+// one by the output's height as NVIDIA recommends: Quality up to 1080 lines, Balanced up to 1440, Performance
+// above (a maximized editor on a 4K display, 2576 x 1683, traced 1717 x 1122 in Quality: 35 ms a frame of Zorah).
 struct DlssMode
 {
     const char* name;
-    float renderScale;
+    float renderScale; // 0: Auto
 };
 inline constexpr DlssMode kDlssModes[] = {
     {"DLAA", 1.0f},        {"Quality", 1.0f / 1.5f},           {"Balanced", 0.58f},
-    {"Performance", 0.5f}, {"Ultra Performance", 1.0f / 3.0f},
+    {"Performance", 0.5f}, {"Ultra Performance", 1.0f / 3.0f}, {"Auto", 0.0f},
 };
+inline constexpr u32 kDlssAuto = 5;
+// The mode `mode` is at an output `height` lines tall (Auto's choice, else itself).
+inline u32 ResolveDlssMode(u32 mode, u32 height)
+{
+    return mode != kDlssAuto ? mode : height <= 1080 ? 1u : height <= 1440 ? 2u : 3u;
+}
 
 struct EditorOptions
 {
@@ -54,8 +62,8 @@ struct EditorOptions
     std::vector<std::string> features = {"pathtracer", "nrd", "taa", "tonemap"};
     u32 width = 1280; // initial render resolution; follows the viewport afterwards
     u32 height = 720;
-    bool vsync = true; // off: present as fast as possible (uncapped frame rate, tearing when supported)
-    u32 dlssMode = 1;  // index into kDlssModes, used while dlss is enabled (Quality)
+    bool vsync = true;        // off: present as fast as possible (uncapped frame rate, tearing when supported)
+    u32 dlssMode = kDlssAuto; // index into kDlssModes, used while dlss is enabled
     // Opens a written file (the profile report) in the system's default application. Unset in tests.
     std::function<void(const std::filesystem::path&)> openFile;
     std::filesystem::path profileDirectory = "out/profiles"; // where ExportProfileReport() writes
@@ -71,6 +79,12 @@ struct EditorOptions
     // Neural texture compression of the scenes' texture sets (renderer/NeuralTextures.h), applied as a
     // scene loads.
     renderer::NeuralTextureOptions neuralTextures;
+    // Rebuilds of the sky, the clouds and the volumes run as Background tasks while the previous ones
+    // are drawn (renderer::Scene::SetAsyncRebuilds): moving their sliders does not stall the frame.
+    bool asyncSceneRebuilds = true;
+    // How clustered meshes are drawn and streamed, given to every scene loaded; the Scene panel edits the levels
+    // of detail's errors (SetClusterLodError).
+    renderer::ClusterSettings clusters;
 };
 
 inline constexpr const char* kHtmlProfilerWindow = "Profiler (HTML)";
@@ -101,6 +115,7 @@ public:
     DiagnosticsPanels& Diagnostics() { return mDiagnostics; }
     rhi::TextureHandle GetOutput() const { return mRunner ? mRunner->GetOutput() : rhi::TextureHandle{}; }
     renderer::FrameRunner* GetRunner() const { return mRunner.get(); }
+    const renderer::Scene* GetScene() const { return mScene.get(); }
     renderer::Camera& MutableCamera() { return mCamera; }
     const renderer::FrameResult& GetLastResult() const { return mLastResult; }
     const std::vector<std::string>& GetActiveFeatures() const { return mActiveFeatures; }
@@ -136,6 +151,10 @@ public:
     // Index into kDlssModes; recreates the runner at the mode's render scale while dlss is enabled.
     void SetDlssMode(u32 mode);
     u32 GetDlssMode() const { return mOptions.dlssMode; }
+    // The clustered meshes' level of detail errors (renderer::ClusterSettings::lodPixels, pixels of the render
+    // height, and shadowLodPixels, of the output height), applied from the next frame and kept for later scenes.
+    void SetClusterLodError(float pixels, float shadowPixels);
+    const renderer::ClusterSettings& GetClusterSettings() const { return mOptions.clusters; }
     // What turns the path tracer's samples into the image: accumulation over frames (progressive, no
     // denoiser), NRD on real-time frames (with TAA), or DLSS Ray Reconstruction.
     enum class Denoiser
@@ -162,6 +181,9 @@ private:
     void BuildLogPanel();
     void UpdateCamera(float deltaSeconds);
     void PollShaderReload();
+    // A scene loaded from a model file is loaded again when the file changes (tools/blender's add-on writes
+    // it anew after every edit; docs/architecture.md §8.25), checked every half second.
+    void PollSceneFile(float deltaSeconds);
     void BuildShaderSection();
     // Parameters the panels edit with their own controls: left out of the Render panel's feature lists.
     static bool IsEditedElsewhere(std::string_view feature, std::string_view parameter);
@@ -176,6 +198,12 @@ private:
     EditorOptions mOptions;
     std::unique_ptr<renderer::Scene> mScene;
     std::string mSceneName;
+    // Of a scene from a model file: the file's write time when it was read, the seconds since that was last
+    // checked, and the camera the file gave (a reload takes the file's camera again unless the view was moved
+    // away from it here).
+    std::filesystem::file_time_type mSceneFileTime{};
+    float mSceneFileTimer = 0.0f;
+    renderer::Camera mSceneFileCamera;
     std::vector<renderer::NeuralTextureReport> mNeuralReport; // of the loaded scene
     std::string mNeuralError;
     renderer::Camera mCamera;

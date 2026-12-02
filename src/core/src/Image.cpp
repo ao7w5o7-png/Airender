@@ -191,6 +191,293 @@ std::optional<Image> ReadImage(const std::filesystem::path& path)
     return std::nullopt;
 }
 
+std::vector<u32> ChromaticityRegions(const Image& image, float tolerance)
+{
+    const size_t count = size_t(image.width) * image.height;
+    std::vector<float> chroma(count * 3, 0.0f);
+    std::vector<u8> lit(count, 0);
+    for (size_t i = 0; i < count; ++i)
+    {
+        const float* p = &image.rgba[i * 4];
+        const float largest = std::max({p[0], p[1], p[2]});
+        if (largest > 1e-6f)
+        {
+            lit[i] = 1;
+            for (u32 c = 0; c < 3; ++c)
+            {
+                chroma[i * 3 + c] = p[c] / largest;
+            }
+        }
+    }
+    // Union-find over the pixels, joining each to its right and lower neighbours of the same chromaticity.
+    std::vector<u32> parent(count);
+    for (size_t i = 0; i < count; ++i)
+    {
+        parent[i] = u32(i);
+    }
+    auto find = [&](u32 v)
+    {
+        while (parent[v] != v)
+        {
+            parent[v] = parent[parent[v]];
+            v = parent[v];
+        }
+        return v;
+    };
+    auto join = [&](size_t a, size_t b)
+    {
+        if (lit[a] == 0 || lit[b] == 0)
+        {
+            return;
+        }
+        for (u32 c = 0; c < 3; ++c)
+        {
+            if (std::abs(chroma[a * 3 + c] - chroma[b * 3 + c]) >= tolerance)
+            {
+                return;
+            }
+        }
+        parent[find(u32(a))] = find(u32(b));
+    };
+    for (u32 y = 0; y < image.height; ++y)
+    {
+        for (u32 x = 0; x < image.width; ++x)
+        {
+            const size_t i = size_t(y) * image.width + x;
+            if (x + 1 < image.width)
+            {
+                join(i, i + 1);
+            }
+            if (y + 1 < image.height)
+            {
+                join(i, i + image.width);
+            }
+        }
+    }
+    std::vector<u32> pixels(count, 0);
+    for (size_t i = 0; i < count; ++i)
+    {
+        if (lit[i] != 0)
+        {
+            ++pixels[find(u32(i))];
+        }
+    }
+    std::vector<u32> regions;
+    for (u32 n : pixels)
+    {
+        if (n > 0)
+        {
+            regions.push_back(n);
+        }
+    }
+    return regions;
+}
+
+FlickerMeter::FlickerMeter(u32 frameCount) : mFrameCount(std::max(frameCount, kLeastFrames)) {}
+
+bool FlickerMeter::Add(const Image& frame)
+{
+    constexpr u32 kRing = 2 * kWideStride;
+    if (mFrames == 0)
+    {
+        mWidth = frame.width;
+        mHeight = frame.height;
+        const size_t count = size_t(mWidth) * mHeight;
+        mLevels.assign(count * kRing, 0.0f);
+        mFlick.assign(count, 0.0f);
+        mWide.assign(count, 0.0f);
+        mEighths.assign(count * 8, 0.0f);
+    }
+    if (frame.width != mWidth || frame.height != mHeight || frame.Empty() || mFrames >= mFrameCount)
+    {
+        return false;
+    }
+    const size_t count = size_t(mWidth) * mHeight;
+    const u32 eighth = std::min(u32(u64(mFrames) * 8 / mFrameCount), 7u);
+    // The ring's slot of the frame `back` frames before this one.
+    auto slot = [this](u32 back) { return (mFrames + kRing - back) % kRing; };
+    const u32 now = slot(0);
+    for (size_t i = 0; i < count; ++i)
+    {
+        const float* p = &frame.rgba[i * 4];
+        const float level = (LinearToSrgb(p[0]) + LinearToSrgb(p[1]) + LinearToSrgb(p[2])) * (255.0f / 3.0f);
+        float* levels = &mLevels[i * kRing];
+        if (mFrames >= 2)
+        {
+            mFlick[i] += std::abs(levels[slot(1)] - 0.5f * (levels[slot(2)] + level));
+        }
+        if (mFrames >= kRing)
+        {
+            mWide[i] += std::abs(levels[slot(kWideStride)] - 0.5f * (levels[now] + level)); // levels[now]: kRing back
+        }
+        mEighths[i * 8 + eighth] += level;
+        levels[now] = level;
+    }
+    ++mEighthFrames[eighth];
+    ++mFrames;
+    return true;
+}
+
+FlickerResult FlickerMeter::Finish(const FlickerOptions& options) const
+{
+    FlickerResult result;
+    result.frames = mFrames;
+    result.width = mWidth;
+    result.height = mHeight;
+    if (mFrames < kLeastFrames)
+    {
+        return result;
+    }
+    const u32 rows = mHeight - std::min(options.ignoreBottomRows, mHeight);
+    const size_t count = size_t(mWidth) * rows;
+    if (count == 0)
+    {
+        return result;
+    }
+    std::vector<float> flick(count);
+    std::vector<float> wide(count);
+    std::vector<float> swing(count);
+    double flickSum = 0.0;
+    double wideSum = 0.0;
+    double swingSum = 0.0;
+    for (size_t i = 0; i < count; ++i)
+    {
+        flick[i] = mFlick[i] / float(mFrames - 2);
+        wide[i] = mWide[i] / float(mFrames - 2 * kWideStride);
+        wideSum += wide[i];
+        double mean = 0.0;
+        double square = 0.0;
+        u32 parts = 0;
+        for (u32 e = 0; e < 8; ++e)
+        {
+            if (mEighthFrames[e] > 0)
+            {
+                const double m = double(mEighths[i * 8 + e]) / double(mEighthFrames[e]);
+                mean += m;
+                square += m * m;
+                ++parts;
+            }
+        }
+        mean /= double(parts);
+        swing[i] = float(std::sqrt(std::max(square / double(parts) - mean * mean, 0.0)));
+        flickSum += flick[i];
+        swingSum += swing[i];
+    }
+    auto percentile = [count](std::vector<float> values, double share)
+    {
+        const size_t at = std::min(size_t(share * double(count)), count - 1);
+        std::nth_element(values.begin(), values.begin() + std::ptrdiff_t(at), values.end());
+        return double(values[at]);
+    };
+    result.flickMean = flickSum / double(count);
+    result.flickP50 = percentile(flick, 0.5);
+    result.flickP90 = percentile(flick, 0.9);
+    result.flickP99 = percentile(flick, 0.99);
+    result.flickP999 = percentile(flick, 0.999);
+    result.flickMax = double(*std::max_element(flick.begin(), flick.end()));
+    result.wideMean = wideSum / double(count);
+    result.wideP99 = percentile(wide, 0.99);
+    result.wideP999 = percentile(wide, 0.999);
+    result.wideMax = double(*std::max_element(wide.begin(), wide.end()));
+    result.swingMean = swingSum / double(count);
+    result.swingP99 = percentile(swing, 0.99);
+    result.swingP999 = percentile(swing, 0.999);
+    result.swingMax = double(*std::max_element(swing.begin(), swing.end()));
+
+    // The flickering pixels' 8-connected regions: union-find, each pixel joined to those right of and below it.
+    std::vector<u8> flickers(count);
+    std::vector<u32> parent(count);
+    for (size_t i = 0; i < count; ++i)
+    {
+        flickers[i] =
+            flick[i] > options.threshold || wide[i] > options.threshold || swing[i] > 2.0f * options.threshold ? 1 : 0;
+        parent[i] = u32(i);
+        result.flickeringPixels += flickers[i];
+    }
+    result.flickeringFraction = double(result.flickeringPixels) / double(count);
+    auto find = [&](u32 v)
+    {
+        while (parent[v] != v)
+        {
+            parent[v] = parent[parent[v]];
+            v = parent[v];
+        }
+        return v;
+    };
+    auto join = [&](size_t a, size_t b)
+    {
+        if (flickers[a] != 0 && flickers[b] != 0)
+        {
+            parent[find(u32(a))] = find(u32(b));
+        }
+    };
+    for (u32 y = 0; y < rows; ++y)
+    {
+        for (u32 x = 0; x < mWidth; ++x)
+        {
+            const size_t i = size_t(y) * mWidth + x;
+            if (x + 1 < mWidth)
+            {
+                join(i, i + 1);
+            }
+            if (y + 1 < rows)
+            {
+                join(i, i + mWidth);
+                if (x + 1 < mWidth)
+                {
+                    join(i, i + mWidth + 1);
+                }
+                if (x > 0)
+                {
+                    join(i, i + mWidth - 1);
+                }
+            }
+        }
+    }
+    std::vector<u32> spotOf(count, ~0u);
+    for (u32 y = 0; y < rows; ++y)
+    {
+        for (u32 x = 0; x < mWidth; ++x)
+        {
+            const size_t i = size_t(y) * mWidth + x;
+            if (flickers[i] == 0)
+            {
+                continue;
+            }
+            const u32 root = find(u32(i));
+            if (spotOf[root] == ~0u)
+            {
+                spotOf[root] = u32(result.spots.size());
+                result.spots.push_back({.x0 = x, .y0 = y, .x1 = x + 1, .y1 = y + 1});
+            }
+            FlickerSpot& spot = result.spots[spotOf[root]];
+            spot.x0 = std::min(spot.x0, x);
+            spot.y0 = std::min(spot.y0, y);
+            spot.x1 = std::max(spot.x1, x + 1);
+            spot.y1 = std::max(spot.y1, y + 1);
+            ++spot.pixels;
+            spot.strength += double(flick[i]) + double(wide[i]) + double(swing[i]);
+        }
+    }
+    std::erase_if(result.spots, [&](const FlickerSpot& s) { return s.pixels < options.minSpotPixels; });
+    std::sort(result.spots.begin(), result.spots.end(),
+              [](const FlickerSpot& a, const FlickerSpot& b) { return a.strength > b.strength; });
+    for (const FlickerSpot& spot : result.spots)
+    {
+        result.spotPixels += spot.pixels;
+    }
+    result.map = Image(mWidth, mHeight);
+    for (size_t i = 0; i < count; ++i)
+    {
+        float* p = &result.map.rgba[i * 4];
+        p[0] = flick[i] / 6.4f;
+        p[1] = swing[i] / 6.4f;
+        p[2] = wide[i] / 6.4f;
+        p[3] = 1.0f;
+    }
+    return result;
+}
+
 ImageCompareResult CompareImages(const Image& reference, const Image& test, const ImageCompareOptions& options)
 {
     ImageCompareResult result;

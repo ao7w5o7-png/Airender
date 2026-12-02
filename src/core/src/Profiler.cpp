@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <format>
 
 #if defined(_WIN32)
@@ -16,17 +17,112 @@
 namespace air
 {
 
+namespace
+{
+constexpr size_t kNameBytes = 64; // longer scope names are truncated
+constexpr u32 kChunkEvents = 256; // events per chunk of a thread's buffer
+constexpr u32 kMaxDepth = 64;     // deeper scopes are not recorded
+
+void CopyName(char (&to)[kNameBytes], std::string_view name)
+{
+    const size_t n = std::min(name.size(), kNameBytes - 1);
+    std::memcpy(to, name.data(), n);
+    to[n] = '\0';
+}
+} // namespace
+
+// One thread's events: the thread appends to a chain of chunks and publishes each event with a
+// release store of the chunk's count; EndFrame() reads behind it (single producer, single consumer,
+// no lock) and frees the chunks the thread has moved past.
 struct Profiler::ThreadBuffer
 {
+    struct Event
+    {
+        char name[kNameBytes];
+        u32 depth;
+        double startMs; // since the profiler epoch
+        double durationMs;
+    };
+    struct Chunk
+    {
+        Event events[kChunkEvents];
+        std::atomic<u32> count{0};
+        std::atomic<Chunk*> next{nullptr};
+    };
     struct Open
     {
-        std::string name;
+        char name[kNameBytes];
         double startMs;
     };
-    std::mutex mutex; // guards done and name; stack is only touched by the owning thread
-    std::string name;
-    std::vector<Open> stack;
-    std::vector<CpuEvent> done; // startMs absolute (since the profiler epoch)
+
+    ThreadBuffer() : write(new Chunk), read(write) {}
+    ~ThreadBuffer()
+    {
+        for (Chunk* chunk = read; chunk;)
+        {
+            Chunk* next = chunk->next.load(std::memory_order_acquire);
+            delete chunk;
+            chunk = next;
+        }
+    }
+
+    // Owner thread only.
+    Open stack[kMaxDepth];
+    u32 depth = 0; // open scopes, recorded or not
+    Chunk* write;
+
+    void Append(const Open& open, u32 eventDepth, double endMs)
+    {
+        Chunk* chunk = write;
+        u32 n = chunk->count.load(std::memory_order_relaxed);
+        if (n == kChunkEvents)
+        {
+            Chunk* fresh = new Chunk;
+            chunk->next.store(fresh, std::memory_order_release); // the reader may free `chunk` from now on
+            write = chunk = fresh;
+            n = 0;
+        }
+        Event& event = chunk->events[n];
+        std::memcpy(event.name, open.name, kNameBytes);
+        event.depth = eventDepth;
+        event.startMs = open.startMs;
+        event.durationMs = endMs - open.startMs;
+        chunk->count.store(n + 1, std::memory_order_release);
+    }
+
+    // The reader (EndFrame, under Profiler::mMutex).
+    Chunk* read;
+    u32 readIndex = 0;
+    std::string name; // guarded by Profiler::mMutex
+
+    template <typename Fn> void Drain(Fn&& fn)
+    {
+        for (;;)
+        {
+            const u32 n = read->count.load(std::memory_order_acquire);
+            while (readIndex < n)
+            {
+                fn(read->events[readIndex++]);
+            }
+            if (readIndex < kChunkEvents)
+            {
+                return;
+            }
+            Chunk* next = read->next.load(std::memory_order_acquire);
+            if (!next)
+            {
+                return; // the thread has not started its next chunk yet
+            }
+            delete read;
+            read = next;
+            readIndex = 0;
+        }
+    }
+    bool IsDrained() const
+    {
+        return readIndex == read->count.load(std::memory_order_acquire) &&
+               (readIndex < kChunkEvents || read->next.load(std::memory_order_acquire) == nullptr);
+    }
 };
 
 namespace
@@ -58,7 +154,7 @@ Profiler::ThreadBuffer& Profiler::LocalBuffer()
     if (!tlsBuffer)
     {
         tlsBuffer = std::make_shared<ThreadBuffer>();
-        std::lock_guard lock(mMutex);
+        std::lock_guard lock(mMutex); // once per thread
         tlsBuffer->name = std::format("Thread {}", mThreads.size());
         mThreads.push_back(tlsBuffer);
     }
@@ -68,28 +164,34 @@ Profiler::ThreadBuffer& Profiler::LocalBuffer()
 void Profiler::SetThreadName(std::string name)
 {
     ThreadBuffer& buffer = LocalBuffer();
-    std::lock_guard lock(buffer.mutex);
+    std::lock_guard lock(mMutex);
     buffer.name = std::move(name);
 }
 
 void Profiler::BeginScope(std::string_view name)
 {
     ThreadBuffer& buffer = LocalBuffer();
-    buffer.stack.push_back({std::string(name), NowMs()});
+    if (buffer.depth < kMaxDepth)
+    {
+        ThreadBuffer::Open& open = buffer.stack[buffer.depth];
+        CopyName(open.name, name);
+        open.startMs = NowMs();
+    }
+    ++buffer.depth;
 }
 
 void Profiler::EndScope()
 {
     ThreadBuffer& buffer = LocalBuffer();
-    if (buffer.stack.empty())
+    if (buffer.depth == 0)
     {
         return; // profiling was enabled inside the scope
     }
-    ThreadBuffer::Open open = std::move(buffer.stack.back());
-    buffer.stack.pop_back();
-    const double end = NowMs();
-    std::lock_guard lock(buffer.mutex);
-    buffer.done.push_back({std::move(open.name), 0, u32(buffer.stack.size()), open.startMs, end - open.startMs});
+    --buffer.depth;
+    if (buffer.depth < kMaxDepth)
+    {
+        buffer.Append(buffer.stack[buffer.depth], buffer.depth, NowMs());
+    }
 }
 
 void Profiler::BeginFrame()
@@ -105,25 +207,19 @@ void Profiler::EndFrame()
     std::lock_guard lock(mMutex);
     frame.frameIndex = mFrameIndex++;
     frame.durationMs = end - mFrameStartMs;
-    // Threads that exited and recorded nothing are dropped from the list.
+    // Threads that exited and have nothing left to read are dropped from the list.
     std::erase_if(mThreads,
-                  [](const std::shared_ptr<ThreadBuffer>& t)
-                  {
-                      std::lock_guard bufferLock(t->mutex);
-                      return t.use_count() == 1 && t->done.empty();
-                  });
+                  [](const std::shared_ptr<ThreadBuffer>& t) { return t.use_count() == 1 && t->IsDrained(); });
     for (u32 i = 0; i < mThreads.size(); ++i)
     {
         ThreadBuffer& buffer = *mThreads[i];
-        std::lock_guard bufferLock(buffer.mutex);
         frame.threadNames.push_back(buffer.name);
-        for (CpuEvent& event : buffer.done)
-        {
-            event.thread = i;
-            event.startMs -= mFrameStartMs;
-            frame.events.push_back(std::move(event));
-        }
-        buffer.done.clear();
+        buffer.Drain(
+            [&](const ThreadBuffer::Event& event)
+            {
+                frame.events.push_back(
+                    {std::string(event.name), i, event.depth, event.startMs - mFrameStartMs, event.durationMs});
+            });
     }
     std::stable_sort(frame.events.begin(), frame.events.end(), [](const CpuEvent& a, const CpuEvent& b)
                      { return a.thread != b.thread ? a.thread < b.thread : a.startMs < b.startMs; });
@@ -146,6 +242,8 @@ ProcessMemory GetProcessMemory()
     {
         memory.residentBytes = counters.WorkingSetSize;
         memory.peakResidentBytes = counters.PeakWorkingSetSize;
+        memory.committedBytes = counters.PagefileUsage;
+        memory.peakCommittedBytes = counters.PeakPagefileUsage;
     }
 #else
     std::ifstream status("/proc/self/status");

@@ -172,10 +172,11 @@ json::Value MemoryJson(const FrameCapture& capture)
             json::Value h = json::Value::MakeObject();
             h["id"] = HexId(heap.id);
             h["location"] = rhi::ToString(pool.location);
-            h["category"] = HeapCategoryName(pool.memoryTypeKey);
+            h["category"] = PoolName(pool);
             h["memoryTypeKey"] = pool.memoryTypeKey;
             h["size"] = heap.size;
             h["used"] = heap.usedBytes;
+            h["largestFree"] = heap.largestFreeBytes;
             h["allocations"] = heap.allocationCount;
             h["dedicated"] = heap.dedicated;
             h["resident"] = heap.resident;

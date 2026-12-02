@@ -4,9 +4,11 @@
 #
 # Each .hlsl file holds one entry point (docs/coding-standards.md §8). Its kind is detected from the
 # source: files with [shader("...")] attributes are ray tracing libraries (lib_6_6), files with
-# [numthreads(...)] are compute shaders with entry point Main (cs_6_6). A line
-# `// air-shader-target: lib_6_9` (or cs_6_x) sets the kind and profile explicitly, for variants that
-# include a shared kernel or need a newer shader model; `// air-shader-dxil-only` skips SPIR-V.
+# [outputtopology(...)] mesh shaders (ms_6_6), files with [numthreads(...)] compute shaders (cs_6_6); every
+# kind but libraries has the entry point Main. A line `// air-shader-target: lib_6_9` (or cs_6_x, and
+# for the raster stages vs_6_x / ps_6_x / ms_6_x / as_6_x, which vertex and pixel shaders must name) sets
+# the kind and profile explicitly, for variants that include a shared kernel or need a newer shader
+# model; `// air-shader-dxil-only` skips SPIR-V (the raster stages are DXIL only).
 # Shader Model 6.10 targets (cs_6_10: dx/linalg.h) are compiled by the preview dxc
 # (AIR_DXC_PREVIEW_EXECUTABLE, with 16-bit types) to DXIL only, and skipped without it.
 # Outputs:
@@ -81,17 +83,21 @@ function(air_compile_shaders)
         get_filename_component(stem "${source}" NAME_WE)
         get_filename_component(dir "${source}" DIRECTORY)
         file(READ "${source}" text)
-        if(text MATCHES "// air-shader-target: (lib|cs)_([0-9]+_[0-9]+)")
+        if(text MATCHES "// air-shader-target: (lib|cs|vs|ps|ms|as)_([0-9]+_[0-9]+)")
             set(kind ${CMAKE_MATCH_1})
             set(profile ${CMAKE_MATCH_1}_${CMAKE_MATCH_2})
         elseif(text MATCHES "\\[shader\\(\"")
             set(kind lib)
             set(profile lib_6_6)
+        elseif(text MATCHES "\\[outputtopology\\(")
+            set(kind ms)
+            set(profile ms_6_6)
         elseif(text MATCHES "\\[numthreads\\(")
             set(kind cs)
             set(profile cs_6_6)
         else()
-            message(FATAL_ERROR "${source}: no [shader(...)] or [numthreads(...)] entry point found")
+            message(FATAL_ERROR "${source}: no [shader(...)], [outputtopology(...)] or [numthreads(...)] entry point "
+                                "found (vertex and pixel shaders name theirs: // air-shader-target: ps_6_6)")
         endif()
         set(compiler "${AIR_DXC_EXECUTABLE}")
         set(previewArgs "")
@@ -121,7 +127,7 @@ function(air_compile_shaders)
             endif()
         endif()
         set(profileArgs -T ${profile})
-        if(kind STREQUAL "cs")
+        if(NOT kind STREQUAL "lib")
             list(APPEND profileArgs -E Main)
         elseif(profile STREQUAL "lib_6_6")
             # Payload access qualifiers are always on from 6.7; on for 6.6 libraries too, so a payload
@@ -141,19 +147,26 @@ function(air_compile_shaders)
         list(REMOVE_DUPLICATES watch)
 
         set(common ${profileArgs} -HV 2021 -WX -Wno-ignored-attributes -Zpr ${previewArgs} ${includeArgs} -I "${dir}")
+        # The preview runtime has DXR clustered geometry: ray queries of Shader Model 6.9 and later opt into
+        # it themselves (ClusterShared.h, AIR_RAYQUERY), earlier ones through their pipeline.
+        set(dxilArgs "")
+        if(AIR_D3D12_PREVIEW)
+            set(dxilArgs -D AIR_CLUSTERED_GEOMETRY=1)
+        endif()
         set(dxil "${outDir}/${stem}.${kind}.dxil")
         add_custom_command(
             OUTPUT "${dxil}"
             COMMAND ${CMAKE_COMMAND} -E make_directory "${outDir}" "${AIR_SHADER_OUTPUT_DIR}/pdb"
-            COMMAND "${compiler}" ${common} ${debugArgs} "${source}" -Fo "${dxil}"
+            COMMAND "${compiler}" ${common} ${dxilArgs} ${debugArgs} "${source}" -Fo "${dxil}"
             DEPENDS "${source}" ${localHeaders} ${depends}
             COMMENT "dxc ${ARG_NAME}/${stem}.${kind}.dxil"
             VERBATIM)
         list(APPEND outputs "${dxil}")
         air_add_shader_manifest_entry(NAME ${ARG_NAME} SOURCE "${source}" OUTPUT "${dxil}" FORMAT dxil
-                                      COMPILER "${compiler}" ARGS ${common} ${debugArgs} WATCH ${watch})
+                                      COMPILER "${compiler}" ARGS ${common} ${dxilArgs} ${debugArgs} WATCH ${watch})
 
-        if(AIR_RHI_VULKAN AND NOT text MATCHES "// air-shader-dxil-only" AND NOT previewArgs)
+        if(AIR_RHI_VULKAN AND NOT text MATCHES "// air-shader-dxil-only" AND NOT previewArgs
+           AND NOT kind MATCHES "^(vs|ps|ms|as)$")
             set(spv "${outDir}/${stem}.${kind}.spv")
             add_custom_command(
                 OUTPUT "${spv}"

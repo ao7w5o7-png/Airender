@@ -105,11 +105,22 @@ EditorApp::~EditorApp()
 
 bool EditorApp::LoadScene(const std::string& name)
 {
+    std::error_code ec;
+    const std::filesystem::file_time_type fileTime =
+        renderer::IsModelFile(name) ? std::filesystem::last_write_time(name, ec) : std::filesystem::file_time_type{};
     std::string problem;
     std::optional<renderer::SceneDesc> desc = renderer::MakeScene(name, &problem);
     if (!desc)
     {
         AIR_LOG(Error, "Editor", "{}", problem);
+        return false;
+    }
+    if (!desc->clusterInstances.empty() && !mDevice.GetCapabilities().clusteredGeometry)
+    {
+        AIR_LOG(Error, "Editor",
+                "scene '{}' has clustered meshes: they need DXR clustered geometry (D3D12 with the "
+                "preview Agility SDK and a driver that supports it; docs/architecture.md §8.22)",
+                name);
         return false;
     }
     mNeuralReport.clear();
@@ -120,16 +131,31 @@ bool EditorApp::LoadScene(const std::string& name)
     }
     mDevice.WaitIdle(); // the GPU may still read the old scene
     mScene.reset();
-    mScene = std::make_unique<renderer::Scene>(mDevice, std::move(*desc));
+    mScene = std::make_unique<renderer::Scene>(mDevice, std::move(*desc), mOptions.clusters);
+    mScene->SetAsyncRebuilds(mOptions.asyncSceneRebuilds);
     mSceneName = name;
+    mDevice.SetCrashContext("scene", name); // named in a GPU crash dump
     mCamera = mScene->Desc().camera;
+    mSceneFileTime = fileTime;
+    mSceneFileCamera = mCamera;
     mSceneTop = renderer::HighestPoint(mScene->Desc());
     mSkyEdit.reset();
     mCloudsEdit.reset();
     mVolumesEdit.reset();
-    AIR_LOG(Info, "Editor", "scene '{}': {} triangles, {} instances, {} materials", name, mScene->GetTriangleCount(),
-            mScene->Desc().instances.size(), mScene->Desc().materials.size());
+    AIR_LOG(Info, "Editor", "scene '{}': {} triangles, {} instances, {} clustered instances, {} materials", name,
+            mScene->GetTriangleCount(), mScene->Desc().instances.size(), mScene->Desc().clusterInstances.size(),
+            mScene->Desc().materials.size());
     return true;
+}
+
+void EditorApp::SetClusterLodError(float pixels, float shadowPixels)
+{
+    mOptions.clusters.lodPixels = std::clamp(pixels, 0.1f, 64.0f);
+    mOptions.clusters.shadowLodPixels = std::clamp(shadowPixels, 0.1f, 64.0f);
+    if (mScene)
+    {
+        mScene->SetClusterSettings(mOptions.clusters);
+    }
 }
 
 void EditorApp::SetNeuralTextureMode(renderer::NeuralTextureMode mode)
@@ -177,7 +203,9 @@ void EditorApp::CreateRunner(u32 width, u32 height)
     desc.height = height;
     // With DLSS the path tracer renders below the output size and Ray Reconstruction upscales; under NRD
     // at mRenderScale, upsampled by TAA.
-    desc.renderScale = IsDlssEnabled() ? kDlssModes[mOptions.dlssMode].renderScale : nrdRealTime ? mRenderScale : 1.0f;
+    desc.renderScale = IsDlssEnabled() ? kDlssModes[ResolveDlssMode(mOptions.dlssMode, height)].renderScale
+                       : nrdRealTime   ? mRenderScale
+                                       : 1.0f;
     desc.shaderRoot = mOptions.shaderRoot;
     desc.graphConfig = graphConfig;
     desc.profile = true;
@@ -523,7 +551,11 @@ bool EditorApp::SaveScreenshot(const std::filesystem::path& path)
     // The output is display-encoded when the tonemap feature ran last.
     const bool displayEncoded = !mActiveFeatures.empty() && mActiveFeatures.back() == "tonemap";
     const bool ok = WritePpm(ppm, *image, !displayEncoded) && WritePfm(pfm, *image);
-    AIR_LOG(Info, "Editor", "{} {} and {}", ok ? "saved" : "could not save", ppm.string(), pfm.string());
+    // The camera in `aircli render --camera` syntax: the view can be rendered again.
+    const renderer::float3 target = mCamera.position + mCamera.Forward();
+    AIR_LOG(Info, "Editor", "{} {} and {} (--camera {:.4f},{:.4f},{:.4f},{:.4f},{:.4f},{:.4f},{:.1f})",
+            ok ? "saved" : "could not save", ppm.string(), pfm.string(), mCamera.position.x, mCamera.position.y,
+            mCamera.position.z, target.x, target.y, target.z, mCamera.verticalFov * 180.0f / 3.14159265f);
     return ok;
 }
 
@@ -598,10 +630,40 @@ void EditorApp::PollShaderReload()
     CreateRunner(desc.width, desc.height); // every feature reloads its shaders; parameters are kept
 }
 
+void EditorApp::PollSceneFile(float deltaSeconds)
+{
+    mSceneFileTimer += deltaSeconds;
+    if (!renderer::IsModelFile(mSceneName) || mSceneFileTimer < 0.5f)
+    {
+        return;
+    }
+    mSceneFileTimer = 0.0f;
+    std::error_code ec;
+    const std::filesystem::file_time_type time = std::filesystem::last_write_time(mSceneName, ec);
+    if (ec || time == mSceneFileTime)
+    {
+        return;
+    }
+    AIR_LOG(Info, "Editor", "'{}' changed: loading it again", mSceneName);
+    // The view follows the file's camera until it is moved here; then it stays where it was moved.
+    const renderer::Camera camera = mCamera;
+    const bool following = mCamera == mSceneFileCamera;
+    if (!LoadScene(mSceneName))
+    {
+        mSceneFileTime = time; // tried: wait for the next change
+        return;
+    }
+    if (!following)
+    {
+        mCamera = camera;
+    }
+}
+
 void EditorApp::BuildUi(float deltaSeconds)
 {
     // Before any window is built, like the resize below: a reload recreates the runner.
     PollShaderReload();
+    PollSceneFile(deltaSeconds);
     // Apply a viewport resize once the size stopped changing, for both a while and a few frames: one
     // slow frame (pipelines compiling at startup) must not commit a transient layout size such as
     // 1328x20. Done before any window is built so this frame's draw data only references the new
@@ -911,7 +973,7 @@ void EditorApp::BuildViewport(float deltaSeconds)
     }
     if (mViewportHovered)
     {
-        ImGui::SetItemTooltip("Hold right mouse: look around, WASD/QE: move, wheel: speed, Shift: fast");
+        ImGui::SetItemTooltip("WASD/QE: move, hold right mouse: look around, wheel: speed, Shift: fast");
     }
     UpdateCamera(deltaSeconds);
     ImGui::End();
@@ -924,42 +986,54 @@ void EditorApp::UpdateCamera(float deltaSeconds)
     {
         mMoveSpeed = std::clamp(mMoveSpeed * std::pow(1.2f, io.MouseWheel), 0.01f, 1000.0f);
     }
-    const bool looking = ImGui::IsMouseDown(ImGuiMouseButton_Right) && (mViewportHovered || io.WantCaptureMouse);
-    if (!looking || !(mViewportHovered || ImGui::IsMouseDragging(ImGuiMouseButton_Right)))
+    // The right mouse button turns the camera; WASD / QE move it without it, while the viewport is hovered or has
+    // the focus (not while a text field takes the keys, nor with Ctrl, which the shortcuts hold).
+    const bool looking = ImGui::IsMouseDown(ImGuiMouseButton_Right) && (mViewportHovered || io.WantCaptureMouse) &&
+                         (mViewportHovered || ImGui::IsMouseDragging(ImGuiMouseButton_Right));
+    const bool moving =
+        (looking || mViewportHovered || ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) &&
+        !io.WantTextInput && !io.KeyCtrl;
+    if (!looking && !moving)
     {
         return;
     }
     renderer::Camera camera = mCamera;
-    const float sensitivity = 0.0035f;
-    camera.yaw -= io.MouseDelta.x * sensitivity;
-    camera.pitch = std::clamp(camera.pitch - io.MouseDelta.y * sensitivity, -1.55f, 1.55f);
-    renderer::float3 move(0.0f);
-    if (ImGui::IsKeyDown(ImGuiKey_W))
+    if (looking)
     {
-        move += camera.Forward();
+        const float sensitivity = 0.0035f;
+        camera.yaw -= io.MouseDelta.x * sensitivity;
+        camera.pitch = std::clamp(camera.pitch - io.MouseDelta.y * sensitivity, -1.55f, 1.55f);
     }
-    if (ImGui::IsKeyDown(ImGuiKey_S))
+    if (moving)
     {
-        move -= camera.Forward();
+        renderer::float3 move(0.0f);
+        if (ImGui::IsKeyDown(ImGuiKey_W))
+        {
+            move += camera.Forward();
+        }
+        if (ImGui::IsKeyDown(ImGuiKey_S))
+        {
+            move -= camera.Forward();
+        }
+        if (ImGui::IsKeyDown(ImGuiKey_D))
+        {
+            move += camera.Right();
+        }
+        if (ImGui::IsKeyDown(ImGuiKey_A))
+        {
+            move -= camera.Right();
+        }
+        if (ImGui::IsKeyDown(ImGuiKey_E))
+        {
+            move += renderer::float3(0.0f, 1.0f, 0.0f);
+        }
+        if (ImGui::IsKeyDown(ImGuiKey_Q))
+        {
+            move -= renderer::float3(0.0f, 1.0f, 0.0f);
+        }
+        const float speed = mMoveSpeed * (io.KeyShift ? 4.0f : 1.0f) * deltaSeconds;
+        camera.position += move * speed;
     }
-    if (ImGui::IsKeyDown(ImGuiKey_D))
-    {
-        move += camera.Right();
-    }
-    if (ImGui::IsKeyDown(ImGuiKey_A))
-    {
-        move -= camera.Right();
-    }
-    if (ImGui::IsKeyDown(ImGuiKey_E))
-    {
-        move += renderer::float3(0.0f, 1.0f, 0.0f);
-    }
-    if (ImGui::IsKeyDown(ImGuiKey_Q))
-    {
-        move -= renderer::float3(0.0f, 1.0f, 0.0f);
-    }
-    const float speed = mMoveSpeed * (io.KeyShift ? 4.0f : 1.0f) * deltaSeconds;
-    camera.position += move * speed;
     mCamera = camera; // the path tracer restarts accumulation when the camera changes
 }
 
@@ -982,9 +1056,36 @@ void EditorApp::BuildScenePanel()
         ImGui::EndCombo();
     }
     ImGui::Text("%u triangles, %zu instances", mScene->GetTriangleCount(), mScene->Desc().instances.size());
+    if (!mScene->Desc().clusterInstances.empty())
+    {
+        const renderer::ClusterStats clusters = mScene->GetClusterStats();
+        ImGui::Text("Clustered: %zu instances, %.1f M triangles resident, %u groups loading",
+                    mScene->Desc().clusterInstances.size(), double(clusters.residentTriangles) / 1e6, clusters.loading);
+        float pixels = mOptions.clusters.lodPixels;
+        float shadowPixels = mOptions.clusters.shadowLodPixels;
+        bool changed = ImGui::SliderFloat("LOD error", &pixels, 0.25f, 8.0f, "%.2f px", ImGuiSliderFlags_Logarithmic);
+        ImGui::SetItemTooltip("The error a level of detail may show, in pixels of the render height (below the\n"
+                              "output's under DLSS): larger draws and keeps fewer triangles");
+        changed |= ImGui::SliderFloat("Shadow LOD error", &shadowPixels, 0.25f, 16.0f, "%.2f px",
+                                      ImGuiSliderFlags_Logarithmic);
+        ImGui::SetItemTooltip("The sun's shadow maps' casters (pathtracer.raster), in pixels of the output height;\n"
+                              "never finer than the view's level of detail");
+        if (changed)
+        {
+            SetClusterLodError(pixels, shadowPixels);
+        }
+        if (clusters.lodScale > 1.005f)
+        {
+            ImGui::TextDisabled("Level of detail %.2fx coarser to fit the cluster pools", double(clusters.lodScale));
+        }
+    }
     ImGui::Text("Geometry %s, %u emissive triangles, light power %.1f",
                 renderer::FormatBytes(mScene->GetGeometryBytes()).c_str(), mScene->Get().lightCount,
                 mScene->Get().lightPower);
+    if (mScene->IsRebuilding())
+    {
+        ImGui::TextDisabled("rebuilding the sky, clouds or volumes in the background...");
+    }
     if (!mScene->Desc().textureSets.empty())
     {
         constexpr const char* kModes[] = {"Off", "Decode on load", "Decode on sample"};
@@ -1390,7 +1491,11 @@ void EditorApp::BuildRenderPanel()
         if (denoiser == Denoiser::Dlss)
         {
             ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10.0f);
-            if (ImGui::BeginCombo("DLSS mode", kDlssModes[mOptions.dlssMode].name))
+            const u32 resolved = ResolveDlssMode(mOptions.dlssMode, mRunner->GetDesc().height);
+            const std::string current = mOptions.dlssMode == kDlssAuto
+                                            ? std::string("Auto (") + kDlssModes[resolved].name + ")"
+                                            : std::string(kDlssModes[mOptions.dlssMode].name);
+            if (ImGui::BeginCombo("DLSS mode", current.c_str()))
             {
                 for (u32 i = 0; i < std::size(kDlssModes); ++i)
                 {
@@ -1571,7 +1676,12 @@ void EditorApp::BuildDebugPanel()
              "Denoised by NRD in real time; accumulated, the converged reference."},
             {"GI specular", 17,
              "That light's specular part before the specular albedo (probe_gi view 3's reference).\n"
-             "Denoised by NRD in real time; accumulated, the converged reference."}};
+             "Denoised by NRD in real time; accumulated, the converged reference."},
+            {"Clusters", 18, "Each cluster of the clustered meshes in a colour of its own (other meshes grey)."},
+            {"Cluster LOD level", 19,
+             "The level of detail each clustered triangle comes from: blue the original triangles, through cyan,\n"
+             "green and yellow to red 8 levels coarser (other meshes grey)."},
+            {"Triangles", 20, "Each triangle in a colour of its own: how dense the geometry is on screen."}};
         u32* view = nullptr;
         float* scale = nullptr;
         bool* furnace = nullptr;

@@ -41,13 +41,93 @@ struct [raypayload] Payload
 
 // --- Integrator hooks ----------------------------------------------------------------------------
 
+#define AIR_PT_SUN_VISIBILITY 1 // ours reads the shadow maps of a rasterized first surface
 #include "SceneAccess.hlsli"
+
+// The rasterized first surface (kFlagRaster), set by TracePixel: the camera ray's hit comes from the
+// visibility buffer, and the sun lights that surface through its shadow maps.
+static bool gRasterPrimary;
+static uint2 gPixel;
+static uint gFrameIndex;
+static float3 gCameraPosition;
+static float3 gCameraForward;
+
+// The camera ray's hit from the visibility buffer: the rasterized triangle (the raster took the ray's
+// jitter), intersected with the ray for its distance and barycentrics. False where the ray runs along
+// the triangle's plane: the caller traces it.
+bool RasterHit(float3 origin, float3 direction, out HitInfo hit)
+{
+    hit.hit = false;
+    hit.t = -1.0f;
+    hit.instance = 0u;
+    hit.primitive = 0u;
+    hit.barycentrics = float2(0.0f, 0.0f);
+    Texture2D<uint2> visibility = ResourceDescriptorHeap[g.rasterVisibility];
+    uint2 v = visibility[gPixel];
+    if (v.x == 0u)
+    {
+        return true; // nothing: the ray leaves the scene
+    }
+    InstanceData instance = LoadInstance(v.x - 1u);
+    Vertex v0;
+    Vertex v1;
+    Vertex v2;
+    uint material;
+    LoadTriangle(instance, v.y, v0, v1, v2, material);
+    float3 p[3] = {v0.position, v1.position, v2.position};
+    for (uint k = 0u; k < 3u; ++k)
+    {
+        float4 q = float4(p[k], 1.0f);
+        p[k] = float3(dot(instance.objectToWorld0, q), dot(instance.objectToWorld1, q), dot(instance.objectToWorld2, q));
+    }
+    float3 e1 = p[1] - p[0];
+    float3 e2 = p[2] - p[0];
+    float3 pv = cross(direction, e2);
+    float det = dot(e1, pv);
+    if (det == 0.0f)
+    {
+        return false;
+    }
+    float inv = 1.0f / det;
+    float3 tv = origin - p[0];
+    float b1 = dot(tv, pv) * inv;
+    float3 qv = cross(tv, e1);
+    float b2 = dot(direction, qv) * inv;
+    float t = dot(e2, qv) * inv;
+    if (!(t > 0.0f))
+    {
+        return false;
+    }
+    // The pixel centre on the triangle's edge: the ray may pass just beside it. Keep the hit on it.
+    b1 = saturate(b1);
+    b2 = saturate(b2);
+    if (b1 + b2 > 1.0f)
+    {
+        float s = 1.0f / (b1 + b2);
+        b1 *= s;
+        b2 *= s;
+    }
+    hit.hit = true;
+    hit.t = t;
+    hit.instance = v.x - 1u;
+    hit.primitive = v.y;
+    hit.barycentrics = float2(b1, b2);
+    return true;
+}
 
 // Closest hits come from an inline ray query: TraceRay into the closest-hit shader measured 19-29%
 // slower on every test scene (it saves the megakernel's live state around each call), and twice as
 // slow in the ReSTIR GI variant, whose state is larger. Only the SER variant traces into hit objects.
 HitInfo TraceClosest(float3 origin, float3 direction, uint bounce)
 {
+    if (bounce == 0u && gRasterPrimary)
+    {
+        HitInfo raster;
+        if (RasterHit(origin, direction, raster))
+        {
+            return raster;
+        }
+    }
     RaytracingAccelerationStructure scene = ResourceDescriptorHeap[g.tlas];
     RayDesc ray;
     ray.Origin = origin;
@@ -61,7 +141,7 @@ HitInfo TraceClosest(float3 origin, float3 direction, uint bounce)
     // so neighbouring threads shade unrelated materials; after reordering a warp mostly shades one,
     // which keeps its loads and branches coherent. The ray is traced inline for the alpha test of
     // cutouts (Cutout.hlsli), the hit object made from the query's result.
-    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
+    AIR_RAYQUERY(RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES) query;
     query.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, ray);
     while (query.Proceed())
     {
@@ -80,12 +160,12 @@ HitInfo TraceClosest(float3 origin, float3 direction, uint bounce)
     hit.hit = hitObject.IsHit();
     hit.t = hit.hit ? hitObject.GetRayTCurrent() : -1.0f;
     hit.instance = hitObject.GetInstanceID();
-    hit.primitive = hitObject.GetPrimitiveIndex();
+    hit.primitive = ClusterHitPrimitive(hitObject.GetPrimitiveIndex(), hitObject.GetGeometryIndex());
     BuiltInTriangleIntersectionAttributes attributes;
     hitObject.GetAttributes(attributes);
     hit.barycentrics = attributes.barycentrics;
 #else
-    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
+    AIR_RAYQUERY(RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES) query;
     query.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, ray);
     while (query.Proceed())
     {
@@ -98,10 +178,57 @@ HitInfo TraceClosest(float3 origin, float3 direction, uint bounce)
     hit.hit = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
     hit.t = hit.hit ? query.CommittedRayT() : -1.0f;
     hit.instance = hit.hit ? query.CommittedInstanceID() : 0u;
-    hit.primitive = hit.hit ? query.CommittedPrimitiveIndex() : 0u;
+    hit.primitive = hit.hit ? ClusterHitPrimitive(query.CommittedPrimitiveIndex(), query.CommittedGeometryIndex()) : 0u;
     hit.barycentrics = hit.hit ? query.CommittedTriangleBarycentrics() : float2(0.0f, 0.0f);
 #endif
     return hit;
+}
+
+#include "RasterShadows.hlsli"
+
+// Shadow rays a sharp shadow's edge takes across the sun's disc (SunDiscVisibility).
+static const uint kSunEdgeRays = 8u;
+
+float3 SampleSunDirection(SkyData sky, float2 u); // SkyLookup.hlsli, included with the integrator below
+
+// How much of the sun's disc a point on a sharp shadow's edge sees: kSunEdgeRays rays through a Fibonacci
+// lattice over the disc (equal areas), shifted per pixel and frame. One ray there gave each pixel all or
+// nothing, noise a denoiser smooths while the camera stands still; moving, its history is short and the edges
+// of every shadow (most of all a carved railing's on stairs) sparkled. A fraction is nearly what the
+// accumulated rays give, in one frame. The direction the caller sampled weighs the light: the disc spans half
+// a degree, its BSDF barely changes across it.
+float SunDiscVisibility(float3 origin, SkyData sky)
+{
+    float2 shift = float2(InterleavedGradientNoise(gPixel, gFrameIndex),
+                          InterleavedGradientNoise(gPixel + uint2(17u, 31u), gFrameIndex));
+    uint visible = 0u;
+    for (uint i = 0u; i < kSunEdgeRays; ++i)
+    {
+        float2 u = frac(float2((float(i) + 0.5f) / float(kSunEdgeRays), float(i) * 0.618033989f) + shift);
+        visible += TraceVisible(origin, SampleSunDirection(sky, u), 1e30f) ? 1u : 0u;
+    }
+    return float(visible) / float(kSunEdgeRays);
+}
+
+// The sun's visibility at a surface vertex (Integrator.hlsli): at a rasterized first surface its shadow
+// maps where they reach it, rays across the disc on a sharp shadow's edge, else a shadow ray.
+float SunVisibility(float3 origin, float3 direction, float3 normal, uint bounce)
+{
+    if (bounce == 0u && gRasterPrimary && g.rasterShadows != kInvalidIndex)
+    {
+        StructuredBuffer<FrameData> frames = ResourceDescriptorHeap[g.frameData];
+        float visible = SunShadowMapVisibility(frames[g.frameSlot].raster, g.rasterShadows, origin, normal,
+                                               dot(origin - gCameraPosition, gCameraForward), gPixel, gFrameIndex);
+        if (visible >= 0.0f)
+        {
+            return visible;
+        }
+        if (visible == kSunShadowEdge)
+        {
+            return SunDiscVisibility(origin, frames[g.frameSlot].sky);
+        }
+    }
+    return TraceVisible(origin, direction, 1e30f) ? 1.0f : 0.0f;
 }
 
 #if AIR_PT_NRC
@@ -181,7 +308,7 @@ uint CountIntersections(float3 origin, float3 direction)
     ray.Direction = direction;
     ray.TMin = 0.0f;
     ray.TMax = 1e30f;
-    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
+    AIR_RAYQUERY(RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES) query;
     query.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, ray);
     uint count = 0;
     while (query.Proceed())
@@ -200,10 +327,52 @@ float3 Demodulate(float3 light, float3 albedo)
     return select(albedo > 1e-3f, light / max(albedo, 1e-3f), float3(0.0f, 0.0f, 0.0f));
 }
 
+// A colour of its own for a hash, never dark.
+float3 DebugColor(uint key)
+{
+    uint h = Pcg(key);
+    return 0.2f + 0.8f * float3(float(h & 0xFFu), float((h >> 8u) & 0xFFu), float((h >> 16u) & 0xFFu)) / 255.0f;
+}
+
+// kDebugClusters, kDebugClusterLevels, kDebugTriangles at the first hit, lit by a fixed light so shapes read.
+float3 ClusterDebugValue(uint view, PathSample s)
+{
+    if (!s.hit || s.instance == kInvalidIndex)
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+    float light = 0.4f + 0.6f * saturate(0.5f + 0.5f * dot(s.normal, float3(0.37f, 0.84f, 0.4f)));
+    InstanceData instance = LoadInstance(s.instance);
+    float3 color = float3(0.5f, 0.5f, 0.5f);
+    if (view == kDebugTriangles)
+    {
+        color = DebugColor(s.instance * 0x9E3779B9u ^ s.primitive);
+    }
+    else if ((instance.flags & kInstanceClustered) != 0u)
+    {
+        uint slot = s.primitive >> kClusterTriangleBits;
+        if (view == kDebugClusters)
+        {
+            color = DebugColor(slot ^ 0x5bd1e995u);
+        }
+        else
+        {
+            // Blue (the original triangles) through cyan, green and yellow to red 8 levels coarser.
+            StructuredBuffer<ClusterSlotData> slots = ResourceDescriptorHeap[NonUniformResourceIndex(instance.vertexBuffer)];
+            float t = saturate(float(ClusterLevel(slots[slot].counts) + 1u) / 9.0f);
+            color = saturate(float3(1.5f - abs(4.0f * t - 3.0f), 1.5f - abs(4.0f * t - 2.0f), 1.5f - abs(4.0f * t - 1.0f)));
+        }
+    }
+    return color * light;
+}
+
 float3 DebugValue(uint view, PathSample s, float intersections, FrameData f)
 {
     switch (view)
     {
+    case kDebugClusters:
+    case kDebugClusterLevels:
+    case kDebugTriangles: return ClusterDebugValue(view, s);
     case kDebugNormals: return s.hit ? s.normal * 0.5f + 0.5f : float3(0.0f, 0.0f, 0.0f);
     case kDebugBaseColor: return s.material.baseColor;
     case kDebugRoughness: return s.material.roughness;
@@ -304,6 +473,11 @@ void TracePixel(uint2 pixel)
         return;
     }
     float2 size = float2(f.width, f.height);
+    gRasterPrimary = (f.flags & kFlagRaster) != 0u;
+    gPixel = pixel;
+    gFrameIndex = f.frameIndex;
+    gCameraPosition = f.camera.position.xyz;
+    gCameraForward = f.camera.forward.xyz;
 
     IntegratorParams params;
     params.sky = f.sky;
@@ -324,6 +498,8 @@ void TracePixel(uint2 pixel)
     params.volumeEvents = f.volumeEvents;
     params.nrcSpread = f.nrc.spread;
     params.nrcSlot = 0u;
+    params.regularization = f.regularization;
+    params.pixelSpread = (f.flags & kFlagTextureFilter) != 0u ? 2.0f * f.camera.position.w / float(f.height) : 0.0f;
     params.nrcRecords = f.nrc.recordsPerPath;
     uint nrcFlags = 0u; // of the first sample: its pixel's training path, if it traces one
 #if AIR_PT_VOLUME_SHADOWS
@@ -534,7 +710,7 @@ void ClosestHit(inout Payload payload, in BuiltInTriangleIntersectionAttributes 
 {
     payload.t = RayTCurrent();
     payload.instance = InstanceID();
-    payload.primitive = PrimitiveIndex();
+    payload.primitive = ClusterHitPrimitive(PrimitiveIndex(), GeometryIndex());
     payload.barycentrics = attributes.barycentrics;
 }
 #endif

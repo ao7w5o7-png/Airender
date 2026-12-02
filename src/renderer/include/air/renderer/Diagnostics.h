@@ -20,7 +20,10 @@ json::Value ToJson(const CpuFrame& frame);
 // "1.50 GiB", "640.0 KiB", ...
 std::string FormatBytes(u64 bytes);
 const char* ToString(rhi::ResourceInfo::Kind kind);
-// What an allocator pool holds: "Buffers", "RT/DS textures", "Textures", "Mixed (transient)".
+// What an allocator pool holds (rhi::HeapCategory): "Resources" (placed buffers and textures), "Heaps
+// (transient)" (Device::CreateHeap), or a tier-1 category: "Buffers", "RT/DS textures", "Textures".
 const char* HeapCategoryName(u32 memoryTypeKey);
+// The category, plus " (small)" for the pool of small allocations of its memory type.
+std::string PoolName(const rhi::GpuMemoryAllocator::PoolStats& pool);
 
 } // namespace air::renderer

@@ -294,10 +294,12 @@ void ReSTIR::AddPasses(rdg::RenderGraph& graph, const ReSTIRSettings& settings, 
         const rdg::BufferRef initial = mGiInitialRef;
         const rdg::BufferRef temporal = transient(sizeof(gpu::GiReservoir), "PathTracer.ReSTIRGI.TemporalReservoirs");
         const u32 temporalFlag = mUseGiHistory ? gpu::kReSTIRTemporal : 0u;
+        const float giConfidence = float(std::clamp(settings.giMaxConfidence, 1u, 254u));
         addPass("PathTracer.ReSTIRGI.Temporal", p.giTemporal, unbiased | temporalFlag,
                 {hits, initial, previousHits, lastHistory}, {temporal}, false, false,
                 [=](rdg::PassContext& ctx, gpu::ReSTIRConstants& c)
                 {
+                    c.maxConfidence = giConfidence;
                     c.input = ctx.SRV(initial);
                     if (lastHistory.IsValid())
                     {

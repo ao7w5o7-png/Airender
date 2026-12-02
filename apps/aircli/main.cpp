@@ -5,13 +5,18 @@
 //   aircli render   [--backend null|d3d12|vulkan] [--features a,b] [--set feature.param=value]...
 //                   [--frames N] [--width W] [--height H] [--render-scale S] [--shaders DIR]
 //                   [--dump-graph out.dot] [--dump-commands] [--report out.json] [--profile] [--no-validation]
-//                   [--no-async-compute] [--no-transient-pool] [--html profile.html]   (report of the last frame)
+//                   [--no-async-compute] [--no-transient-pool] [--no-aliasing]   (every transient in memory
+//                                    of its own: rules out aliasing) [--html profile.html]   (report of the last frame)
+//                   [--alloc-sites N]   (the last frame's N busiest heap allocation call sites, slow)
+//                   [--vram-budget MIB]   (caps the video memory budget the memory kept for reuse follows)
 //                   [--no-tight-alignment]   (D3D12: pack small buffers, the fallback without driver support)
+//                   [--no-clustered-geometry]   (D3D12: no DXR clustered geometry: clustered scenes cannot load)
 //                   [--gpu-validation]   (D3D12 GPU-based validation, slow)
+//                   [--crash-dumps off|on|full]   (D3D12: what a GPU crash leaves in out/crashes, .dxdmp)
 //                   [--scene NAME] [--output image.pfm|image.ppm]   (aircli scenes lists them)
 //                   [--output-frames N]   (also the N - 1 frames before the last: image.<frame>.pfm)
-//                   [--camera-motion RIGHT,UP,FORWARD[,YAW[,PITCH[,FRAMES]]]]   (every frame: metres, degrees;
-//                                    FRAMES: only the first so many, then still)
+//                   [--camera-motion RIGHT,UP,FORWARD[,YAW[,PITCH[,FRAMES[,START]]]]]   (every frame: metres,
+//                                    degrees; FRAMES: only so many, then still; START: still for so many first)
 //                   [--sun ELEVATION,AZIMUTH] [--aerosols DEPTH]   (physical sky, degrees)
 //                   [--clouds COVERAGE[,BOTTOM,TOP[,WIND[,HEADING]]]] [--clouds-exact]   (cloud layer; 0: none)
 //                   [--cirrus COVERAGE[,ALTITUDE[,DEPTH]]]   (the high cirrus over the layer; 0: none)
@@ -20,19 +25,35 @@
 //                   [--volume-at X,Y,Z[,SIZE]]...   (smoke or clouds of voxels among the surfaces)
 //                   [--neural-textures off|load|sample[,BPP[,STEPS]]] [--ntc-cache DIR]   (LibNTC)
 //                   [--model FILE[,X,Y,Z[,HEIGHT[,YAW]]]]...   (a glTF, FBX or OBJ model into the scene)
+//                   [--lod-error PIXELS[,SHADOW_PIXELS[,OFFSCREEN_SCALE]]] [--cluster-memory GEOMETRY_MIB[,CLAS_MIB]]
+//                   [--stream-frames N]   (clustered meshes: level of detail error in the view, in pixels of
+//                                    the render height; of the shadow maps' casters, of the output height;
+//                                    how much coarser out of view; pools; frames rendered first while their
+//                                    detail streams in, 0: none)
 //   aircli features                         list available features and their parameters (JSON)
 //   aircli scenes                           list built-in scenes and their sizes (JSON)
 //   aircli reference --output image.pfm [--scene NAME] [--width W] [--height H] [--spp N] [--bounces N]
 //                    [--furnace] [--no-nee] [--light-tree-bounces N] [--sun E,A] [--aerosols D]
 //                    [--clouds C[,B,T]] [--clouds-exact] [--cirrus C[,A,D]] [--cloud-events N] [--camera ...]
-//                    [--ev EV100] [--subsurface-model 0|1|2]
+//                    [--ev EV100] [--subsurface-model 0|1|2] [--regularize SHARE]
 //                    [--volume ...] [--volume-grid NAME] [--volume-at ...] [--volume-events N]
 //                    [--neural-textures ...] [--ntc-cache DIR]
 //                    [--volume-march [--frames N] [--probe-frames N] [--volume-step S]
 //                    [--volume-shadow-size N] [--volume-lights N]]   (the real-time volumes' method)
 //   aircli vdb FILE.vdb [--read GRID] [--max-resolution N]   the grids of an OpenVDB file (JSON); --read
 //                    reads one as a volume would and reports its voxels
+//   aircli clusters FILE.gltf [--cache FILE] [--budget MTRIANGLES] [--meshes] [--only M,..] [--levels M,..]
+//                    clusters a glTF's meshes at many levels of detail (or loads its cache) and reports the
+//                    result (JSON); --only clusters just those meshes, in memory; --levels reports those
+//                    meshes per level: triangles, errors, how far the normals lean from the faces
 //   aircli compare REF TEST [--diff out.ppm] [--max-rmse X] [--threshold T] [--max-differing F]
+//   aircli flicker IMAGE.ppm [--threshold LEVELS] [--min-spot PIXELS] [--ignore-bottom ROWS] [--map out.ppm]
+//                    [--top N]   the spots that flicker in the frames of `render --output IMAGE.ppm
+//                    --output-frames N` (IMAGE.<frame>.ppm and IMAGE.ppm, at least 32; JSON): per pixel what
+//                    changes from frame to frame, over frames 8 apart and slowly, of 255
+//   aircli triangle-sizes IMAGE.pfm   how many pixels the visible triangles of a pathtracer.debugView=20 image
+//                    cover (JSON; 18: clusters), written without tone mapping at the render size: render
+//                    --features pathtracer --set pathtracer.debugView=20 --output IMAGE.pfm
 //   aircli mlp-check [--backend d3d12] [--shaders DIR] [--samples N]   the GPU's neural network kernels
 //                    (float32 and linear algebra) against the CPU's (JSON; exit 1 when they disagree)
 //   aircli ntc-check [--backend d3d12] [--shaders DIR] [--bpp B] [--steps N] [--ntc-cache DIR]   neural
@@ -43,17 +64,20 @@
 //                         feature's shaders/SubsurfaceProfileNetwork.h)
 //                    against the random walk it learnt from: errors and albedos (JSON)
 //
-// `render` fails (exit 1) if any frame produced a validation error.
+// `render` fails (exit 1) if any frame produced a validation error or the device was lost (the report's
+// deviceLost names the crash dump it left).
 
 #include "air/core/Assert.h"
 #include "air/core/Image.h"
 #include "air/core/Json.h"
 #include "air/core/Log.h"
+#include "air/core/Memory.h"
 #include "air/core/Profiler.h"
 #include "air/core/TaskSystem.h"
 #include "air/features/pathtracer/NeuralCoat.h"
 #include "air/features/pathtracer/ReferenceRenderer.h"
 #include "air/features/pathtracer/SubsurfaceFit.h"
+#include "air/renderer/ClusterGeometry.h"
 #include "air/renderer/Diagnostics.h"
 #include "air/renderer/FrameRunner.h"
 #include "air/renderer/NeuralNetwork.h"
@@ -67,15 +91,18 @@
 #include "air/rhi/RHIDevice.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 using namespace air;
@@ -87,6 +114,12 @@ constexpr int kExitOk = 0;
 constexpr int kExitCheckFailed = 1;
 constexpr int kExitUsage = 2;
 
+// Where GPU crash dumps are kept (rhi::DeviceDesc::crashDumpDirectory), next to the other outputs.
+const char* const kCrashDumpDirectory = "out/crashes";
+
+// The whole command line, for a crash dump's context.
+std::string gCommandLine;
+
 int Usage()
 {
     std::fputs(
@@ -94,12 +127,16 @@ int Usage()
         "  aircli render [--backend null|d3d12|vulkan] [--features a,b] [--set feature.param=value]...\n"
         "                [--frames N] [--width W] [--height H] [--render-scale S] [--shaders DIR]\n"
         "                [--dump-graph out.dot] [--dump-commands] [--report out.json] [--profile]\n"
-        "                [--no-validation] [--no-async-compute] [--no-transient-pool] [--html profile.html]\n"
+        "                [--no-validation] [--no-async-compute] [--no-transient-pool] [--no-aliasing]\n"
+        "                [--alloc-sites N] [--vram-budget MIB]   (cap the video memory budget)\n"
+        "                [--html profile.html]\n"
         "                [--no-tight-alignment]   (D3D12: pack small buffers, the fallback without driver support)\n"
+        "                [--no-clustered-geometry]   (D3D12: without DXR clustered geometry)\n"
         "                [--gpu-validation]   (D3D12 GPU-based validation, slow)\n"
+        "                [--crash-dumps off|on|full]   (D3D12: GPU crash dumps in out/crashes, .dxdmp)\n"
         "                [--scene NAME] [--output image.pfm|image.ppm] [--output-frames N]\n"
-        "                [--camera-motion RIGHT,UP,FORWARD[,YAW[,PITCH[,FRAMES]]]]   (every frame: metres, degrees;\n"
-        "                                 FRAMES: only the first so many, then still)\n"
+        "                [--camera-motion RIGHT,UP,FORWARD[,YAW[,PITCH[,FRAMES[,START]]]]]   (every frame: metres,\n"
+        "                                 degrees; FRAMES: only so many, then still; START: still for so many first)\n"
         "                [--sun ELEVATION,AZIMUTH] [--aerosols DEPTH]   (physical sky)\n"
         "                [--clouds COVERAGE[,BOTTOM,TOP[,WIND[,HEADING]]]] [--clouds-exact]   (cloud layer; 0: none)\n"
         "                [--cirrus COVERAGE[,ALTITUDE[,DEPTH]]]   (high cirrus over the layer; 0: none)\n"
@@ -108,11 +145,14 @@ int Usage()
         "                [--volume-grid NAME] [--volume-at X,Y,Z[,SIZE]]...   (smoke or clouds of voxels)\n"
         "                [--neural-textures off|load|sample[,BPP[,STEPS]]] [--ntc-cache DIR]\n"
         "                [--model FILE[,X,Y,Z[,HEIGHT[,YAW]]]]...   (glTF, FBX, OBJ)\n"
+        "                [--lod-error PIXELS[,SHADOW_PIXELS[,OFFSCREEN_SCALE]]]\n"
+        "                [--cluster-memory GEOMETRY_MIB[,CLAS_MIB]] [--stream-frames N]\n"
         "  aircli reference --output image.pfm [--scene NAME] [--width W] [--height H] [--spp N]\n"
         "                [--bounces N] [--furnace] [--no-nee] [--light-tree-bounces N]\n"
         "                [--sun ELEVATION,AZIMUTH] [--aerosols DEPTH]\n"
         "                [--clouds COVERAGE[,BOTTOM,TOP[,WIND[,HEADING]]]] [--clouds-exact] [--cloud-events N]\n"
         "                [--subsurface-model 0|1|2]   (neural profile, random walk, Burley's profile)\n"
+        "                [--regularize SHARE]   (path regularization, as pathtracer.regularizeShare)\n"
         "                [--cirrus COVERAGE[,ALTITUDE[,DEPTH]]]\n"
         "                [--camera EX,EY,EZ,TX,TY,TZ[,FOV]] [--ev EV100]\n"
         "                [--volume ...] [--volume-grid NAME] [--volume-at ...] [--volume-events N]\n"
@@ -122,11 +162,17 @@ int Usage()
         "                [--volume-shadow-size N] [--volume-lights N]]\n"
         "  aircli features | scenes\n"
         "  aircli vdb FILE.vdb [--read GRID] [--max-resolution N]\n"
+        "  aircli clusters FILE.gltf [--cache FILE] [--budget MTRIANGLES] [--meshes] [--only M,..] [--levels M,..]\n"
+        "                  (cluster LOD, JSON)\n"
         "  aircli compare REF TEST [--diff out.ppm] [--max-rmse X] [--threshold T] [--max-differing F]\n"
+        "  aircli flicker IMAGE.ppm [--threshold LEVELS] [--min-spot PIXELS] [--ignore-bottom ROWS] [--map out.ppm]\n"
+        "                 [--top N]   (the spots that flicker in the frames of render --output-frames N, JSON)\n"
+        "  aircli triangle-sizes IMAGE.pfm   (a debugView=20 image's visible triangles, JSON)\n"
         "  aircli mlp-check [--backend d3d12] [--shaders DIR] [--samples N]\n"
         "  aircli ntc-check [--backend d3d12] [--shaders DIR] [--bpp B] [--steps N] [--ntc-cache DIR]\n"
         "  aircli coat-check [--scene NAME] [--directions N]\n"
-        "  aircli subsurface-fit [--walks N] [--steps N] [--write SubsurfaceProfileNetwork.h]\n",
+        "  aircli subsurface-fit [--walks N] [--steps N] [--write SubsurfaceProfileNetwork.h]\n"
+        "  aircli tasks-bench [--workers N] [--foreground N] [--runs N]   (task system overheads, JSON)\n",
         stderr);
     return kExitUsage;
 }
@@ -210,6 +256,19 @@ json::Value DescribeScene(const std::string& name, const renderer::SceneDesc& de
     item["triangles"] = triangles;
     item["emissiveInstances"] = emissive;
     item["ev100"] = desc.camera.ev100;
+    if (desc.clusterGeometry && !desc.clusterInstances.empty())
+    {
+        // Clustered meshes (§8.22): their original triangles, as instanced, before any level of detail.
+        u64 clustered = 0;
+        for (const renderer::ClusterInstance& instance : desc.clusterInstances)
+        {
+            clustered += desc.clusterGeometry->meshes[instance.mesh].originalTriangles;
+        }
+        item["clusteredInstances"] = u64(desc.clusterInstances.size());
+        item["clusteredMeshes"] = u64(desc.clusterGeometry->meshes.size());
+        item["clusteredTriangles"] = clustered;
+        item["clusters"] = desc.clusterGeometry->ClusterCount();
+    }
     return item;
 }
 
@@ -619,6 +678,10 @@ int CommandReference(Args& args)
         {
             settings.subsurfaceModel = u32(std::stoul(std::string(args.Next()))); // as pathtracer.subsurfaceModel
         }
+        else if (arg == "--regularize")
+        {
+            settings.regularization = std::stof(std::string(args.Next())); // as pathtracer.regularizeShare
+        }
         else if (arg == "--light-tree-bounces")
         {
             settings.lightTreeBounces = u32(std::stoul(std::string(args.Next()))); // as pathtracer.lightTreeBounces
@@ -685,7 +748,7 @@ int CommandReference(Args& args)
     {
         settings.samplesPerPixel = volumeMarch ? 16 : 256;
     }
-    TaskSystem tasks;
+    TaskSystem& tasks = TaskSystem::Global();
     settings.tasks = &tasks;
     const auto start = std::chrono::steady_clock::now();
     const Image image = volumeMarch ? pt::RenderVolumeMarchReference(*scene, scene->camera, settings, march)
@@ -767,8 +830,529 @@ int CommandCompare(Args& args)
 }
 
 // ---------------------------------------------------------------------------
+// flicker: the spots that flicker in a sequence of displayed frames
+// ---------------------------------------------------------------------------
+// The frames `render --output IMAGE.ppm --output-frames N` wrote (IMAGE.<frame>.ppm in the order of their numbers,
+// then IMAGE.ppm), through FlickerMeter: what an image's means hide and the eye finds (a still camera's frames; a
+// moving camera's change everywhere). Compare against the same frames of the chain it should look like.
+int CommandFlicker(Args& args)
+{
+    std::string path;
+    std::string mapPath;
+    FlickerOptions options;
+    u32 top = 12;
+    while (!args.Done())
+    {
+        const std::string_view arg = args.Take();
+        if (arg == "--threshold")
+        {
+            options.threshold = std::stof(std::string(args.Next()));
+        }
+        else if (arg == "--min-spot")
+        {
+            options.minSpotPixels = u32(std::stoul(std::string(args.Next())));
+        }
+        else if (arg == "--ignore-bottom")
+        {
+            options.ignoreBottomRows = u32(std::stoul(std::string(args.Next())));
+        }
+        else if (arg == "--map")
+        {
+            mapPath = args.Next();
+        }
+        else if (arg == "--top")
+        {
+            top = u32(std::stoul(std::string(args.Next())));
+        }
+        else if (path.empty())
+        {
+            path = arg;
+        }
+        else
+        {
+            return Usage();
+        }
+    }
+    if (args.error || path.empty())
+    {
+        return Usage();
+    }
+    // IMAGE.<frame>.ext beside IMAGE.ext, by frame.
+    const std::filesystem::path last(path);
+    const std::string stem = last.stem().string();
+    const std::string extension = last.extension().string();
+    std::vector<std::pair<u64, std::filesystem::path>> numbered;
+    std::error_code error;
+    const std::filesystem::path directory = last.parent_path().empty() ? "." : last.parent_path();
+    for (const auto& entry : std::filesystem::directory_iterator(directory, error))
+    {
+        const std::string name = entry.path().filename().string();
+        if (name.size() <= stem.size() + extension.size() + 1 || !name.starts_with(stem + ".") ||
+            !name.ends_with(extension))
+        {
+            continue;
+        }
+        const std::string number = name.substr(stem.size() + 1, name.size() - stem.size() - 1 - extension.size());
+        if (!number.empty() && std::all_of(number.begin(), number.end(), [](char c) { return c >= '0' && c <= '9'; }))
+        {
+            numbered.emplace_back(std::stoull(number), entry.path());
+        }
+    }
+    std::sort(numbered.begin(), numbered.end());
+    std::vector<std::filesystem::path> files;
+    for (const auto& [number, file] : numbered)
+    {
+        files.push_back(file);
+    }
+    if (std::filesystem::exists(last, error))
+    {
+        files.push_back(last);
+    }
+    if (files.size() < FlickerMeter::kLeastFrames)
+    {
+        AIR_LOG(Error, "aircli", "'{}': {} frames found, at least {} are needed (render --output-frames N)", path,
+                files.size(), FlickerMeter::kLeastFrames);
+        return kExitUsage;
+    }
+    FlickerMeter meter{u32(files.size())};
+    for (const std::filesystem::path& file : files)
+    {
+        const std::optional<Image> frame = ReadImage(file);
+        if (!frame || !meter.Add(*frame))
+        {
+            AIR_LOG(Error, "aircli", "could not read '{}', or its size is not the first frame's", file.string());
+            return kExitUsage;
+        }
+    }
+    const FlickerResult result = meter.Finish(options);
+    if (!mapPath.empty())
+    {
+        WritePpm(mapPath, result.map, false);
+    }
+    const double pixels =
+        double(result.width) * double(result.height - std::min(options.ignoreBottomRows, result.height));
+    json::Value out = json::Value::MakeObject();
+    out["image"] = path;
+    out["frames"] = double(result.frames);
+    out["width"] = double(result.width);
+    out["height"] = double(result.height);
+    out["threshold"] = double(options.threshold);
+    json::Value flick = json::Value::MakeObject();
+    flick["mean"] = result.flickMean;
+    flick["p50"] = result.flickP50;
+    flick["p90"] = result.flickP90;
+    flick["p99"] = result.flickP99;
+    flick["p999"] = result.flickP999;
+    flick["max"] = result.flickMax;
+    out["flick"] = std::move(flick); // of 255: what changes from one frame to the next
+    json::Value wide = json::Value::MakeObject();
+    wide["mean"] = result.wideMean;
+    wide["p99"] = result.wideP99;
+    wide["p999"] = result.wideP999;
+    wide["max"] = result.wideMax;
+    out["wide"] = std::move(wide); // of 255: what changes between frames 8 apart (repeats every few frames)
+    json::Value swing = json::Value::MakeObject();
+    swing["mean"] = result.swingMean;
+    swing["p99"] = result.swingP99;
+    swing["p999"] = result.swingP999;
+    swing["max"] = result.swingMax;
+    out["swing"] = std::move(swing); // of 255: what changes slowly
+    out["flickeringPixels"] = result.flickeringPixels;
+    out["flickeringFraction"] = result.flickeringFraction;
+    out["spots"] = double(result.spots.size());
+    out["spotPixels"] = result.spotPixels;
+    out["spotFraction"] = pixels > 0.0 ? double(result.spotPixels) / pixels : 0.0;
+    json::Value strongest = json::Value::MakeArray();
+    for (size_t i = 0; i < result.spots.size() && i < top; ++i)
+    {
+        const FlickerSpot& s = result.spots[i];
+        json::Value spot = json::Value::MakeObject();
+        spot["x0"] = double(s.x0);
+        spot["y0"] = double(s.y0);
+        spot["x1"] = double(s.x1);
+        spot["y1"] = double(s.y1);
+        spot["pixels"] = double(s.pixels);
+        spot["strength"] = s.strength;
+        strongest.Push(std::move(spot));
+    }
+    out["strongest"] = std::move(strongest);
+    std::puts(out.Dump().c_str());
+    return kExitOk;
+}
+
+// ---------------------------------------------------------------------------
+// triangle-sizes: the visible triangles of a triangles debug view
+// ---------------------------------------------------------------------------
+// The regions of one chromaticity of a pathtracer.debugView=20 image (ChromaticityRegions: a hash colour per
+// triangle times its shading) as the triangles a frame shows: how many, the pixels each covers on average, how
+// large the triangle the median covered pixel lies in is, and the share of the covered pixels in triangles of at
+// most 2, 8 and 32 pixels. Measures how dense a level of detail looks (docs/architecture.md §8.22).
+int CommandTriangleSizes(Args& args)
+{
+    if (args.Done())
+    {
+        return Usage();
+    }
+    const std::string path(args.Take());
+    if (!args.Done())
+    {
+        return Usage();
+    }
+    const std::optional<Image> image = ReadImage(path);
+    if (!image)
+    {
+        AIR_LOG(Error, "aircli", "could not read '{}' (supported: .pfm, .ppm)", path);
+        return kExitUsage;
+    }
+    std::vector<u32> regions = ChromaticityRegions(*image);
+    std::sort(regions.begin(), regions.end());
+    u64 pixels = 0;
+    for (u32 n : regions)
+    {
+        pixels += n;
+    }
+    u64 seen = 0;
+    u32 median = 0;
+    json::Value upTo = json::Value::MakeObject();
+    const u32 limits[] = {2, 8, 32};
+    u32 next = 0;
+    for (u32 n : regions)
+    {
+        while (next < std::size(limits) && n > limits[next])
+        {
+            upTo[std::to_string(limits[next++])] = pixels > 0 ? double(seen) / double(pixels) : 0.0;
+        }
+        seen += n;
+        if (median == 0 && seen * 2 >= pixels)
+        {
+            median = n;
+        }
+    }
+    while (next < std::size(limits))
+    {
+        upTo[std::to_string(limits[next++])] = pixels > 0 ? double(seen) / double(pixels) : 0.0;
+    }
+    json::Value out = json::Value::MakeObject();
+    out["image"] = path;
+    out["pixels"] = double(u64(image->width) * image->height);
+    out["coveredPixels"] = double(pixels);
+    out["triangles"] = double(regions.size());
+    out["pixelsPerTriangle"] = regions.empty() ? 0.0 : double(pixels) / double(regions.size());
+    out["medianPixelTriangle"] = double(median);   // the triangle the median covered pixel lies in, in pixels
+    out["shareInTrianglesUpTo"] = std::move(upTo); // of the covered pixels, by the triangle's pixels
+    std::puts(out.Dump().c_str());
+    return kExitOk;
+}
+
+// ---------------------------------------------------------------------------
 // vdb: what an OpenVDB file holds, and what a volume reads of a grid
 // ---------------------------------------------------------------------------
+// Per level of detail (group depth) of each of `meshes`: groups, triangles, the errors at which the groups give
+// way to their simplified versions, and how far the clusters' normals lean from their triangles' faces (area
+// weighted, degrees): a normal leaning far over a large triangle shades it as a dark or bright wedge.
+json::Value ClusterLevelStats(const renderer::ClusterGeometry& geometry, std::span<const u32> meshes)
+{
+    struct Level
+    {
+        u64 groups = 0;
+        u64 clusters = 0;
+        u64 triangles = 0;
+        u64 vertices = 0;
+        std::vector<float> errors;
+        double area = 0.0;
+        double lean = 0.0;
+        double over[3] = {}; // area leaning over 30, 60, 90 degrees
+        double flat = 0.0;   // area of the corners that take their face's normal (across a crease)
+    };
+    json::Value list = json::Value::MakeArray();
+    for (const u32 index : meshes)
+    {
+        if (index >= geometry.meshes.size())
+        {
+            continue;
+        }
+        const renderer::ClusteredMesh& m = geometry.meshes[index];
+        std::vector<Level> levels;
+        for (const renderer::ClusterGroup& g : m.groups)
+        {
+            if (levels.size() <= g.depth)
+            {
+                levels.resize(g.depth + 1);
+            }
+            Level& l = levels[g.depth];
+            ++l.groups;
+            l.clusters += g.clusterCount;
+            l.triangles += g.triangleCount;
+            if (!g.IsCoarsest())
+            {
+                l.errors.push_back(g.simplified.error);
+            }
+            const std::span<const u8> bytes = geometry.GroupGeometry(g);
+            for (u32 c = g.firstCluster; c < g.firstCluster + g.clusterCount; ++c)
+            {
+                const renderer::ClusterRecord& r = m.clusters[c];
+                l.vertices += r.vertexCount;
+                for (u32 t = 0; t < r.triangleCount; ++t)
+                {
+                    gpu::ClusterVertex v[3];
+                    for (u32 k = 0; k < 3; ++k)
+                    {
+                        std::memcpy(&v[k],
+                                    bytes.data() + r.vertexOffset +
+                                        bytes[r.indexOffset + t * 3 + k] * sizeof(gpu::ClusterVertex),
+                                    sizeof(gpu::ClusterVertex));
+                    }
+                    const hlsl::float3 n = hlsl::cross(v[1].position - v[0].position, v[2].position - v[0].position);
+                    const double area = 0.5 * double(hlsl::length(n));
+                    if (!(area > 0.0))
+                    {
+                        continue;
+                    }
+                    const hlsl::float3 face = hlsl::normalize(n);
+                    const u8 flags = bytes[r.indexOffset + r.triangleCount * 3u + t]; // corners taking the face's
+                    for (u32 k = 0; k < 3; ++k)
+                    {
+                        const hlsl::float3 normal =
+                            (flags >> k) & 1u ? face : renderer::DecodeClusterNormal(v[k].normal);
+                        const float cosine = std::clamp(hlsl::dot(normal, face), -1.0f, 1.0f);
+                        const double degrees = std::acos(double(cosine)) * 57.29577951308232;
+                        const double w = area / 3.0;
+                        l.area += w;
+                        l.lean += w * degrees;
+                        l.flat += (flags >> k) & 1u ? w : 0.0;
+                        for (u32 i = 0; i < 3; ++i)
+                        {
+                            l.over[i] += degrees > 30.0 * (i + 1) ? w : 0.0;
+                        }
+                    }
+                }
+            }
+        }
+        json::Value depths = json::Value::MakeArray();
+        for (u32 d = 0; d < levels.size(); ++d)
+        {
+            Level& l = levels[d];
+            json::Value item = json::Value::MakeObject();
+            item["depth"] = u64(d);
+            item["groups"] = l.groups;
+            item["clusters"] = l.clusters;
+            item["triangles"] = l.triangles;
+            item["vertices"] = l.vertices;
+            if (!l.errors.empty())
+            {
+                std::sort(l.errors.begin(), l.errors.end());
+                item["errorMin"] = double(l.errors.front());
+                item["errorMedian"] = double(l.errors[l.errors.size() / 2]);
+                item["errorMax"] = double(l.errors.back());
+            }
+            const double area = std::max(l.area, 1e-30);
+            item["normalLeanDegrees"] = l.lean / area;
+            item["areaLeaningOver30"] = l.over[0] / area;
+            item["areaLeaningOver60"] = l.over[1] / area;
+            item["areaLeaningOver90"] = l.over[2] / area;
+            item["areaFlat"] = l.flat / area;
+            depths.Push(std::move(item));
+        }
+        json::Value item = json::Value::MakeObject();
+        item["mesh"] = u64(index);
+        item["name"] = m.name;
+        item["levels"] = std::move(depths);
+        list.Push(std::move(item));
+    }
+    return list;
+}
+
+// Clusters a glTF file's meshes (or loads its cluster cache) and reports what they became (JSON).
+int CommandClusters(Args& args)
+{
+    std::string path;
+    renderer::ClusterImportOptions options;
+    std::vector<u32> levelMeshes;
+    bool perMesh = false;
+    u32 checkGroups = 0;
+    while (!args.Done())
+    {
+        const std::string_view arg = args.Take();
+        if (arg == "--cache")
+        {
+            options.cache = std::string(args.Next());
+        }
+        else if (arg == "--budget")
+        {
+            options.buildTriangleBudget = u64(std::stod(std::string(args.Next())) * 1e6);
+        }
+        else if (arg == "--meshes")
+        {
+            perMesh = true;
+        }
+        else if (arg == "--check")
+        {
+            checkGroups = u32(std::stoul(std::string(args.Next())));
+        }
+        else if (arg == "--only")
+        {
+            for (const std::string& m : Split(args.Next(), ','))
+            {
+                options.onlyMeshes.push_back(u32(std::stoul(m)));
+            }
+        }
+        else if (arg == "--levels")
+        {
+            for (const std::string& m : Split(args.Next(), ','))
+            {
+                levelMeshes.push_back(u32(std::stoul(m)));
+            }
+        }
+        else if (path.empty() && !arg.starts_with("--"))
+        {
+            path = arg;
+        }
+        else
+        {
+            AIR_LOG(Error, "aircli", "unknown option '{}'", arg);
+            return Usage();
+        }
+    }
+    if (args.error || path.empty())
+    {
+        return Usage();
+    }
+    const auto start = std::chrono::steady_clock::now();
+    renderer::SceneDesc scene;
+    std::string error;
+    const std::optional<renderer::ImportedClusters> imported =
+        renderer::ImportClusteredModel(scene, path, options, &error);
+    if (!imported)
+    {
+        AIR_LOG(Error, "aircli", "{}", error);
+        return kExitCheckFailed;
+    }
+    const renderer::ClusterGeometry& geometry = *scene.clusterGeometry;
+    u64 original = 0;
+    u64 coarsest = 0;
+    u64 coarsestTriangles = 0;
+    u64 triangles = 0;
+    u64 nodes = 0;
+    u32 maxDepth = 0;
+    u64 maxGroupBytes = 0;
+    for (const renderer::ClusteredMesh& m : geometry.meshes)
+    {
+        original += m.originalTriangles;
+        nodes += m.nodes.size();
+        for (const renderer::ClusterGroup& g : m.groups)
+        {
+            triangles += g.triangleCount;
+            maxDepth = std::max(maxDepth, g.depth);
+            maxGroupBytes = std::max<u64>(maxGroupBytes, g.geometryBytes);
+            if (g.IsCoarsest())
+            {
+                coarsest += g.clusterCount;
+                coarsestTriangles += g.triangleCount;
+            }
+        }
+    }
+    json::Value out = json::Value::MakeObject();
+    out["file"] = path;
+    out["built"] = imported->built;
+    out["seconds"] = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    out["meshes"] = u64(geometry.meshes.size());
+    out["instances"] = u64(imported->instanceCount);
+    out["materials"] = u64(scene.materials.size());
+    out["originalTriangles"] = original;
+    out["clusteredTriangles"] = triangles; // every level
+    out["groups"] = geometry.GroupCount();
+    out["clusters"] = geometry.ClusterCount();
+    out["nodes"] = nodes;
+    out["maxDepth"] = u64(maxDepth);
+    out["coarsestClusters"] = coarsest;
+    out["coarsestTriangles"] = coarsestTriangles;
+    out["geometryBytes"] = geometry.GeometryBytes();
+    out["largestGroupBytes"] = maxGroupBytes;
+    if (imported->built)
+    {
+        // Groups whose simplification moved the surface further than the simplifier estimated.
+        u64 raised = 0;
+        for (const renderer::ClusteredMesh& m : geometry.meshes)
+        {
+            raised += m.errorsRaised;
+        }
+        out["errorsRaised"] = raised;
+    }
+    if (checkGroups > 0)
+    {
+        // Every n-th group: its clusters' indices in range, vertices inside the mesh's bounds.
+        u64 checked = 0;
+        u64 problems = 0;
+        u64 step = std::max<u64>(geometry.GroupCount() / checkGroups, 1);
+        u64 index = 0;
+        for (const renderer::ClusteredMesh& m : geometry.meshes)
+        {
+            const hlsl::float3 extent = m.boundsMax - m.boundsMin;
+            const float slack = 1e-3f * std::max({extent.x, extent.y, extent.z, 1e-3f});
+            for (const renderer::ClusterGroup& g : m.groups)
+            {
+                if (index++ % step != 0)
+                {
+                    continue;
+                }
+                ++checked;
+                const std::span<const u8> bytes = geometry.GroupGeometry(g);
+                for (u32 c = g.firstCluster; c < g.firstCluster + g.clusterCount; ++c)
+                {
+                    const renderer::ClusterRecord& r = m.clusters[c];
+                    for (u32 v = 0; v < r.vertexCount; ++v)
+                    {
+                        gpu::ClusterVertex vertex;
+                        std::memcpy(&vertex, bytes.data() + r.vertexOffset + v * sizeof(vertex), sizeof(vertex));
+                        const hlsl::float3 p = vertex.position;
+                        if (p.x < m.boundsMin.x - slack || p.y < m.boundsMin.y - slack || p.z < m.boundsMin.z - slack ||
+                            p.x > m.boundsMax.x + slack || p.y > m.boundsMax.y + slack || p.z > m.boundsMax.z + slack)
+                        {
+                            if (problems++ < 5)
+                            {
+                                AIR_LOG(Error, "aircli", "mesh '{}': vertex ({}, {}, {}) outside its bounds", m.name,
+                                        p.x, p.y, p.z);
+                            }
+                        }
+                    }
+                    for (u32 t = 0; t < r.triangleCount * 3u; ++t)
+                    {
+                        if (bytes[r.indexOffset + t] >= r.vertexCount && problems++ < 5)
+                        {
+                            AIR_LOG(Error, "aircli", "mesh '{}': index {} of {} vertices", m.name,
+                                    bytes[r.indexOffset + t], r.vertexCount);
+                        }
+                    }
+                }
+            }
+        }
+        out["checkedGroups"] = checked;
+        out["problems"] = problems;
+    }
+    if (perMesh)
+    {
+        json::Value meshes = json::Value::MakeArray();
+        for (const renderer::ClusteredMesh& m : geometry.meshes)
+        {
+            json::Value item = json::Value::MakeObject();
+            item["name"] = m.name;
+            item["triangles"] = m.originalTriangles;
+            item["groups"] = u64(m.groups.size());
+            item["clusters"] = u64(m.clusters.size());
+            item["fineError"] = double(m.fine.error);
+            meshes.Push(std::move(item));
+        }
+        out["perMesh"] = std::move(meshes);
+    }
+    if (!levelMeshes.empty())
+    {
+        out["levels"] = ClusterLevelStats(geometry, levelMeshes);
+    }
+    out["processMemory"] = renderer::ToJson(GetProcessMemory()); // the build's peak commit among them
+    std::puts(out.Dump().c_str());
+    return kExitOk;
+}
+
 int CommandVdb(Args& args)
 {
     std::string path;
@@ -917,12 +1501,14 @@ int CommandMlpCheck(Args& args)
     {
         return Usage();
     }
-    auto device = rhi::CreateDevice({.backend = backend, .enableValidation = true});
+    auto device =
+        rhi::CreateDevice({.backend = backend, .enableValidation = true, .crashDumpDirectory = kCrashDumpDirectory});
     if (!device)
     {
         AIR_LOG(Error, "aircli", "could not create a {} device", rhi::ToString(backend));
         return kExitUsage;
     }
+    device->SetCrashContext("commandLine", gCommandLine);
     json::Value report = renderer::CheckNeuralNetwork(*device, shaderRoot / "renderer", samples, 1);
     report["adapter"] = device->GetCapabilities().adapterName;
     const bool passed = report["passed"].AsBool();
@@ -962,7 +1548,7 @@ int CommandSubsurfaceFit(Args& args)
     {
         return Usage();
     }
-    TaskSystem tasks;
+    TaskSystem& tasks = TaskSystem::Global();
     auto start = std::chrono::steady_clock::now();
     const std::vector<pt::SubsurfaceProfileTable::Config> configs = pt::SubsurfaceFitConfigs();
     const pt::SubsurfaceProfileTable table = pt::SimulateSubsurfaceProfiles(configs, walks, 1, &tasks);
@@ -1020,7 +1606,7 @@ int CommandCoatCheck(Args& args)
     {
         return Usage();
     }
-    TaskSystem tasks;
+    TaskSystem& tasks = TaskSystem::Global();
     const std::vector<pt::CoatMaterialSample> materials = pt::CollectCoatMaterials(*scene);
     if (materials.empty())
     {
@@ -1081,12 +1667,14 @@ int CommandNtcCheck(Args& args)
     {
         return Usage();
     }
-    auto device = rhi::CreateDevice({.backend = backend, .enableValidation = true});
+    auto device =
+        rhi::CreateDevice({.backend = backend, .enableValidation = true, .crashDumpDirectory = kCrashDumpDirectory});
     if (!device)
     {
         AIR_LOG(Error, "aircli", "could not create a {} device", rhi::ToString(backend));
         return kExitUsage;
     }
+    device->SetCrashContext("commandLine", gCommandLine);
     json::Value report = renderer::CheckNeuralTextures(*device, shaderRoot / "renderer", options);
     report["adapter"] = device->GetCapabilities().adapterName;
     const bool passed = report["passed"].AsBool();
@@ -1102,7 +1690,9 @@ int CommandRender(Args& args)
     rhi::Backend backend = rhi::Backend::Null;
     bool validation = true;
     bool tightAlignment = true;
+    bool clusteredGeometry = true;
     bool gpuValidation = false;
+    rhi::CrashDumps crashDumps = rhi::CrashDumps::On;
     u32 frames = 4;
     renderer::FrameRunnerDesc desc;
     std::vector<std::string> featureNames = {"pathtracer"};
@@ -1113,9 +1703,15 @@ int CommandRender(Args& args)
     std::string sceneName = "cornell_box";
     std::string outputPath;
     u32 outputFrames = 0;
-    std::vector<float> cameraMotion; // per frame: metres right, up, forward; degrees of yaw, pitch; frames (0: all)
+    // Per frame: metres right, up, forward; degrees of yaw, pitch; then the frames it moves for (0: all) and the
+    // frames it stands still before (what a move does to a converged image, not to one still starting).
+    std::vector<float> cameraMotion;
     SceneOptions sceneOptions;
     bool dumpCommands = false;
+    u32 allocSites = 0;        // --alloc-sites: the last frame's busiest allocation call sites
+    u64 videoMemoryBudget = 0; // --vram-budget
+    renderer::ClusterSettings clusterSettings;
+    u32 streamFrames = 600; // --stream-frames: at most this many frames to let clustered meshes stream in
 
     while (!args.Done())
     {
@@ -1125,6 +1721,34 @@ int CommandRender(Args& args)
             const std::string_view b = args.Next();
             backend = b == "d3d12" ? rhi::Backend::D3D12 : b == "vulkan" ? rhi::Backend::Vulkan : rhi::Backend::Null;
         }
+        else if (arg == "--lod-error")
+        {
+            const std::vector<std::string> pixels = Split(args.Next(), ',');
+            clusterSettings.lodPixels = std::stof(pixels[0]);
+            if (pixels.size() > 1)
+            {
+                clusterSettings.shadowLodPixels = std::stof(pixels[1]);
+            }
+            if (pixels.size() > 2)
+            {
+                clusterSettings.offscreenLodScale = std::stof(pixels[2]);
+            }
+        }
+        else if (arg == "--cluster-memory")
+        {
+            const std::vector<std::string> mib = Split(args.Next(), ',');
+            clusterSettings.geometryBytes = u64(std::stoull(mib[0])) << 20;
+            clusterSettings.clasBytes =
+                mib.size() > 1 ? u64(std::stoull(mib[1])) << 20 : clusterSettings.geometryBytes * 4 / 3;
+        }
+        else if (arg == "--stream-frames")
+        {
+            streamFrames = u32(std::stoul(std::string(args.Next())));
+        }
+        else if (arg == "--cluster-validate")
+        {
+            clusterSettings.validate = true;
+        }
         else if (arg == "--camera-motion")
         {
             cameraMotion.clear();
@@ -1132,7 +1756,7 @@ int CommandRender(Args& args)
             {
                 cameraMotion.push_back(std::stof(value));
             }
-            cameraMotion.resize(6, 0.0f);
+            cameraMotion.resize(7, 0.0f);
         }
         else if (arg == "--output-frames")
         {
@@ -1190,6 +1814,10 @@ int CommandRender(Args& args)
         {
             desc.graphConfig.enableAsyncCompute = false; // async passes run on the graphics queue
         }
+        else if (arg == "--no-clustered-geometry")
+        {
+            clusteredGeometry = false; // D3D12: no DXR clustered geometry (nor its pipeline flags)
+        }
         else if (arg == "--no-tight-alignment")
         {
             tightAlignment = false; // D3D12: small buffers packed into shared ones, as without driver support
@@ -1197,6 +1825,18 @@ int CommandRender(Args& args)
         else if (arg == "--gpu-validation")
         {
             gpuValidation = true; // D3D12 GPU-based validation: resource states as the GPU uses them (slow)
+        }
+        else if (arg == "--crash-dumps")
+        {
+            const std::string_view mode = args.Next();
+            if (mode != "off" && mode != "on" && mode != "full")
+            {
+                AIR_LOG(Error, "aircli", "--crash-dumps takes off, on or full, not '{}'", mode);
+                return Usage();
+            }
+            crashDumps = mode == "off"  ? rhi::CrashDumps::Off
+                         : mode == "on" ? rhi::CrashDumps::On
+                                        : rhi::CrashDumps::Full;
         }
         else if (arg == "--html")
         {
@@ -1206,6 +1846,19 @@ int CommandRender(Args& args)
         else if (arg == "--no-transient-pool")
         {
             desc.poolTransients = false; // a new transient heap and resources every frame
+        }
+        else if (arg == "--no-aliasing")
+        {
+            desc.graphConfig.enableAliasing = false; // every transient in memory of its own
+        }
+        else if (arg == "--alloc-sites")
+        {
+            allocSites = std::max(1u, u32(std::stoul(std::string(args.Next()))));
+        }
+        else if (arg == "--vram-budget")
+        {
+            // MiB: the memory kept for reuse follows this budget when the OS's is larger.
+            videoMemoryBudget = u64(std::stoull(std::string(args.Next()))) << 20;
         }
         else if (arg == "--scene")
         {
@@ -1229,25 +1882,34 @@ int CommandRender(Args& args)
         return Usage();
     }
     desc.captureCommands = dumpCommands;
-    desc.captureGraph = true;
     Profiler::Get().SetEnabled(desc.profile);
     Profiler::Get().SetThreadName("Main");
 
     auto device = rhi::CreateDevice({.backend = backend,
                                      .enableValidation = validation || gpuValidation,
                                      .enableGpuValidation = gpuValidation,
-                                     .tightAlignment = tightAlignment});
+                                     .clusteredGeometry = clusteredGeometry,
+                                     .tightAlignment = tightAlignment,
+                                     .crashDumps = crashDumps,
+                                     .crashDumpDirectory = kCrashDumpDirectory,
+                                     .videoMemoryBudget = videoMemoryBudget});
     if (!device)
     {
         return kExitUsage;
     }
-    TaskSystem tasks;
+    device->SetCrashContext("commandLine", gCommandLine);
+    device->SetCrashContext("scene", sceneName);
+    TaskSystem& tasks = TaskSystem::Global();
     AIR_LOG(Info, "aircli", "backend {} on '{}', {} worker threads", rhi::ToString(device->GetBackend()),
             device->GetCapabilities().adapterName, tasks.GetWorkerCount());
 
     json::Value report = json::Value::MakeObject();
     report["backend"] = rhi::ToString(device->GetBackend());
     report["adapter"] = device->GetCapabilities().adapterName;
+    json::Value& dumps = report["crashDumps"];
+    dumps["mode"] = rhi::ToString(crashDumps);
+    dumps["supported"] = device->GetCapabilities().crashDumps; // the OS writes them
+    dumps["driverTier"] = device->GetCapabilities().crashDumpDriverTier;
     report["width"] = desc.width;
     report["height"] = desc.height;
     json::Value errors = json::Value::MakeArray();
@@ -1273,7 +1935,15 @@ int CommandRender(Args& args)
         {
             return kExitUsage;
         }
-        renderer::Scene scene(*device, std::move(*sceneDesc));
+        if (!sceneDesc->clusterInstances.empty() && !device->GetCapabilities().clusteredGeometry)
+        {
+            AIR_LOG(Error, "aircli",
+                    "scene '{}' has clustered meshes (docs/architecture.md §8.22): they need DXR clustered geometry "
+                    "(D3D12 with the preview Agility SDK, a driver that supports it; not --no-clustered-geometry)",
+                    sceneName);
+            return kExitUsage;
+        }
+        renderer::Scene scene(*device, std::move(*sceneDesc), clusterSettings);
         renderer::Camera camera = scene.Desc().camera;
         report["scene"] = sceneName;
 
@@ -1307,13 +1977,16 @@ int CommandRender(Args& args)
             return kExitUsage;
         }
 
-        // Writes the frame's output; the frame output is left in SRVCompute by FrameRunner.
+        // Writes the frame's output; the frame output is left in SRVCompute by FrameRunner. It is
+        // display-encoded when the tonemap feature ran last (as the editor shows it), so a .ppm then takes
+        // its values as they are: encoding them again washed out every image.
+        const bool displayEncoded = !featureNames.empty() && featureNames.back() == "tonemap";
         auto writeOutput = [&](const std::string& path)
         {
             const std::optional<Image> image =
                 renderer::ReadbackTexture(*device, runner.GetOutput(), rhi::Access::SRVCompute);
             const bool ppm = path.ends_with(".ppm");
-            if (!image || !(ppm ? WritePpm(path, *image) : WritePfm(path, *image)))
+            if (!image || !(ppm ? WritePpm(path, *image, !displayEncoded) : WritePfm(path, *image)))
             {
                 AIR_LOG(Error, "aircli", "could not write '{}'", path);
                 errors.Push("could not write " + path);
@@ -1324,6 +1997,42 @@ int CommandRender(Args& args)
             return true;
         };
 
+        // Clustered meshes stream their detail in over the first frames: those are rendered before the
+        // measured ones, until nothing is coming in any more (or --stream-frames of them).
+        u32 streamed = 0;
+        const auto streamStart = std::chrono::steady_clock::now();
+        while (streamFrames > 0 && scene.Get().framePasses && streamed < streamFrames &&
+               (streamed < 4 || scene.IsStreamingClusters()))
+        {
+            scene.Update();
+            const renderer::FrameResult result = runner.RenderFrame(scene.Get(), camera);
+            for (const std::string& e : result.validationErrors)
+            {
+                errors.Push(std::string("streaming frame ") + std::to_string(streamed) + ": " + e);
+                failed = true;
+            }
+            ++streamed;
+            if (streamed % 50 == 0)
+            {
+                const renderer::ClusterStats s = scene.GetClusterStats();
+                AIR_LOG(Info, "aircli",
+                        "streaming: {} frames, {} groups resident ({:.1f} M triangles), loading {} (reading {}, "
+                        "uploading {}, sizing {}, building {}), {} requested, level of detail x{:.2f} (needed "
+                        "{:.0f}% of a pool)",
+                        streamed, s.residentGroups, double(s.residentTriangles) / 1e6, s.loading, s.reading,
+                        s.uploading, s.sizing, s.building, s.requested, s.lodScale, s.neededFill * 100.0f);
+            }
+        }
+        if (scene.Get().framePasses)
+        {
+            json::Value streaming = json::Value::MakeObject();
+            streaming["frames"] = u64(streamed);
+            streaming["seconds"] =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - streamStart).count();
+            streaming["settled"] = !scene.IsStreamingClusters();
+            report["clusterStreaming"] = std::move(streaming);
+        }
+
         json::Value frameReports = json::Value::MakeArray();
         json::Value commands = json::Value::MakeArray();
         std::shared_ptr<const renderer::FrameCapture> capture; // the last frame's, for --html
@@ -1333,7 +2042,12 @@ int CommandRender(Args& args)
             {
                 runner.RequestCapture();
             }
-            if (frame > 0 && !cameraMotion.empty() && (cameraMotion[5] <= 0.0f || float(frame) <= cameraMotion[5]))
+            if (frame == 0)
+            {
+                runner.RequestGraphDump(); // the report and --dump-graph show the first frame's graph
+            }
+            if (!cameraMotion.empty() && float(frame) > cameraMotion[6] &&
+                (cameraMotion[5] <= 0.0f || float(frame) <= cameraMotion[6] + cameraMotion[5]))
             {
                 // Along the camera's own axes, then turned.
                 camera.position += camera.Right() * cameraMotion[0] + camera.Up() * cameraMotion[1] +
@@ -1342,8 +2056,42 @@ int CommandRender(Args& args)
                 camera.pitch += cameraMotion[4] * 3.14159265f / 180.0f;
             }
             Profiler::Get().BeginFrame();
+            const bool trackSites = allocSites > 0 && frame + 1 == frames;
+            if (trackSites)
+            {
+                memory::TakeCallSites(0); // count this frame alone
+                memory::SetCallSiteTracking(true);
+            }
             scene.Update();
             renderer::FrameResult result = runner.RenderFrame(scene.Get(), camera);
+            if (trackSites)
+            {
+                memory::SetCallSiteTracking(false);
+                json::Value sites = json::Value::MakeArray();
+                std::printf("Allocation call sites of the last frame (%llu allocations):\n",
+                            static_cast<unsigned long long>(result.cpuMemory.allocations));
+                for (const memory::CallSite& site : memory::TakeCallSites(allocSites))
+                {
+                    json::Value item = json::Value::MakeObject();
+                    item["allocations"] = site.allocations;
+                    item["bytes"] = site.bytes;
+                    json::Value framesJson = json::Value::MakeArray();
+                    std::printf("  %6llu x %8llu B", static_cast<unsigned long long>(site.allocations),
+                                static_cast<unsigned long long>(site.bytes));
+                    for (size_t i = 0; i < site.frames.size(); ++i)
+                    {
+                        std::printf("%s%s\n", i == 0 ? "  " : "                         < ", site.frames[i].c_str());
+                        framesJson.Push(site.frames[i]);
+                    }
+                    if (site.frames.empty())
+                    {
+                        std::printf("\n");
+                    }
+                    item["frames"] = std::move(framesJson);
+                    sites.Push(std::move(item));
+                }
+                report["allocationSites"] = std::move(sites);
+            }
             Profiler::Get().EndFrame();
             if (!outputPath.empty() && frame + outputFrames >= frames && frame + 1 < frames)
             {
@@ -1377,9 +2125,55 @@ int CommandRender(Args& args)
                 errors.Push(std::string("frame ") + std::to_string(frame) + ": " + e);
                 failed = true;
             }
-            frameReports.Push(result.ToJson());
+            json::Value frameJson = result.ToJson();
+            if (scene.Get().framePasses)
+            {
+                // Streaming frame by frame (a moving camera's cut catching up; the level of detail's scale).
+                const renderer::ClusterStats s = scene.GetClusterStats();
+                json::Value c = json::Value::MakeObject();
+                c["lodScale"] = double(s.lodScale);
+                c["neededFill"] = double(s.neededFill);
+                c["requested"] = u64(s.requested);
+                c["loading"] = u64(s.loading);
+                c["loaded"] = u64(s.loadedThisFrame);
+                c["evicted"] = u64(s.evictedThisFrame);
+                c["residentTriangles"] = s.residentTriangles;
+                frameJson["clusters"] = std::move(c);
+            }
+            frameReports.Push(std::move(frameJson));
         }
         report["frames"] = std::move(frameReports);
+        if (scene.Get().framePasses)
+        {
+            const renderer::ClusterStats s = scene.GetClusterStats();
+            json::Value c = json::Value::MakeObject();
+            c["groups"] = u64(s.groups);
+            c["residentGroups"] = u64(s.residentGroups);
+            c["residentClusters"] = u64(s.residentClusters);
+            c["residentTriangles"] = s.residentTriangles;
+            c["geometryBytesUsed"] = s.geometryBytesUsed;
+            c["clasBytesUsed"] = s.clasBytesUsed;
+            c["loading"] = u64(s.loading);
+            c["reading"] = u64(s.reading);
+            c["uploading"] = u64(s.uploading);
+            c["sizing"] = u64(s.sizing);
+            c["building"] = u64(s.building);
+            c["requested"] = u64(s.requested);
+            c["selectedClusters"] = u64(s.selectedClusters);
+            c["traversedInstances"] = u64(s.traversedInstances);
+            c["nodesVisited"] = u64(s.nodesVisited);
+            c["overflow"] = s.overflow;
+            c["lodScale"] = double(s.lodScale);
+            c["neededFill"] = double(s.neededFill);
+            c["coarseReady"] = s.coarseReady;
+            c["validationErrors"] = s.validationErrors;
+            if (s.validationErrors > 0)
+            {
+                errors.Push(std::format("clustered meshes: {} BLAS validation errors", s.validationErrors));
+                failed = true;
+            }
+            report["clusters"] = std::move(c);
+        }
         // Where the last frame's camera was, as --camera takes it: render a static camera there to compare
         // with a moving one's last frame.
         const hlsl::float3 target = camera.position + camera.Forward();
@@ -1426,6 +2220,17 @@ int CommandRender(Args& args)
         }
     }
     device->WaitIdle();
+    // A lost device fails the run; the crash dump it left (out/crashes/*.dxdmp) is what to read next.
+    if (const rhi::DeviceLost lost = device->GetDeviceLost(); lost.lost)
+    {
+        json::Value& deviceLost = report["deviceLost"];
+        deviceLost["reason"] = lost.reason;
+        deviceLost["crashDump"] = lost.crashDump.empty() ? json::Value() : json::Value(lost.crashDump.string());
+        deviceLost["inFlight"] = device->DescribeCrashContext();
+        errors.Push("device lost: " + lost.reason +
+                    (lost.crashDump.empty() ? std::string() : " (crash dump " + lost.crashDump.string() + ")"));
+        failed = true;
+    }
 
     json::Value memory = json::Value::MakeObject();
     const rhi::MemoryStats stats = device->GetMemoryStats();
@@ -1462,14 +2267,216 @@ int CommandRender(Args& args)
     return failed ? kExitCheckFailed : kExitOk;
 }
 
+// ---------------------------------------------------------------------------
+// tasks-bench
+// ---------------------------------------------------------------------------
+// The task system's overheads (docs/architecture.md §2.5): launches, dependencies, fan-out, ParallelFor,
+// pipes and nested waits, best of --runs, as JSON. Measure a scheduler change before and after.
+int CommandTasksBench(Args& args)
+{
+    TaskSystemDesc desc;
+    bool privateSystem = false;
+    int runs = 5;
+    while (!args.Done())
+    {
+        const std::string_view arg = args.Take();
+        if (arg == "--workers")
+        {
+            desc.workers = u32(std::stoul(std::string(args.Next())));
+            privateSystem = true;
+        }
+        else if (arg == "--foreground")
+        {
+            desc.foregroundWorkers = u32(std::stoul(std::string(args.Next())));
+            privateSystem = true;
+        }
+        else if (arg == "--runs")
+        {
+            runs = std::max(1, std::stoi(std::string(args.Next())));
+        }
+        else
+        {
+            args.error = true;
+        }
+    }
+    if (args.error)
+    {
+        return Usage();
+    }
+    std::unique_ptr<TaskSystem> own = privateSystem ? std::make_unique<TaskSystem>(desc) : nullptr;
+    TaskSystem& tasks = own ? *own : TaskSystem::Global();
+    using Clock = std::chrono::steady_clock;
+    auto best = [&](auto&& body)
+    {
+        double ms = 1e30;
+        for (int i = 0; i < runs; ++i)
+        {
+            const auto start = Clock::now();
+            body();
+            ms = std::min(ms, std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+        }
+        return ms;
+    };
+    auto spin = [](u32 iterations)
+    {
+        volatile u64 x = 0;
+        for (u32 i = 0; i < iterations; ++i)
+        {
+            x = x + u64(i) * 2654435761u;
+        }
+    };
+    std::atomic<u64> sink{0};
+    json::Value report = json::Value::MakeObject();
+    report["workers"] = tasks.GetWorkerCount();
+    report["foregroundWorkers"] = tasks.GetForegroundWorkerCount();
+    const TaskSystem::Stats before = tasks.GetStats();
+    auto record = [&](const char* name, double ms, double items)
+    {
+        json::Value& entry = report["benchmarks"][name];
+        entry["ms"] = ms;
+        if (items > 0)
+        {
+            entry["nsPerItem"] = ms * 1e6 / items;
+        }
+        AIR_LOG(Info, "aircli", "{:<34} {:9.3f} ms{}", name, ms,
+                items > 0 ? std::format("  {:7.0f} ns/item", ms * 1e6 / items) : std::string());
+    };
+
+    constexpr u32 kIndependent = 100000;
+    record("launch independent (100k)",
+           best(
+               [&]
+               {
+                   std::vector<TaskHandle> handles;
+                   handles.reserve(kIndependent);
+                   for (u32 i = 0; i < kIndependent; ++i)
+                   {
+                       handles.push_back(tasks.Launch("bench", [&] { sink.fetch_add(1, std::memory_order_relaxed); }));
+                   }
+                   tasks.WhenAll(handles).Wait();
+               }),
+           kIndependent);
+    constexpr u32 kChain = 20000;
+    record("dependency chain (20k)",
+           best(
+               [&]
+               {
+                   TaskHandle last;
+                   for (u32 i = 0; i < kChain; ++i)
+                   {
+                       last = tasks.Launch("bench", [&] { sink.fetch_add(1, std::memory_order_relaxed); },
+                                           {&last, last.IsValid() ? size_t(1) : size_t(0)});
+                   }
+                   last.Wait();
+               }),
+           kChain);
+    constexpr u32 kFanOut = 10000;
+    record("fan-out from a worker (10k x 200 spins)",
+           best(
+               [&]
+               {
+                   tasks
+                       .Launch("bench",
+                               [&]
+                               {
+                                   std::vector<TaskHandle> children;
+                                   children.reserve(kFanOut);
+                                   for (u32 i = 0; i < kFanOut; ++i)
+                                   {
+                                       children.push_back(tasks.Launch("bench", [&] { spin(200); }));
+                                   }
+                                   tasks.WhenAll(children).Wait();
+                               })
+                       .Wait();
+               }),
+           kFanOut);
+    // Nearly empty bodies (one shared write in the whole loop): what the 1024 batches cost to hand out.
+    record("parallelFor 1024 batches of 4096",
+           best(
+               [&]
+               {
+                   tasks.ParallelFor(
+                       4u << 20,
+                       [&](u32 i)
+                       {
+                           if (i == 7)
+                           {
+                               sink.fetch_add(1, std::memory_order_relaxed);
+                           }
+                       },
+                       4096);
+               }),
+           1024);
+    record("parallelFor 48 x ~5 us", best([&] { tasks.ParallelFor(48, [&](u32) { spin(20000); }, 1); }), 48);
+    record("parallelFor 8 x ~0.5 us (latency)", best([&] { tasks.ParallelFor(8, [&](u32) { spin(2000); }, 1); }), 8);
+    constexpr u32 kPiped = 25000;
+    record("pipe, 4 producers (100k)",
+           best(
+               [&]
+               {
+                   Pipe pipe(tasks, "Bench");
+                   std::vector<std::thread> producers;
+                   for (u32 p = 0; p < 4; ++p)
+                   {
+                       producers.emplace_back(
+                           [&]
+                           {
+                               for (u32 i = 0; i < kPiped; ++i)
+                               {
+                                   pipe.Launch("bench", [&] { sink.fetch_add(1, std::memory_order_relaxed); });
+                               }
+                           });
+                   }
+                   for (std::thread& t : producers)
+                   {
+                       t.join();
+                   }
+                   pipe.WaitIdle();
+               }),
+           4.0 * kPiped);
+    struct Tree
+    {
+        static TaskHandle Launch(TaskSystem& tasks, int depth)
+        {
+            return tasks.Launch("bench",
+                                [&tasks, depth]
+                                {
+                                    if (depth > 0)
+                                    {
+                                        TaskHandle a = Launch(tasks, depth - 1);
+                                        TaskHandle b = Launch(tasks, depth - 1);
+                                        a.Wait();
+                                        b.Wait();
+                                    }
+                                });
+        }
+    };
+    record("nested waits, binary tree (64k)", best([&] { Tree::Launch(tasks, 15).Wait(); }), 65535);
+
+    const TaskSystem::Stats after = tasks.GetStats();
+    json::Value& stats = report["stats"];
+    stats["launched"] = after.launched - before.launched;
+    stats["executed"] = after.executed - before.executed;
+    stats["retracted"] = after.retracted - before.retracted;
+    stats["stolen"] = after.stolen - before.stolen;
+    stats["helped"] = after.helped - before.helped;
+    stats["sleeps"] = after.sleeps - before.sleeps;
+    stats["wakes"] = after.wakes - before.wakes;
+    stats["overflowed"] = after.overflowed - before.overflowed;
+    std::puts(report.Dump().c_str());
+    return sink.load() > 0 ? kExitOk : kExitCheckFailed;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
 {
     Args args;
+    gCommandLine = "aircli";
     for (int i = 1; i < argc; ++i)
     {
         args.items.emplace_back(argv[i]);
+        gCommandLine += std::string(" ") + argv[i];
     }
     if (args.Done())
     {
@@ -1496,6 +2503,14 @@ int main(int argc, char** argv)
     {
         return CommandCompare(args);
     }
+    if (command == "flicker")
+    {
+        return CommandFlicker(args);
+    }
+    if (command == "triangle-sizes")
+    {
+        return CommandTriangleSizes(args);
+    }
     if (command == "mlp-check")
     {
         return CommandMlpCheck(args);
@@ -1515,6 +2530,14 @@ int main(int argc, char** argv)
     if (command == "vdb")
     {
         return CommandVdb(args);
+    }
+    if (command == "clusters")
+    {
+        return CommandClusters(args);
+    }
+    if (command == "tasks-bench")
+    {
+        return CommandTasksBench(args);
     }
     return Usage();
 }

@@ -232,3 +232,118 @@ MaterialTextures MakeMetalPlateTextures(u32 size)
 }
 
 } // namespace air::renderer
+
+namespace air::renderer
+{
+
+MaterialTextureMips BuildMaterialTextureMips(const MaterialTextures& set)
+{
+    // A level in floats: linear colour and alpha, the sum of the unit normals' mean (not normalized, so that
+    // the next level's box filter averages exactly), roughness, metallic.
+    struct Texel
+    {
+        float c[4];
+        float n[3];
+        float rough;
+        float metal;
+    };
+    float decode[256];
+    for (u32 i = 0; i < 256; ++i)
+    {
+        const float c = float(i) / 255.0f;
+        decode[i] = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+    }
+    auto byte = [](float v) { return u32(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f)); };
+    auto encode = [&](float c)
+    { return byte(c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f); };
+
+    u32 w = set.width;
+    u32 h = set.height;
+    std::vector<Texel> level(size_t(w) * h);
+    for (size_t i = 0; i < level.size(); ++i)
+    {
+        const u32 c = set.color[i];
+        const u32 s = set.surface[i];
+        Texel& t = level[i];
+        for (u32 k = 0; k < 3; ++k)
+        {
+            t.c[k] = decode[(c >> (8u * k)) & 0xFFu];
+        }
+        t.c[3] = float(c >> 24) / 255.0f;
+        const float x = float(s & 0xFFu) / 255.0f * 2.0f - 1.0f;
+        const float y = float((s >> 8) & 0xFFu) / 255.0f * 2.0f - 1.0f;
+        const float z = std::sqrt(std::max(0.0f, 1.0f - x * x - y * y));
+        const float length = std::sqrt(x * x + y * y + z * z);
+        t.n[0] = x / length;
+        t.n[1] = y / length;
+        t.n[2] = z / length;
+        t.rough = float((s >> 16) & 0xFFu) / 255.0f;
+        t.metal = float(s >> 24) / 255.0f;
+    }
+    MaterialTextureMips mips;
+    mips.sizes.emplace_back(w, h);
+    mips.spread.emplace_back(level.size(), u8(0));
+    while (w > 1 || h > 1)
+    {
+        const u32 nw = std::max(1u, w / 2);
+        const u32 nh = std::max(1u, h / 2);
+        std::vector<Texel> next(size_t(nw) * nh);
+        std::vector<u32>& color = mips.color.emplace_back(next.size());
+        std::vector<u32>& surface = mips.surface.emplace_back(next.size());
+        std::vector<u8>& spread = mips.spread.emplace_back(next.size());
+        for (u32 y = 0; y < nh; ++y)
+        {
+            for (u32 x = 0; x < nw; ++x)
+            {
+                Texel sum{};
+                const u32 xs = w > 1 ? 2 : 1;
+                const u32 ys = h > 1 ? 2 : 1;
+                for (u32 dy = 0; dy < ys; ++dy)
+                {
+                    for (u32 dx = 0; dx < xs; ++dx)
+                    {
+                        const Texel& t = level[size_t((2 * y + dy) % h) * w + (2 * x + dx) % w];
+                        for (u32 k = 0; k < 4; ++k)
+                        {
+                            sum.c[k] += t.c[k];
+                        }
+                        for (u32 k = 0; k < 3; ++k)
+                        {
+                            sum.n[k] += t.n[k];
+                        }
+                        sum.rough += t.rough;
+                        sum.metal += t.metal;
+                    }
+                }
+                const float inv = 1.0f / float(xs * ys);
+                Texel& out = next[size_t(y) * nw + x];
+                for (u32 k = 0; k < 4; ++k)
+                {
+                    out.c[k] = sum.c[k] * inv;
+                }
+                for (u32 k = 0; k < 3; ++k)
+                {
+                    out.n[k] = sum.n[k] * inv;
+                }
+                out.rough = sum.rough * inv;
+                out.metal = sum.metal * inv;
+                const size_t i = size_t(y) * nw + x;
+                color[i] = encode(out.c[0]) | encode(out.c[1]) << 8 | encode(out.c[2]) << 16 | byte(out.c[3]) << 24;
+                // The mean direction, which the shader rebuilds from x and y; its shortening is the spread.
+                const float length = std::sqrt(out.n[0] * out.n[0] + out.n[1] * out.n[1] + out.n[2] * out.n[2]);
+                const float nx = length > 0.0f ? out.n[0] / length : 0.0f;
+                const float ny = length > 0.0f ? out.n[1] / length : 0.0f;
+                surface[i] = byte(nx * 0.5f + 0.5f) | byte(ny * 0.5f + 0.5f) << 8 | byte(out.rough) << 16 |
+                             byte(out.metal) << 24;
+                spread[i] = u8(byte(std::sqrt(std::max(0.0f, 1.0f - length * length))));
+            }
+        }
+        level = std::move(next);
+        w = nw;
+        h = nh;
+        mips.sizes.emplace_back(w, h);
+    }
+    return mips;
+}
+
+} // namespace air::renderer

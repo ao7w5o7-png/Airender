@@ -46,7 +46,10 @@ void Main(uint3 id : SV_DispatchThreadID)
     }
     GiFrame f = LoadFrame(g.frameData, g.frameOffset);
     float2 size = float2(g.width, g.height);
-    float3 direction = CameraRay(f.camera, float2(id.xy) + 0.5f + f.jitter, size);
+    // Through the pixel's centre, not the frame's jittered sample: nothing averages these views over frames, and
+    // the jitter moved the edges of distant voxels from pixel to pixel every frame (the albedo view's pixels
+    // changing in 4 of 15 still frames: 3.7% with it, 0.2% without).
+    float3 direction = CameraRay(f.camera, float2(id.xy) + 0.5f, size);
     float3 origin = f.camera.position.xyz;
     VoxelHit hit = TraceVoxels(f, origin, direction, 0.0f, 1e30f);
     float3 value = float3(0.0f, 0.0f, 0.0f);

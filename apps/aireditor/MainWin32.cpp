@@ -1,12 +1,16 @@
 // aireditor: Win32 window + DXGI swapchain + Dear ImGui (Win32 / DX12 backends) around EditorApp.
 //
 //   aireditor [--scene NAME] [--shaders DIR] [--features a,b,...] [--no-vsync] [--no-dlss]
-//             [--dlss-mode dlaa|quality|balanced|performance|ultra] [--gpu-validation] [--no-validation]
-//             [--focus WINDOW] [--neural-textures off|load|sample] [--pix]
+//             [--dlss-mode auto|dlaa|quality|balanced|performance|ultra] [--gpu-validation] [--no-validation]
+//             [--focus WINDOW] [--neural-textures off|load|sample] [--pix] [--crash-dumps off|on|full]
+//             [--lod-error PIXELS[,SHADOW_PIXELS[,OFFSCREEN_SCALE]]]   (clustered meshes, as aircli's)
+//             [--camera EX,EY,EZ,TX,TY,TZ[,FOV]]   (eye, target, degrees: the view the scene opens with)
 //
 // --pix loads PIX's GPU capturer before the device is created, so PIX (Attach) can capture the running
 // editor, and File > Capture GPU frame (PIX) writes the next frame's capture to out/captures; without
 // it PIX can only capture an editor it launched itself.
+// --crash-dumps: what a GPU crash leaves in out/crashes (DirectX dump files, docs/architecture.md §9.3);
+// on by default, full adds the driver's costly tracking, DRED and PIX's events in the dump.
 // --features replaces the feature chain (default pathtracer,nrd,taa,tonemap). DLSS Ray Reconstruction is the
 // default denoiser: it is inserted after the path tracer in place of nrd and taa (--no-dlss keeps them; where
 // it cannot run, not an RTX GPU, the editor falls back to them). --focus brings a window to front at startup (selects
@@ -39,9 +43,13 @@
 #include <shellapi.h>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
+#include <cmath>
 #include <string>
+#include <system_error>
 #include <unordered_map>
+#include <vector>
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -157,14 +165,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     // WebView2 (the HTML profiler panel) needs a single-threaded apartment on the UI thread.
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     editor::EditorOptions options;
-    rhi::DeviceDesc deviceDesc{.backend = rhi::Backend::D3D12};
+    rhi::DeviceDesc deviceDesc{.backend = rhi::Backend::D3D12, .crashDumpDirectory = "out/crashes"};
+    std::string commandLine = "aireditor";
     bool dlss = true;
+    std::vector<float> camera; // --camera: eye, target[, vertical field of view in degrees]
 #ifdef NDEBUG
     deviceDesc.enableValidation = false;
 #endif
     {
         int argc = 0;
         LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+        for (int i = 1; i < argc; ++i)
+        {
+            commandLine += " " + Narrow(argv[i]);
+        }
         for (int i = 1; i < argc; ++i)
         {
             const std::string arg = Narrow(argv[i]);
@@ -205,8 +219,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
                 {
                     std::string name = editor::kDlssModes[m].name;
                     std::erase(name, ' ');
-                    if (_stricmp(name.c_str(), mode.c_str()) == 0 ||
-                        (mode == "ultra" && m + 1 == std::size(editor::kDlssModes)))
+                    if (_stricmp(name.c_str(), mode.c_str()) == 0 || (mode == "ultra" && name.starts_with("Ultra")))
                     {
                         options.dlssMode = m;
                     }
@@ -229,9 +242,58 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
             {
                 deviceDesc.loadPixCapturer = true;
             }
+            else if (arg == "--crash-dumps" && i + 1 < argc)
+            {
+                const std::string mode = Narrow(argv[++i]);
+                deviceDesc.crashDumps = mode == "off"    ? rhi::CrashDumps::Off
+                                        : mode == "full" ? rhi::CrashDumps::Full
+                                                         : rhi::CrashDumps::On;
+            }
             else if (arg == "--focus" && i + 1 < argc)
             {
                 options.focusWindow = Narrow(argv[++i]);
+            }
+            else if (arg == "--lod-error" && i + 1 < argc)
+            {
+                // PIXELS[,SHADOW_PIXELS[,OFFSCREEN_SCALE]], as aircli's; a value that is not a positive number
+                // keeps its default.
+                const std::string values = Narrow(argv[++i]);
+                float* targets[] = {&options.clusters.lodPixels, &options.clusters.shadowLodPixels,
+                                    &options.clusters.offscreenLodScale};
+                size_t begin = 0;
+                for (float* target : targets)
+                {
+                    if (begin > values.size())
+                    {
+                        break;
+                    }
+                    const size_t end = std::min(values.find(',', begin), values.size());
+                    float value = 0.0f;
+                    const std::from_chars_result parsed =
+                        std::from_chars(values.data() + begin, values.data() + end, value);
+                    if (parsed.ec == std::errc{} && value > 0.0f)
+                    {
+                        *target = value;
+                    }
+                    begin = end + 1;
+                }
+            }
+            else if (arg == "--camera" && i + 1 < argc)
+            {
+                // EX,EY,EZ,TX,TY,TZ[,FOV], as aircli's (aircli reports a run's last camera so): replaces the
+                // scene's view once it loaded.
+                const std::string values = Narrow(argv[++i]);
+                camera.clear();
+                for (size_t begin = 0; begin <= values.size();)
+                {
+                    const size_t end = std::min(values.find(',', begin), values.size());
+                    float value = 0.0f;
+                    if (std::from_chars(values.data() + begin, values.data() + end, value).ec == std::errc{})
+                    {
+                        camera.push_back(value);
+                    }
+                    begin = end + 1;
+                }
             }
             else if (arg == "--neural-textures" && i + 1 < argc)
             {
@@ -298,6 +360,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         return 1;
     }
     gDevice = device.get();
+    device->SetCrashContext("commandLine", commandLine);
     // PIX's capturer (--pix, or PIX launched the editor) captures frames into files on request.
     if (device->CanCaptureGpuFrames())
     {
@@ -337,9 +400,22 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     init.SrvDescriptorFreeFn = FreeImGuiSrv;
     ImGui_ImplDX12_Init(&init);
 
-    TaskSystem tasks;
+    TaskSystem& tasks = TaskSystem::Global(); // the one scheduler the renderer's own work runs on too
     {
         editor::EditorApp app(*device, tasks, options);
+        if (camera.size() >= 6)
+        {
+            renderer::Camera& view = app.MutableCamera();
+            const hlsl::float3 eye(camera[0], camera[1], camera[2]);
+            const hlsl::float3 d = hlsl::normalize(hlsl::float3(camera[3], camera[4], camera[5]) - eye);
+            view.position = eye;
+            view.yaw = std::atan2(-d.x, -d.z); // yaw 0, pitch 0 looks down -z
+            view.pitch = std::asin(std::clamp(d.y, -1.0f, 1.0f));
+            if (camera.size() >= 7)
+            {
+                view.verticalFov = camera[6] * 3.14159265f / 180.0f;
+            }
+        }
         if (dlss)
         {
             app.SetDlssEnabled(true);

@@ -91,6 +91,9 @@ struct BsdfMaterial
     float3 flakeColor;
     // 1: where light carried beneath a subsurface material leaves it, the exit lobe alone (see above).
     uint subsurfaceExit;
+    // 1: a mirror whose specular lobes another pass draws (kFlagMirrorElsewhere): the diffuse base alone, as much
+    // of it as with them.
+    uint mirror;
 };
 
 struct BsdfEval
@@ -281,7 +284,9 @@ BsdfContext PrepareBsdf(BsdfMaterial m, float3 wo)
     float diffuseEnergy = (1.0f - c.eso) * max(Luminance(m.baseColor), 0.0f);
     float pDielectric = c.eso + diffuseEnergy > 0.0f ? c.eso / (c.eso + diffuseEnergy) : 1.0f;
     float pMetal = c.eo; // the rest is the diffuse-like multiple-scattering lobe
-    c.specularProbability = m.subsurfaceExit != 0u ? 0.0f : saturate(lerp(pDielectric, pMetal, saturate(m.metallic)));
+    c.specularProbability = m.subsurfaceExit != 0u || m.mirror != 0u
+                                ? 0.0f
+                                : saturate(lerp(pDielectric, pMetal, saturate(m.metallic)));
     c.coatAlpha = RoughnessToAlpha(m.coatRoughness);
     c.coatProbability = 0.0f;
     c.flakeAlpha = RoughnessToAlpha(m.flakeRoughness);
@@ -320,9 +325,13 @@ BsdfEval EvaluateBaseBsdf(BsdfContext c, float3 wi)
     float3 dielectricF0 = kDielectricF0;
     float3 metal = FresnelSchlick(c.material.baseColor, cosOH) * ss + c.metalMsFresnel * ms;
     float3 dielectricSpecular = FresnelSchlick(dielectricF0, cosOH) * ss + c.dielectricMsFresnel * ms;
-    if (c.material.subsurfaceExit != 0u)
+    if (c.material.subsurfaceExit != 0u || c.material.mirror != 0u)
     {
         dielectricSpecular = float3(0.0f, 0.0f, 0.0f);
+    }
+    if (c.material.mirror != 0u)
+    {
+        metal = float3(0.0f, 0.0f, 0.0f);
     }
     float esi = LutBilinear(kLutEs, wi.z, c.roughness);
     float3 diffuse = c.material.baseColor * ((1.0f - c.eso) * (1.0f - esi) * c.diffuseScale * wi.z);
@@ -904,6 +913,10 @@ void GuideAlbedos(BsdfMaterial m, float muO, AIR_OUT(float3) diffuse, AIR_OUT(fl
 {
     muO = saturate(muO);
     BaseAlbedos(m, muO, diffuse, specular);
+    if (m.mirror != 0u)
+    {
+        specular = float3(0.0f, 0.0f, 0.0f); // the reflection is drawn after the denoiser
+    }
 #if AIR_BSDF_COATS
     if (m.coat != kCoatNone)
     {

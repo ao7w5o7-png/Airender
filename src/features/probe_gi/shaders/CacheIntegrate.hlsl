@@ -2,7 +2,11 @@
 // blends this frame's rays into the probe's radiance and distance moments and projects its radiance onto
 // spherical harmonics, convolved with the clamped cosine (Ramamoorthi and Hanrahan 2001) into irradiance.
 // A probe most of whose rays hit the backs of surfaces is inside a mesh: invalid. A texel that was invalid
-// (a new probe) takes this frame's rays whole.
+// (a new probe) takes this frame's rays whole. A ray that ended in fog (CacheTrace.hlsl) tells nothing of the
+// light that way: the texel keeps its radiance, and its a (the probe's validity) becomes how much of what its rays
+// found that way was known, blended like the radiance: CacheRadiance trusts the probes that knew, and where none
+// did the ray goes on through the voxels (the fog made the cache's light there dark: rays handed to it on sponza
+// 16% darker than traced on, 3% without fog).
 // Every level in one dispatch, as CacheTrace.hlsl.
 //   GiConstants: probeCount (the rays' stride), rays, blend.
 
@@ -36,7 +40,7 @@ void Main(uint3 thread : SV_GroupThreadID, uint3 group : SV_GroupID, uint lane :
     {
         return;
     }
-    uint first = c.cacheProbes == 0u ? 0u : (f.frameIndex * c.cacheProbes) % kCacheProbes;
+    uint first = c.cacheProbes == 0u ? 0u : (g.input0 * c.cacheProbes) % kCacheProbes; // input0: updates so far
     uint index = (first + group.x) % kCacheProbes;
     StructuredBuffer<float4> rays = ResourceDescriptorHeap[g.rays];
     float4 ray = rays[(level * g.probeCount + group.x) * kTexels + lane];
@@ -57,10 +61,12 @@ void Main(uint3 thread : SV_GroupThreadID, uint3 group : SV_GroupID, uint lane :
     uint2 texel = CacheAtlasTexel(index, thread.xy);
     float4 old = atlas[texel];
     float blend = old.w > 0.0f ? g.blend : 1.0f;
-    float3 radiance = lerp(old.xyz / kHalfLightScale, ray.xyz, blend);
+    bool unknown = ray.x < 0.0f;
+    float3 radiance = unknown ? old.xyz / kHalfLightScale : lerp(old.xyz / kHalfLightScale, ray.xyz, blend);
+    float known = old.w > 0.0f ? lerp(old.w, unknown ? 0.0f : 1.0f, blend) : (unknown ? 0.0f : 1.0f);
     float distance = min(abs(ray.w), CacheSpacing(c) * float(kCacheResolution));
     float2 m = lerp(moments[texel], float2(distance, distance * distance), blend);
-    atlas[texel] = float4(radiance * kHalfLightScale, valid);
+    atlas[texel] = float4(radiance * kHalfLightScale, valid * known);
     moments[texel] = m;
 
     // The texel's solid angle (two spherical triangles), normalized over the probe below.
