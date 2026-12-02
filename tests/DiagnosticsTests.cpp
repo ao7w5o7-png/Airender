@@ -3,6 +3,8 @@
 #include "air/core/Profiler.h"
 #include "air/renderer/Diagnostics.h"
 
+#include <cmath>
+
 using namespace air;
 using namespace airtest;
 

@@ -51,6 +51,7 @@ enum class Format : u16
     R10G10B10A2_UNORM,
     D32_FLOAT,
     D24_UNORM_S8_UINT,
+    R8_UINT, // appended: the values above keep their numbers
 };
 
 u32 FormatBytesPerPixel(Format format);
@@ -251,6 +252,95 @@ struct TlasDesc
     std::string debugName;
 };
 
+// A TLAS instance as the GPU writes it for CommandList::BuildTlasFromBuffer: D3D12_RAYTRACING_INSTANCE_DESC
+// (and VkAccelerationStructureInstanceKHR): a row-major 3x4 transform, then InstanceID (24 bits) | mask << 24,
+// hit group offset (24 bits) | flags << 24, the BLAS's GPU address.
+inline constexpr u32 kTlasInstanceBytes = 64;
+inline constexpr u32 kTlasInstanceFlagCullDisable = 0x1;
+inline constexpr u32 kTlasInstanceFlagForceOpaque = 0x4;
+
+// Clustered geometry (DeviceCaps::clusteredGeometry; DXR's cluster level acceleration structures):
+// acceleration structures of clusters of at most 256 triangles and 256 vertices (a CLAS each), and
+// cluster BLAS made of CLAS, which take far less time to build than a BLAS of the same triangles. Every
+// operation runs on the GPU from arguments in buffers, in the D3D12 layouts:
+//   BuildClas:          D3D12_RTAS_OPERATION_BUILD_CLAS_FROM_TRIANGLES_ARGS (80 bytes): ClusterID, flags,
+//                       triangle and vertex counts, geometry index | flags, strides, then the vertex and
+//                       index buffers' GPU addresses (Device::GetGpuAddress)
+//   BuildBlasFromClas:  D3D12_RTAS_OPERATION_BUILD_BLAS_FROM_CLAS_ARGS (16 bytes): CLAS count, stride, the
+//                       GPU address of an array of CLAS addresses
+// Results are placed by the device in one buffer (ImplicitDestinations: each result's address is written
+// to `addresses`), at the addresses the caller gives (ExplicitDestinations, read from `addresses`), or not
+// built at all (GetSizes: each result's size is written to `sizes`, for explicit placement).
+enum class ClusterOpType : u8
+{
+    BuildClas,
+    BuildBlasFromClas,
+};
+
+enum class ClusterOpMode : u8
+{
+    ImplicitDestinations,
+    ExplicitDestinations,
+    GetSizes,
+};
+
+// What an operation may do at most: sizes are queried for these limits and the operation must stay
+// within them.
+struct ClusterOpLimits
+{
+    ClusterOpType type = ClusterOpType::BuildClas;
+    ClusterOpMode mode = ClusterOpMode::ImplicitDestinations;
+    u32 maxArgs = 0;
+    // BuildClas (float3 positions, uint8 indices):
+    u32 maxTrianglesPerCluster = 0;
+    u32 maxVerticesPerCluster = 0;
+    u32 maxTotalTriangles = 0;
+    u32 maxTotalVertices = 0;
+    u32 maxGeometryIndex = 0;
+    u32 minPositionTruncateBits = 0; // the fewest low mantissa bits any argument truncates
+    // BuildBlasFromClas:
+    u32 maxTotalClas = 0;
+    u32 maxClasPerBlas = 0;
+    bool fastTrace = true; // else fast build
+};
+
+struct ClusterOpSizes
+{
+    u64 resultBytes = 0; // ImplicitDestinations: the whole batch; ExplicitDestinations: one result
+    u64 scratchBytes = 0;
+};
+
+// A range of a buffer: from `offset`, elements `stride` bytes apart (0: their natural size).
+struct BufferSpan
+{
+    BufferHandle buffer;
+    u64 offset = 0;
+    u32 stride = 0;
+};
+
+// One batch. The buffers' states (a render graph pass declares them so): `args` and `argCount`
+// SRVCompute; `result` AccelStructWrite (BufferUsage::AccelStructStorage, alignment 128 for CLAS, 256 for
+// BLAS); `addresses` UAVCompute (implicit) or SRVCompute (explicit); `sizes` and `scratch` UAVCompute. The
+// operations of one call may run in any order: they must not share scratch memory.
+struct ClusterOperation
+{
+    ClusterOpLimits limits;
+    BufferSpan args;
+    BufferSpan argCount; // optional: a u32 on the GPU, the number of arguments (at most limits.maxArgs)
+    BufferSpan result;   // ImplicitDestinations only
+    BufferSpan addresses;
+    BufferSpan sizes; // optional, but for GetSizes
+    BufferSpan scratch;
+};
+
+// D3D12 layouts of the argument structs (rhi::ClusterOperation::args).
+inline constexpr u32 kClusterBuildArgsBytes = 80;
+inline constexpr u32 kBlasFromClasArgsBytes = 16;
+inline constexpr u32 kClasAlignment = 128;
+inline constexpr u32 kClusterBlasAlignment = 256;
+// BuildClas argument flags (the top byte of the geometry index word).
+inline constexpr u32 kClusterGeometryOpaque = 0x80000000u;
+
 // Shaders are compiled offline by DXC to DXIL (D3D12) and SPIR-V (Vulkan) from the same HLSL.
 struct ShaderBlob
 {
@@ -283,6 +373,66 @@ struct RayTracingPipelineDesc
     u32 maxRecursionDepth = 1; // path tracer loops in raygen; keep recursion at 1
     u32 pushConstantBytes = 0;
     std::string debugName;
+};
+
+enum class CullMode : u8
+{
+    None,
+    Back,
+    Front
+};
+
+enum class CompareOp : u8
+{
+    Never,
+    Less,
+    LessEqual,
+    Equal,
+    GreaterEqual,
+    Greater,
+    Always
+};
+
+// A raster pipeline: a vertex shader that pulls its vertices itself (there is no input layout: shaders read
+// buffers by their bindless indices, SV_VertexID / SV_InstanceID say which), or a mesh shader
+// (DeviceCaps::meshShaders) with an optional amplification shader before it; then a pixel shader, or none
+// for depth alone. Every stage reads the root constants of PushConstants, as compute pipelines do.
+struct GraphicsPipelineDesc
+{
+    ShaderBlob vertex;
+    ShaderBlob amplification;
+    ShaderBlob mesh;
+    ShaderBlob pixel;
+    std::vector<Format> colorFormats; // at most 8
+    Format depthFormat = Format::Unknown;
+    CompareOp depthCompare = CompareOp::GreaterEqual; // reversed depth: 1 at the near plane, 0 far away
+    bool depthWrite = true;
+    CullMode cull = CullMode::None;
+    bool frontCounterClockwise = true;
+    bool depthClip = true; // false: fragments beyond the near and far planes are clamped (shadow maps)
+    i32 depthBias = 0;
+    float depthBiasSlope = 0.0f;
+    float depthBiasClamp = 0.0f;
+    u32 pushConstantBytes = 0;
+    std::string debugName;
+};
+
+// The targets of a raster pass (CommandList::BeginRendering): render targets in Access::RenderTarget and a
+// depth target in Access::DepthWrite or DepthRead.
+struct RenderingDesc
+{
+    static constexpr u32 kMaxColors = 8;
+    TextureHandle colors[kMaxColors] = {};
+    u32 colorCount = 0;
+    const float* clearColor = nullptr; // every render target cleared to it; nullptr keeps them
+    TextureHandle depth;
+    u32 depthLayer = 0;         // the slice of a 2D array depth target (e.g. one per shadow cascade)
+    bool depthReadOnly = false; // tested, not written: in Access::DepthRead
+    bool clearDepth = false;
+    float depthClear = 0.0f;
+    // Viewport and scissor; 0: the first target's size.
+    u32 width = 0;
+    u32 height = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -393,6 +543,17 @@ struct DeviceCaps
     // accumulated into float32 matrices in memory, on the GPU's matrix units. Needs the preview
     // Agility SDK (AIR_D3D12_PREVIEW), DeviceDesc::experimentalShaderModels and driver support.
     bool linearAlgebra = false;
+    // Clustered geometry (ClusterOperation, CommandList::ExecuteClusterOperations): cluster level
+    // acceleration structures and cluster BLAS. D3D12: the preview Agility SDK's DXR clustered geometry
+    // (AIR_D3D12_PREVIEW, DeviceDesc::experimentalShaderModels, a driver that supports it). Every ray
+    // query and ray tracing pipeline may meet clustered BLAS where this is set; a hit's GeometryIndex()
+    // is the CLAS's geometry index there.
+    bool clusteredGeometry = false;
+    // GPU crash dumps (D3D12 DirectX dump files, DeviceDesc::crashDumps): the OS writes one when the
+    // device fails; the driver adds its own data at tier 1 (only at a cost) or 2 (also at no cost), at
+    // tier 0 the dump holds the runtime's data only.
+    bool crashDumps = false;
+    u32 crashDumpDriverTier = 0;
     u64 dedicatedVideoMemory = 0;
     std::string adapterName;
 };

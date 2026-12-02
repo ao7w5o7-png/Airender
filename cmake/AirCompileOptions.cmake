@@ -17,3 +17,9 @@ function(air_target_defaults target)
         target_link_options(${target} PRIVATE -fsanitize=thread)
     endif()
 endfunction()
+
+# Gives executable `target` the engine's global operator new / delete (air/core/Memory.h: the engine's
+# allocator and its statistics). Every executable of the project takes it.
+function(air_use_engine_allocator target)
+    target_sources(${target} PRIVATE "${PROJECT_SOURCE_DIR}/src/core/src/OperatorNew.cpp")
+endfunction()

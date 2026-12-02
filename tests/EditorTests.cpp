@@ -5,8 +5,12 @@
 #include "TestHelpers.h"
 
 #include "EditorApp.h"
+#include "air/renderer/SceneFiles.h"
 
 #include <algorithm>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <imgui.h>
 
 using namespace air;
@@ -426,12 +430,64 @@ TEST(Editor_DlssModeSetsRenderScale)
     HeadlessUi ui;
     editor::EditorApp app(*device, tasks, SmallOptions());
     app.SetDlssEnabled(true);
-    EXPECT(app.GetDlssMode() == 1); // Quality by default
+    EXPECT(app.GetDlssMode() == editor::kDlssAuto); // Auto by default: Quality at 64 lines
     EXPECT(app.GetRunner()->GetRenderWidth() == 64 && app.GetRunner()->GetRenderHeight() == 43);
+    EXPECT(editor::ResolveDlssMode(editor::kDlssAuto, 1080) == 1 &&
+           editor::ResolveDlssMode(editor::kDlssAuto, 1440) == 2 &&
+           editor::ResolveDlssMode(editor::kDlssAuto, 1683) == 3 && editor::ResolveDlssMode(2, 2160) == 2);
     app.SetDlssMode(3); // Performance
     EXPECT(app.GetRunner()->GetRenderWidth() == 48 && app.GetRunner()->GetRenderHeight() == 32);
     ui.Frame(app);
     EXPECT(app.GetLastResult().validationErrors.empty());
     app.SetDlssEnabled(false);
     EXPECT(app.GetRunner()->GetRenderWidth() == 96 && app.GetRunner()->GetRenderHeight() == 64);
+}
+
+// The clustered meshes' level of detail errors: from the options into every scene loaded, changed by
+// SetClusterLodError (the Scene panel's sliders, clamped) from the next frame.
+TEST(Editor_ClusterLodErrorsReachTheScene)
+{
+    auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
+    TaskSystem tasks(2);
+    HeadlessUi ui;
+    editor::EditorOptions options = SmallOptions();
+    options.clusters.lodPixels = 2.0f;
+    editor::EditorApp app(*device, tasks, options);
+    EXPECT(app.GetScene()->GetClusterSettings().lodPixels == 2.0f);
+    app.SetClusterLodError(3.0f, 1000.0f);
+    EXPECT(app.GetClusterSettings().lodPixels == 3.0f && app.GetClusterSettings().shadowLodPixels == 64.0f);
+    EXPECT(app.GetScene()->GetClusterSettings().lodPixels == 3.0f);
+    EXPECT(app.LoadScene("furnace"));
+    EXPECT(app.GetScene()->GetClusterSettings().lodPixels == 3.0f);
+    ui.Frame(app);
+    EXPECT(app.GetLastResult().validationErrors.empty());
+}
+
+// A scene loaded from a model file is loaded again once the file changes (tools/blender's live link writes
+// it anew after every edit): a view moved here stays (this file has no camera: its view of the bounds moves).
+TEST(Editor_ReloadsAChangedModelFile)
+{
+    if (!renderer::ModelFilesAvailable())
+    {
+        return;
+    }
+    const std::filesystem::path file = std::filesystem::temp_directory_path() / "airender-tests" / "live.obj";
+    std::filesystem::create_directories(file.parent_path());
+    std::ofstream(file) << "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+    auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
+    TaskSystem tasks(2);
+    HeadlessUi ui;
+    editor::EditorApp app(*device, tasks, SmallOptions());
+    EXPECT(app.LoadScene(file.string()));
+    EXPECT(app.GetScene()->GetTriangleCount() == 1);
+    app.MutableCamera().yaw += 0.5f;
+    const float yaw = app.MutableCamera().yaw;
+    ui.Frame(app, 1.0f); // unchanged: nothing happens
+    EXPECT(app.MutableCamera().yaw == yaw);
+    std::ofstream(file, std::ios::app) << "v 0 0 1\nf 1 2 4\n";
+    std::filesystem::last_write_time(file, std::filesystem::last_write_time(file) + std::chrono::seconds(2));
+    ui.Frame(app, 1.0f);
+    EXPECT(app.GetScene()->GetTriangleCount() == 2);
+    EXPECT(app.MutableCamera().yaw == yaw);
+    EXPECT(app.GetLastResult().validationErrors.empty());
 }

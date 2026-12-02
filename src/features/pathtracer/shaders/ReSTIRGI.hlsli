@@ -13,7 +13,9 @@
 // is reused as it is, and it does not depend on x1, so no Lambertian assumption is made and the reuse
 // stays unbiased.
 //   Temporal  generalized balance heuristic between the initial reservoir and last frame's at the
-//             reprojected pixel.
+//             reprojected pixel, whose confidence is capped at maxConfidence: the GI history
+//             (ReSTIRSettings::giMaxConfidence), shorter than DI's, as a sample kept for many frames is
+//             correlated noise a denoiser keeps.
 //   Spatial   defensive pairwise MIS with neighbours; shades every candidate by its resampling
 //             weight and keeps the chosen one as next frame's history.
 // Visibility works as in ReSTIR DI: a reservoir only holds samples whose x2 its own surface sees
@@ -21,17 +23,29 @@
 // with kReSTIRUnbiased the MIS weights trace the other surfaces' visibility.
 // Reconnecting is only worth it between rough vertices: through a near-mirror x1 or x2 the value of a
 // moved path swings between nothing and a spike, which reuse turns into persistent fireflies. So the
-// shift is defined only when x1 on both sides and x2 are at least kGiMinRoughness rough (Lin et al.
-// 2026 keep such a threshold at the vertex before the reconnection too). Pixels with a smoother first
-// surface keep their own sample, neighbours are chosen among rough pixels, and a sample with a
-// smooth x2 stays where it was found, its MIS weight counting no other domain. The criteria depend on
-// surfaces, not on random choices, so the reuse stays unbiased.
+// shift is defined only when x1 on both sides and x2 are rough enough (Lin et al. 2026 keep such a
+// threshold at the vertex before the reconnection too): kGiMinRoughness for a dielectric, which
+// reflects mostly through its diffuse lobe, kGiMinMetalRoughness for a metal, which reflects all of
+// its light through the glossy lobe (in between by the metallic factor). Zorah's gilded carvings, metal at
+// 0.5, shared their samples into a blotchy pattern that crawled as the camera moved, which the denoiser
+// (DLSS Ray Reconstruction) kept as detail; with a sample of their own per frame it denoises them cleanly.
+// Pixels with a smoother first surface keep their own sample, neighbours are chosen among rough pixels,
+// and a sample with a smooth x2 stays where it was found, its MIS weight counting no other domain. Nor does
+// a sample move between receivers whose geometry terms towards x2 differ more than tenfold (ShiftStable).
+// The criteria depend on surfaces, not on random choices, so the reuse stays unbiased.
 #ifndef AIR_PT_RESTIR_GI_HLSLI
 #define AIR_PT_RESTIR_GI_HLSLI
 
 #include "ReSTIRCommon.hlsli"
 
-AIR_CONST float kGiMinRoughness = 0.25f; // perceptual roughness at x1 and x2 for the shift to exist
+AIR_CONST float kGiMinRoughness = 0.25f;      // perceptual roughness of a dielectric x1 or x2 for the shift
+AIR_CONST float kGiMinMetalRoughness = 0.55f; // of a metal
+
+// Whether a vertex is rough enough for the shift (a smoother one keeps its samples).
+bool RoughEnough(float roughness, float metallic)
+{
+    return roughness >= lerp(kGiMinRoughness, kGiMinMetalRoughness, saturate(metallic));
+}
 
 struct GiSample
 {
@@ -164,12 +178,32 @@ GiPoint EvaluateGi(Receiver r, SecondaryVertex v, GiSample x)
 // Whether the shift can move a sample to other pixels: x2 must be rough enough.
 bool Shifts(SecondaryVertex v)
 {
-    return v.material.roughness >= kGiMinRoughness;
+    return RoughEnough(v.material.roughness, v.material.metallic);
+}
+
+// The shift's Jacobian between receivers a and b at x2 (its cosine towards each over the squared distance)
+// may differ by this factor at most, either way (Ouyang et al. 2021).
+AIR_CONST float kGiMaxJacobian = 10.0f;
+
+// Whether the shift moves a sample between receivers at a and b: x2 is not so close to one of them that its
+// geometry term there dwarfs the other's. In a corner (a stair's riser meeting its tread) x2 can lie
+// millimetres from one receiver and centimetres from the other; the balance heuristic keeps such a move
+// unbiased, but up to the history's confidence times the other's value, a spike a moving camera kept for
+// frames, which the denoiser then held as a bright dot. Symmetric and fixed by the surfaces, as Shifts.
+bool ShiftStable(float3 a, float3 b, SecondaryVertex v)
+{
+    float3 toA = a - v.position;
+    float3 toB = b - v.position;
+    float da2 = dot(toA, toA);
+    float db2 = dot(toB, toB);
+    float ga = max(dot(toA, v.ng), 0.0f) * rsqrt(max(da2, 1e-12f)) / max(da2, 1e-12f);
+    float gb = max(dot(toB, v.ng), 0.0f) * rsqrt(max(db2, 1e-12f)) / max(db2, 1e-12f);
+    return ga <= kGiMaxJacobian * gb && gb <= kGiMaxJacobian * ga;
 }
 
 bool RoughPrimaryHit(PrimaryHit h)
 {
-    return DecodeRoughness(h.normalAndRoughness) >= kGiMinRoughness;
+    return RoughEnough(DecodeRoughness(h.normalAndRoughness), f16tof32(h.metallic));
 }
 
 // Whether r sees x2 (the shadow ray stops just off x2's surface).
@@ -288,7 +322,7 @@ void GiTemporalPass(uint2 pixel)
     {
         SecondaryVertex v = LoadSecondaryVertex(canonical, params);
         float pc = Luminance(EvaluateGi(r, v, canonical).contribution);
-        float pt = Shifts(v) ? DomainTargetGi(rt, v, canonical, unbiased) : 0.0f;
+        float pt = Shifts(v) && ShiftStable(r.origin, rt.origin, v) ? DomainTargetGi(rt, v, canonical, unbiased) : 0.0f;
         float m = canonical.M * pc / (canonical.M * pc + t.M * pt);
         StreamGi(c, pc, m * pc * canonical.W, 0u, seed);
     }
@@ -297,7 +331,7 @@ void GiTemporalPass(uint2 pixel)
     {
         vt = LoadSecondaryVertex(t, params);
     }
-    if (t.W > 0.0f && Shifts(vt))
+    if (t.W > 0.0f && Shifts(vt) && ShiftStable(r.origin, rt.origin, vt))
     {
         SecondaryVertex v = vt;
         float pc = Luminance(EvaluateGi(r, v, t).contribution);
@@ -353,7 +387,7 @@ void GiSpatialPass(uint2 pixel)
     for (uint i = 0u; i < draws; ++i)
     {
         uint neighbour;
-        if (NextNeighbour(draw, pixel, hit, f, kGiMinRoughness, neighbour))
+        if (NextNeighbour(draw, pixel, hit, f, kGiMinRoughness, kGiMinMetalRoughness, neighbour))
         {
             neighbourConfidence += UnpackGi(temporal[neighbour]).M;
         }
@@ -382,7 +416,7 @@ void GiSpatialPass(uint2 pixel)
     for (uint j = 0u; j < draws; ++j)
     {
         uint neighbour;
-        if (!NextNeighbour(draw, pixel, hit, f, kGiMinRoughness, neighbour))
+        if (!NextNeighbour(draw, pixel, hit, f, kGiMinRoughness, kGiMinMetalRoughness, neighbour))
         {
             continue;
         }
@@ -390,13 +424,14 @@ void GiSpatialPass(uint2 pixel)
         GiSample n = UnpackGi(temporal[neighbour]);
         if (pc > 0.0f)
         {
-            float pn = canonicalShifts ? DomainTargetGi(rn, vc, canonical, unbiased) : 0.0f;
+            float pn = canonicalShifts && ShiftStable(r.origin, rn.origin, vc) ? DomainTargetGi(rn, vc, canonical, unbiased)
+                                                                               : 0.0f;
             canonicalMis += (n.M / total) * cc * pc / (neighbourConfidence * pn + cc * pc);
         }
         if (n.W > 0.0f)
         {
             SecondaryVertex v = LoadSecondaryVertex(n, params);
-            if (!Shifts(v))
+            if (!Shifts(v) || !ShiftStable(r.origin, rn.origin, v))
             {
                 continue;
             }

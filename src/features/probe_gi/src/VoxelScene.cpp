@@ -22,10 +22,20 @@ constexpr int kResolution = int(gpu::kVoxelResolution);
 // cascade's voxels before it instead of 64, its probes' rays went on in the coarser (darker) cascade sooner, and
 // the frame was 3% darker than a still camera's there (sponza moving 3.6 cm a frame; the cost of the twice as
 // many, half as large updates: 0.1 ms a frame on average, a lower peak).
-constexpr int kCascadeSnap = 8;             // voxels: cascade origins are multiples of this (the cache's spacing)
-constexpr int kCascadeSlack = 8;            // voxels the camera may drift from a cascade's centre before it moves
-constexpr u32 kGiTextureSize = 256;         // the GI textures' largest side
-constexpr u32 kGroupsMax = 16384;           // Voxelize.hlsli kGroupsMax
+constexpr int kCascadeSnap = 8;       // voxels: cascade origins are multiples of this (the cache's spacing)
+constexpr int kCascadeSlack = 8;      // voxels the camera may drift from a cascade's centre before it moves
+constexpr u32 kObserveEveryFrame = 2; // kSourceDepth: cascades below this observe every frame, the rest every second
+constexpr u32 kWarmFrames = 240;      // frames of a larger lighting budget after a cascade was lit whole
+constexpr u32 kWarmBoost = 4;
+// kSourceDepth: frames of a start, after cascades were built whole (the first frame, another scene, a camera that
+// jumped): every cascade observes every frame and everything is lit whole. The auxiliary views come one a frame,
+// seven of them, and at the schedule's turns a cascade waited hundreds of frames for its first sight of each (the
+// coarsest for the view from the sun: frame 48 with schedule 4, 216 with 6), the light rising from dark all the
+// while.
+constexpr u32 kStartFrames = 8;
+constexpr float kAuxFootprint = 4.0f; // kSourceDepth: voxels an auxiliary view's pixel may span at a cascade's centre
+constexpr u32 kGiTextureSize = 256;   // the GI textures' largest side
+constexpr u32 kGroupsMax = 16384;     // Voxelize.hlsli kGroupsMax
 constexpr u32 kMaxVoxelCapacity = 1u << 21; // the pools grow up to this
 constexpr u32 kMaxWorkCapacity = 1u << 25;
 
@@ -41,6 +51,8 @@ enum Resource : u32
     kCacheDistance,
     kCacheIrradiance,
     kFresh,
+    kGeometry,
+    kOccupancy,
 };
 
 u64 Hash(u64 h, const void* data, size_t size)
@@ -191,8 +203,9 @@ VoxelScene::~VoxelScene()
         }
     }
     for (renderer::LazyComputePipeline* p :
-         {&mClear, &mBin, &mDistance, &mAllocate, &mAttributes, &mResolve, &mFinalize, &mBricks, &mLight, &mCacheReset,
-          &mCacheTrace, &mCacheIntegrate})
+         {&mClear, &mBin, &mDistance, &mAllocate, &mAttributes, &mResolve, &mFinalize, &mBricks, &mLight, &mFreshArgs,
+          &mCacheReset, &mCacheTrace, &mCacheIntegrate, &mObserveTiles, &mObserveBricks, &mObserveSelect,
+          &mObserveUpdate, &mObserveSurface})
     {
         p->Destroy(mDevice);
     }
@@ -211,13 +224,21 @@ bool VoxelScene::Initialize(const std::filesystem::path& shaderDir)
     mFinalize.Load(mDevice, shaderDir, "VoxelizeFinalize.cs", "ProbeGi.Voxelize.Finalize", voxelize);
     mBricks.Load(mDevice, shaderDir, "VoxelizeBricks.cs", "ProbeGi.Voxelize.Bricks", voxelize);
     mLight.Load(mDevice, shaderDir, "VoxelLight.cs", "ProbeGi.VoxelLight", gi);
+    mFreshArgs.Load(mDevice, shaderDir, "VoxelFreshArgs.cs", "ProbeGi.VoxelLight.Args", gi);
     mCacheReset.Load(mDevice, shaderDir, "CacheReset.cs", "ProbeGi.Cache.Reset", gi);
     mCacheTrace.Load(mDevice, shaderDir, "CacheTrace.cs", "ProbeGi.Cache.Trace", gi);
     mCacheIntegrate.Load(mDevice, shaderDir, "CacheIntegrate.cs", "ProbeGi.Cache.Integrate", gi);
+    const u32 observe = sizeof(gpu::ObserveTable);
+    mObserveTiles.Load(mDevice, shaderDir, "ObserveTiles.cs", "ProbeGi.Observe.Tiles", gi);
+    mObserveBricks.Load(mDevice, shaderDir, "ObserveBricks.cs", "ProbeGi.Observe.Bricks", gi);
+    mObserveSelect.Load(mDevice, shaderDir, "ObserveSelect.cs", "ProbeGi.Observe.Select", observe);
+    mObserveUpdate.Load(mDevice, shaderDir, "ObserveUpdate.cs", "ProbeGi.Observe.Update", observe);
+    mObserveSurface.Load(mDevice, shaderDir, "ObserveSurface.cs", "ProbeGi.Observe.Surface", observe);
     bool ok = true;
     for (const renderer::LazyComputePipeline* p :
-         {&mClear, &mBin, &mDistance, &mAllocate, &mAttributes, &mResolve, &mFinalize, &mBricks, &mLight, &mCacheReset,
-          &mCacheTrace, &mCacheIntegrate})
+         {&mClear, &mBin, &mDistance, &mAllocate, &mAttributes, &mResolve, &mFinalize, &mBricks, &mLight, &mFreshArgs,
+          &mCacheReset, &mCacheTrace, &mCacheIntegrate, &mObserveTiles, &mObserveBricks, &mObserveSelect,
+          &mObserveUpdate, &mObserveSurface})
     {
         ok = ok && p->IsAvailable();
     }
@@ -283,6 +304,23 @@ void VoxelScene::CreateResources(u32 count, u32 voxelCapacity)
                                   .stride = sizeof(gpu::ProbeSh),
                                   .usage = rhi::BufferUsage::UnorderedAccess | rhi::BufferUsage::ShaderResource,
                                   .debugName = "ProbeGi.CacheIrradiance"});
+        if (mSource == kSourceDepth)
+        {
+            c.geometry = mDevice.CreateTexture({.dimension = rhi::TextureDimension::Tex3D,
+                                                .format = rhi::Format::R32_UINT,
+                                                .width = n,
+                                                .height = n,
+                                                .depthOrArraySize = n,
+                                                .usage = uav,
+                                                .debugName = "ProbeGi.Geometry"});
+            c.occupancy = mDevice.CreateTexture({.dimension = rhi::TextureDimension::Tex3D,
+                                                 .format = rhi::Format::R32_UINT,
+                                                 .width = gpu::kBrickResolution,
+                                                 .height = gpu::kBrickResolution,
+                                                 .depthOrArraySize = gpu::kBrickResolution,
+                                                 .usage = uav,
+                                                 .debugName = "ProbeGi.Occupancy"});
+        }
         c.access.fill(Access::None);
         CreatePool(c, voxelCapacity);
         c.built = false;
@@ -387,7 +425,8 @@ void VoxelScene::DestroyResources()
     }
     for (Cascade& c : mCascades)
     {
-        for (rhi::TextureHandle t : {c.sdf, c.bricks, c.voxelIndex, c.cacheRadiance, c.cacheDistance})
+        for (rhi::TextureHandle t :
+             {c.sdf, c.bricks, c.voxelIndex, c.cacheRadiance, c.cacheDistance, c.geometry, c.occupancy})
         {
             if (t.IsValid())
             {
@@ -534,33 +573,59 @@ void VoxelScene::BeginFrame(const renderer::GpuScene& scene, const renderer::Cam
                             const VoxelSettings& settings, bool furnace, gpu::GiFrame& frame)
 {
     const u32 count = std::clamp(settings.cascades, 1u, gpu::kMaxCascades);
+    const bool depth = settings.source == kSourceDepth;
     if (mCascades.size() != count || settings.voxelSize != mSettings.voxelSize ||
-        settings.voxelCapacity != mVoxelCapacity)
+        settings.voxelCapacity != mVoxelCapacity || settings.source != mSource)
     {
         mDevice.WaitIdle(); // frames in flight may still read the cascades
+        mSource = settings.source;
         CreateResources(count, std::max(settings.voxelCapacity, 1024u));
         mGeometryKey = 0;
+        mDesc = nullptr;
     }
     if (mWorkCapacity == 0 || settings.workCapacity != mSettings.workCapacity)
     {
         mWorkCapacity = std::max(settings.workCapacity, 1024u);
     }
+    // kSourceDepth starts over when what it keeps would be different: the furnace's voxels are white, the fog's
+    // distances 0.
+    const bool restart = furnace != mFurnace || settings.fog != mSettings.fog;
     mSettings = settings;
     if (furnace != mFurnace)
     {
         mFurnace = furnace;
         mGeometryKey = 0; // the furnace voxels are white
     }
-    UpdateSceneData(scene);
+    for (Cascade& c : mCascades)
+    {
+        c.full = c.full || (depth && restart);
+    }
+    if (!depth)
+    {
+        UpdateSceneData(scene);
+    }
+    else if (scene.desc != mDesc)
+    {
+        // Another scene: what the voxels saw is gone. (Changes within it are the check points' to find.)
+        mDesc = scene.desc;
+        for (Cascade& c : mCascades)
+        {
+            c.full = true;
+            c.rebuild = true;
+        }
+    }
     GrowFromReadback();
     // The lights: a change of the sun, the sky or the emitters lights every voxel and cache probe again at once (their
     // light would otherwise follow over many frames, at the blends' rates).
     u64 lightKey = Hash(1469598103934665603ull, &scene.sky, sizeof(scene.sky));
     lightKey = Hash(lightKey, &scene.lightCount, sizeof(scene.lightCount));
     lightKey = Hash(lightKey, &scene.lightPower, sizeof(scene.lightPower));
-    mRelight = mLightKey != 0 && lightKey != mLightKey;
-    mRelights += mRelight ? 1u : 0u;
+    const bool lightsChanged = mLightKey != 0 && lightKey != mLightKey;
+    mRelights += lightsChanged ? 1u : 0u;
     mLightKey = lightKey;
+    mStarting = depth && mStartFrames > 0; // a start's frames light everything whole too
+    mStartFrames -= mStarting ? 1u : 0u;
+    mRelight = lightsChanged || mStarting;
 
     const float position[3] = {camera.position.x, camera.position.y, camera.position.z};
     for (u32 i = 0; i < count; ++i)
@@ -580,8 +645,9 @@ void VoxelScene::BeginFrame(const renderer::GpuScene& scene, const renderer::Cam
             c.rebuild = true;
         }
         c.origin = c.rebuild ? desired : c.builtOrigin;
-        // A move shorter than the cascade keeps the voxels the old and the new box share.
-        c.incremental = settings.scroll && c.built && !c.full;
+        // A move shorter than the cascade keeps the voxels the old and the new box share (kSourceDepth: always, and a
+        // cascade that did not move keeps all of them).
+        c.incremental = (settings.scroll || depth) && c.built && !c.full;
         for (int a = 0; a < 3; ++a)
         {
             c.incremental = c.incremental && std::abs(c.origin[a] - c.builtOrigin[a]) < kResolution;
@@ -592,12 +658,21 @@ void VoxelScene::BeginFrame(const renderer::GpuScene& scene, const renderer::Cam
     const bool none = GetBuiltCascades() == 0;
     for (u32 i = 0; i < count; ++i)
     {
-        if (mCascades[i].rebuild && (none || mRebuildOrder.size() < std::max(settings.rebuildsPerFrame, 1u)))
+        // kSourceDepth: every cascade observes every frame, the coarsest first (a finer one that moved starts the
+        // voxels it did not cover from what the coarser one saw).
+        const u32 j = depth ? count - 1 - i : i;
+        if (depth || (mCascades[j].rebuild && (none || mRebuildOrder.size() < std::max(settings.rebuildsPerFrame, 1u))))
         {
-            mRebuildOrder.push_back(int(i));
+            mRebuildOrder.push_back(int(j));
         }
     }
 
+    // The lighting's budget: a cascade lit whole (built, or the lights changed) holds one estimate per face, and its
+    // further bounces converge over the cycles through all its voxels: for kWarmFrames frames after one the budget is
+    // kWarmBoost times larger (door after loading converged in 1000 frames at 2048, as in 400 at 8192), then back.
+    mLightingBudget = std::max(settings.lightingBudget, 64u) * (mWarmFrames > 0 ? kWarmBoost : 1u);
+    mWarmFrames -= mWarmFrames > 0 ? 1u : 0u;
+    bool warm = false;
     for (u32 i = 0; i < gpu::kMaxCascades; ++i)
     {
         gpu::CascadeData& d = frame.cascades[i];
@@ -624,14 +699,19 @@ void VoxelScene::BeginFrame(const renderer::GpuScene& scene, const renderer::Cam
         // What this frame's updates do: a cascade built whole now is lit and traced whole, the others (and one
         // that moved: its new voxels start from the coarser cascade's light) a budget.
         const bool whole = (now && !c.incremental) || (mRelight && c.built);
+        warm = warm || whole;
         d.voxelsWritable = mDevice.GetBindlessUAV(c.voxels);
         d.counters = mDevice.GetBindlessSRV(c.counters);
-        d.lightBudget = whole ? 0u : std::max(settings.lightingBudget, 64u);
+        d.lightBudget = whole ? 0u : mLightingBudget;
         d.lightBlend = whole ? 1.0f : settings.lightingBlend;
         d.cacheProbes = whole ? 0u : std::clamp(settings.cacheProbesPerFrame, 1u, gpu::kCacheProbes);
         d.cacheRadianceWritable = mDevice.GetBindlessUAV(c.cacheRadiance);
         d.cacheDistanceWritable = mDevice.GetBindlessUAV(c.cacheDistance);
         d.cacheIrradianceWritable = mDevice.GetBindlessUAV(c.cacheIrradiance);
+    }
+    if (warm)
+    {
+        mWarmFrames = kWarmFrames;
     }
     frame.cascadeCount = count;
 }
@@ -939,13 +1019,347 @@ void VoxelScene::AddRebuild(rdg::RenderGraph& graph, const renderer::GpuScene& s
     }
 }
 
+void VoxelScene::AddObserve(rdg::RenderGraph& graph, u32 frameData, u32 frameOffset, const Frame& all,
+                            const std::vector<Observed>& jobs)
+{
+    if (jobs.empty())
+    {
+        return;
+    }
+    const u32 count = u32(jobs.size());
+    const u32 cascades = u32(mCascades.size());
+    const auto uav = rhi::TextureUsage::UnorderedAccess | rhi::TextureUsage::ShaderResource;
+    // The views a cascade observes, in the frame's upload memory: a table per cascade and pass (each pass fills its
+    // own with the bindless indices it is given). shading: the pass reads the views' attributes and light too (else
+    // their depth and normals only); tiles: their depth tiles.
+    auto fillViews = [](rdg::PassContext& ctx, const Frame& frame, void* cpu, bool shading, bool tiles)
+    {
+        auto* out = static_cast<gpu::ObserveView*>(cpu);
+        for (u32 i = 0; i < std::min(frame.viewCount, kMaxViews); ++i)
+        {
+            const View& v = frame.views[i];
+            gpu::ObserveView o{};
+            o.camera = v.camera;
+            o.jitter = {v.jitterX, v.jitterY};
+            o.width = v.width;
+            o.height = v.height;
+            o.depth = ctx.SRV(v.depth);
+            o.normal = ctx.SRV(v.normal);
+            auto srv = [&](const rdg::TextureRef& t)
+            { return shading && t.IsValid() ? ctx.SRV(t) : air::gpu::kInvalidIndex; };
+            o.diffuse = srv(v.diffuse);
+            o.specular = srv(v.specular);
+            o.color = srv(v.color);
+            o.emission = srv(v.emission);
+            o.transmittance = srv(v.transmittance);
+            o.exposure = v.exposure;
+            o.depthTiles = tiles && v.depthTiles.IsValid() ? ctx.SRV(v.depthTiles) : air::gpu::kInvalidIndex;
+            o.depthTile = i == 0 ? gpu::kDepthTile : gpu::kAuxDepthTile;
+            std::memcpy(out + i, &o, sizeof(o));
+        }
+    };
+    // Per pass: the cascades' constants (ObserveConstants), and each cascade's views.
+    struct Tables
+    {
+        rdg::UploadAllocator::Allocation constants;
+        std::vector<rdg::UploadAllocator::Allocation> views;
+    };
+    auto makeTables = [&]()
+    {
+        Tables t;
+        t.constants = graph.AllocateUpload(u64(count) * sizeof(gpu::ObserveConstants), 16);
+        for (const Observed& job : jobs)
+        {
+            t.views.push_back(graph.AllocateUpload(
+                std::max(std::min(job.views.viewCount, kMaxViews), 1u) * sizeof(gpu::ObserveView), 16));
+        }
+        return t;
+    };
+    const Tables selectTables = makeTables();
+    const Tables updateTables = makeTables();
+    const Tables surfaceTables = makeTables();
+
+    std::vector<gpu::ObserveConstants> bases(count);
+    for (u32 j = 0; j < count; ++j)
+    {
+        gpu::ObserveConstants& base = bases[j];
+        base = jobs[j].constants;
+        base.viewCount = std::min(jobs[j].views.viewCount, kMaxViews);
+        base.frameData = frameData;
+        base.frameOffset = frameOffset;
+    }
+    // The bricks the views may show (ObserveSelect.hlsl), of every cascade observed, and the dispatch over them (a
+    // group per brick): one dispatch each for the choice, the observation and the surfaces, every cascade in it (the
+    // cascades' passes one after another were each too small to fill the GPU, and waited for the one before).
+    const u32 brickCount = gpu::kBrickResolution * gpu::kBrickResolution * gpu::kBrickResolution;
+    const rdg::BufferRef brickList =
+        graph.CreateBuffer({.size = u64(brickCount) * count * 4,
+                            .stride = 4,
+                            .usage = rhi::BufferUsage::UnorderedAccess | rhi::BufferUsage::ShaderResource,
+                            .debugName = "ProbeGi.Observe.BrickList"});
+    const u32 noBricks[3] = {0u, 1u, 1u};
+    const rdg::BufferRef brickArgs =
+        graph.UploadBuffer({.size = sizeof(noBricks),
+                            .usage = rhi::BufferUsage::UnorderedAccess | rhi::BufferUsage::Indirect,
+                            .debugName = "ProbeGi.Observe.BrickArgs"},
+                           noBricks, sizeof(noBricks));
+    const Frame& anyViews = all; // every cascade's views are among them
+    std::vector<u32> indices(count);
+    for (u32 j = 0; j < count; ++j)
+    {
+        indices[j] = jobs[j].index;
+    }
+    std::vector<rdg::TextureRef> geometry = mGeometry;
+    std::vector<rdg::TextureRef> occupancy = mOccupancy;
+    const Imported imported = mImported;
+    std::vector<Frame> views(count);
+    for (u32 j = 0; j < count; ++j)
+    {
+        views[j] = jobs[j].views;
+    }
+    auto writeTables = [count, indices, views, fillViews](rdg::PassContext& ctx, const Tables& tables,
+                                                          std::vector<gpu::ObserveConstants> constants, bool shading,
+                                                          bool tiles, auto&& bind)
+    {
+        for (u32 j = 0; j < count; ++j)
+        {
+            fillViews(ctx, views[j], tables.views[j].cpu, shading, tiles);
+            constants[j].views = tables.views[j].srv;
+            constants[j].viewsOffset = u32(tables.views[j].offset);
+            bind(constants[j], indices[j]);
+        }
+        std::memcpy(tables.constants.cpu, constants.data(), constants.size() * sizeof(gpu::ObserveConstants));
+    };
+    auto declareViews = [&](rdg::PassBuilder& b, bool shading, bool tiles)
+    {
+        for (u32 i = 0; i < std::min(anyViews.viewCount, kMaxViews); ++i)
+        {
+            const View& v = anyViews.views[i];
+            b.Read(v.depth, Access::SRVCompute);
+            b.Read(v.normal, Access::SRVCompute);
+            if (tiles && v.depthTiles.IsValid())
+            {
+                b.Read(v.depthTiles, Access::SRVCompute);
+            }
+            if (shading)
+            {
+                for (const rdg::TextureRef& t : {v.diffuse, v.specular, v.color, v.emission, v.transmittance})
+                {
+                    if (t.IsValid())
+                    {
+                        b.Read(t, Access::SRVCompute);
+                    }
+                }
+            }
+        }
+    };
+
+    const rhi::PipelineHandle select = mObserveSelect.Get(mDevice);
+    graph.AddPass(
+        "ProbeGi.Observe.Select", rdg::PassFlags::Compute,
+        [&](rdg::PassBuilder& b)
+        {
+            declareViews(b, false, true);
+            for (u32 index : indices)
+            {
+                b.Write(imported.counters[index], Access::UAVCompute);
+                b.Write(occupancy[index], Access::UAVCompute);
+            }
+            b.Write(brickList, Access::UAVCompute);
+            b.Write(brickArgs, Access::UAVCompute);
+        },
+        [=](rdg::PassContext& ctx)
+        {
+            writeTables(ctx, selectTables, bases, false, true,
+                        [&](gpu::ObserveConstants& k, u32 index)
+                        {
+                            k.counters = ctx.UAV(imported.counters[index]);
+                            k.occupancy = ctx.UAV(occupancy[index]);
+                        });
+            gpu::ObserveTable table{.table = selectTables.constants.srv,
+                                    .offset = u32(selectTables.constants.offset),
+                                    .brickList = ctx.UAV(brickList),
+                                    .brickArgs = ctx.UAV(brickArgs)};
+            ctx.cmd.SetPipeline(select);
+            ctx.cmd.PushConstants(&table, sizeof(table));
+            const u32 groups = gpu::kBrickResolution / 4;
+            ctx.cmd.Dispatch(groups, groups, groups * count);
+        });
+    // The coarser cascades' geometry the cascades moved into start from: read through their UAVs (the observed ones
+    // are written in the same pass).
+    std::vector<u32> coarse(count, ~0u);
+    for (u32 j = 0; j < count; ++j)
+    {
+        coarse[j] = indices[j] + 1 < cascades ? indices[j] + 1 : ~0u;
+    }
+    const rhi::PipelineHandle update = mObserveUpdate.Get(mDevice);
+    graph.AddPass(
+        "ProbeGi.Observe.Update", rdg::PassFlags::Compute,
+        [&](rdg::PassBuilder& b)
+        {
+            declareViews(b, false, false);
+            b.Read(brickList, Access::SRVCompute);
+            b.Read(brickArgs, Access::IndirectArgs);
+            std::vector<bool> written(cascades, false);
+            for (u32 j = 0; j < count; ++j)
+            {
+                written[indices[j]] = true;
+                if (coarse[j] != ~0u)
+                {
+                    written[coarse[j]] = true;
+                }
+                const u32 index = indices[j];
+                b.Write(imported.sdf[index], Access::UAVCompute);
+                b.Write(imported.voxelIndex[index], Access::UAVCompute);
+                b.Write(imported.voxels[index], Access::UAVCompute);
+                b.Write(imported.counters[index], Access::UAVCompute);
+                b.Write(imported.freeSlots[index], Access::UAVCompute);
+            }
+            for (u32 i = 0; i < cascades; ++i)
+            {
+                if (written[i])
+                {
+                    b.Write(geometry[i], Access::UAVCompute);
+                }
+            }
+        },
+        [=](rdg::PassContext& ctx)
+        {
+            writeTables(ctx, updateTables, bases, false, false,
+                        [&](gpu::ObserveConstants& k, u32 index)
+                        {
+                            k.geometry = ctx.UAV(geometry[index]);
+                            k.coarse = index + 1 < cascades ? ctx.UAV(geometry[index + 1]) : air::gpu::kInvalidIndex;
+                            k.sdf = ctx.UAV(imported.sdf[index]);
+                            k.voxelIndex = ctx.UAV(imported.voxelIndex[index]);
+                            k.voxels = ctx.UAV(imported.voxels[index]);
+                            k.counters = ctx.UAV(imported.counters[index]);
+                            k.freeSlots = ctx.UAV(imported.freeSlots[index]);
+                        });
+            gpu::ObserveTable table{.table = updateTables.constants.srv,
+                                    .offset = u32(updateTables.constants.offset),
+                                    .brickList = ctx.SRV(brickList),
+                                    .brickArgs = air::gpu::kInvalidIndex};
+            ctx.cmd.SetPipeline(update);
+            ctx.cmd.PushConstants(&table, sizeof(table));
+            ctx.cmd.DispatchIndirect(ctx.Get(brickArgs), 0);
+        });
+    const rhi::PipelineHandle surface = mObserveSurface.Get(mDevice);
+    graph.AddPass(
+        "ProbeGi.Observe.Surface", rdg::PassFlags::Compute,
+        [&](rdg::PassBuilder& b)
+        {
+            declareViews(b, true, false);
+            b.Read(brickList, Access::SRVCompute);
+            b.Read(brickArgs, Access::IndirectArgs);
+            for (u32 index : indices)
+            {
+                b.Read(geometry[index], Access::SRVCompute);
+                b.Write(imported.voxelIndex[index], Access::UAVCompute);
+                b.Write(imported.voxels[index], Access::UAVCompute);
+                b.Write(imported.counters[index], Access::UAVCompute);
+                b.Write(imported.freeSlots[index], Access::UAVCompute);
+                b.Write(imported.fresh[index], Access::UAVCompute);
+                b.Write(occupancy[index], Access::UAVCompute);
+            }
+        },
+        [=](rdg::PassContext& ctx)
+        {
+            writeTables(ctx, surfaceTables, bases, true, false,
+                        [&](gpu::ObserveConstants& k, u32 index)
+                        {
+                            k.geometry = ctx.SRV(geometry[index]);
+                            k.voxelIndex = ctx.UAV(imported.voxelIndex[index]);
+                            k.voxels = ctx.UAV(imported.voxels[index]);
+                            k.counters = ctx.UAV(imported.counters[index]);
+                            k.freeSlots = ctx.UAV(imported.freeSlots[index]);
+                            k.fresh = ctx.UAV(imported.fresh[index]);
+                            k.occupancy = ctx.UAV(occupancy[index]);
+                        });
+            gpu::ObserveTable table{.table = surfaceTables.constants.srv,
+                                    .offset = u32(surfaceTables.constants.offset),
+                                    .brickList = ctx.SRV(brickList),
+                                    .brickArgs = air::gpu::kInvalidIndex};
+            ctx.cmd.SetPipeline(surface);
+            ctx.cmd.PushConstants(&table, sizeof(table));
+            ctx.cmd.DispatchIndirect(ctx.Get(brickArgs), 0);
+        });
+
+    // The bricks' distances, as after a voxelization (ObserveBricks.hlsl): an axis a dispatch, every cascade in it.
+    std::vector<rdg::TextureRef> stages[3]; // per axis its outputs
+    for (u32 j = 0; j < count; ++j)
+    {
+        stages[0].push_back(graph.CreateTexture({.dimension = rhi::TextureDimension::Tex3D,
+                                                 .format = rhi::Format::R32_UINT,
+                                                 .width = gpu::kBrickResolution,
+                                                 .height = gpu::kBrickResolution,
+                                                 .depthOrArraySize = gpu::kBrickResolution,
+                                                 .usage = uav,
+                                                 .debugName = "ProbeGi.Observe.BricksX"}));
+        stages[1].push_back(graph.CreateTexture({.dimension = rhi::TextureDimension::Tex3D,
+                                                 .format = rhi::Format::R32_UINT,
+                                                 .width = gpu::kBrickResolution,
+                                                 .height = gpu::kBrickResolution,
+                                                 .depthOrArraySize = gpu::kBrickResolution,
+                                                 .usage = uav,
+                                                 .debugName = "ProbeGi.Observe.BricksY"}));
+        stages[2].push_back(mImported.bricks[indices[j]]);
+    }
+    const rhi::PipelineHandle bricksPipeline = mObserveBricks.Get(mDevice);
+    for (u32 axis = 0; axis < 3; ++axis)
+    {
+        std::vector<rdg::TextureRef> inputs(count);
+        for (u32 j = 0; j < count; ++j)
+        {
+            inputs[j] = axis == 0 ? occupancy[indices[j]] : stages[axis - 1][j];
+        }
+        const std::vector<rdg::TextureRef> outputs = stages[axis];
+        const rdg::UploadAllocator::Allocation jobsTable = graph.AllocateUpload(u64(count) * 16, 16);
+        gpu::GiConstants constants{};
+        constants.frameData = frameData;
+        constants.frameOffset = frameOffset;
+        constants.input0 = axis;
+        constants.input1 = jobsTable.srv;
+        constants.input2 = u32(jobsTable.offset);
+        graph.AddPass(
+            std::string("ProbeGi.Observe.Bricks") + char('X' + axis), rdg::PassFlags::Compute,
+            [&](rdg::PassBuilder& b)
+            {
+                for (u32 j = 0; j < count; ++j)
+                {
+                    b.Read(inputs[j], Access::SRVCompute);
+                    b.Write(outputs[j], Access::UAVCompute);
+                }
+            },
+            [=](rdg::PassContext& ctx)
+            {
+                std::vector<u32> rows(4 * count, 0u);
+                for (u32 j = 0; j < count; ++j)
+                {
+                    rows[4 * j + 0] = indices[j];
+                    rows[4 * j + 1] = ctx.SRV(inputs[j]);
+                    rows[4 * j + 2] = ctx.UAV(outputs[j]);
+                }
+                std::memcpy(jobsTable.cpu, rows.data(), rows.size() * 4);
+                ctx.cmd.SetPipeline(bricksPipeline);
+                ctx.cmd.PushConstants(&constants, sizeof(constants));
+                const u32 groups = gpu::kBrickResolution / 4;
+                ctx.cmd.Dispatch(groups, groups, groups * count);
+            });
+    }
+}
+
 void VoxelScene::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& scene, u32 frameData, u32 frameOffset,
-                           u64 frameIndex)
+                           u64 frameIndex, const Frame& observed)
 {
     mFrame = frameIndex;
+    mPhase = u32(mFrames % ScheduleCycle());
     const u32 count = u32(mCascades.size());
+    const bool depth = mSource == kSourceDepth;
     // Import every cascade; they end where traces read them.
-    mImported = {};
+    mImported.Clear(); // a new frame's references, in the lists of the frames before
+    mGeometry.clear();
+    mOccupancy.clear();
     for (Cascade& c : mCascades)
     {
         auto importTexture = [&](rhi::TextureHandle t, Resource r)
@@ -970,15 +1384,127 @@ void VoxelScene::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
         mImported.cacheDistance.push_back(importTexture(c.cacheDistance, kCacheDistance));
         mImported.cacheIrradiance.push_back(importBuffer(c.cacheIrradiance, kCacheIrradiance));
         mImported.fresh.push_back(importBuffer(c.fresh, kFresh));
+        if (depth)
+        {
+            mGeometry.push_back(importTexture(c.geometry, kGeometry));
+            mOccupancy.push_back(importTexture(c.occupancy, kOccupancy));
+        }
+    }
+
+    // The views' depth tiles (ObserveTiles.hlsl), for the observation's choice of bricks.
+    Frame views = observed;
+    if (depth)
+    {
+        const rhi::PipelineHandle tiles = mObserveTiles.Get(mDevice);
+        for (u32 i = 0; i < std::min(views.viewCount, kMaxViews); ++i)
+        {
+            View& v = views.views[i];
+            const u32 tile = i == 0 ? gpu::kDepthTile : gpu::kAuxDepthTile; // the camera's, the auxiliary views'
+            const u32 tilesX = (v.width + tile - 1) / tile;
+            const u32 tilesY = (v.height + tile - 1) / tile;
+            v.depthTiles =
+                graph.CreateTexture({.format = rhi::Format::R32_FLOAT,
+                                     .width = tilesX,
+                                     .height = tilesY,
+                                     .usage = rhi::TextureUsage::UnorderedAccess | rhi::TextureUsage::ShaderResource,
+                                     .debugName = "ProbeGi.Observe.DepthTiles"});
+            gpu::GiConstants constants{};
+            constants.width = v.width;
+            constants.height = v.height;
+            constants.input1 = tile;
+            const u32 groupsX = (v.width + gpu::kDepthTile - 1) / gpu::kDepthTile;
+            const u32 groupsY = (v.height + gpu::kDepthTile - 1) / gpu::kDepthTile;
+            const rdg::TextureRef source = v.depth;
+            const rdg::TextureRef out = v.depthTiles;
+            graph.AddPass(
+                "ProbeGi.Observe.Tiles", rdg::PassFlags::Compute,
+                [&](rdg::PassBuilder& b)
+                {
+                    b.Read(source, Access::SRVCompute);
+                    b.Write(out, Access::UAVCompute);
+                },
+                [=](rdg::PassContext& ctx) mutable
+                {
+                    constants.input0 = ctx.SRV(source);
+                    constants.output = ctx.UAV(out);
+                    ctx.cmd.SetPipeline(tiles);
+                    ctx.cmd.PushConstants(&constants, sizeof(constants));
+                    ctx.cmd.Dispatch(groupsX, groupsY, 1);
+                });
+        }
     }
 
     // Rebuilds; a moved cascade's cache keeps the probes it still covers.
     std::vector<bool> rebuilt(count, false); // whole
+    std::vector<Observed> observedCascades;
     const rhi::PipelineHandle cacheReset = mCacheReset.Get(mDevice);
     for (int i : mRebuildOrder)
     {
         Cascade& c = mCascades[u32(i)];
-        AddRebuild(graph, scene, u32(i), frameData, frameOffset);
+        if (depth)
+        {
+            // The coarser cascades observe every second frame (alternating), unless they moved: their voxels span
+            // more of every view's pixels, so a frame tells them less, and they move less often (observeEvery;
+            // fineObserveEvery for the finest two, every frame by default).
+            const u32 every =
+                std::max(u32(i) >= kObserveEveryFrame ? mSettings.observeEvery : mSettings.fineObserveEvery, 1u);
+            // schedule: only on its turn, counting those (a start: every frame).
+            const u32 period = ScheduleCycle();
+            if (!c.rebuild && !mStarting && (!Turn(Work::Observe) || (mFrames / period + u64(i)) % every != 0))
+            {
+                continue;
+            }
+            // The views that can tell it something: an auxiliary view whose pixels span more than kAuxFootprint of its
+            // voxels at its centre is left out (the view from the sun, 0.75 m pixels, for the finest two: their
+            // observation then cost twice the other frames', and the camera's and the cube's views have them finer).
+            Frame cascadeViews = views;
+            cascadeViews.viewCount = 0;
+            for (u32 v = 0; v < std::min(views.viewCount, kMaxViews); ++v)
+            {
+                const gpu::GiCamera& camera = views.views[v].camera;
+                float depthAtCentre = 0.0f;
+                for (int a = 0; a < 3; ++a)
+                {
+                    const float centre = (float(c.origin[a]) + 0.5f * float(gpu::kVoxelResolution)) * c.voxelSize;
+                    const float position[3] = {camera.position.x, camera.position.y, camera.position.z};
+                    const float forward[3] = {camera.forward.x, camera.forward.y, camera.forward.z};
+                    depthAtCentre += (centre - position[a]) * forward[a];
+                }
+                const float footprint = 2.0f * camera.position.w * std::max(depthAtCentre, 0.0f) /
+                                        float(std::max(views.views[v].height, 1u));
+                if (v == 0 || footprint <= kAuxFootprint * c.voxelSize)
+                {
+                    cascadeViews.views[cascadeViews.viewCount++] = views.views[v];
+                }
+            }
+            Observed job;
+            job.index = u32(i);
+            job.views = cascadeViews;
+            gpu::ObserveConstants& k = job.constants;
+            k.cascade = u32(i);
+            k.voxelCapacity = c.capacity;
+            k.keepX = c.builtOrigin[0] - c.origin[0];
+            k.keepY = c.builtOrigin[1] - c.origin[1];
+            k.keepZ = c.builtOrigin[2] - c.origin[2];
+            k.incremental = c.incremental ? 1u : 0u;
+            k.fog = mSettings.fog ? 1u : 0u;
+            k.thickness = mSettings.thickness;
+            k.blend = mSettings.observeBlend;
+            k.directBlend = mSettings.directBlend;
+            k.coarse = air::gpu::kInvalidIndex;
+            observedCascades.push_back(job);
+            // Voxels are new every frame: lit while they are young, at the lighting's next turn (the frame after the
+            // observation's; with schedule 5 and 6 the one after that).
+            c.freshUntil = mFrames + (mSettings.schedule >= 5 ? 3 : 2);
+            if (!c.rebuild)
+            {
+                continue; // it did not move
+            }
+        }
+        else
+        {
+            AddRebuild(graph, scene, u32(i), frameData, frameOffset);
+        }
         gpu::GiConstants reset{};
         reset.frameData = frameData;
         reset.frameOffset = frameOffset;
@@ -1008,7 +1534,7 @@ void VoxelScene::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
                 ctx.cmd.Dispatch(gpu::kCacheProbes / 64, 1, 1);
             });
         rebuilt[u32(i)] = !c.incremental;
-        if (c.incremental)
+        if (c.incremental && !depth)
         {
             c.freshUntil = mFrames + gpu::kFreshFrames + 1; // its new voxels are lit while they are young
         }
@@ -1023,6 +1549,7 @@ void VoxelScene::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
         ++mRebuilds;
         mLastRebuilt = u32(i);
     }
+    AddObserve(graph, frameData, frameOffset, views, observedCascades);
 
     // Every cascade's counters into this frame's readback slot (GrowFromReadback reads them).
     if (count > 0)
@@ -1065,6 +1592,10 @@ void VoxelScene::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     {
         return;
     }
+    if (depth && anyRebuilt)
+    {
+        mStartFrames = kStartFrames;
+    }
     auto declareTraceReads = [&](rdg::PassBuilder& b, bool voxels)
     {
         for (u32 j = 0; j < count; ++j)
@@ -1083,77 +1614,110 @@ void VoxelScene::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     constants.frameOffset = frameOffset;
     constants.lights = mDevice.GetBindlessSRV(scene.lights);
     constants.input1 = mSettings.radiosityRays;
-    constants.input2 = mSettings.radiosityDistance;
-    constants.input3 = air::gpu::kInvalidIndex; // the budgets (the second pass: the new voxels)
+    constants.input2 = mSource == kSourceDepth ? mSettings.observedRadiosityDistance : mSettings.radiosityDistance;
+    // schedule: the voxels' lighting and the cache's update on their frames (both after a lighting whole).
+    mWhole = anyRebuilt || mRelight;
+    const bool lightNow = mWhole || Turn(Work::Light);
+    const bool cacheNow = mWhole || Turn(Work::Cache);
+    constants.input5 = mLightings;
+    mLightings += lightNow ? 1u : 0u;
     u32 capacity = 0;
     for (const Cascade& c : mCascades)
     {
         capacity = std::max(capacity, c.capacity);
     }
-    const u32 voxelThreads =
-        6u * (anyRebuilt || mRelight ? capacity : std::min(std::max(mSettings.lightingBudget, 64u), capacity));
-    const rhi::PipelineHandle light = mLight.Get(mDevice);
-    graph.AddPass(
-        "ProbeGi.VoxelLight", rdg::PassFlags::Compute,
-        [&](rdg::PassBuilder& b)
-        {
-            declareTraceReads(b, false);
-            for (u32 j = 0; j < count; ++j)
-            {
-                b.Read(mImported.counters[j], Access::SRVCompute);
-                b.Write(mImported.voxels[j], Access::UAVCompute); // radiosity rays read every cascade's light too
-                b.Read(mImported.cacheRadiance[j], Access::SRVCompute);
-                b.Read(mImported.cacheDistance[j], Access::SRVCompute);
-                b.Read(mImported.cacheIrradiance[j], Access::SRVCompute);
-            }
-        },
-        [=](rdg::PassContext& ctx)
-        {
-            ctx.cmd.SetPipeline(light);
-            ctx.cmd.PushConstants(&constants, sizeof(constants));
-            ctx.cmd.Dispatch((voxelThreads + 63) / 64, count, 1);
-        });
-    // The voxels new where cascades moved, every frame while they are young (only the cascades that moved lately).
-    std::vector<u32> freshCascades;
-    std::vector<u32> freshIndices;
-    for (u32 i = 0; i < count; ++i)
+    const u32 voxelThreads = 6u * (anyRebuilt || mRelight ? capacity : std::min(mLightingBudget, capacity));
+    // The voxels new where cascades moved or observed, every frame while they are young (only the cascades that did
+    // lately), lit after the budgets in the same dispatch, as wide as VoxelFreshArgs.hlsl finds it must be.
+    rdg::BufferRef args;
+    constants.input3 = air::gpu::kInvalidIndex;
+    bool anyFresh = false;
+    for (u32 i = 0; i < count && lightNow; ++i)
     {
-        if (mCascades[i].freshUntil != 0 && mFrames <= mCascades[i].freshUntil)
-        {
-            freshCascades.push_back(i);
-            freshIndices.push_back(mDevice.GetBindlessSRV(mCascades[i].fresh));
-        }
+        anyFresh = anyFresh || (mCascades[i].freshUntil != 0 && mFrames <= mCascades[i].freshUntil);
     }
-    if (!freshCascades.empty())
+    if (anyFresh)
+    {
+        const rdg::UploadAllocator::Allocation rings = graph.AllocateUpload(8 * gpu::kMaxCascades, 16);
+        u32 values[2 * gpu::kMaxCascades];
+        for (u32 i = 0; i < gpu::kMaxCascades; ++i)
+        {
+            const bool lit = i < count && mCascades[i].freshUntil != 0 && mFrames <= mCascades[i].freshUntil;
+            values[i] = lit ? mDevice.GetBindlessSRV(mCascades[i].fresh) : air::gpu::kInvalidIndex;
+            values[gpu::kMaxCascades + i] = i < count ? mCascades[i].capacity : 0u;
+        }
+        std::memcpy(rings.cpu, values, sizeof(values));
+        constants.input3 = rings.srv;
+        constants.input4 = u32(rings.offset);
+        args = graph.CreateBuffer({.size = 12,
+                                   .usage = rhi::BufferUsage::UnorderedAccess | rhi::BufferUsage::Indirect,
+                                   .debugName = "ProbeGi.VoxelLightArgs"});
+        gpu::GiConstants argsConstants = constants;
+        argsConstants.input0 = count;
+        const rhi::PipelineHandle freshArgs = mFreshArgs.Get(mDevice);
+        graph.AddPass(
+            "ProbeGi.VoxelLight.Args", rdg::PassFlags::Compute,
+            [&](rdg::PassBuilder& b)
+            {
+                for (u32 j = 0; j < count; ++j)
+                {
+                    b.Read(mImported.counters[j], Access::SRVCompute);
+                    b.Read(mImported.fresh[j], Access::SRVCompute);
+                }
+                b.Write(args, Access::UAVCompute);
+            },
+            [=](rdg::PassContext& ctx) mutable
+            {
+                argsConstants.output = ctx.UAV(args);
+                ctx.cmd.SetPipeline(freshArgs);
+                ctx.cmd.PushConstants(&argsConstants, sizeof(argsConstants));
+                ctx.cmd.Dispatch(1, 1, 1);
+            });
+    }
+    const rhi::PipelineHandle light = mLight.Get(mDevice);
+    if (lightNow)
     {
         graph.AddPass(
-            "ProbeGi.VoxelLight.Fresh", rdg::PassFlags::Compute,
+            "ProbeGi.VoxelLight", rdg::PassFlags::Compute,
             [&](rdg::PassBuilder& b)
             {
                 declareTraceReads(b, false);
                 for (u32 j = 0; j < count; ++j)
                 {
                     b.Read(mImported.counters[j], Access::SRVCompute);
-                    b.Read(mImported.fresh[j], Access::SRVCompute);
-                    b.Write(mImported.voxels[j], Access::UAVCompute);
+                    b.Write(mImported.voxels[j], Access::UAVCompute); // radiosity rays read every cascade's light too
                     b.Read(mImported.cacheRadiance[j], Access::SRVCompute);
                     b.Read(mImported.cacheDistance[j], Access::SRVCompute);
                     b.Read(mImported.cacheIrradiance[j], Access::SRVCompute);
+                    if (args.IsValid())
+                    {
+                        b.Read(mImported.fresh[j], Access::SRVCompute);
+                    }
+                }
+                if (args.IsValid())
+                {
+                    b.Read(args, Access::IndirectArgs);
                 }
             },
-            [=](rdg::PassContext& ctx) mutable
+            [=](rdg::PassContext& ctx)
             {
                 ctx.cmd.SetPipeline(light);
-                for (size_t j = 0; j < freshCascades.size(); ++j)
+                ctx.cmd.PushConstants(&constants, sizeof(constants));
+                if (args.IsValid())
                 {
-                    constants.cascade = freshCascades[j];
-                    constants.input3 = freshIndices[j];
-                    ctx.cmd.PushConstants(&constants, sizeof(constants));
-                    ctx.cmd.Dispatch((6u * gpu::kFreshWindow + 63) / 64, 1, 1);
+                    ctx.cmd.DispatchIndirect(ctx.Get(args), 0);
+                }
+                else
+                {
+                    ctx.cmd.Dispatch((voxelThreads + 63) / 64, count, 1);
                 }
             });
     }
 
+    if (!cacheNow)
+    {
+        return;
+    }
     const u32 probes =
         anyRebuilt || mRelight ? gpu::kCacheProbes : std::clamp(mSettings.cacheProbesPerFrame, 1u, gpu::kCacheProbes);
     const u32 texels = gpu::kCacheTexels * gpu::kCacheTexels;
@@ -1167,6 +1731,7 @@ void VoxelScene::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     cache.frameOffset = frameOffset;
     cache.probeCount = probes;
     cache.blend = mSettings.cacheBlend;
+    cache.input0 = mCacheUpdates++;
     const rhi::PipelineHandle trace = mCacheTrace.Get(mDevice);
     graph.AddPass(
         "ProbeGi.Cache.Trace", rdg::PassFlags::Compute,

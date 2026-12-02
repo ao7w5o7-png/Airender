@@ -24,7 +24,7 @@ HitInfo TraceClosest(float3 origin, float3 direction, uint bounce)
     ray.Direction = direction;
     ray.TMin = 0.0f;
     ray.TMax = 1e30f;
-    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
+    AIR_RAYQUERY(RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES) query;
     query.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, ray);
     while (query.Proceed())
     {
@@ -38,7 +38,7 @@ HitInfo TraceClosest(float3 origin, float3 direction, uint bounce)
     hit.hit = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
     hit.t = hit.hit ? query.CommittedRayT() : -1.0f;
     hit.instance = hit.hit ? query.CommittedInstanceID() : 0u;
-    hit.primitive = hit.hit ? query.CommittedPrimitiveIndex() : 0u;
+    hit.primitive = hit.hit ? ClusterHitPrimitive(query.CommittedPrimitiveIndex(), query.CommittedGeometryIndex()) : 0u;
     hit.barycentrics = hit.hit ? query.CommittedTriangleBarycentrics() : float2(0.0f, 0.0f);
     return hit;
 }
@@ -96,6 +96,8 @@ void Main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     params.nrcSpread = 0.0f;
     params.nrcSlot = 0u;
     params.nrcRecords = 0u;
+    params.regularization = f.regularization;
+    params.pixelSpread = 0.0f;
 
     uint local = probe % kVolumeProbes;
     float3 position = ProbePosition(v, local);

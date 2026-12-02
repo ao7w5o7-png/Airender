@@ -13,7 +13,10 @@ unambiguous answer (every step prints `ok` / `FAIL`, the exit code is non-zero o
     python3 tools/air.py golden-update      # rewrite tests/golden/* after an intended change
     python3 tools/air.py new-feature bloom  # scaffold src/features/bloom from the example feature
     python3 tools/air.py format [--check] | tidy | layers
-    python3 tools/air.py fetch-scenes [picapica sponza ...]  # download the assets of file scenes
+    python3 tools/air.py fetch-scenes [picapica sponza zorah ...]  # download the assets of file scenes
+    python3 tools/air.py blender-scene harbor   # build a scene in Blender (tools/blender/scenes/harbor.py)
+    python3 tools/air.py blender-export x.blend x.glb | blender-install   # Blender's side (§8.25)
+    python3 tools/air.py dxdmp [out/crashes/x.dxdmp]          # read a GPU crash dump (PIX's DxDmp)
 """
 
 from __future__ import annotations
@@ -25,6 +28,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -224,7 +228,8 @@ def tidy(preset: str, paths: list[str]) -> bool:
         return record("tidy", False, "run-clang-tidy not found")
     if not build(preset):
         return False
-    regex = "|".join(re.escape(p) for p in paths) if paths else "(src|apps|tests)/"
+    # Anchored at the repository: third-party sources under .deps have src/ directories of their own.
+    regex = "|".join(re.escape(p) for p in paths) if paths else f"^{re.escape(ROOT.as_posix())}/(src|apps|tests)/"
     return run_step("tidy", [runner, "-p", str(build_dir(preset)), "-quiet", regex], tail=80)
 
 
@@ -345,25 +350,70 @@ SCENE_ASSETS = {
     "sponza": [("gltf", f"{KHRONOS_ASSETS}/Models/Sponza/glTF/Sponza.gltf", "Sponza")],
     "helmets": [("gltf", f"{KHRONOS_ASSETS}/Models/{name}/glTF/{name}.gltf", name)
                 for name in ("FlightHelmet", "DamagedHelmet", "SciFiHelmet")],
+    # The geometry export of NVIDIA's RTX Kit Zorah sample (MIT, its LICENSE inside; §8.22): a 7.8 GB
+    # archive, 10 GB unpacked, and the cache of its clusters another 61 GB.
+    "zorah": [("7z", "https://developer.download.nvidia.com/ProGraphics/nvpro-samples/zorah_main_public.v2.gltf.7z",
+               "22ab65828038b24c6f94796f8f0080eb2508beca502729484b3fd9c9f44c6bc8")],
+    # Built in Blender by its script (docs/architecture.md §8.25) rather than downloaded.
+    "harbor": [("blender", "tools/blender/scenes/harbor.py", None)],
 }
+# Fetched only when named: too large to come with the others, or built by Blender.
+ONLY_WHEN_NAMED = {"zorah", "harbor"}
+# The models whose clusters a fetch builds (aircli clusters), when an aircli is built: else the first
+# load does, for minutes.
+CLUSTERED_MODELS = {"zorah": "zorah_main_public.v2.gltf"}
+
+
+def sha256_of(path: Path) -> str:
+    import hashlib
+
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(16 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def download(url: str, dest: Path, sha256: str | None = None) -> bool:
-    import hashlib
+    """Downloads `url` into `dest` through `dest`.part, resuming where a broken connection (or an
+    earlier run) left it when the server takes ranges."""
+    import urllib.error
     import urllib.request
 
     if dest.exists():
         return True
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
-    try:
-        with urllib.request.urlopen(url, timeout=120) as response, open(part, "wb") as out:
-            shutil.copyfileobj(response, out, 1 << 20)
-    except OSError as error:
-        part.unlink(missing_ok=True)
-        return record("fetch", False, f"{url}: {error}")
+    attempts = 0
+    while True:
+        offset = part.stat().st_size if part.exists() else 0
+        request = urllib.request.Request(url, headers={"Range": f"bytes={offset}-"} if offset else {})
+        try:
+            with urllib.request.urlopen(request, timeout=120) as response:
+                resumed = offset > 0 and response.status == 206
+                total = response.headers.get("Content-Length")
+                if offset and not resumed:
+                    offset = 0  # the server sends the whole file
+                if total and int(total) > 1 << 30:
+                    log(f"downloading {url} ({(offset + int(total)) / 1e9:.1f} GB{', resumed' if resumed else ''})")
+                with open(part, "ab" if resumed else "wb") as out:
+                    shutil.copyfileobj(response, out, 1 << 20)
+                # http.client ends a body cut short without an error: compare with what was announced.
+                if total and part.stat().st_size < offset + int(total):
+                    raise OSError(f"connection closed after {part.stat().st_size} of {offset + int(total)} bytes")
+            break
+        except urllib.error.HTTPError as error:
+            if error.code == 416 and offset > 0:
+                break  # nothing left after the offset: it had all arrived
+            return record("fetch", False, f"{url}: {error}")
+        except OSError as error:
+            attempts += 1
+            if attempts > 20 or (part.exists() and part.stat().st_size == offset and attempts > 3):
+                return record("fetch", False, f"{url}: {error} ({dest.name}.part keeps what arrived: run again)")
+            log(f"{url}: {error}; resuming")
+            time.sleep(min(2 * attempts, 30))
     if sha256:
-        digest = hashlib.sha256(part.read_bytes()).hexdigest()
+        digest = sha256_of(part)
         if digest != sha256:
             part.unlink()
             return record("fetch", False, f"{url}: sha256 {digest}, expected {sha256}")
@@ -371,13 +421,53 @@ def download(url: str, dest: Path, sha256: str | None = None) -> bool:
     return True
 
 
+def find_7z() -> str | None:
+    found = find_tool("7z", "7zz", "7za")
+    if found or os.name != "nt":
+        return found
+    for folder in (os.environ.get("ProgramFiles"), os.environ.get("ProgramW6432"), os.environ.get("ProgramFiles(x86)")):
+        if folder and (Path(folder) / "7-Zip" / "7z.exe").exists():
+            return str(Path(folder) / "7-Zip" / "7z.exe")
+    return None
+
+
+def find_aircli() -> Path | None:
+    """A built aircli, optimised builds first (building clusters in a debug build takes hours)."""
+    for directory, config in (("build-release", ""), ("build", "Release"), ("build", "RelWithDebInfo"),
+                              ("build-release", "Release")):
+        folder = ROOT / directory / "apps" / "aircli"
+        candidate = folder / config / ("aircli.exe" if os.name == "nt" else "aircli")
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def build_clusters(name: str, gltf: Path) -> bool:
+    aircli = find_aircli()
+    if not aircli:
+        return record(f"clusters {name}", True, "no optimised aircli built: the first load builds them")
+    log(f"building the clusters of {gltf.name} with {aircli.relative_to(ROOT)} (minutes)")
+    return run_step(f"clusters {name}", [str(aircli), "clusters", str(gltf)], tail=20)
+
+
 def fetch_scene(name: str, root: Path) -> bool:
+    target = root / name
+    if (target / ".complete").exists():
+        record(f"fetch {name}", True, "already there")
+    elif fetch_files(name, root, target):
+        (target / ".complete").touch()
+        record(f"fetch {name}", True, str(target.relative_to(ROOT)) if target.is_relative_to(ROOT) else str(target))
+    else:
+        return False
+    if name in CLUSTERED_MODELS and not (target / (CLUSTERED_MODELS[name] + ".clusters")).exists():
+        build_clusters(name, target / CLUSTERED_MODELS[name])
+    return True
+
+
+def fetch_files(name: str, root: Path, target: Path) -> bool:
     import urllib.parse
     import zipfile
 
-    target = root / name
-    if (target / ".complete").exists():
-        return record(f"fetch {name}", True, "already there")
     for kind, url, extra in SCENE_ASSETS[name]:
         if kind == "zip":  # a repository archive at a commit: unpacked without its top directory
             archive = root / f"{name}.zip"
@@ -391,6 +481,19 @@ def fetch_scene(name: str, root: Path) -> bool:
                     out = target.joinpath(*parts)
                     out.parent.mkdir(parents=True, exist_ok=True)
                     out.write_bytes(zf.read(member))
+            archive.unlink()
+        elif kind == "blender":  # built by a script in Blender
+            if not blender_run(f"build {name}", ["--python", str(ROOT / url), "--", str(target)], tail=30):
+                return False
+        elif kind == "7z":  # an archive of the scene's files, unpacked into its folder
+            seven = find_7z()
+            if not seven:
+                return record(f"fetch {name}", False, "unpacking it needs 7-Zip (7z, 7zz or 7za on PATH)")
+            archive = root / f"{name}.7z"
+            if not download(url, archive, extra):
+                return False
+            if not run_step(f"unpack {name}", [seven, "x", "-y", f"-o{target}", str(archive)], tail=20):
+                return False
             archive.unlink()
         else:  # a glTF file and the buffers and images it names, next to it
             folder = target / extra
@@ -408,8 +511,7 @@ def fetch_scene(name: str, root: Path) -> bool:
                     return record(f"fetch {name}", False, f"{uri}: outside its folder")
                 if not download(f"{base}/{urllib.parse.quote(relative)}", folder / relative):
                     return False
-    (target / ".complete").touch()
-    return record(f"fetch {name}", True, str(target.relative_to(ROOT)) if target.is_relative_to(ROOT) else str(target))
+    return True
 
 
 def fetch_scenes(names: list[str]) -> bool:
@@ -417,10 +519,185 @@ def fetch_scenes(names: list[str]) -> bool:
     if unknown:
         return record("fetch", False, f"unknown scene(s) {', '.join(unknown)}; known: {', '.join(SCENE_ASSETS)}")
     root = Path(os.environ.get("AIR_SCENE_ASSETS", ROOT / ".deps" / "scenes"))
+    if not names:
+        names = [n for n in SCENE_ASSETS if n not in ONLY_WHEN_NAMED]
+        log(f"fetching {', '.join(names)}; {', '.join(sorted(ONLY_WHEN_NAMED))} only when named (large, or built "
+            "by Blender)")
     ok = True
-    for name in names or list(SCENE_ASSETS):
+    for name in names:
         ok = fetch_scene(name, root) and ok
     return ok
+
+
+def blender_scene(name: str) -> bool:
+    """Builds (again) a scene that a script makes in Blender."""
+    if SCENE_ASSETS.get(name, [("", "", "")])[0][0] != "blender":
+        built = [n for n, items in SCENE_ASSETS.items() if items[0][0] == "blender"]
+        return record("blender-scene", False, f"unknown scene {name}; Blender builds {', '.join(built)}")
+    root = Path(os.environ.get("AIR_SCENE_ASSETS", ROOT / ".deps" / "scenes"))
+    (root / name / ".complete").unlink(missing_ok=True)
+    return fetch_scene(name, root)
+
+
+# ---------------------------------------------------------------------------------------------
+# Blender (docs/architecture.md §8.25): the add-on in tools/blender/airender, scenes built by scripts
+# ---------------------------------------------------------------------------------------------
+def find_blender() -> str | None:
+    """AIR_BLENDER, the PATH, else (Windows) the newest Blender its installer registered."""
+    if os.environ.get("AIR_BLENDER"):
+        return os.environ["AIR_BLENDER"]
+    if shutil.which("blender"):
+        return shutil.which("blender")
+    if os.name != "nt":
+        return None
+    import winreg
+
+    found = []
+    for hive, key in ((winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+                      (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall")):
+        try:
+            with winreg.OpenKey(hive, key) as uninstall:
+                for i in range(winreg.QueryInfoKey(uninstall)[0]):
+                    with winreg.OpenKey(uninstall, winreg.EnumKey(uninstall, i)) as app:
+                        try:
+                            if winreg.QueryValueEx(app, "DisplayName")[0] != "Blender":
+                                continue
+                            exe = Path(winreg.QueryValueEx(app, "InstallLocation")[0]) / "blender.exe"
+                            version = winreg.QueryValueEx(app, "DisplayVersion")[0]
+                        except OSError:
+                            continue
+                        if exe.is_file():
+                            found.append(([int(v) for v in re.findall(r"\d+", version)], str(exe)))
+        except OSError:
+            continue
+    return max(found)[1] if found else None
+
+
+def blender_run(name: str, args: list[str], tail: int = 40) -> bool:
+    """Runs Blender without its window and user settings; scripts enable the add-on themselves."""
+    blender = find_blender()
+    if not blender:
+        return record(name, False, "Blender not found: install it, put it on PATH or set AIR_BLENDER")
+    return run_step(name, [blender, "--background", "--factory-startup", *args], tail=tail)
+
+
+def blender_export(blend: str, out: str) -> bool:
+    return blender_run("blender-export", [str(Path(blend).resolve()), "--python",
+                                          str(ROOT / "tools" / "blender" / "export.py"), "--", str(Path(out).resolve())])
+
+
+def blender_install() -> bool:
+    """Links the add-on into Blender's user extensions (edits here take effect on Blender's next start)
+    and enables it in the user's preferences."""
+    blender = find_blender()
+    if not blender:
+        return record("blender-install", False, "Blender not found: install it, put it on PATH or set AIR_BLENDER")
+    version = re.search(r"Blender (\d+\.\d+)", subprocess.run([blender, "--version"], capture_output=True,
+                                                               text=True).stdout)
+    if not version:
+        return record("blender-install", False, f"cannot tell {blender}'s version")
+    if os.name == "nt":
+        config = Path(os.environ["APPDATA"]) / "Blender Foundation" / "Blender" / version.group(1)
+    else:
+        config = Path.home() / ".config" / "blender" / version.group(1)
+    link = config / "extensions" / "user_default" / "airender"
+    source = ROOT / "tools" / "blender" / "airender"
+    if not link.exists():
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":  # a junction needs no administrator rights, unlike a symbolic link
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(source)], check=True, capture_output=True)
+        else:
+            link.symlink_to(source, target_is_directory=True)
+    enable = ("import bpy; bpy.ops.preferences.addon_enable(module='bl_ext.user_default.airender'); "
+              "bpy.ops.wm.save_userpref()")
+    if not run_step("blender-install", [blender, "--background", "--python-expr", enable]):
+        return False
+    return record("blender-install", True, f"{link} -> {source}")
+
+
+# ---------------------------------------------------------------------------------------------
+# GPU crash dumps (docs/architecture.md §9.3)
+# ---------------------------------------------------------------------------------------------
+CRASH_CONTEXT_FORMAT = "airender-crash-context-1"
+
+
+def find_dxdmp() -> Path | None:
+    """PIX's DxDmp.exe: AIR_DXDMP, the PATH, or the newest PIX under Program Files."""
+    if os.environ.get("AIR_DXDMP"):
+        return Path(os.environ["AIR_DXDMP"])
+    on_path = shutil.which("DxDmp")
+    if on_path:
+        return Path(on_path)
+    candidates = []
+    for root in (os.environ.get("ProgramFiles"), os.environ.get("ProgramW6432")):
+        for flavour in ("Microsoft PIX", "Microsoft PIX Preview"):
+            base = Path(root or "") / flavour
+            if root and base.is_dir():
+                candidates += [d / "DxDmp.exe" for d in base.iterdir() if (d / "DxDmp.exe").is_file()]
+
+    def version(path: Path) -> list[int]:
+        return [int(part) for part in re.findall(r"\d+", path.parent.name)]
+
+    return max(candidates, key=version) if candidates else None
+
+
+def newest_dump() -> Path | None:
+    """The latest dump the apps kept (out/crashes) or the runtime retained (%LOCALAPPDATA%/CrashDumps)."""
+    dirs = [ROOT / "out" / "crashes"]
+    if os.environ.get("LOCALAPPDATA"):
+        dirs.append(Path(os.environ["LOCALAPPDATA"]) / "CrashDumps")
+    dumps = [f for d in dirs if d.is_dir() for f in d.iterdir() if f.suffix in (".dxdmp", ".dxdmp_preview")]
+    return max(dumps, key=lambda f: f.stat().st_mtime) if dumps else None
+
+
+def print_crash_context(context: dict) -> None:
+    """Our blob: what was in flight on every queue when the GPU failed."""
+    values = context.get("context", {})
+    print("\n## Airender crash context\n")
+    for key in ("commandLine", "scene", "frameRunner"):
+        if key in values:
+            print(f"- {key}: {json.dumps(values[key]) if not isinstance(values[key], str) else values[key]}")
+    for name, queue in context.get("queues", {}).items():
+        if not queue.get("submitted"):
+            continue
+        pending = [s for s in context.get("submissions", []) if s["queue"] == name and not s["completed"]]
+        print(f"\n### {name} queue ({name} Fence): submitted {queue['submitted']}, seen completed "
+              f"{queue['completed']}, {len(pending)} submission(s) not seen completed")
+        for s in pending:
+            waits = ", ".join(f"{w['queue']} fence {w['fence']}" for w in s.get("waits", []))
+            print(f"- fence {s['fence']} (frame {s['frame']}){' after waiting for ' + waits if waits else ''}: "
+                  f"{', '.join(s.get('passes', [])) or 'no passes'}")
+    print("\nThe first submission not seen completed on a queue is the earliest work the GPU may have been "
+          "running; compare with the fences' completed values in `DxDmp api-objects`. Shader objects: "
+          "build/shaders/<feature>/*.dxil, PDBs: build/shaders/pdb/<hash>.pdb "
+          "(`DxDmp shader DUMP --wave N --type HLSL --shader-object X.dxil --pdb Y.pdb`).")
+
+
+def dxdmp(dump: str | None, full: bool) -> bool:
+    tool = find_dxdmp()
+    if tool is None:
+        return record("dxdmp", False, "DxDmp.exe not found: install PIX 2610.28 or later, or set AIR_DXDMP")
+    path = Path(dump) if dump else newest_dump()
+    if path is None or not path.is_file():
+        return record("dxdmp", False, f"no crash dump {'at ' + str(path) if path else 'in out/crashes'}")
+    log(f"{tool} summary {path}")
+    summary = [str(tool), "summary", str(path), "--output", "markdown", "--quiet"] + (["--full"] if full else [])
+    ok = subprocess.run(summary, cwd=ROOT).returncode == 0
+    with tempfile.TemporaryDirectory() as blobs:
+        subprocess.run([str(tool), "blobs", str(path), "--out-dir", blobs, "--quiet"], cwd=ROOT,
+                       stdout=subprocess.DEVNULL)
+        found = False
+        for blob in sorted(Path(blobs).rglob("*")):
+            try:
+                context = json.loads(blob.read_bytes().decode("utf-8"))
+            except (OSError, UnicodeDecodeError, ValueError):
+                continue
+            if isinstance(context, dict) and context.get("format") == CRASH_CONTEXT_FORMAT:
+                print_crash_context(context)
+                found = True
+        if not found:
+            print("\n(no Airender crash context in this dump)")
+    return record("dxdmp", ok, str(path))
 
 
 def check(full: bool) -> bool:
@@ -461,8 +738,18 @@ def main() -> int:
     p.add_argument("--full", action="store_true", help="also run clang-tidy and the TSAN test run")
     p = sub.add_parser("new-feature")
     p.add_argument("name")
-    p = sub.add_parser("fetch-scenes", help="download the assets of scenes made from files (all without names)")
+    p = sub.add_parser("fetch-scenes", help="download the assets of scenes made from files (without names: all "
+                                            "but the large ones, zorah)")
     p.add_argument("names", nargs="*")
+    p = sub.add_parser("blender-scene", help="build a scene in Blender from its script (tools/blender/scenes)")
+    p.add_argument("name")
+    p = sub.add_parser("blender-export", help="export a .blend for the renderer (glTF with the add-on's extras)")
+    p.add_argument("blend")
+    p.add_argument("output")
+    sub.add_parser("blender-install", help="install the Blender add-on (a link to tools/blender/airender)")
+    p = sub.add_parser("dxdmp", help="summarise a GPU crash dump with PIX's DxDmp (default: the newest one)")
+    p.add_argument("dump", nargs="?")
+    p.add_argument("--full", action="store_true", help="DxDmp's long summary (device error code, narrative)")
 
     argv = sys.argv[1:]
     want_json = "--json" in argv  # accepted anywhere on the command line
@@ -490,6 +777,14 @@ def main() -> int:
         ok = check(args.full)
     elif args.command == "fetch-scenes":
         ok = fetch_scenes(args.names)
+    elif args.command == "dxdmp":
+        ok = dxdmp(args.dump, args.full)
+    elif args.command == "blender-scene":
+        ok = blender_scene(args.name)
+    elif args.command == "blender-export":
+        ok = blender_export(args.blend, args.output)
+    elif args.command == "blender-install":
+        ok = blender_install()
     else:
         ok = new_feature(args.name)
 

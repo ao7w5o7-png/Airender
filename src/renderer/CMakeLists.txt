@@ -1,5 +1,8 @@
 add_library(air_renderer
     src/BlueNoise.cpp
+    src/ClusterGeometry.cpp
+    src/ClusterImport.cpp
+    src/ClusterScene.cpp
     src/Clouds.cpp
     src/Diagnostics.cpp
     src/FeatureRegistry.cpp
@@ -36,6 +39,9 @@ endif()
 if(TARGET air_model_files)
     target_link_libraries(air_renderer PRIVATE air_model_files)
 endif()
+if(TARGET air_meshoptimizer)
+    target_link_libraries(air_renderer PRIVATE air_meshoptimizer) # clustered meshes, meshopt-compressed glTF
+endif()
 # Where `tools/air.py fetch-scenes` puts the assets of the file scenes (AIR_SCENE_ASSETS overrides it).
 target_compile_definitions(air_renderer PRIVATE AIR_SCENE_ASSETS_DIR="${PROJECT_SOURCE_DIR}/.deps/scenes")
 air_target_defaults(air_renderer)
@@ -48,4 +54,9 @@ air_compile_shaders(TARGET air_renderer NAME renderer
                     SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/shaders/Upscale.hlsl ${CMAKE_CURRENT_SOURCE_DIR}/shaders/MlpOptimize.hlsl
                             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/MlpCheck.hlsl ${CMAKE_CURRENT_SOURCE_DIR}/shaders/MlpCheckPortable.hlsl
                             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/NtcCheck.hlsl
+                            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/ClusterClear.hlsl ${CMAKE_CURRENT_SOURCE_DIR}/shaders/ClusterUpdate.hlsl
+                            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/ClusterSeed.hlsl ${CMAKE_CURRENT_SOURCE_DIR}/shaders/ClusterTraverse.hlsl
+                            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/ClusterScan.hlsl ${CMAKE_CURRENT_SOURCE_DIR}/shaders/ClusterFill.hlsl
+                            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/ClusterInstances.hlsl
+                            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/ClusterDrawList.hlsl
                     INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/shaders ${AIR_NTC_SHADER_INCLUDE})

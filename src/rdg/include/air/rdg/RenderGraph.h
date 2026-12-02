@@ -17,7 +17,8 @@
 //      different queues too, when the cross-queue waits order their uses); with a
 //      TransientResourcePool the heap and the placed resources are reused from earlier frames,
 //   3. derives every barrier (passes never write barriers by hand),
-//   4. records passes in parallel on the task system and submits them in declaration order,
+//   4. records chunks of passes in parallel (a task and a command list each) and submits them in
+//      declaration order, each batch as soon as its chunks are recorded,
 //   5. runs AsyncCompute passes on the compute queue, concurrently with graphics work they do not
 //      depend on, and inserts the cross-queue waits and hand-over barriers they need.
 //
@@ -29,8 +30,14 @@
 // Threading: building the graph (Create*/Import*/AddPass/Execute) is single threaded and checked.
 // Execute lambdas may run concurrently with each other on worker threads, so they must only use
 // their PassContext and data captured by value (or immutable data).
+//
+// Memory: a graph lives one frame and allocates from a LinearAllocator of its own (pages recycled by
+// air::PagePool): its passes, their names, accesses and barriers, the execute lambdas, the transient
+// resources' descriptions and every list Compile() and Execute() build. Destroying the graph hands the
+// pages back; a steady frame builds its graph without general (heap) allocations of its own.
 
 #include "air/core/Json.h"
+#include "air/core/LinearAllocator.h"
 #include "air/core/TaskSystem.h"
 #include "air/rdg/UploadAllocator.h"
 #include "air/rhi/RHIDevice.h"
@@ -40,7 +47,9 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace air::rdg
@@ -161,9 +170,10 @@ public:
     RenderGraph(const RenderGraph&) = delete;
     RenderGraph& operator=(const RenderGraph&) = delete;
 
-    // Transient resources: created on first use, memory aliased, released after Execute().
-    TextureRef CreateTexture(const rhi::TextureDesc& desc);
-    BufferRef CreateBuffer(const rhi::BufferDesc& desc);
+    // Transient resources: created on first use, memory aliased, released after Execute(). The
+    // description moves into the graph (pass a temporary: no copy of its name).
+    TextureRef CreateTexture(rhi::TextureDesc desc);
+    BufferRef CreateBuffer(rhi::BufferDesc desc);
 
     // Upload memory for this frame's data, valid until the GPU has finished the frame: shaders read it
     // in place (Allocation::srv, a ByteAddressBuffer, at byte Allocation::offset), as what every pass
@@ -190,10 +200,16 @@ public:
     void ExtractTexture(TextureRef texture, Access final, rhi::TextureHandle* out);
     void ExtractBuffer(BufferRef buffer, Access final, rhi::BufferHandle* out);
 
+    // `name` is copied into the graph. The execute callable moves into the graph's memory and is
+    // destroyed with the graph.
     template <typename SetupFn, typename ExecuteFn>
-    void AddPass(std::string name, PassFlags flags, SetupFn&& setup, ExecuteFn&& execute)
+    void AddPass(std::string_view name, PassFlags flags, SetupFn&& setup, ExecuteFn&& execute)
     {
-        const u32 pass = AddPassInternal(std::move(name), flags, std::function<void(PassContext&)>(execute));
+        using Callable = std::decay_t<ExecuteFn>;
+        Callable* callable = mArena.New<Callable>(std::forward<ExecuteFn>(execute));
+        const PassExecute run{[](void* function, PassContext& context)
+                              { (*static_cast<Callable*>(function))(context); }, callable};
+        const u32 pass = AddPassInternal(name, flags, run);
         PassBuilder builder(*this, pass);
         setup(builder);
     }
@@ -233,9 +249,11 @@ private:
     struct Resource
     {
         ResourceKind kind = ResourceKind::Texture;
-        std::string name;
-        rhi::TextureDesc textureDesc;
-        rhi::BufferDesc bufferDesc;
+        // The description: the device's for an imported resource (it outlives the frame), else the
+        // graph's own copy in its arena. `name` is its debug name.
+        const rhi::TextureDesc* textureDesc = nullptr;
+        const rhi::BufferDesc* bufferDesc = nullptr;
+        std::string_view name;
         bool imported = false;
         bool extracted = false;
         Access initialAccess = Access::None;
@@ -270,15 +288,27 @@ private:
         Access access;
     };
 
+    // A pass's execute callable, in the graph's arena: no allocation of its own, whatever it captures.
+    struct PassExecute
+    {
+        void (*invoke)(void* callable, PassContext& context) = nullptr;
+        void* callable = nullptr;
+    };
+
     struct Pass
     {
-        std::string name;
+        explicit Pass(LinearAllocator& arena)
+            : accesses(ArenaAllocator<ResourceAccess>(arena)), barriersBefore(ArenaAllocator<rhi::Barrier>(arena)),
+              barrierResources(ArenaAllocator<u32>(arena))
+        {
+        }
+        std::string_view name; // in the arena
         PassFlags flags = PassFlags::None;
-        std::function<void(PassContext&)> execute;
-        std::vector<ResourceAccess> accesses; // merged: one entry per resource
+        PassExecute execute;
+        ArenaVector<ResourceAccess> accesses; // merged: one entry per resource
         bool culled = false;
-        std::vector<rhi::Barrier> barriersBefore;
-        std::vector<u32> barrierResources; // resource id of each barrier
+        ArenaVector<rhi::Barrier> barriersBefore;
+        ArenaVector<u32> barrierResources; // resource id of each barrier
         double cpuMs = 0.0;                // recording time, written by the recording thread
         rhi::QueueType queue = rhi::QueueType::Graphics;
         u32 batch = 0;
@@ -289,21 +319,30 @@ private:
     // the compute queue cannot do before its first batch.
     struct Batch
     {
+        explicit Batch(LinearAllocator& arena)
+            : barriersAfter(ArenaAllocator<rhi::Barrier>(arena)), barriersAfterResources(ArenaAllocator<u32>(arena))
+        {
+        }
         rhi::QueueType queue = rhi::QueueType::Graphics;
         u32 begin = 0; // range in mLivePasses
         u32 end = 0;
         // The latest batch of each other queue this one waits for, ~0u for none.
         u32 waitFor[size_t(rhi::QueueType::Count)] = {~0u, ~0u, ~0u};
         // Transitions made at the end of this batch on behalf of a later batch on another queue.
-        std::vector<rhi::Barrier> barriersAfter;
-        std::vector<u32> barriersAfterResources;
+        ArenaVector<rhi::Barrier> barriersAfter;
+        ArenaVector<u32> barriersAfterResources;
         bool finalBarriers = false; // the graph's final barriers are recorded at the end of this batch
         bool fork = false;          // the prologue is submitted, even empty: the compute queue waits for it
 
         bool IsSubmitted() const { return begin != end || !barriersAfter.empty() || finalBarriers || fork; }
     };
 
-    u32 AddPassInternal(std::string name, PassFlags flags, std::function<void(PassContext&)> execute);
+    // A list for one frame, in the graph's arena.
+    template <typename T> ArenaVector<T> MakeList() { return ArenaVector<T>(ArenaAllocator<T>(mArena)); }
+    // `a` and `b` joined, in the arena.
+    std::string_view ArenaString(std::string_view a, std::string_view b = {});
+
+    u32 AddPassInternal(std::string_view name, PassFlags flags, PassExecute execute);
     void AddAccess(u32 pass, u32 resource, ResourceKind kind, Access access, bool write);
     void CheckThread() const;
     rhi::Barrier MakeBarrier(const Resource& resource, Access before, Access after, bool discard) const;
@@ -326,15 +365,18 @@ private:
     Config mConfig;
     std::thread::id mOwnerThread;
 
-    std::vector<Resource> mResources;
-    std::vector<Pass> mPasses;
-    std::vector<u32> mLivePasses; // non-culled pass indices in order
-    std::vector<Batch> mBatches;
+    // Everything of this frame below lives here (declared first: it goes last).
+    LinearAllocator mArena;
+    ArenaVector<Resource> mResources{ArenaAllocator<Resource>(mArena)};
+    ArenaVector<Pass> mPasses{ArenaAllocator<Pass>(mArena)};
+    ArenaVector<u32> mLivePasses{ArenaAllocator<u32>(mArena)}; // non-culled pass indices in order
+    ArenaVector<Batch> mBatches{ArenaAllocator<Batch>(mArena)};
     // Per batch, the latest batch of each queue it starts after (itself on its own queue; ~0u: none
     // of that queue): what the cross-queue waits order, directly or through other batches.
-    std::vector<std::array<u32, size_t(rhi::QueueType::Count)>> mReach;
-    std::vector<rhi::Barrier> mFinalBarriers;
-    std::vector<u32> mFinalBarrierResources;
+    ArenaVector<std::array<u32, size_t(rhi::QueueType::Count)>> mReach{
+        ArenaAllocator<std::array<u32, size_t(rhi::QueueType::Count)>>(mArena)};
+    ArenaVector<rhi::Barrier> mFinalBarriers{ArenaAllocator<rhi::Barrier>(mArena)};
+    ArenaVector<u32> mFinalBarrierResources{ArenaAllocator<u32>(mArena)};
     rhi::HeapHandle mTransientHeap;
     TransientResourcePool* mPool = nullptr;
     u32 mPoolSlot = ~0u;                          // the pool heap this frame's transients live in

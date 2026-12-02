@@ -46,9 +46,11 @@ bool PreviousLight(GiFrame f, uint2 texel, float3 surface, float u, out float3 r
     if (g.input4 != kInvalidIndex)
     {
         Texture2D<float4> surfacePast = ResourceDescriptorHeap[g.input4];
-        float pastZ = surfacePast.Load(int3(min(uint2(previous), uint2(size) - 1u), 0)).w;
+        // Last frame's surfaces have a texel per GiStep x GiStep pixels (kGiHalfRes): its top left pixel's.
+        float pastZ = surfacePast.Load(int3(min(uint2(previous), uint2(size) - 1u) / GiStep(f), 0)).w;
         float expected = CameraProject(f.previousCamera, surface, size).z;
-        if (abs(pastZ - expected) > kHistoryDepthTolerance * expected + 2.0f * PixelFootprint(f, expected))
+        if (abs(pastZ - expected) >
+            kHistoryDepthTolerance * expected + 2.0f * float(GiStep(f)) * PixelFootprint(f, expected))
         {
             return false;
         }

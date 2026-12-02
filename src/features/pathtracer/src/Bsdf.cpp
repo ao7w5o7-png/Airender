@@ -202,6 +202,7 @@ shader::BsdfMaterial ToShader(const Material& m)
     out.flakeRoughness = m.flakeRoughness;
     out.flakeColor = float3(m.flakeColor[0], m.flakeColor[1], m.flakeColor[2]);
     out.subsurfaceExit = m.subsurfaceExit ? 1u : 0u;
+    out.mirror = 0u;
     return out;
 }
 

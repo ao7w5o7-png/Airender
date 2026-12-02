@@ -21,7 +21,7 @@ HitInfo TraceClosest(float3 origin, float3 direction, uint bounce)
     ray.Direction = direction;
     ray.TMin = 0.0f;
     ray.TMax = 1e30f;
-    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
+    AIR_RAYQUERY(RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES) query;
     query.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, ray);
     while (query.Proceed())
     {
@@ -35,7 +35,7 @@ HitInfo TraceClosest(float3 origin, float3 direction, uint bounce)
     hit.hit = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
     hit.t = hit.hit ? query.CommittedRayT() : -1.0f;
     hit.instance = hit.hit ? query.CommittedInstanceID() : 0u;
-    hit.primitive = hit.hit ? query.CommittedPrimitiveIndex() : 0u;
+    hit.primitive = hit.hit ? ClusterHitPrimitive(query.CommittedPrimitiveIndex(), query.CommittedGeometryIndex()) : 0u;
     hit.barycentrics = hit.hit ? query.CommittedTriangleBarycentrics() : float2(0.0f, 0.0f);
     return hit;
 }
@@ -73,6 +73,8 @@ IntegratorParams MakeParams(FrameData f)
     params.nrcSpread = 0.0f; // ReSTIR's paths do not end in the radiance cache
     params.nrcSlot = 0u;
     params.nrcRecords = 0u;
+    params.regularization = f.regularization;
+    params.pixelSpread = 0.0f; // ReSTIR reads the first surface as Trace stored it
     return params;
 }
 
@@ -177,10 +179,10 @@ Receiver LoadReceiver(PrimaryHit h, float3 eye, IntegratorParams params)
 }
 
 // Draws the next spatial neighbour of `pixel`: uniform in the disc of spatialRadius, accepted when
-// inside the image, similar to the centre and at least minRoughness rough. Replaying the same `draw`
-// state gives the same neighbours.
+// inside the image, similar to the centre and at least minRoughness rough (minMetalRoughness when it is
+// metal, in between by its metallic factor). Replaying the same `draw` state gives the same neighbours.
 bool NextNeighbour(inout uint draw, uint2 pixel, PrimaryHit center, FrameData f, float minRoughness,
-                   out uint neighbour)
+                   float minMetalRoughness, out uint neighbour)
 {
     float radius = g.spatialRadius * sqrt(Rand(draw));
     float angle = kTwoPi * Rand(draw);
@@ -193,7 +195,8 @@ bool NextNeighbour(inout uint draw, uint2 pixel, PrimaryHit center, FrameData f,
     neighbour = uint(q.y) * f.width + uint(q.x);
     PrimaryHit candidate = LoadPrimaryHit(g.primaryHits, neighbour);
     return SimilarSurface(center, candidate, center.distance) &&
-           DecodeRoughness(candidate.normalAndRoughness) >= minRoughness;
+           DecodeRoughness(candidate.normalAndRoughness) >=
+               lerp(minRoughness, minMetalRoughness, saturate(f16tof32(candidate.metallic)));
 }
 
 #endif

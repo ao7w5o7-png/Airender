@@ -18,7 +18,9 @@
 //     recorded copies are submitted in batches, at Submit() and whenever Config::submitBytes have
 //     accumulated, so the copy queue starts while the CPU still fills the ring. When the ring is full,
 //     the writer waits on the CPU for the oldest batch (memory stays bounded however much is streamed).
-//     A write larger than the ring gets its own staging buffer.
+//     A write larger than the ring gets its own staging buffer. The ring is made by the first write and
+//     released by Trim() (once per frame) after it has been idle for Config::releaseAfterIdleFrames
+//     frames: a loaded scene keeps no staging memory.
 //   * States: the copies leave the resources in Access::None (D3D12 COMMON, where resources the copy
 //     queue used decay to anyway). Whoever uses them transitions them on their queue, after waiting.
 //   * The resources written must be idle: in Access::None, and no GPU work in flight using them.
@@ -43,17 +45,21 @@ public:
     struct Config
     {
         u64 stagingBytes = 64ull << 20;
-        u64 submitBytes = 8ull << 20; // a batch is submitted once its copies reach this many bytes
+        u64 submitBytes = 8ull << 20;     // a batch is submitted once its copies reach this many bytes
+        u32 releaseAfterIdleFrames = 120; // Trim() calls without copies before the ring is released (0: never)
     };
 
     struct Stats
     {
-        u64 bytes = 0;       // written, in total
-        u32 batches = 0;     // submissions to the copy queue
-        u32 copies = 0;      // buffer and texture copies
-        u32 cpuWaits = 0;    // times a writer waited for the ring to drain
-        u32 dedicated = 0;   // writes larger than the ring, staged in their own buffer
-        double waitMs = 0.0; // CPU time spent in those waits
+        u64 bytes = 0;            // written, in total
+        u32 batches = 0;          // submissions to the copy queue
+        u32 copies = 0;           // buffer and texture copies
+        u32 cpuWaits = 0;         // times a writer waited for the ring to drain
+        u32 dedicated = 0;        // writes larger than the ring, staged in their own buffer
+        u32 stagingCreated = 0;   // times the ring was made...
+        u32 stagingReleased = 0;  // ...and released by Trim()
+        bool stagingLive = false; // whether the ring exists now
+        double waitMs = 0.0;      // CPU time spent in those waits
     };
 
     // The batch a write goes into; a batch is complete when the copy queue has finished it. 0: none.
@@ -83,6 +89,9 @@ public:
     // Work submitted to `queue` after this call starts once the copies of `ticket` are done; the CPU does
     // not wait (submits `ticket` first if needed).
     void WaitOnGpu(rhi::QueueType queue, Ticket ticket);
+    // Once per frame: releases the staging ring once no copy has used it for Config::releaseAfterIdleFrames
+    // calls (the next write makes it again), and the dedicated staging of finished copies.
+    void Trim();
 
     Stats GetStats() const;
 
@@ -112,6 +121,7 @@ private:
 
     // Staging memory for `size` bytes in the open batch; may submit and wait. Returns the CPU pointer.
     u8* StageLocked(u64 size, u64 alignment, rhi::BufferHandle* buffer, u64* offset);
+    void CreateStagingLocked();
     bool PlaceLocked(u64 size, u64 alignment, u64* offset);
     void RetireLocked();
     Ticket SubmitLocked();
@@ -121,8 +131,9 @@ private:
     rhi::Device& mDevice;
     Config mConfig;
     mutable std::mutex mMutex;
-    rhi::BufferHandle mStaging;
+    rhi::BufferHandle mStaging; // made by the first write, released by Trim() when idle
     u8* mStagingCpu = nullptr;
+    u32 mIdleFrames = 0;         // Trim() calls since the ring was last used
     u64 mHead = 0;               // where the next staging region starts
     std::deque<Region> mRegions; // live regions, oldest first
     std::vector<Dedicated> mDedicated;

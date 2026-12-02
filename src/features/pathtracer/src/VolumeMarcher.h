@@ -23,6 +23,7 @@
 
 #include <array>
 #include <filesystem>
+#include <optional>
 #include <vector>
 
 namespace air::pt
@@ -48,6 +49,9 @@ public:
     void Initialize(const std::filesystem::path& shaderDir);
     bool IsAvailable() const;
 
+    // A scene whose TLAS is built anew every frame (slots::kSceneTlasBuilt): the passes on the compute queue
+    // that trace it wait for that build. Set every frame, before BeginFrame.
+    void SetTlasBuilt(std::optional<rdg::BufferRef> token) { mTlasBuilt = token; }
     // Starts a frame: chooses the light groups that light the volumes, renders their moment shadow maps
     // when they are out of date and fills `shadows` (FrameData::volumeShadows).
     void BeginFrame(rdg::RenderGraph& graph, const renderer::GpuScene& scene, const VolumeMarchSettings& settings,
@@ -132,6 +136,7 @@ private:
     // This frame, from BeginFrame.
     VolumeMarchSettings mSettings;
     bool mRenderShadows = false;
+    std::optional<rdg::BufferRef> mTlasBuilt;
     rdg::TextureRef mB0Ref;
     rdg::TextureRef mMomentsRef;
     rdg::TextureRef mOccludersRef;

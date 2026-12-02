@@ -62,4 +62,47 @@ void LazyComputePipeline::Destroy(rhi::Device& device)
     mAvailable = false;
 }
 
+void LazyGraphicsPipeline::Load(const rhi::Device& device, const std::filesystem::path& dir,
+                                rhi::GraphicsPipelineDesc desc, const std::string& vertexOrMeshStem,
+                                const std::string& pixelStem)
+{
+    const char* extension = device.GetBackend() == rhi::Backend::Vulkan ? ".spv" : ".dxil";
+    const bool null = device.GetBackend() == rhi::Backend::Null;
+    mAvailable = null || (std::filesystem::exists(dir / (vertexOrMeshStem + extension)) &&
+                          (pixelStem.empty() || std::filesystem::exists(dir / (pixelStem + extension))));
+    mDesc = std::move(desc);
+    if (mAvailable)
+    {
+        const bool mesh = vertexOrMeshStem.ends_with(".ms");
+        (mesh ? mDesc.mesh : mDesc.vertex) = LoadShader(device, dir, vertexOrMeshStem, "Main");
+        if (!pixelStem.empty())
+        {
+            mDesc.pixel = LoadShader(device, dir, pixelStem, "Main");
+        }
+    }
+}
+
+rhi::PipelineHandle LazyGraphicsPipeline::Get(rhi::Device& device)
+{
+    if (!mPipeline.IsValid() && mAvailable)
+    {
+        mPipeline = device.CreateGraphicsPipeline(mDesc);
+        mAvailable = mPipeline.IsValid();
+        mDesc.vertex.bytecode = {};
+        mDesc.mesh.bytecode = {};
+        mDesc.pixel.bytecode = {};
+    }
+    return mPipeline;
+}
+
+void LazyGraphicsPipeline::Destroy(rhi::Device& device)
+{
+    if (mPipeline.IsValid())
+    {
+        device.DestroyPipeline(mPipeline);
+    }
+    mPipeline = {};
+    mAvailable = false;
+}
+
 } // namespace air::renderer

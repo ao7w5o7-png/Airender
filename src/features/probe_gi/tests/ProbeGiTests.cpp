@@ -81,7 +81,7 @@ TEST(ProbeGi_AddsTheIndirectLight)
     EXPECT(ContainsLine(second.commands, "BeginEvent 'ProbeGi.Counters'"));
     EXPECT(ContainsLine(second.commands, "BeginEvent 'ProbeGi.Temporal'"));
     // No cascade moved lately: no voxels are new.
-    EXPECT(!ContainsLine(second.commands, "BeginEvent 'ProbeGi.VoxelLight.Fresh'"));
+    EXPECT(!ContainsLine(second.commands, "BeginEvent 'ProbeGi.VoxelLight.Args'"));
 }
 
 // The screen probes keep their harmonics over frames: the first frame starts the histories, the next ones
@@ -126,8 +126,9 @@ TEST(ProbeGi_CascadesFollowTheCamera)
         EXPECT(ContainsLine(moved.commands, "BeginEvent 'ProbeGi.Cache[0].Reset'"));
         EXPECT(StatusNumber(*h.runner, "rebuilds") == 7.0);
         EXPECT(StatusNumber(*h.runner, "fullRebuilds") == (scroll[0] == '1' ? 6.0 : 7.0));
-        // The voxels new where it scrolled are lit every frame while they are young; a whole rebuild lights all.
-        EXPECT(ContainsLine(moved.commands, "BeginEvent 'ProbeGi.VoxelLight.Fresh'") == (scroll[0] == '1'));
+        // The voxels new where it scrolled are lit every frame while they are young (an indirect dispatch as wide as
+        // they need); a whole rebuild lights all.
+        EXPECT(ContainsLine(moved.commands, "BeginEvent 'ProbeGi.VoxelLight.Args'") == (scroll[0] == '1'));
         // The coarser cascades the move took past their slack follow, one a frame, and then nothing moves.
         auto still = h.Frame();
         for (int i = 0; i < 6 && ContainsLine(still.commands, "ProbeGi.Voxelize["); ++i)
@@ -161,7 +162,7 @@ TEST(ProbeGi_ViewsOfTheVoxels)
 {
     Headless h({"pathtracer", "probe_gi", "tonemap"});
     EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
-    for (const char* view : {"1", "2", "3", "4", "5", "6", "7", "8", "9"})
+    for (const char* view : {"1", "2", "3", "4", "5", "6", "7", "8", "9", "10"})
     {
         EXPECT(h.runner->SetParameter("probe_gi.view", view));
         auto result = h.Frame();
@@ -252,4 +253,284 @@ TEST(ProbeGi_RelightsWhenTheLightsChange)
     auto relit = h.Frame();
     EXPECT(relit.validationErrors.empty());
     EXPECT(StatusNumber(*h.runner, "relights") == 1.0);
+}
+// The voxels from what the camera sees (probe_gi.source=1): no voxelization; every cascade observes the frame and
+// the path tracer's auxiliary view (a cube face, or the view from the sun, a frame), every frame, without validation
+// errors, also with a rasterized first surface; a camera that moves keeps observing; the views of the voxels work.
+TEST(ProbeGi_DepthSourceObservesTheFrameAndTheAuxiliaryViews)
+{
+    for (const char* raster : {"0", "1"})
+    {
+        Headless h({"pathtracer", "probe_gi"});
+        EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
+        EXPECT(h.runner->SetParameter("pathtracer.spp", "1"));
+        EXPECT(h.runner->SetParameter("pathtracer.raster", raster));
+        EXPECT(h.runner->SetParameter("probe_gi.source", "1"));
+        EXPECT(h.runner->SetParameter("probe_gi.mobile", "0")); // the full preset: every pass every frame
+        auto first = h.Frame();
+        EXPECT(first.validationErrors.empty());
+        EXPECT(!ContainsLine(first.commands, "ProbeGi.Voxelize["));
+        // The views' depth tiles, then per pass one dispatch for every cascade observed (the first frame all six):
+        // the bricks the views may show, the observation over those alone, the surfaces, the bricks' distances.
+        EXPECT(ContainsLine(first.commands, "BeginEvent 'ProbeGi.Observe.Tiles'"));
+        EXPECT(ContainsLine(first.commands, "BeginEvent 'ProbeGi.Observe.Select'"));
+        EXPECT(ContainsLine(first.commands, "Dispatch 8x8x48"));
+        EXPECT(ContainsLine(first.commands, "BeginEvent 'ProbeGi.Observe.Update'"));
+        EXPECT(ContainsLine(first.commands, "BeginEvent 'ProbeGi.Observe.Surface'"));
+        EXPECT(ContainsLine(first.commands, "BeginEvent 'ProbeGi.Observe.BricksZ'"));
+        EXPECT(!ContainsLine(first.commands, "ProbeGi.Observe["));
+        EXPECT(ContainsLine(first.commands, "BeginEvent 'PathTracer.AuxView'"));
+        EXPECT(ContainsLine(first.commands, "BeginEvent 'ProbeGi.Composite'"));
+        h.camera.position.x += 2.0f; // the cascades scroll
+        for (int i = 0; i < 7; ++i)  // every auxiliary view in turn
+        {
+            auto frame = h.Frame();
+            EXPECT(frame.validationErrors.empty());
+            EXPECT(ContainsLine(frame.commands, "BeginEvent 'ProbeGi.Observe.Update'"));
+            EXPECT(ContainsLine(frame.commands, "BeginEvent 'ProbeGi.VoxelLight.Args'"));
+        }
+        EXPECT(StatusNumber(*h.runner, "builtCascades") == 6.0);
+    }
+    // Without a consumer of the auxiliary view the path tracer renders none.
+    Headless h({"pathtracer", "probe_gi"});
+    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
+    EXPECT(h.runner->SetParameter("probe_gi.source", "1"));
+    EXPECT(h.runner->SetParameter("probe_gi.auxView", "0"));
+    auto frame = h.Frame();
+    EXPECT(frame.validationErrors.empty());
+    EXPECT(!ContainsLine(frame.commands, "PathTracer.AuxView"));
+    for (const char* view : {"4", "5", "7"})
+    {
+        EXPECT(h.runner->SetParameter("probe_gi.view", view));
+        EXPECT(h.Frame().validationErrors.empty());
+    }
+}
+
+// halfRes: the pixels' light is gathered and kept over frames at half the size each way (a texel per 2 x 2 pixels,
+// brought back to every pixel by the composite); switching it makes the histories again and starts them over.
+TEST(ProbeGi_HalfResolutionLight)
+{
+    auto dispatchOf = [](const std::vector<std::string>& commands, std::string_view pass)
+    {
+        const std::string begin = std::format("BeginEvent '{}'", pass);
+        for (size_t i = 0; i < commands.size(); ++i)
+        {
+            if (commands[i].find(begin) == std::string::npos)
+            {
+                continue;
+            }
+            for (size_t j = i + 1; j < commands.size() && commands[j].find("EndEvent") == std::string::npos; ++j)
+            {
+                if (commands[j].find("Dispatch ") != std::string::npos)
+                {
+                    return commands[j].substr(commands[j].find("Dispatch "));
+                }
+            }
+        }
+        return std::string();
+    };
+    Headless h({"pathtracer", "probe_gi"}); // 64 x 32
+    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
+    for (int i = 0; i < 2; ++i)
+    {
+        auto frame = h.Frame();
+        EXPECT(frame.validationErrors.empty());
+        EXPECT(dispatchOf(frame.commands, "ProbeGi.Gather") == "Dispatch 4x2x1");
+        EXPECT(dispatchOf(frame.commands, "ProbeGi.Temporal") == "Dispatch 4x2x1");
+        EXPECT(dispatchOf(frame.commands, "ProbeGi.Composite") == "Dispatch 8x4x1");
+    }
+    EXPECT(h.runner->SetParameter("probe_gi.halfRes", "0"));
+    for (int i = 0; i < 2; ++i)
+    {
+        auto frame = h.Frame();
+        EXPECT(frame.validationErrors.empty());
+        EXPECT(dispatchOf(frame.commands, "ProbeGi.Gather") == "Dispatch 8x4x1");
+        EXPECT(dispatchOf(frame.commands, "ProbeGi.Temporal") == "Dispatch 8x4x1");
+    }
+    EXPECT(h.runner->SetParameter("probe_gi.halfRes", "1"));
+    EXPECT(h.Frame().validationErrors.empty());
+}
+
+// mobile: the lighter preset spreads the world-space work over frames (the observation, the voxels' lighting, the
+// cache and the screen probes in turns: the probes only when ssr adds the specular light), after a start whose
+// frames do all of it, and switching it off restores the parameters it set.
+TEST(ProbeGi_MobilePresetSpreadsTheWork)
+{
+    Headless h({"pathtracer", "probe_gi", "ssr"});
+    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
+    EXPECT(h.runner->SetParameter("probe_gi.source", "1"));
+    EXPECT(h.runner->SetParameter("probe_gi.mobile", "0"));
+    for (int i = 0; i < 3; ++i) // built whole: everything runs
+    {
+        EXPECT(h.Frame().validationErrors.empty());
+    }
+    EXPECT(h.runner->SetParameter("probe_gi.mobile", "1"));
+    // The cascades are rebuilt for the preset (5 of them): a start. On that frame and the eight after it every
+    // cascade observes (each auxiliary view once) and everything is lit whole; then the schedule's turns begin.
+    for (int i = 0; i < 12; ++i)
+    {
+        auto frame = h.Frame();
+        EXPECT(frame.validationErrors.empty());
+        const bool all = ContainsLine(frame.commands, "BeginEvent 'ProbeGi.Observe.Update'") &&
+                         ContainsLine(frame.commands, "BeginEvent 'ProbeGi.VoxelLight'") &&
+                         ContainsLine(frame.commands, "BeginEvent 'ProbeGi.Cache.Trace'") &&
+                         ContainsLine(frame.commands, "BeginEvent 'ProbeGi.Probes.Trace'");
+        EXPECT(all == (i < 9));
+    }
+    int observed = 0;
+    int lit = 0;
+    int cached = 0;
+    int probed = 0;
+    bool probedLast = true;
+    // schedule 6 (the preset's; 4 is checked below): the probes every second frame.
+    EXPECT(h.runner->SetParameter("probe_gi.schedule", "6"));
+    for (int i = 0; i < 12; ++i) // two of the schedule's cycles
+    {
+        auto frame = h.Frame();
+        EXPECT(frame.validationErrors.empty());
+        const bool observe = ContainsLine(frame.commands, "BeginEvent 'ProbeGi.Observe.Update'");
+        const bool light = ContainsLine(frame.commands, "BeginEvent 'ProbeGi.VoxelLight'");
+        const bool cache = ContainsLine(frame.commands, "BeginEvent 'ProbeGi.Cache.Trace'");
+        const bool probes = ContainsLine(frame.commands, "BeginEvent 'ProbeGi.Probes.Trace'");
+        EXPECT(int(observe) + int(light) + int(cache) + int(probes) <= 1);
+        EXPECT(ContainsLine(frame.commands, "BeginEvent 'ProbeGi.Composite'"));
+        // The probes every second frame: what a moving camera shows.
+        EXPECT(i == 0 || probes != probedLast);
+        probedLast = probes;
+        observed += observe ? 1 : 0;
+        lit += light ? 1 : 0;
+        cached += cache ? 1 : 0;
+        probed += probes ? 1 : 0;
+    }
+    EXPECT(lit == 2 && cached == 2 && probed == 6);
+    EXPECT(observed >= 1 && observed <= 2);
+    // The schedule of four frames, a turn each.
+    EXPECT(h.runner->SetParameter("probe_gi.schedule", "4"));
+    probed = 0;
+    for (int i = 0; i < 8; ++i)
+    {
+        auto frame = h.Frame();
+        EXPECT(frame.validationErrors.empty());
+        probed += ContainsLine(frame.commands, "BeginEvent 'ProbeGi.Probes.Trace'") ? 1 : 0;
+    }
+    EXPECT(probed == 2);
+    EXPECT(h.runner->SetParameter("probe_gi.mobile", "0"));
+    for (int i = 0; i < 3; ++i)
+    {
+        auto frame = h.Frame();
+        EXPECT(frame.validationErrors.empty());
+        EXPECT(ContainsLine(frame.commands, "BeginEvent 'ProbeGi.Probes.Trace'"));
+        EXPECT(ContainsLine(frame.commands, "BeginEvent 'ProbeGi.Cache.Trace'"));
+    }
+    const air::renderer::RenderFeature* gi = h.runner->FindFeature("probe_gi");
+    EXPECT(gi != nullptr);
+    for (const auto& entry : gi->Parameters().Entries())
+    {
+        if (entry.name == "cascades")
+        {
+            EXPECT(*std::get<air::u32*>(entry.value) == 6u);
+        }
+    }
+}
+
+// The pixels' short-range occlusion: a slice per 2 x 2 pixels over the depth buffer, after the probes' trace (ahead
+// of it, it slowed the trace) and before their harmonics, which are divided by it, read again when the light is
+// composed; the light is kept with its gradient over the normal, for the pixels' own normals. Each can be switched
+// off; with ssr the composite hands it the pixels' irradiance as composed.
+TEST(ProbeGi_OcclusionAndNormalDetail)
+{
+    Headless h({"pathtracer", "probe_gi"}); // 64 x 32
+    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
+    auto first = h.Frame();
+    EXPECT(first.validationErrors.empty());
+    EXPECT(ContainsLine(first.commands, "BeginEvent 'ProbeGi.Occlusion'"));
+    const std::string occlusion = PassAccesses(first.graphText, "ProbeGi.Occlusion");
+    EXPECT(occlusion.find("write ProbeGi.Occlusion") != std::string::npos);
+    EXPECT(PassAccesses(first.graphText, "ProbeGi.Probes.Sh").find("read  ProbeGi.Occlusion") != std::string::npos);
+    EXPECT(PassAccesses(first.graphText, "ProbeGi.Probes.Place").find("ProbeGi.Occlusion") == std::string::npos);
+    const std::string composite = PassAccesses(first.graphText, "ProbeGi.Composite");
+    EXPECT(composite.find("read  ProbeGi.Occlusion") != std::string::npos);
+    EXPECT(composite.find("read  ProbeGi.Gradient[") != std::string::npos);
+    EXPECT(composite.find("ProbeGi.PixelIrradiance") == std::string::npos);
+    // The composite and the probes read the occlusion filtered over its texels, made right after it.
+    const std::string filter = PassAccesses(first.graphText, "ProbeGi.Occlusion.Filter");
+    EXPECT(filter.find("read  ProbeGi.Occlusion[") != std::string::npos);
+    EXPECT(filter.find("write ProbeGi.OcclusionFiltered") != std::string::npos);
+    EXPECT(composite.find("read  ProbeGi.OcclusionFiltered") != std::string::npos);
+    EXPECT(PassAccesses(first.graphText, "ProbeGi.Probes.Sh").find("read  ProbeGi.OcclusionFiltered") !=
+           std::string::npos);
+    // The occlusion's pass comes between the probes' trace and their harmonics.
+    size_t occlusionAt = 0;
+    size_t traceAt = 0;
+    size_t harmonicsAt = 0;
+    for (size_t i = 0; i < first.commands.size(); ++i)
+    {
+        occlusionAt = first.commands[i].find("BeginEvent 'ProbeGi.Occlusion'") != std::string::npos ? i : occlusionAt;
+        traceAt = first.commands[i].find("BeginEvent 'ProbeGi.Probes.Trace'") != std::string::npos ? i : traceAt;
+        harmonicsAt = first.commands[i].find("BeginEvent 'ProbeGi.Probes.Sh'") != std::string::npos ? i : harmonicsAt;
+    }
+    EXPECT(traceAt < occlusionAt && occlusionAt < harmonicsAt);
+    // The occlusion keeps its texels' visibility over frames: none to read on the first.
+    EXPECT(occlusion.find("read  ProbeGi.Occlusion[") == std::string::npos);
+    auto second = h.Frame(); // the gradient's history, and the occlusion's
+    EXPECT(second.validationErrors.empty());
+    EXPECT(PassAccesses(second.graphText, "ProbeGi.Temporal").find("read  ProbeGi.Gradient[") != std::string::npos);
+    const std::string kept = PassAccesses(second.graphText, "ProbeGi.Occlusion");
+    EXPECT(kept.find("read  ProbeGi.Occlusion[") != std::string::npos);
+    EXPECT(kept.find("write ProbeGi.Occlusion[") != std::string::npos);
+    EXPECT(h.runner->SetParameter("probe_gi.occlusion", "0"));
+    auto open = h.Frame();
+    EXPECT(open.validationErrors.empty());
+    EXPECT(!ContainsLine(open.commands, "BeginEvent 'ProbeGi.Occlusion'"));
+    EXPECT(PassAccesses(open.graphText, "ProbeGi.Composite").find("ProbeGi.Occlusion") == std::string::npos);
+    EXPECT(h.runner->SetParameter("probe_gi.normalDetail", "0"));
+    EXPECT(h.Frame().validationErrors.empty());
+    EXPECT(h.runner->SetParameter("probe_gi.occlusion", "1"));
+    EXPECT(h.runner->SetParameter("probe_gi.occlusionRadius", "12"));
+    EXPECT(h.runner->SetParameter("probe_gi.halfRes", "0")); // the light at the full size
+    EXPECT(h.Frame().validationErrors.empty());
+
+    Headless reflections({"pathtracer", "probe_gi", "ssr"});
+    EXPECT(reflections.runner->SetParameter("pathtracer.accumulate", "0"));
+    auto frame = reflections.Frame();
+    EXPECT(frame.validationErrors.empty());
+    EXPECT(PassAccesses(frame.graphText, "ProbeGi.Composite").find("write ProbeGi.PixelIrradiance") !=
+           std::string::npos);
+    EXPECT(PassAccesses(frame.graphText, "Ssr.Trace").find("read  ProbeGi.PixelIrradiance") != std::string::npos);
+}
+
+// mobile applies on the frame, after the parameters were set: one set on purpose (no longer at its default) keeps its
+// value, the others take the preset's.
+TEST(ProbeGi_MobilePresetKeepsParametersSet)
+{
+    Headless h({"pathtracer", "probe_gi", "ssr"});
+    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
+    EXPECT(h.runner->SetParameter("probe_gi.source", "1"));
+    EXPECT(h.runner->SetParameter("probe_gi.probeTile", "24"));
+    EXPECT(h.Frame().validationErrors.empty());
+    const air::renderer::RenderFeature* gi = h.runner->FindFeature("probe_gi");
+    EXPECT(gi != nullptr);
+    for (const auto& entry : gi->Parameters().Entries())
+    {
+        if (entry.name == "probeTile")
+        {
+            EXPECT(*std::get<air::u32*>(entry.value) == 24u);
+        }
+        if (entry.name == "cascades")
+        {
+            EXPECT(*std::get<air::u32*>(entry.value) == 5u);
+        }
+        if (entry.name == "staticBlend")
+        {
+            EXPECT(*std::get<float*>(entry.value) == 0.0025f);
+        }
+        if (entry.name == "quarterRes") // the light at half the size (a quarter's texels jumped under a moving camera)
+        {
+            EXPECT(!*std::get<bool*>(entry.value));
+        }
+        if (entry.name == "schedule") // the probes every second frame
+        {
+            EXPECT(*std::get<air::u32*>(entry.value) == 6u);
+        }
+    }
 }

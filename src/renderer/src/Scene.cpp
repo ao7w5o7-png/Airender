@@ -5,12 +5,16 @@
 #include "air/core/Profiler.h"
 #include "air/renderer/NeuralTextures.h"
 
+#include "ClusterScene.h"
+#include "ParallelFor.h"
+
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstring>
 #include <format>
 #include <numbers>
+#include <span>
 
 namespace air::renderer
 {
@@ -96,7 +100,7 @@ gpu::InstanceData MakeInstanceData(const Instance& in, u32 vertexBuffer, u32 ind
     data.vertexBuffer = vertexBuffer;
     data.indexBuffer = indexBuffer;
     data.materialIndex = in.material;
-    data.reserved = gpu::kInvalidIndex;
+    data.flags = 0;
     data.objectToWorld0 = Row(in.transform, 0);
     data.objectToWorld1 = Row(in.transform, 1);
     data.objectToWorld2 = Row(in.transform, 2);
@@ -251,8 +255,9 @@ std::vector<gpu::LightGroup> BuildLightGroups(const std::vector<gpu::LightTriang
     return groups;
 }
 
-Scene::Scene(rhi::Device& device, SceneDesc desc)
-    : mDevice(device), mUploads(std::make_unique<UploadQueue>(device)), mDesc(std::move(desc))
+Scene::Scene(rhi::Device& device, SceneDesc desc, const ClusterSettings& clusters)
+    : mDevice(device), mUploads(std::make_unique<UploadQueue>(device)), mDesc(std::move(desc)),
+      mClusterSettings(clusters)
 {
     const std::string problem = Validate(mDesc);
     AIR_CHECK(problem.empty(), "scene '{}': {}", mDesc.name, problem);
@@ -288,7 +293,7 @@ Scene::Scene(rhi::Device& device, SceneDesc desc)
     for (u32 i = 0; i < slots; ++i)
     {
         mInstanceLightRing.push_back(
-            mDevice.CreateBuffer({.size = mDesc.instances.size() * sizeof(u32),
+            mDevice.CreateBuffer({.size = (mDesc.instances.size() + mDesc.clusterInstances.size()) * sizeof(u32),
                                   .stride = sizeof(u32),
                                   .usage = BufferUsage::ShaderResource,
                                   .memory = MemoryLocation::DeviceLocalHost,
@@ -299,7 +304,9 @@ Scene::Scene(rhi::Device& device, SceneDesc desc)
 
 Scene::~Scene()
 {
-    mUploads.reset(); // waits for the copies into the resources released below
+    WaitForRebuilds();
+    mClusters.reset(); // waits for its reads
+    mUploads.reset();  // waits for the copies into the resources released below
     for (GpuMesh& mesh : mMeshes)
     {
         mDevice.DestroyBuffer(mesh.vertices);
@@ -406,9 +413,21 @@ rhi::TextureHandle Scene::UploadTexture(rhi::TextureDesc desc, std::span<const s
 
 void Scene::UploadTextures()
 {
+    // The plain sets' levels of detail, each set's in a task of its own.
+    std::vector<MaterialTextureMips> mips(mDesc.textureSets.size());
+    detail::ParallelFor(int(mips.size()),
+                        [&](int i)
+                        {
+                            const MaterialTextures& t = mDesc.textureSets[size_t(i)];
+                            if (!t.neural && !t.color.empty())
+                            {
+                                mips[size_t(i)] = BuildMaterialTextureMips(t);
+                            }
+                        });
     std::vector<gpu::TextureSetData> table;
-    for (const MaterialTextures& t : mDesc.textureSets)
+    for (size_t setIndex = 0; setIndex < mDesc.textureSets.size(); ++setIndex)
     {
+        const MaterialTextures& t = mDesc.textureSets[setIndex];
         auto make = [&](const std::vector<u32>& texels, u32 width, u32 height, rhi::Format format, const char* kind)
         {
             const rhi::TextureHandle texture = UploadTexture({.format = format,
@@ -422,7 +441,33 @@ void Scene::UploadTextures()
             mGeometryBytes += texels.size() * sizeof(u32);
             return mDevice.GetBindlessSRV(texture);
         };
-        gpu::TextureSetData data{gpu::kInvalidIndex, gpu::kInvalidIndex, gpu::kInvalidIndex, gpu::kInvalidIndex};
+        // A texture with all its levels: level 0 and the levels after it, of the set's size halved each.
+        auto bytes = [](const auto& v)
+        { return std::span(reinterpret_cast<const u8*>(v.data()), v.size() * sizeof(v[0])); };
+        auto makeMips = [&](std::span<const u8> first, const auto& rest, rhi::Format format, const char* kind)
+        {
+            std::vector<std::span<const u8>> levels{first};
+            for (const auto& level : rest)
+            {
+                levels.push_back(bytes(level));
+            }
+            const rhi::TextureHandle texture = UploadTexture({.format = format,
+                                                              .width = t.width,
+                                                              .height = t.height,
+                                                              .mipLevels = u32(levels.size()),
+                                                              .usage = rhi::TextureUsage::ShaderResource,
+                                                              .debugName = std::format("{}.{}", t.name, kind)},
+                                                             levels);
+            AIR_CHECK(texture.IsValid(), "out of device memory uploading the textures '{}'", t.name);
+            mTextures.push_back(texture);
+            for (const std::span<const u8>& level : levels)
+            {
+                mGeometryBytes += level.size();
+            }
+            return mDevice.GetBindlessSRV(texture);
+        };
+        gpu::TextureSetData data{gpu::kInvalidIndex, gpu::kInvalidIndex, gpu::kInvalidIndex, gpu::kInvalidIndex,
+                                 gpu::kInvalidIndex};
         if (t.neural)
         {
             const NeuralTextureGpuData& n = *t.neural;
@@ -455,14 +500,18 @@ void Scene::UploadTextures()
         }
         else
         {
-            data.color = make(t.color, t.width, t.height, rhi::Format::RGBA8_SRGB, "Color");
-            data.surface = make(t.surface, t.width, t.height, rhi::Format::RGBA8_UNORM, "Surface");
+            const MaterialTextureMips& m = mips[setIndex];
+            data.color = makeMips(bytes(t.color), m.color, rhi::Format::RGBA8_SRGB, "Color");
+            data.surface = makeMips(bytes(t.surface), m.surface, rhi::Format::RGBA8_UNORM, "Surface");
+            data.spread =
+                makeMips(bytes(m.spread.front()), std::span(m.spread).subspan(1), rhi::Format::R8_UNORM, "Spread");
         }
         table.push_back(data);
     }
     if (table.empty())
     {
-        table.push_back({gpu::kInvalidIndex, gpu::kInvalidIndex, gpu::kInvalidIndex, gpu::kInvalidIndex});
+        table.push_back(
+            {gpu::kInvalidIndex, gpu::kInvalidIndex, gpu::kInvalidIndex, gpu::kInvalidIndex, gpu::kInvalidIndex});
     }
     mGpu.textureSetTable = UploadBuffer({.stride = sizeof(gpu::TextureSetData),
                                          .usage = BufferUsage::ShaderResource,
@@ -522,14 +571,41 @@ void Scene::Upload()
         tlas.opaque = !(material.alphaCutoff > 0.0f && material.textures != kNoTextures);
         tlasInstances.push_back(tlas);
     }
+    const u32 tlasCount = u32(tlasInstances.size() + mDesc.clusterInstances.size());
+    mGpu.tlas = mDevice.CreateTlas(
+        {.maxInstances = std::max(tlasCount, 1u), .allowUpdate = false, .debugName = mDesc.name + ".TLAS"});
+    AIR_CHECK(mGpu.tlas.IsValid(), "failed to create the TLAS of scene '{}'", mDesc.name);
+    if (mDesc.clusterGeometry && !mDesc.clusterInstances.empty())
+    {
+        // Clustered meshes: the TLAS is built anew every frame on the GPU (ClusterScene), the regular
+        // instances first, as the CPU writes them here.
+        std::vector<u8> regular(tlasInstances.size() * rhi::kTlasInstanceBytes);
+        for (size_t i = 0; i < tlasInstances.size(); ++i)
+        {
+            const rhi::TlasInstance& t = tlasInstances[i];
+            u32 words[16] = {};
+            std::memcpy(words, t.transform, sizeof(t.transform));
+            words[12] = (t.instanceId & 0xFFFFFF) | (t.mask & 0xFF) << 24;
+            words[13] = (t.hitGroupOffset & 0xFFFFFF) |
+                        (rhi::kTlasInstanceFlagCullDisable | (t.opaque ? rhi::kTlasInstanceFlagForceOpaque : 0x8u))
+                            << 24;
+            const u64 address = mDevice.GetGpuAddress(t.blas);
+            words[14] = u32(address);
+            words[15] = u32(address >> 32);
+            std::memcpy(regular.data() + i * rhi::kTlasInstanceBytes, words, sizeof(words));
+        }
+        mClusters = std::make_unique<ClusterScene>(mDevice, mDesc, mClusterSettings, u32(mDesc.instances.size()),
+                                                   regular, mGpu.tlas, &mGpu.geometryVersion);
+        for (u32 i = 0; i < mDesc.clusterInstances.size(); ++i)
+        {
+            instances.push_back(mClusters->MakeInstanceData(i));
+        }
+        mGpu.framePasses = mClusters.get();
+    }
     mInstances = uploadBuffer(instances.data(), instances.size() * sizeof(gpu::InstanceData), sizeof(gpu::InstanceData),
                               BufferUsage::ShaderResource | BufferUsage::CopyDst, mDesc.name + ".Instances");
     // The graphics queue waits for the copies on the GPU, then takes everything into SRVCompute.
     mUploads->MakeAvailable(rhi::QueueType::Graphics, Access::SRVCompute);
-
-    mGpu.tlas = mDevice.CreateTlas(
-        {.maxInstances = u32(tlasInstances.size()), .allowUpdate = false, .debugName = mDesc.name + ".TLAS"});
-    AIR_CHECK(mGpu.tlas.IsValid(), "failed to create the TLAS of scene '{}'", mDesc.name);
     scratchSize = std::max(scratchSize, mDevice.GetAccelStructScratchSize(mGpu.tlas));
     const rhi::BufferHandle scratch = mDevice.CreateBuffer({.size = std::max<u64>(scratchSize, 256),
                                                             .usage = BufferUsage::UnorderedAccess,
@@ -543,13 +619,35 @@ void Scene::Upload()
     {
         cmd->BuildBlas(mesh.blas, scratch);
     }
-    cmd->BuildTlas(mGpu.tlas, tlasInstances, scratch);
+    if (!mClusters) // else every frame builds it (ClusterScene)
+    {
+        cmd->BuildTlas(mGpu.tlas, tlasInstances, scratch);
+    }
     cmd->EndEvent();
     cmd->End();
     rhi::CommandList* lists[] = {cmd.get()};
     mDevice.Submit(rhi::QueueType::Graphics, lists);
     mDevice.DestroyBuffer(scratch); // deferred until the GPU is done with the builds
     mGpu.instances = mInstances;
+}
+
+void Scene::SetClusterSettings(const ClusterSettings& settings)
+{
+    mClusterSettings = settings;
+    if (mClusters)
+    {
+        mClusters->SetSettings(settings);
+    }
+}
+
+ClusterStats Scene::GetClusterStats() const
+{
+    return mClusters ? mClusters->GetStats() : ClusterStats{};
+}
+
+bool Scene::IsStreamingClusters() const
+{
+    return mClusters && mClusters->IsStreaming();
 }
 
 void Scene::SetMaterial(u32 index, const Material& material)
@@ -617,8 +715,47 @@ void Scene::SetEnvironment(float3 radiance)
     }
 }
 
+bool Scene::IsRebuilding() const
+{
+    return (mSkyRebuild.task.IsValid() && !mSkyRebuild.task.IsCompleted()) ||
+           (mCloudRebuild.task.IsValid() && !mCloudRebuild.task.IsCompleted()) ||
+           (mVolumeRebuild.task.IsValid() && !mVolumeRebuild.task.IsCompleted());
+}
+
+void Scene::WaitForRebuilds()
+{
+    mSkyRebuild.task.Wait();
+    mCloudRebuild.task.Wait();
+    mVolumeRebuild.task.Wait();
+}
+
 void Scene::Update()
 {
+    // Staging memory goes once the streaming is over (a loaded scene keeps none).
+    mUploads->Trim();
+    // Rebuilds that finished off the frame thread: their task is done with the result, which is swapped
+    // in now and reaches the GPU through this Update like an edit.
+    if (mSkyRebuild.IsDone())
+    {
+        const std::unique_ptr<SkyBuild> build = std::move(mSkyRebuild.result);
+        mSkyRebuild = {};
+        ApplySky(std::move(build->table), build->sky);
+        mDirty = true;
+    }
+    if (mCloudRebuild.IsDone())
+    {
+        const std::unique_ptr<CloudBuild> build = std::move(mCloudRebuild.result);
+        mCloudRebuild = {};
+        ApplyClouds(build->volume, build->clouds);
+        mDirty = true;
+    }
+    if (mVolumeRebuild.IsDone())
+    {
+        const std::unique_ptr<VolumeBuild> build = std::move(mVolumeRebuild.result);
+        mVolumeRebuild = {};
+        ApplyVolumes(build->descs, build->jobs);
+        mDirty = true;
+    }
     if (!mDirty)
     {
         return;
@@ -629,6 +766,8 @@ void Scene::Update()
     mUploads->MakeAvailable(rhi::QueueType::Graphics, Access::SRVCompute);
     mGpu.coatedMaterials =
         std::any_of(mDesc.materials.begin(), mDesc.materials.end(), [](const Material& m) { return m.coat; });
+    mGpu.mirrorMaterials = std::any_of(mDesc.materials.begin(), mDesc.materials.end(),
+                                       [](const Material& m) { return m.ToGpu().mirror != 0u; });
     mGpu.subsurfaceMaterials = std::any_of(mDesc.materials.begin(), mDesc.materials.end(), [](const Material& m)
                                            { return m.ToGpu().subsurfaceRadius != float3(0.0f); });
     ++mGpu.version;
@@ -682,7 +821,8 @@ void Scene::WriteDynamicData()
     ensure(mLightTreeRing, mLightTreeRingCapacity, tree.size(), sizeof(gpu::LightTreeNode), "LightTree");
     WriteBuffer(mDevice, mLightTreeRing[mRingSlot], tree.data(), tree.size() * sizeof(gpu::LightTreeNode));
     mGpu.lightTree = mLightTreeRing[mRingSlot];
-    const std::vector<u32> firstLights = FirstLightIndices(mDesc);
+    std::vector<u32> firstLights = FirstLightIndices(mDesc);
+    firstLights.resize(mDesc.instances.size() + mDesc.clusterInstances.size(), gpu::kInvalidIndex); // clusters emit not
     WriteBuffer(mDevice, mInstanceLightRing[mRingSlot], firstLights.data(), firstLights.size() * sizeof(u32));
     mGpu.instanceLights = mInstanceLightRing[mRingSlot];
     const gpu::LightGroup noGroup{};
@@ -694,27 +834,20 @@ void Scene::WriteDynamicData()
     mGpu.lightCount = totalPower > 0.0 ? u32(lights.size()) : 0u;
     mGpu.lightPower = float(totalPower);
 
-    // The sky table is only rebuilt when the sky changes; every slot gets a copy.
+    // The sky table is only rebuilt when the sky changes (off the frame thread with async rebuilds,
+    // which keep the old table meanwhile); every slot gets a copy.
     if (!mSkyTableBuilt || !(mSkyTableFor == mDesc.sky))
     {
-        mSkyTable = BuildSkyTable(mDesc.sky, mDesc.environment);
-        mSkyTableFor = mDesc.sky;
-        mSkyTableBuilt = true;
-        DestroyAerial();
-        if (!mSkyTable.aerialInscatter.empty())
+        if (!mAsyncRebuilds || !mSkyTableBuilt)
         {
-            auto upload = [&](const std::vector<u16>& texels, const char* what)
-            {
-                return UploadTexture({.dimension = rhi::TextureDimension::Tex3D,
-                                      .format = rhi::Format::RGBA16_FLOAT,
-                                      .width = mSkyTable.aerialWidth,
-                                      .height = mSkyTable.aerialHeight,
-                                      .depthOrArraySize = mSkyTable.data.aerialSlices,
-                                      .debugName = std::format("{}.{}", mDesc.name, what)},
-                                     texels.data());
-            };
-            mGpu.aerialInscatter = upload(mSkyTable.aerialInscatter, "AerialInscatter");
-            mGpu.aerialTransmittance = upload(mSkyTable.aerialTransmittance, "AerialTransmittance");
+            ApplySky(BuildSkyTable(mDesc.sky, mDesc.environment), mDesc.sky);
+        }
+        else if (!mSkyRebuild.task.IsValid())
+        {
+            mSkyRebuild.result = std::make_unique<SkyBuild>(SkyBuild{mDesc.sky, mDesc.environment, {}});
+            mSkyRebuild.task = TaskSystem::Global().Launch(
+                "Scene.BuildSky", [build = mSkyRebuild.result.get()]
+                { build->table = BuildSkyTable(build->sky, build->environment); }, {}, TaskPriority::Background);
         }
     }
     mSkyTable.data.uniformRadiance = mDesc.environment;
@@ -729,33 +862,17 @@ void Scene::WriteDynamicData()
     // is done with them).
     if (!mCloudsBuilt || !(mCloudsFor == mDesc.clouds))
     {
-        DestroyClouds();
-        const CloudVolume volume = BuildCloudVolume(mDesc.clouds);
-        mGpu.clouds = volume.data;
-        if (volume.data.enabled != 0)
+        if (!mAsyncRebuilds || !mCloudsBuilt)
         {
-            const gpu::CloudData& c = volume.data;
-            mGpu.cloudBase = UploadTexture({.dimension = rhi::TextureDimension::Tex3D,
-                                            .format = rhi::Format::R8_UNORM,
-                                            .width = c.gridX,
-                                            .height = c.gridZ,
-                                            .depthOrArraySize = c.gridY + 2,
-                                            .debugName = std::format("{}.CloudBase", mDesc.name)},
-                                           volume.base.data());
-            mGpu.cloudDetail = UploadTexture({.dimension = rhi::TextureDimension::Tex3D,
-                                              .format = rhi::Format::R8_UNORM,
-                                              .width = volume.detailSize,
-                                              .height = volume.detailSize,
-                                              .depthOrArraySize = volume.detailSize,
-                                              .debugName = std::format("{}.CloudDetail", mDesc.name)},
-                                             volume.detail.data());
-            mGpu.cloudMajorants = UploadBuffer({.stride = sizeof(float),
-                                                .usage = BufferUsage::ShaderResource,
-                                                .debugName = std::format("{}.CloudMajorants", mDesc.name)},
-                                               volume.majorants.data(), volume.majorants.size() * sizeof(float));
+            ApplyClouds(BuildCloudVolume(mDesc.clouds), mDesc.clouds);
         }
-        mCloudsFor = mDesc.clouds;
-        mCloudsBuilt = true;
+        else if (!mCloudRebuild.task.IsValid())
+        {
+            mCloudRebuild.result = std::make_unique<CloudBuild>(CloudBuild{mDesc.clouds, {}});
+            mCloudRebuild.task = TaskSystem::Global().Launch(
+                "Scene.BuildClouds", [build = mCloudRebuild.result.get()]
+                { build->volume = BuildCloudVolume(build->clouds); }, {}, TaskPriority::Background);
+        }
     }
 
     // The volumes likewise, each on its own.
@@ -765,51 +882,202 @@ void Scene::WriteDynamicData()
                     [](const LoadedVolume& loaded, const Volume& desc) { return loaded.desc == desc; });
     if (volumesChanged)
     {
-        UpdateVolumes();
+        if (!mAsyncRebuilds || !mVolumesBuilt)
+        {
+            UpdateVolumes();
+        }
+        else if (!mVolumeRebuild.task.IsValid())
+        {
+            mVolumeRebuild.result = std::make_unique<VolumeBuild>();
+            mVolumeRebuild.result->descs = mDesc.volumes;
+            mVolumeRebuild.result->jobs = PlanVolumes(mDesc.volumes);
+            mVolumeRebuild.task = TaskSystem::Global().Launch(
+                "Scene.BuildVolumes", [build = mVolumeRebuild.result.get()] { BuildVolumeJobs(build->jobs); }, {},
+                TaskPriority::Background);
+        }
     }
+}
+
+void Scene::ApplySky(SkyTable table, const Sky& sky)
+{
+    mSkyTable = std::move(table);
+    mSkyTableFor = sky;
+    mSkyTableBuilt = true;
+    DestroyAerial();
+    if (!mSkyTable.aerialInscatter.empty())
+    {
+        auto upload = [&](const std::vector<u16>& texels, const char* what)
+        {
+            return UploadTexture({.dimension = rhi::TextureDimension::Tex3D,
+                                  .format = rhi::Format::RGBA16_FLOAT,
+                                  .width = mSkyTable.aerialWidth,
+                                  .height = mSkyTable.aerialHeight,
+                                  .depthOrArraySize = mSkyTable.data.aerialSlices,
+                                  .debugName = std::format("{}.{}", mDesc.name, what)},
+                                 texels.data());
+        };
+        mGpu.aerialInscatter = upload(mSkyTable.aerialInscatter, "AerialInscatter");
+        mGpu.aerialTransmittance = upload(mSkyTable.aerialTransmittance, "AerialTransmittance");
+    }
+}
+
+void Scene::ApplyClouds(const CloudVolume& volume, const Clouds& clouds)
+{
+    // The old resources go once the GPU is done with them.
+    DestroyClouds();
+    mGpu.clouds = volume.data;
+    if (volume.data.enabled != 0)
+    {
+        const gpu::CloudData& c = volume.data;
+        mGpu.cloudBase = UploadTexture({.dimension = rhi::TextureDimension::Tex3D,
+                                        .format = rhi::Format::R8_UNORM,
+                                        .width = c.gridX,
+                                        .height = c.gridZ,
+                                        .depthOrArraySize = c.gridY + 2,
+                                        .debugName = std::format("{}.CloudBase", mDesc.name)},
+                                       volume.base.data());
+        mGpu.cloudDetail = UploadTexture({.dimension = rhi::TextureDimension::Tex3D,
+                                          .format = rhi::Format::R8_UNORM,
+                                          .width = volume.detailSize,
+                                          .height = volume.detailSize,
+                                          .depthOrArraySize = volume.detailSize,
+                                          .debugName = std::format("{}.CloudDetail", mDesc.name)},
+                                         volume.detail.data());
+        mGpu.cloudMajorants = UploadBuffer({.stride = sizeof(float),
+                                            .usage = BufferUsage::ShaderResource,
+                                            .debugName = std::format("{}.CloudMajorants", mDesc.name)},
+                                           volume.majorants.data(), volume.majorants.size() * sizeof(float));
+    }
+    mCloudsFor = clouds;
+    mCloudsBuilt = true;
 }
 
 void Scene::UpdateVolumes()
 {
     AIR_PROFILE_SCOPE("Scene.UpdateVolumes");
-    // A volume that did not change keeps its resources; one that did is built again, from the voxels
-    // of an earlier volume with the same source if there is one, else from its file or plume.
+    VolumeBuild build{mDesc.volumes, PlanVolumes(mDesc.volumes)};
+    BuildVolumeJobs(build.jobs);
+    ApplyVolumes(build.descs, build.jobs);
+}
+
+namespace
+{
+bool SameVolumeSource(const Volume& a, const Volume& b)
+{
+    return a.file == b.file && a.grid == b.grid && a.maxResolution == b.maxResolution && a.seed == b.seed;
+}
+} // namespace
+
+// The volumes of `descs` that need building: not one the scene has with exactly that description. A job
+// takes the voxels of a kept volume with the same source, or of an earlier job with the same source.
+std::vector<Scene::VolumeJob> Scene::PlanVolumes(const std::vector<Volume>& descs) const
+{
+    std::vector<bool> taken(mVolumes.size(), false);
+    std::vector<VolumeJob> jobs;
+    for (size_t i = 0; i < descs.size(); ++i)
+    {
+        bool kept = false;
+        for (size_t j = 0; j < mVolumes.size() && !kept; ++j)
+        {
+            if (!taken[j] && mVolumes[j].desc == descs[i])
+            {
+                taken[j] = kept = true;
+            }
+        }
+        if (kept)
+        {
+            continue;
+        }
+        VolumeJob job;
+        job.index = i;
+        job.desc = descs[i];
+        if (job.desc.enabled)
+        {
+            for (const LoadedVolume& volume : mVolumes)
+            {
+                if (!job.grid && volume.grid && SameVolumeSource(volume.desc, job.desc))
+                {
+                    job.grid = volume.grid;
+                }
+            }
+            for (size_t k = 0; k < jobs.size() && !job.grid && job.gridFrom == ~size_t(0); ++k)
+            {
+                if (jobs[k].desc.enabled && !jobs[k].grid && jobs[k].gridFrom == ~size_t(0) &&
+                    SameVolumeSource(jobs[k].desc, job.desc))
+                {
+                    job.gridFrom = k;
+                }
+            }
+        }
+        jobs.push_back(std::move(job));
+    }
+    return jobs;
+}
+
+// CPU only, any thread: reads the volumes' sources (each once) and builds their voxels and bricks, the
+// jobs in parallel.
+void Scene::BuildVolumeJobs(std::vector<VolumeJob>& jobs)
+{
+    TaskSystem& tasks = TaskSystem::Current();
+    tasks.ParallelFor(u32(jobs.size()),
+                      [&](u32 i)
+                      {
+                          VolumeJob& job = jobs[i];
+                          if (job.desc.enabled && !job.grid && job.gridFrom == ~size_t(0))
+                          {
+                              std::optional<VolumeGrid> loaded = LoadVolumeGrid(job.desc, &job.error);
+                              if (loaded)
+                              {
+                                  job.grid = std::make_shared<const VolumeGrid>(std::move(*loaded));
+                              }
+                          }
+                      });
+    tasks.ParallelFor(u32(jobs.size()),
+                      [&](u32 i)
+                      {
+                          VolumeJob& job = jobs[i];
+                          if (!job.desc.enabled)
+                          {
+                              return;
+                          }
+                          if (job.gridFrom != ~size_t(0))
+                          {
+                              job.grid = jobs[job.gridFrom].grid; // read after the first loop: no race
+                              job.error = job.grid ? std::string() : jobs[job.gridFrom].error;
+                          }
+                          if (job.grid)
+                          {
+                              job.built = BuildVolume(job.desc, *job.grid);
+                          }
+                      });
+}
+
+// The frame thread: keeps the volumes that did not change, uploads the built ones, releases the rest.
+void Scene::ApplyVolumes(const std::vector<Volume>& descs, std::vector<VolumeJob>& jobs)
+{
+    // A volume that did not change keeps its resources (the plan left it out of the jobs).
     std::vector<LoadedVolume> previous = std::move(mVolumes);
     mVolumes.clear();
-    mVolumes.resize(mDesc.volumes.size());
-    std::vector<bool> reused(mDesc.volumes.size(), false);
+    mVolumes.resize(descs.size());
     std::vector<bool> taken(previous.size(), false);
-    for (size_t i = 0; i < mDesc.volumes.size(); ++i)
+    std::vector<bool> isJob(descs.size(), false);
+    for (const VolumeJob& job : jobs)
     {
-        for (size_t j = 0; j < previous.size(); ++j)
+        isJob[job.index] = true;
+    }
+    for (size_t i = 0; i < descs.size(); ++i)
+    {
+        for (size_t j = 0; j < previous.size() && !isJob[i]; ++j)
         {
-            if (!taken[j] && previous[j].desc == mDesc.volumes[i])
+            if (!taken[j] && previous[j].desc == descs[i])
             {
                 mVolumes[i] = std::move(previous[j]);
                 previous[j] = {}; // its handles now belong to mVolumes[i]
                 taken[j] = true;
-                reused[i] = true;
                 break;
             }
         }
     }
-    auto sameSource = [](const Volume& a, const Volume& b)
-    { return a.file == b.file && a.grid == b.grid && a.maxResolution == b.maxResolution && a.seed == b.seed; };
-    // The voxels of a volume with this source, kept or being built.
-    auto findGrid = [&](const Volume& desc) -> std::shared_ptr<const VolumeGrid>
-    {
-        for (const std::vector<LoadedVolume>* list : {&mVolumes, &previous})
-        {
-            for (const LoadedVolume& volume : *list)
-            {
-                if (volume.grid && sameSource(volume.desc, desc))
-                {
-                    return volume.grid;
-                }
-            }
-        }
-        return nullptr;
-    };
     auto keptBytes = [&]
     {
         std::vector<const VolumeGrid*> distinct;
@@ -824,31 +1092,27 @@ void Scene::UpdateVolumes()
         }
         return bytes;
     };
-    for (size_t i = 0; i < mDesc.volumes.size(); ++i)
+    auto keptGrid = [&](const VolumeGrid* grid) {
+        return std::any_of(mVolumes.begin(), mVolumes.end(),
+                           [&](const LoadedVolume& v) { return v.grid.get() == grid; });
+    };
+    for (VolumeJob& job : jobs)
     {
-        if (reused[i])
-        {
-            continue;
-        }
-        const Volume& desc = mDesc.volumes[i];
+        const size_t i = job.index;
+        const Volume& desc = job.desc;
         LoadedVolume& out = mVolumes[i];
         out.desc = desc;
+        out.error = std::move(job.error);
         if (!desc.enabled)
         {
             continue;
         }
-        std::shared_ptr<const VolumeGrid> grid = findGrid(desc);
-        if (!grid)
+        if (!job.built)
         {
-            std::optional<VolumeGrid> loaded = LoadVolumeGrid(desc, &out.error);
-            if (!loaded)
-            {
-                AIR_LOG(Error, "Volume", "{}", out.error);
-                continue;
-            }
-            grid = std::make_shared<const VolumeGrid>(std::move(*loaded));
+            AIR_LOG(Error, "Volume", "{}", out.error);
+            continue;
         }
-        const VolumeResources built = BuildVolume(desc, *grid);
+        const VolumeResources& built = *job.built;
         const gpu::VolumeData& v = built.data;
         out.density = UploadTexture({.dimension = rhi::TextureDimension::Tex3D,
                                      .format = rhi::Format::R16_FLOAT,
@@ -895,10 +1159,12 @@ void Scene::UpdateVolumes()
                                bricks.ao.data());
         out.march = bricks.data;
         out.march.ao = mDevice.GetBindlessSRV(out.ao);
-        if (findGrid(desc) == grid || keptBytes() + grid->density.size() * sizeof(float) <= (size_t(512) << 20))
+        // The voxels are kept (up to 512 MiB over all volumes) for edits of the optics or the placement.
+        if (keptGrid(job.grid.get()) || keptBytes() + job.grid->density.size() * sizeof(float) <= (size_t(512) << 20))
         {
-            out.grid = std::move(grid);
+            out.grid = job.grid;
         }
+        job.built.reset(); // the texels are on their way to the GPU
     }
     for (LoadedVolume& old : previous)
     {

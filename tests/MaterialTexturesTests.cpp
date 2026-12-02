@@ -8,6 +8,7 @@
 #include "air/renderer/TextureSampling.h"
 
 #include <cmath>
+#include <utility>
 
 using namespace air;
 
@@ -40,6 +41,43 @@ TEST(MaterialTextures_SamplingWrapsAndDecodesBeforeFiltering)
     const hlsl::float4 srgb = renderer::SampleTexture2DWrapRGBA8(texels, 2, 1, true, 0.5f, 0.5f);
     // (0 + decode(128/255)) / 2, not decode(the mean).
     EXPECT(Close(srgb.y, 0.5f * 0.2158605f) && Close(srgb.x, 0.5f));
+}
+
+// A set's levels of detail (filtered texturing in real time, docs/architecture.md §8.15): halved down to 1 x 1, the
+// colour averaged in linear values, the normals' mean direction and how far they spread (none in a flat region,
+// sqrt(1 - |mean|^2) where they tilt apart), roughness and metallic averaged.
+TEST(MaterialTextures_MipsAverageAndMeasureTheNormalsSpread)
+{
+    renderer::MaterialTextures set;
+    set.width = 4;
+    set.height = 2;
+    // Left half: black and white texels, normals tilted +-x by 45 degrees; right half: grey, flat normals.
+    const u32 tiltLeft = u32(std::lround((-0.7071068f * 0.5f + 0.5f) * 255.0f));
+    const u32 tiltRight = u32(std::lround((0.7071068f * 0.5f + 0.5f) * 255.0f));
+    for (u32 y = 0; y < 2; ++y)
+    {
+        set.color.push_back(Rgba(0, 0, 0, 255));
+        set.color.push_back(Rgba(255, 255, 255, 255));
+        set.color.push_back(Rgba(128, 128, 128, 255));
+        set.color.push_back(Rgba(128, 128, 128, 255));
+        set.surface.push_back(Rgba(tiltLeft, 128, 100, 0));
+        set.surface.push_back(Rgba(tiltRight, 128, 200, 255));
+        set.surface.push_back(Rgba(128, 128, 50, 0));
+        set.surface.push_back(Rgba(128, 128, 50, 0));
+    }
+    const renderer::MaterialTextureMips mips = renderer::BuildMaterialTextureMips(set);
+    EXPECT(mips.sizes.size() == 3 && mips.sizes[1] == std::make_pair(2u, 1u) &&
+           mips.sizes[2] == std::make_pair(1u, 1u));
+    EXPECT(mips.color.size() == 2 && mips.surface.size() == 2 && mips.spread.size() == 3);
+    EXPECT(mips.spread[0].size() == 8 && mips.spread[0][0] == 0);
+    // Black and white average to linear 0.5: sRGB 188, not 128.
+    EXPECT(std::abs(int(mips.color[0][0] & 0xFFu) - 188) <= 1);
+    // The tilted pair's mean points straight up (x 0.5), shortened to cos 45: spread sqrt(1 - 0.5) = 0.707.
+    EXPECT(std::abs(int(mips.surface[0][0] & 0xFFu) - 128) <= 1);
+    EXPECT(std::abs(int(mips.spread[1][0]) - 180) <= 2);
+    EXPECT(mips.spread[1][1] == 0);                                       // flat normals do not spread
+    EXPECT(std::abs(int((mips.surface[0][0] >> 16) & 0xFFu) - 150) <= 1); // roughness averaged
+    EXPECT(std::abs(int(mips.surface[0][0] >> 24) - 128) <= 1);           // metallic averaged
 }
 
 // The procedural sets are deterministic, of the size asked for, with encoded unit normals that tilt

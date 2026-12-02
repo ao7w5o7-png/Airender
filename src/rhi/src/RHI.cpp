@@ -49,7 +49,8 @@ u32 FormatBytesPerPixel(Format format)
     switch (format)
     {
     case Format::Unknown: return 0;
-    case Format::R8_UNORM: return 1;
+    case Format::R8_UNORM:
+    case Format::R8_UINT: return 1;
     case Format::RG8_UNORM:
     case Format::R16_FLOAT: return 2;
     case Format::RGBA8_UNORM:
@@ -108,6 +109,7 @@ const char* ToString(Format format)
         AIR_FORMAT_CASE(R10G10B10A2_UNORM)
         AIR_FORMAT_CASE(D32_FLOAT)
         AIR_FORMAT_CASE(D24_UNORM_S8_UINT)
+        AIR_FORMAT_CASE(R8_UINT)
 #undef AIR_FORMAT_CASE
     }
     return "?";
@@ -134,6 +136,17 @@ const char* ToString(QueueType queue)
     case QueueType::Compute: return "Compute";
     case QueueType::Copy: return "Copy";
     case QueueType::Count: break;
+    }
+    return "?";
+}
+
+const char* ToString(CrashDumps dumps)
+{
+    switch (dumps)
+    {
+    case CrashDumps::Off: return "off";
+    case CrashDumps::On: return "on";
+    case CrashDumps::Full: return "full";
     }
     return "?";
 }

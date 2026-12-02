@@ -2,6 +2,7 @@
 
 #include "air/renderer/Scene.h"
 
+#include "air/renderer/ClusterGeometry.h"
 #include "air/renderer/NeuralTextures.h"
 
 #include "SceneBuilders.h"
@@ -33,6 +34,20 @@ float3 Camera::Up() const
     return cross(Right(), Forward());
 }
 
+Camera AuxViewCamera(float3 position, u32 face)
+{
+    constexpr float kHalfPi = 1.57079632679f;
+    // Yaw and pitch that look along each axis (Forward() above).
+    constexpr float kYaw[6] = {-kHalfPi, kHalfPi, 0.0f, 0.0f, 2.0f * kHalfPi, 0.0f};
+    constexpr float kPitch[6] = {0.0f, 0.0f, kHalfPi, -kHalfPi, 0.0f, 0.0f};
+    Camera camera;
+    camera.position = position;
+    camera.yaw = kYaw[face % 6];
+    camera.pitch = kPitch[face % 6];
+    camera.verticalFov = kHalfPi;
+    return camera;
+}
+
 float ExposureScale(float ev100)
 {
     return 1.0f / (1.2f * std::exp2(ev100));
@@ -56,6 +71,7 @@ gpu::MaterialData Material::ToGpu() const
     out.flakeColor = flakeColor;
     out.subsurfaceRadius = coat || metallic > 0.0f ? float3(0.0f) : subsurfaceRadius;
     out.subsurfaceAnisotropy = subsurfaceAnisotropy;
+    out.mirror = mirror && !coat && out.subsurfaceRadius == float3(0.0f) ? 1u : 0u;
     out.alphaCutoff = textures == kNoTextures ? 0.0f : alphaCutoff;
     return out;
 }
@@ -369,6 +385,41 @@ std::optional<SceneDesc> MakeBuiltinScene(std::string_view name)
     return std::nullopt;
 }
 
+namespace
+{
+
+// The box around clustered instances (their meshes' boxes, transformed).
+void ClusterBounds(const SceneDesc& desc, float3& lo, float3& hi)
+{
+    if (!desc.clusterGeometry)
+    {
+        return;
+    }
+    for (const ClusterInstance& instance : desc.clusterInstances)
+    {
+        if (instance.mesh >= desc.clusterGeometry->meshes.size())
+        {
+            continue;
+        }
+        const ClusteredMesh& mesh = desc.clusterGeometry->meshes[instance.mesh];
+        if (mesh.groups.empty())
+        {
+            continue;
+        }
+        for (int corner = 0; corner < 8; ++corner)
+        {
+            const float3 p((corner & 1) ? mesh.boundsMax.x : mesh.boundsMin.x,
+                           (corner & 2) ? mesh.boundsMax.y : mesh.boundsMin.y,
+                           (corner & 4) ? mesh.boundsMax.z : mesh.boundsMin.z);
+            const float3 w = TransformPoint(instance.transform, p);
+            lo = hlsl::min(lo, w);
+            hi = hlsl::max(hi, w);
+        }
+    }
+}
+
+} // namespace
+
 float HighestPoint(const SceneDesc& desc)
 {
     float highest = -1e30f;
@@ -383,7 +434,10 @@ float HighestPoint(const SceneDesc& desc)
             highest = std::max(highest, TransformPoint(instance.transform, v.position).y);
         }
     }
-    return highest;
+    float3 lo(1e30f);
+    float3 hi(-1e30f);
+    ClusterBounds(desc, lo, hi);
+    return std::max(highest, hi.y);
 }
 
 void SceneBounds(const SceneDesc& desc, float3& lo, float3& hi)
@@ -403,6 +457,7 @@ void SceneBounds(const SceneDesc& desc, float3& lo, float3& hi)
             hi = hlsl::max(hi, p);
         }
     }
+    ClusterBounds(desc, lo, hi);
 }
 
 std::string Validate(const SceneDesc& desc)
@@ -481,7 +536,21 @@ std::string Validate(const SceneDesc& desc)
             return std::format("instance '{}' references a missing mesh or material", instance.name);
         }
     }
-    if (desc.instances.empty())
+    for (const ClusterInstance& instance : desc.clusterInstances)
+    {
+        if (!desc.clusterGeometry || instance.mesh >= desc.clusterGeometry->meshes.size())
+        {
+            return std::format("clustered instance '{}' references a missing mesh", instance.name);
+        }
+        for (u32 material : desc.clusterGeometry->meshes[instance.mesh].partMaterials)
+        {
+            if (instance.materialBase + material >= desc.materials.size())
+            {
+                return std::format("clustered instance '{}' references a missing material", instance.name);
+            }
+        }
+    }
+    if (desc.instances.empty() && desc.clusterInstances.empty())
     {
         return "scene has no instances";
     }

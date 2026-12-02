@@ -5,6 +5,7 @@ air_add_feature(NAME pathtracer
         src/PathTracer.cpp
         src/NeuralCoat.cpp
         src/PathTracerFeature.cpp
+        src/PrimaryRaster.cpp
         src/RadianceCache.cpp
         src/ReferenceRenderer.cpp
         src/ReferenceScene.cpp

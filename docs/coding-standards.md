@@ -75,15 +75,30 @@ Debug names (`debugName`, pass names) use the `Feature.Thing` form, e.g.
 - Transient resources belong to the render graph; never keep a `TextureRef` outside a pass. Use
   `ImportTexture` / `ExtractTexture` for data that crosses frames.
 - Non-copyable classes explicitly `= delete` their copy constructor and assignment.
+- Code that runs every frame does not allocate when it can avoid it (`docs/architecture.md` §4.7): one
+  frame's data goes into the render graph (its arena holds the execute lambdas and the descriptions
+  passed as temporaries) or a `LinearAllocator`; lists a feature keeps from frame to frame are members
+  that `clear()` (assigning `{}` frees their memory); text is formatted only when it is captured. A
+  steady frame's `cpuMemory.allocations` in the report shows the result; `aircli render --alloc-sites`
+  where it comes from.
 
 ## 5. Thread safety
 
-See `docs/architecture.md` §2.2. Additional rules:
+See `docs/architecture.md` §2.6 (the contract) and §2.3 (the rules that keep threads apart).
+Additional rules:
 
-- Prefer serialising shared mutable state through a `Pipe`. When a lock is unavoidable, keep the
-  mutex next to the data it protects and comment it with "guards ...".
+- No new locks on a path that runs per frame, per pass or per command. Give the state one owner
+  instead (a thread, a `Pipe`, the holder of an index), hand results over by a task's completion or a
+  `TaskInbox`, accumulate per thread with `ParallelForWithContext`, publish lazily made values with one
+  compare-exchange. The building blocks are in `air/core/TaskSystem.h` and `air/core/LockFree.h`.
+- When a lock is unavoidable (a cold path: resource creation, diagnostics, I/O), keep the mutex next
+  to the data it protects, comment it with "guards ...", and add it to the table of remaining locks
+  in `docs/architecture.md` §2.6 with the reason.
+- Never create threads: launch tasks (`TaskSystem::Current()` when no scheduler was handed in). Work
+  nobody waits for this frame is `TaskPriority::Background`; work the frame waits for is `High`.
 - Pass execute lambdas capture by value only; never capture `this` to read members that change.
-- After changing concurrent code in core / rhi / rdg, run `python3 tools/air.py test --preset tsan`.
+- After changing concurrent code in core / rhi / rdg, run `python3 tools/air.py test --preset tsan`
+  (Linux CI runs it) and `aircli tasks-bench` before and after a scheduler change.
 
 ## 6. Error handling
 

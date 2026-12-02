@@ -58,6 +58,16 @@ float3 DepthNormal(GiFrame f, Texture2D<float> depth, uint2 pixel, float3 p, flo
     return dot(n, view) > 0.0f ? -n : n;
 }
 
+// The normal of the surface a pixel shows, for the probes and the pixels' light: the depth buffer's (DepthNormal),
+// not a normal map's (`shading`), which the pixels apply themselves when their light is composed; the shading normal
+// where the depth buffer's leans more than 60 degrees from it (a thing a pixel wide, whose neighbours are other
+// surfaces: no normal map leans that far).
+float3 SurfaceNormal(GiFrame f, Texture2D<float> depth, uint2 pixel, float3 p, float z, float3 view, float3 shading)
+{
+    float3 n = DepthNormal(f, depth, pixel, p, z, view, shading);
+    return dot(n, shading) < 0.5f ? shading : n;
+}
+
 // The bilinear weight of the 4 tiles' probes around a pixel times their fit, summed.
 float TileFit(GiFrame f, StructuredBuffer<ScreenProbe> probes, uint2 pixel, float3 p, float3 n, float footprint)
 {

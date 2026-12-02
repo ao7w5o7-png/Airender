@@ -9,14 +9,13 @@ namespace air::renderer
 
 const char* HeapCategoryName(u32 memoryTypeKey)
 {
-    // Key encoding shared by the Null and D3D12 backends: location * 4 + category.
-    switch (memoryTypeKey % 4)
-    {
-    case 0: return "Buffers";
-    case 1: return "RT/DS textures";
-    case 2: return "Textures";
-    default: return "Mixed (transient)";
-    }
+    // The key encoding the Null and D3D12 backends share (rhi::MemoryTypeKey).
+    return rhi::ToString(rhi::HeapCategoryOf(memoryTypeKey));
+}
+
+std::string PoolName(const rhi::GpuMemoryAllocator::PoolStats& pool)
+{
+    return std::string(HeapCategoryName(pool.memoryTypeKey)) + (pool.smallAllocations ? " (small)" : "");
 }
 
 std::string FormatBytes(u64 bytes)
@@ -59,6 +58,9 @@ json::Value ToJson(const rhi::MemoryStats& stats)
         m["dedicated"] = s.dedicatedCount;
         m["evictedHeaps"] = s.evictedHeapCount;
         m["evictedBytes"] = s.evictedBytes;
+        m["largestFreeBytes"] = s.largestFreeBytes;
+        m["heapsCreated"] = s.heapsCreated;
+        m["heapsReleased"] = s.heapsReleased;
     }
     out["locations"] = std::move(locations);
     json::Value pools = json::Value::MakeArray();
@@ -67,16 +69,21 @@ json::Value ToJson(const rhi::MemoryStats& stats)
         json::Value p = json::Value::MakeObject();
         p["memoryTypeKey"] = pool.memoryTypeKey;
         p["location"] = rhi::ToString(pool.location);
-        p["category"] = HeapCategoryName(pool.memoryTypeKey);
+        p["category"] = PoolName(pool);
+        p["smallAllocations"] = pool.smallAllocations;
         p["reservedBytes"] = pool.stats.reservedBytes;
         p["usedBytes"] = pool.stats.usedBytes;
         p["allocations"] = pool.stats.allocationCount;
+        p["largestFreeBytes"] = pool.stats.largestFreeBytes;
+        p["heapsCreated"] = pool.stats.heapsCreated;
+        p["heapsReleased"] = pool.stats.heapsReleased;
         json::Value heaps = json::Value::MakeArray();
         for (const auto& heap : pool.heaps)
         {
             json::Value h = json::Value::MakeObject();
             h["size"] = heap.size;
             h["used"] = heap.usedBytes;
+            h["largestFree"] = heap.largestFreeBytes;
             h["allocations"] = heap.allocationCount;
             h["dedicated"] = heap.dedicated;
             h["resident"] = heap.resident;
@@ -96,6 +103,8 @@ json::Value ToJson(const rhi::MemoryStats& stats)
     out["livePipelines"] = stats.livePipelines;
     out["accelStructBytes"] = stats.accelStructBytes;
     out["bindlessDescriptors"] = stats.bindlessDescriptors;
+    out["commandAllocators"] = stats.commandAllocators;
+    out["commandLists"] = stats.commandLists;
     return out;
 }
 
@@ -131,6 +140,8 @@ json::Value ToJson(const ProcessMemory& memory)
     json::Value out = json::Value::MakeObject();
     out["residentBytes"] = memory.residentBytes;
     out["peakResidentBytes"] = memory.peakResidentBytes;
+    out["committedBytes"] = memory.committedBytes;
+    out["peakCommittedBytes"] = memory.peakCommittedBytes;
     return out;
 }
 

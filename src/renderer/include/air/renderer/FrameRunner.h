@@ -32,7 +32,7 @@ struct FrameRunnerDesc
     // off: every frame creates and releases them, as a render graph without a pool does.
     bool poolTransients = true;
     bool captureCommands = false; // keep each frame's command stream in FrameResult
-    bool captureGraph = false;    // keep each frame's graph dump in FrameResult
+    bool captureGraph = false;    // keep each frame's graph dump in FrameResult (RequestGraphDump: one frame's)
     // GPU timestamps per pass, CPU recording time per pass and a memory snapshot in every
     // FrameResult (and in its JSON).
     bool profile = false;
@@ -55,13 +55,29 @@ struct FrameCapture
     rhi::MemoryStats memory;                  // idem
 };
 
+// General (heap) allocations during one RenderFrame(): air/core/Memory.h's counters.
+struct CpuMemoryFrame
+{
+    u64 allocations = 0; // every thread (the frame's recording tasks, but also background work meanwhile)
+    u64 allocatedBytes = 0;
+    u64 frameThreadAllocations = 0; // of those, the calling thread's: building the graph, AddPasses, Execute
+    u64 frameThreadBytes = 0;
+    i64 liveBytes = 0; // the process's live general allocations after the frame
+    u64 liveAllocations = 0;
+};
+
 struct FrameResult
 {
     u64 frameIndex = 0;
     rdg::RenderGraph::Stats graphStats;
     rdg::TransientResourcePool::Stats transientPool; // after this frame; zero without a pool
     rdg::UploadAllocator::Stats uploads;             // the frame's upload memory (RenderGraph::AllocateUpload)
-    double cpuMilliseconds = 0.0;
+    rhi::MemoryBudget videoMemory;                   // after this frame (Device::GetVideoMemoryBudget)
+    CpuMemoryFrame cpuMemory;
+    double cpuMilliseconds = 0.0; // RenderFrame() on the calling thread, cpuWaitMilliseconds included
+    // Of that, waiting for the GPU to finish the oldest frame in flight (rhi::Device::BeginFrame): high
+    // when the GPU (or vsync) limits the frame rate; cpuMilliseconds - cpuWaitMilliseconds is CPU work.
+    double cpuWaitMilliseconds = 0.0;
     std::string graphText;             // when captureGraph
     std::string graphviz;              // when captureGraph
     std::vector<std::string> commands; // when captureCommands
@@ -97,6 +113,9 @@ public:
                             const std::function<void(FrameContext&)>& extraPasses = {});
     // The next RenderFrame() fills FrameResult::capture, for a profile report.
     void RequestCapture() { mCaptureRequested = true; }
+    // The next RenderFrame() fills FrameResult::graphText and graphviz (every frame does with captureGraph:
+    // dumping a graph formats every pass, access and barrier).
+    void RequestGraphDump() { mGraphDumpRequested = true; }
 
     rhi::TextureHandle GetOutput() const { return mOutput; }
     const FrameRunnerDesc& GetDesc() const { return mDesc; }
@@ -110,6 +129,8 @@ public:
 
 private:
     void AddFallbackUpscale(FrameContext& context);
+    // The feature chain and resolutions, for a crash dump (rhi::Device::SetCrashContext "frameRunner").
+    void PublishCrashContext();
 
     struct Entry
     {
@@ -127,10 +148,13 @@ private:
     rhi::Access mOutputAccess = rhi::Access::None;
     u64 mFrameIndex = 0;
     bool mCaptureRequested = false;
+    bool mGraphDumpRequested = false;
     u32 mRenderWidth = 0;
     u32 mRenderHeight = 0;
     rhi::PipelineHandle mUpscalePipeline;              // fallback upscale, only when rendering below the output size
     std::set<std::string, std::less<>> mConsumedSlots; // union of the features' ConsumedSlots()
+    std::vector<std::string_view> mConsumedScratch;    // this frame's union, sorted (memory kept)
+    Blackboard mBlackboard;                            // cleared every frame, its entries kept
 };
 
 } // namespace air::renderer

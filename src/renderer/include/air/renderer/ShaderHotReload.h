@@ -4,24 +4,28 @@
 // <shader root>/manifest.json, which CMake writes at configure time (cmake/AirShaders.cmake), and
 // recompiles the shaders whose files changed with exactly the build's compiler and arguments.
 //
-// Compilation runs on a background thread into temporary files; the outputs are replaced only
-// when every changed shader compiled, so a typo never leaves a half-updated set and the previous
-// shaders keep running. The caller recreates its pipelines when a compile succeeded (the editor
-// recreates its FrameRunner, which reloads every feature's shaders).
+// Compilation runs as a Background task of TaskSystem::Global() that compiles the changed shaders in
+// parallel (one compiler process per background worker) into temporary files; the outputs are
+// replaced only when every changed shader compiled, so a typo never leaves a half-updated set and the
+// previous shaders keep running. The caller recreates its pipelines when a compile succeeded (the
+// editor recreates its FrameRunner, which reloads every feature's shaders).
 //
 //   ShaderHotReload reload(shaderRoot);
 //   per frame: if (auto result = reload.Poll(); result && result->success) RecreatePipelines();
 //
 // Headers named *Shared.h are also compiled into C++: a struct layout change needs a rebuild of the
 // application, which the result reports (sharedHeaderChanged).
+//
+// Threading: one thread (the frame thread) calls Poll(). The compile task reads only what is immutable
+// after construction and writes its result, which Poll() takes once the task completed: the task's
+// completion is the hand-over, no lock.
 
-#include <atomic>
+#include "air/core/TaskSystem.h"
+
 #include <chrono>
 #include <filesystem>
-#include <mutex>
 #include <optional>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace air::renderer
@@ -57,7 +61,7 @@ public:
     std::optional<ShaderCompileResult> Poll();
     // Queues every shader for compilation (picked up by the next Poll()).
     void RecompileAll();
-    bool IsCompiling() const { return mCompiling.load(); }
+    bool IsCompiling() const { return mCompile.IsValid() && !mCompile.IsCompleted(); }
 
     static constexpr std::chrono::milliseconds kCheckInterval{250};
     static constexpr std::chrono::milliseconds kSettleTime{150};
@@ -91,10 +95,8 @@ private:
     std::vector<bool> mDirty; // per shader, waiting to be compiled
     bool mDirtyShared = false;
 
-    std::thread mWorker;
-    std::atomic<bool> mCompiling{false};
-    std::mutex mResultMutex;
-    std::optional<ShaderCompileResult> mResult; // finished, not yet returned by Poll()
+    TaskHandle mCompile;                // the running compile, until Poll() took its result
+    ShaderCompileResult mCompileResult; // written by the compile task, read once it completed
 };
 
 } // namespace air::renderer

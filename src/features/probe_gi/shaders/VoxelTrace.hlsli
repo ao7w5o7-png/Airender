@@ -105,7 +105,7 @@ float SurfacePlaneDistance(GiFrame f, uint cascade, float3 v)
     Texture3D<uint> index = ResourceDescriptorHeap[c.voxelIndex];
     int3 u = int3(floor(v));
     uint slot = index.Load(int4(uint3(u & int(kVoxelResolution - 1u)), 0));
-    if (slot == 0u)
+    if (slot == 0u || slot >= kVoxelFog)
     {
         return 1e30f;
     }
@@ -113,7 +113,7 @@ float SurfacePlaneDistance(GiFrame f, uint cascade, float3 v)
     uint mask = s.coord >> 24;
     float3 centre = float3(u) + 0.5f;
     float best = 1e30f;
-    for (uint face = 0u; face < 6u; ++face)
+    [unroll] for (uint face = 0u; face < 6u; ++face)
     {
         if ((mask & (1u << face)) == 0u)
         {
@@ -129,6 +129,30 @@ float SurfacePlaneDistance(GiFrame f, uint cascade, float3 v)
         }
     }
     return best;
+}
+
+// Voxels from what the camera saw (kGiFog): whether a hit at v is fog, voxels never seen, rather than a surface:
+// v lies in a fog voxel, or none of the 2 x 2 x 2 voxels around it holds a surface voxel and one of them is fog.
+// A hit in a fog voxel beside a surface voxel is no hit of that surface: taken as one, every lit surface a coarse
+// view found reached a voxel further into what no view saw around it (and, the ray going on in the coarser
+// cascade, a voxel of that one's): a sunlit patch of a floor seen from the sun alone, 3 m^2, lit rays over 14 m^2.
+bool FogHit(CascadeData c, float3 v)
+{
+    Texture3D<uint> index = ResourceDescriptorHeap[c.voxelIndex];
+    int3 base = int3(floor(v - 0.5f));
+    int3 own = int3(floor(v)) - base; // the corner v lies in
+    bool fog = false;
+    bool surface = false;
+    bool ownFog = false;
+    [unroll] for (uint k = 0u; k < 8u; ++k)
+    {
+        int3 corner = int3(k & 1u, (k >> 1) & 1u, k >> 2);
+        uint slot = index.Load(int4(VoxelStorage(base + corner), 0));
+        surface = surface || (slot != 0u && slot < kVoxelFog);
+        fog = fog || slot == kVoxelFog;
+        ownFog = ownFog || (slot == kVoxelFog && all(corner == own));
+    }
+    return ownFog || (fog && !surface);
 }
 
 struct VoxelHit
@@ -183,6 +207,9 @@ VoxelHit TraceVoxelsFrom(GiFrame f, float3 origin, float3 direction, float tMin,
             float3 v = ov + dv * (t * inv);
             int3 brick = int3(floor(v / float(kVoxelBrick)));
             uint distance = bricks.Load(int4(BrickStorage(brick), 0));
+            // Read with the brick's distance, not after it: a step waits for one read rather than two in a row (the
+            // traces are chains of dependent reads; the probes' 8% faster).
+            float d = SampleDistance(c, v);
             if (distance > 0u)
             {
                 // No surface within distance - 1 bricks: leave the cube of empty bricks around this one.
@@ -192,10 +219,21 @@ VoxelHit TraceVoxelsFrom(GiFrame f, float3 origin, float3 direction, float tMin,
                 t = max(cube.y * c.voxelSize, t + kMinStep * c.voxelSize) + 1e-4f * c.voxelSize;
                 continue;
             }
-            float d = SampleDistance(c, v);
             // Near the origin the hit distances ramp up (gHitRampVoxels).
             float ramp = saturate(t * inv * rampScale + rampBias);
-            if (d < kCertainHitDistance * ramp)
+            float plane = 1e30f;
+            bool hit = d < kCertainHitDistance * ramp;
+            if (!hit && d < kHitDistance * ramp)
+            {
+                // Between: a plane on a voxel's face, or a gap; the surface voxels' planes say which.
+                plane = SurfacePlaneDistance(f, ci, v);
+                hit = plane < 1e29f ? plane < kPlaneHitDistance : d < 0.5f * ramp;
+            }
+            if (hit && (f.flags & kGiFog) != 0u && FogHit(c, v) && ci + 1u < f.cascadeCount)
+            {
+                break; // this cascade never saw what is here: the coarser one may have
+            }
+            if (hit)
             {
                 result.hit = true;
                 result.t = t;
@@ -205,17 +243,6 @@ VoxelHit TraceVoxelsFrom(GiFrame f, float3 origin, float3 direction, float tMin,
             }
             if (d < kHitDistance * ramp)
             {
-                // Between: a plane on a voxel's face, or a gap; the surface voxels' planes say which.
-                float plane = SurfacePlaneDistance(f, ci, v);
-                bool hit = plane < 1e29f ? plane < kPlaneHitDistance : d < 0.5f * ramp;
-                if (hit)
-                {
-                    result.hit = true;
-                    result.t = t;
-                    result.cascade = ci;
-                    result.voxel = v;
-                    return result;
-                }
                 // Steps no longer than the distance to the planes, at least kPlaneMinStep: from outside a
                 // plane's band (+-kPlaneHitDistance) such a step lands at most kPlaneMinStep - kPlaneHitDistance
                 // beyond the plane, inside the band.
@@ -269,7 +296,7 @@ SurfaceVoxel LoadSurfaceVoxel(CascadeData c, uint cascade, uint slot)
 // The light the voxels around a hit point of cascade `cascade` reflect back along the ray (towards
 // -direction): the 2 x 2 x 2 voxels around the point, trilinearly, each through its faces that face the ray.
 // `found` is false when none of them has a face towards the ray (backface: the ray started inside a mesh) or
-// none is a surface.
+// none is a surface, or (kGiFog) the point lies in a voxel no view has seen (FogHit: unknown, dark).
 float3 VoxelRadiance(GiFrame f, uint cascade, float3 v, float3 direction, out bool found, out bool backface)
 {
     CascadeData c = f.cascades[cascade];
@@ -279,19 +306,25 @@ float3 VoxelRadiance(GiFrame f, uint cascade, float3 v, float3 direction, out bo
     float3 sum = float3(0.0f, 0.0f, 0.0f);
     float weight = 0.0f;
     float away = 0.0f;
-    for (uint k = 0u; k < 8u; ++k)
+    int3 own = int3(floor(v)) - int3(base); // the corner v lies in
+    bool ownFog = false;
+    // Unrolled, so that the eight voxels' reads go out together: rolled, each voxel's slot and then its faces waited
+    // for the voxel before, and a probe ray's light at its hit took twice its march (the probes' trace at 960 x 540
+    // 0.22 -> 0.14 ms). The loops over the 2 x 2 x 2 voxels and probes below are unrolled for the same reason.
+    [unroll] for (uint k = 0u; k < 8u; ++k)
     {
         int3 corner = int3(k & 1u, (k >> 1) & 1u, k >> 2);
         float3 wc = select(corner != 0, w1, 1.0f - w1);
         float wTri = wc.x * wc.y * wc.z;
         uint slot = index.Load(int4(VoxelStorage(int3(base) + corner), 0));
-        if (slot == 0u)
+        ownFog = ownFog || (slot == kVoxelFog && all(corner == own));
+        if (slot == 0u || slot >= kVoxelFog)
         {
             continue;
         }
         SurfaceVoxel s = LoadSurfaceVoxel(c, cascade, slot - 1u);
         uint mask = s.coord >> 24;
-        for (uint face = 0u; face < 6u; ++face)
+        [unroll] for (uint face = 0u; face < 6u; ++face)
         {
             if ((mask & (1u << face)) == 0u)
             {
@@ -311,8 +344,9 @@ float3 VoxelRadiance(GiFrame f, uint cascade, float3 v, float3 direction, out bo
             }
         }
     }
-    found = weight > 0.0f;
-    backface = !found && away > 0.0f;
+    bool unknown = ownFog && (f.flags & kGiFog) != 0u;
+    found = weight > 0.0f && !unknown;
+    backface = !unknown && weight <= 0.0f && away > 0.0f;
     return found ? sum / weight : float3(0.0f, 0.0f, 0.0f);
 }
 
@@ -325,18 +359,18 @@ float3 VoxelAlbedo(CascadeData c, float3 v, float3 direction, out bool found)
     float3 w1 = v - 0.5f - base;
     float3 sum = float3(0.0f, 0.0f, 0.0f);
     float weight = 0.0f;
-    for (uint k = 0u; k < 8u; ++k)
+    [unroll] for (uint k = 0u; k < 8u; ++k)
     {
         int3 corner = int3(k & 1u, (k >> 1) & 1u, k >> 2);
         float3 wc = select(corner != 0, w1, 1.0f - w1);
         uint slot = index.Load(int4(VoxelStorage(int3(base) + corner), 0));
-        if (slot == 0u)
+        if (slot == 0u || slot >= kVoxelFog)
         {
             continue;
         }
         SurfaceVoxel s = voxels[slot - 1u];
         uint mask = s.coord >> 24;
-        for (uint face = 0u; face < 6u; ++face)
+        [unroll] for (uint face = 0u; face < 6u; ++face)
         {
             float facing = -dot(direction, kFaceAxes[face]);
             if ((mask & (1u << face)) != 0u && facing > 0.0f)
@@ -403,7 +437,7 @@ float4 CacheProbeRadiance(CascadeData c, uint probeIndex, float3 direction)
     float2 base = floor(uv);
     float2 w = uv - base;
     float4 sum = float4(0.0f, 0.0f, 0.0f, 0.0f);
-    for (uint k = 0u; k < 4u; ++k)
+    [unroll] for (uint k = 0u; k < 4u; ++k)
     {
         int2 corner = int2(k & 1u, k >> 1);
         int2 texel = clamp(int2(base) + corner, 0, int(kCacheTexels) - 1);
@@ -438,8 +472,12 @@ float CacheProbeDistance(CascadeData c, uint probeIndex, float3 direction)
     return moments.Load(int3(CacheAtlasTexel(probeIndex, texel), 0)).x;
 }
 
+// Of the probes' weight, how much must have known the light that way (CacheIntegrate.hlsl: fog) to be used.
+static const float kCacheKnownFraction = 0.5f;
+
 // The light arriving at p from `direction` as the cache's probes around p saw it (trilinear over the
-// valid ones that see p). False when p is outside every level or no probe around it is valid. Where the
+// valid ones that see p, as far as each knew the light that way). False when p is outside every level or too
+// little around it is known. Where the
 // probes' rays that way left the level (they saw the sky), the sky itself: their 8 x 8 texels blur it.
 bool CacheRadiance(GiFrame f, float3 p, float3 direction, out float3 radiance)
 {
@@ -455,7 +493,8 @@ bool CacheRadiance(GiFrame f, float3 p, float3 direction, out float3 radiance)
     float3 w1 = q - base;
     float4 sum = float4(0.0f, 0.0f, 0.0f, 0.0f);
     float far = 0.0f;
-    for (uint k = 0u; k < 8u; ++k)
+    float total = 0.0f; // the weights had every probe known its light that way
+    [unroll] for (uint k = 0u; k < 8u; ++k)
     {
         int3 corner = int3(k & 1u, (k >> 1) & 1u, k >> 2);
         float3 wc = select(corner != 0, w1, 1.0f - w1);
@@ -467,10 +506,12 @@ bool CacheRadiance(GiFrame f, float3 p, float3 direction, out float3 radiance)
         float distance = length(toPoint);
         float visible = distance > 1e-5f ? CacheVisibility(c, index, toPoint / distance, distance) : 1.0f;
         float w = wc.x * wc.y * wc.z * r.w * (visible + 1e-3f);
+        total += wc.x * wc.y * wc.z * (visible + 1e-3f);
         sum += float4(r.xyz, 1.0f) * w;
         far += CacheProbeDistance(c, index, direction) * w;
     }
-    if (sum.w <= 1e-4f)
+    // Too little known (fog: CacheIntegrate.hlsl): the caller traces on.
+    if (sum.w <= max(1e-4f, kCacheKnownFraction * total))
     {
         return false;
     }
@@ -604,7 +645,7 @@ bool CacheIrradiance(GiFrame f, float3 p, float3 n, out float3 irradiance)
     float3 w1 = q - base;
     float3 sum = float3(0.0f, 0.0f, 0.0f);
     float weight = 0.0f;
-    for (uint k = 0u; k < 8u; ++k)
+    [unroll] for (uint k = 0u; k < 8u; ++k)
     {
         int3 corner = int3(k & 1u, (k >> 1) & 1u, k >> 2);
         int3 probe = int3(base) + corner;

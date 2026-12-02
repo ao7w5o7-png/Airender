@@ -45,7 +45,12 @@ struct ReSTIRSettings
     u32 spatialSamples = 2;      // neighbours reused per pixel
     u32 disocclusionSamples = 8; // neighbours reused where a pixel has no temporal history
     float spatialRadius = 30.0f; // pixels
-    u32 maxConfidence = 20;      // cap of the temporal history, in frames' worth of candidates
+    u32 maxConfidence = 20;      // DI: cap of the temporal history, in frames' worth of candidates
+    // GI: the same, shorter. A sample stays correlated with itself for as long as it is kept, and a
+    // denoiser (DLSS Ray Reconstruction) takes such noise for detail: 20 frames left a mottled pattern
+    // that crawled while the camera moved, 8 a bright dot held for frames in a stair's shaded corner; 4
+    // denoised best on every view measured, at more noise per raw frame (docs/architecture.md §8.8).
+    u32 giMaxConfidence = 4;
     // Trace the visibility the MIS weights need (one shadow ray per reused reservoir). Off: fewer
     // rays, but penumbrae come out darker (the classic biased visibility reuse).
     bool unbiased = true;
@@ -143,6 +148,27 @@ inline constexpr u32 kCoatModelNeural = 0;      // an MLP trained for the scene'
 inline constexpr u32 kCoatModelRandomWalk = 1;  // the reference: a random walk per evaluation (noisy)
 inline constexpr u32 kCoatModelApproximate = 2; // one bounce through a smooth coat, analytic
 
+// The first surface rasterized (docs/architecture.md §8.23, pathtracer.raster): the camera rays' first hits
+// from a visibility buffer (mesh instances by vertex pulling, clustered meshes by mesh shaders at the frame's
+// level of detail), and the sun's light on that surface through cascaded shadow maps whose penumbrae are as
+// wide as the sun's disc makes them. The rest of each path is traced as before.
+struct RasterSettings
+{
+    bool enabled = false;
+    // The clusters hidden behind the depth of the clusters drawn first are not drawn (two passes against a
+    // depth pyramid: last frame's guess, then this frame's for what it missed); the image does not change.
+    bool occlusionCulling = true;
+    bool sunShadowMaps = true; // false: the sun's shadows at the first surface are traced
+    u32 cascades = 4;          // 1 .. gpu::kRasterMaxCascades
+    u32 shadowResolution = 2048;
+    float shadowDistance = 150.0f;    // metres of view distance the maps cover; beyond, the shadows are traced
+    float shadowFilterRadius = 30.0f; // metres: the farthest blocker a penumbra is searched for
+    // The points the maps' filter finds partly lit (a shadow's edge) are traced: the maps' texels, several
+    // pixels wide near the camera, otherwise show as steps along every shadow. Off: the filter's value.
+    bool traceShadowEdges = true;
+    bool operator==(const RasterSettings&) const = default;
+};
+
 struct PathTracerSettings
 {
     u32 width = 1920;
@@ -168,13 +194,30 @@ struct PathTracerSettings
     // Real time: a sample's indirect light is scaled down to this exposed luminance at most (fireflies where a
     // denoiser has no history yet: uncovered by a moving camera); 0: no limit. Accumulating it is never limited.
     float fireflyClamp = 0.0f;
+    // Path regularization (IntegratorParams::regularization): a vertex after the first is at least
+    // regularizeShare times as rough as the roughest before it (the low sun mirrored by water onto walls spreads
+    // instead of sparkling; biased, the energy stays). kReSTIR* values: off, when not accumulating, always.
+    u32 regularize = kReSTIRRealTime;
+    // The camera's first surface reads its textures filtered over the pixel's footprint, the normal map's spread
+    // within it as roughness (kFlagTextureFilter); kReSTIR* values. Accumulating, the samples filter them.
+    u32 textureFilter = kReSTIRRealTime;
+    float regularizeShare = 0.25f; // 0.5 lost 6% of the light on harbor's water, 0.25 none measurable
     bool transparencyGuides = false;
     // Set by the feature from what other features consume (not parameters): another feature adds the
     // first surface's indirect light (slots::kExternalGi), so paths end at the first surface's BSDF sample
     // with what it reached of the emitters and the sun (kFlagExternalGi); and the guides include the
     // first hit's emission (slots::kEmission).
     bool externalGi = false;
+    // Set by the feature when another draws the mirrors' reflections after the denoiser (slots::kMirrorSurfaces): the
+    // first surface of a mirror material keeps its diffuse base alone (kFlagMirrorElsewhere).
+    bool mirrorElsewhere = false;
     bool emissionGuide = false;
+    // Set by the feature (not a parameter): another feature consumes slots::kAuxView, a face a frame of a cube of
+    // low-resolution views around the camera, traced like the frame (its first surface's emission and direct light,
+    // the guides), auxResolution texels on a side.
+    bool auxView = false;
+    u32 auxResolution = 128;
+    float auxSunExtent = 48.0f; // metres around the camera the view from the sun covers (half its side)
     bool nextEventEstimation = true;
     // NEE at the first lightTreeBounces path vertices chooses lights with the light tree (power,
     // distance and orientation from the vertex), deeper ones by power alone (O(1)). 0: by power only.
@@ -192,6 +235,7 @@ struct PathTracerSettings
     RadianceCacheSettings nrc;
     VolumeMarchSettings volumeMarch;
     CloudMarchSettings cloudMarch;
+    RasterSettings raster;
     bool furnace = false;     // white materials, emitters off, auto exposure on the environment
     u32 debugView = 0;        // gpu::kDebug*
     float debugScale = 10.0f; // metres for the depth view, intersections for the heatmap
@@ -211,6 +255,7 @@ class ReSTIR;
 class RadianceCache;
 class VolumeMarcher;
 class CloudMarcher;
+class PrimaryRaster;
 
 class PathTracer
 {
@@ -276,6 +321,7 @@ private:
     PathTracerSettings mLastSettings;
     std::optional<renderer::Camera> mLastCamera;
     u64 mLastSceneVersion = ~0ull;
+    u64 mLastGeometryVersion = ~0ull;
 
     rhi::PipelineHandle mTracePipeline;
     rhi::PipelineHandle mTracePipelineSer; // PathTracerSer.lib (SM 6.9), when the device reorders
@@ -315,6 +361,7 @@ private:
     std::unique_ptr<RadianceCache> mRadianceCache;
     std::unique_ptr<VolumeMarcher> mVolumeMarcher;
     std::unique_ptr<CloudMarcher> mCloudMarcher;
+    std::unique_ptr<PrimaryRaster> mRaster;
     bool mUsedVolumeMarch = false;
     bool mUsedCloudMarch = false;
     bool mUsedReSTIRDI = false;

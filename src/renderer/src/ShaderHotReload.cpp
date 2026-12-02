@@ -102,10 +102,7 @@ ShaderHotReload::ShaderHotReload(const fs::path& shaderRoot)
 
 ShaderHotReload::~ShaderHotReload()
 {
-    if (mWorker.joinable())
-    {
-        mWorker.join();
-    }
+    mCompile.Wait();
 }
 
 void ShaderHotReload::RecompileAll()
@@ -117,11 +114,11 @@ void ShaderHotReload::RecompileAll()
 std::optional<ShaderCompileResult> ShaderHotReload::Poll()
 {
     std::optional<ShaderCompileResult> finished;
-    if (!mCompiling.load() && mWorker.joinable())
+    if (mCompile.IsValid() && mCompile.IsCompleted())
     {
-        mWorker.join();
-        std::lock_guard lock(mResultMutex);
-        finished = std::exchange(mResult, std::nullopt);
+        finished = std::move(mCompileResult); // the task is done with it
+        mCompileResult = {};
+        mCompile = {};
     }
     if (!IsAvailable())
     {
@@ -152,7 +149,7 @@ std::optional<ShaderCompileResult> ShaderHotReload::Poll()
         }
     }
     const bool anyDirty = std::find(mDirty.begin(), mDirty.end(), true) != mDirty.end();
-    if (anyDirty && !mCompiling.load() && now - mLastChange >= kSettleTime)
+    if (anyDirty && !mCompile.IsValid() && now - mLastChange >= kSettleTime)
     {
         StartCompile();
     }
@@ -171,47 +168,63 @@ void ShaderHotReload::StartCompile()
         }
     }
     const bool shared = std::exchange(mDirtyShared, false);
-    mCompiling.store(true);
-    mWorker =
-        std::thread([this, shaders = std::move(shaders), shared]() mutable { Compile(std::move(shaders), shared); });
+    // Background: never in the way of frame work; the compiles inside run on the background workers.
+    mCompile = TaskSystem::Global().Launch(
+        "ShaderHotReload.Compile", [this, shaders = std::move(shaders), shared]() mutable
+        { Compile(std::move(shaders), shared); }, {}, TaskPriority::Background);
 }
 
-// Runs on the worker thread; reads only data that is immutable after construction.
+// Runs as a Background task; reads only data that is immutable after construction and writes only
+// mCompileResult, which Poll() reads once the task completed.
 void ShaderHotReload::Compile(std::vector<size_t> shaders, bool sharedChanged)
 {
     const auto start = std::chrono::steady_clock::now();
     ShaderCompileResult result;
     result.sharedHeaderChanged = sharedChanged;
+    // Every shader compiles at once, each into its own slot (no lock); the log keeps their order.
+    struct Outcome
+    {
+        fs::path temporary;
+        std::string log;
+        bool failed = false;
+    };
+    std::vector<Outcome> outcomes(shaders.size());
+    TaskSystem::Current().ParallelFor(
+        u32(shaders.size()),
+        [&](u32 i)
+        {
+            const Shader& shader = mShaders[shaders[i]];
+            Outcome& outcome = outcomes[i];
+            outcome.temporary = shader.output;
+            outcome.temporary += ".tmp";
+            std::error_code error;
+            fs::create_directories(shader.output.parent_path(), error);
+            std::vector<std::string> arguments = shader.arguments;
+            arguments.insert(arguments.end(), {shader.source.string(), "-Fo", outcome.temporary.string()});
+            const ProcessResult process = RunProcess(shader.compiler, arguments);
+            outcome.log = process.output;
+            if (!outcome.log.empty() && outcome.log.back() != '\n')
+            {
+                outcome.log += '\n';
+            }
+            if (process.exitCode != 0)
+            {
+                outcome.failed = true;
+                if (process.exitCode == -1)
+                {
+                    outcome.log += std::format("{}: could not start {}\n", shader.name, shader.compiler.string());
+                }
+            }
+        },
+        1);
     bool failed = false;
     std::vector<fs::path> temporaries;
-    for (size_t index : shaders)
+    for (size_t i = 0; i < shaders.size(); ++i)
     {
-        const Shader& shader = mShaders[index];
-        result.shaders.push_back(shader.name);
-        fs::path temporary = shader.output;
-        temporary += ".tmp";
-        std::error_code error;
-        fs::create_directories(shader.output.parent_path(), error);
-        std::vector<std::string> arguments = shader.arguments;
-        arguments.insert(arguments.end(), {shader.source.string(), "-Fo", temporary.string()});
-        const ProcessResult process = RunProcess(shader.compiler, arguments);
-        if (!process.output.empty())
-        {
-            result.log += process.output;
-            if (result.log.back() != '\n')
-            {
-                result.log += '\n';
-            }
-        }
-        if (process.exitCode != 0)
-        {
-            failed = true;
-            if (process.exitCode == -1)
-            {
-                result.log += std::format("{}: could not start {}\n", shader.name, shader.compiler.string());
-            }
-        }
-        temporaries.push_back(std::move(temporary));
+        result.shaders.push_back(mShaders[shaders[i]].name);
+        result.log += outcomes[i].log;
+        failed = failed || outcomes[i].failed;
+        temporaries.push_back(std::move(outcomes[i].temporary));
     }
     // All or nothing: a failed compile keeps every previous output.
     for (size_t i = 0; i < temporaries.size(); ++i)
@@ -231,9 +244,7 @@ void ShaderHotReload::Compile(std::vector<size_t> shaders, bool sharedChanged)
     }
     result.success = !failed;
     result.milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-    std::lock_guard lock(mResultMutex);
-    mResult = std::move(result);
-    mCompiling.store(false);
+    mCompileResult = std::move(result); // published by the task's completion
 }
 
 } // namespace air::renderer

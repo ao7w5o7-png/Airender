@@ -356,7 +356,7 @@ void SpatialPass(uint2 pixel)
     for (uint i = 0u; i < draws; ++i)
     {
         uint neighbour;
-        if (NextNeighbour(draw, pixel, hit, f, 0.0f, neighbour))
+        if (NextNeighbour(draw, pixel, hit, f, 0.0f, 0.0f, neighbour))
         {
             neighbourConfidence += Unpack(temporal[neighbour]).M;
         }
@@ -382,7 +382,7 @@ void SpatialPass(uint2 pixel)
     for (uint j = 0u; j < draws; ++j)
     {
         uint neighbour;
-        if (!NextNeighbour(draw, pixel, hit, f, 0.0f, neighbour))
+        if (!NextNeighbour(draw, pixel, hit, f, 0.0f, 0.0f, neighbour))
         {
             continue;
         }

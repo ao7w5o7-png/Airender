@@ -25,6 +25,7 @@ if(AIR_RHI_D3D12)
         target_link_options(aireditor PRIVATE -municode) # entry point is wWinMain
     endif()
     air_target_defaults(aireditor)
+    air_use_engine_allocator(aireditor)
     air_target_d3d12_runtime(aireditor)
     if(COMMAND air_target_dlss_runtime)
         air_target_dlss_runtime(aireditor)

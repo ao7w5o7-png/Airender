@@ -243,6 +243,23 @@ void TlsfAllocator::Free(u32 index)
     InsertFree(index);
 }
 
+u64 TlsfAllocator::GetLargestFreeBlock() const
+{
+    if (mFirstLevelBitmap == 0)
+    {
+        return 0;
+    }
+    // The highest non-empty size class holds the largest blocks; its list is unsorted.
+    const u32 fl = u32(std::bit_width(mFirstLevelBitmap)) - 1;
+    const u32 sl = u32(std::bit_width(mSecondLevelBitmap[fl])) - 1;
+    u64 largest = 0;
+    for (u32 i = mHeads[fl][sl]; i != kNull; i = mNodes[i].nextFree)
+    {
+        largest = std::max(largest, mNodes[i].size);
+    }
+    return largest;
+}
+
 bool TlsfAllocator::Validate() const
 {
     u32 first = kNull;
@@ -307,8 +324,38 @@ bool TlsfAllocator::Validate() const
 }
 
 // ===========================================================================
+// Heap categories
+// ===========================================================================
+
+const char* ToString(HeapCategory category)
+{
+    switch (category)
+    {
+    case HeapCategory::Buffer: return "Buffers";
+    case HeapCategory::RenderTargetTexture: return "RT/DS textures";
+    case HeapCategory::Texture: return "Textures";
+    case HeapCategory::All: return "Resources";
+    case HeapCategory::Heap: return "Heaps (transient)";
+    }
+    return "?";
+}
+
+// ===========================================================================
 // GpuMemoryAllocator
 // ===========================================================================
+
+namespace
+{
+
+// Heap sizes are multiples of D3D12's heap alignment (D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT).
+constexpr u64 kHeapGranularity = 64 * 1024;
+
+bool IsHostVisible(MemoryLocation location)
+{
+    return location != MemoryLocation::DeviceLocal;
+}
+
+} // namespace
 
 GpuMemoryAllocator::GpuMemoryAllocator(IGpuHeapProvider& provider, Config config) : mProvider(provider), mConfig(config)
 {
@@ -320,42 +367,47 @@ GpuMemoryAllocator::~GpuMemoryAllocator()
     {
         if (pool->allocationCount > 0)
         {
-            AIR_LOG(Warning, "GpuMemory", "pool {} ({}) destroyed with {} live allocations ({} bytes)", key,
-                    ToString(pool->location), pool->allocationCount, pool->usedBytes);
+            AIR_LOG(Warning, "GpuMemory", "pool {}{} ({}) destroyed with {} live allocations ({} bytes)",
+                    pool->memoryTypeKey, pool->small ? " (small)" : "", ToString(pool->location), pool->allocationCount,
+                    pool->usedBytes);
         }
         for (Block& block : pool->blocks)
         {
             if (block.alive)
             {
-                mProvider.DestroyHeap(key, block.heap);
+                mProvider.DestroyHeap(pool->memoryTypeKey, block.heap);
             }
         }
     }
 }
 
-GpuMemoryAllocator::Pool& GpuMemoryAllocator::GetPool(u32 memoryTypeKey, MemoryLocation location)
+GpuMemoryAllocator::Pool& GpuMemoryAllocator::GetPool(u32 memoryTypeKey, bool small, MemoryLocation location)
 {
     std::lock_guard lock(mPoolsMutex);
-    auto& pool = mPools[memoryTypeKey];
+    auto& pool = mPools[PoolKey(memoryTypeKey, small)];
     if (!pool)
     {
         pool = std::make_unique<Pool>();
         pool->location = location;
+        pool->memoryTypeKey = memoryTypeKey;
+        pool->small = small;
     }
     AIR_CHECK(pool->location == location, "memory type key {} used with two memory locations", memoryTypeKey);
     return *pool;
 }
 
-GpuMemoryAllocator::Pool* GpuMemoryAllocator::FindPool(u32 memoryTypeKey) const
+GpuMemoryAllocator::Pool* GpuMemoryAllocator::FindPool(u32 memoryTypeKey, bool small) const
 {
     std::lock_guard lock(mPoolsMutex);
-    auto it = mPools.find(memoryTypeKey);
+    auto it = mPools.find(PoolKey(memoryTypeKey, small));
     return it == mPools.end() ? nullptr : it->second.get();
 }
 
 u32 GpuMemoryAllocator::AddBlock(Pool& pool, Block block)
 {
     block.alive = true;
+    ++pool.heapsCreated;
+    mResidentBytes[size_t(pool.location)].fetch_add(block.heap.size, std::memory_order_relaxed);
     if (!pool.freeBlockSlots.empty())
     {
         const u32 index = pool.freeBlockSlots.back();
@@ -367,21 +419,80 @@ u32 GpuMemoryAllocator::AddBlock(Pool& pool, Block block)
     return u32(pool.blocks.size() - 1);
 }
 
+void GpuMemoryAllocator::DestroyBlock(Pool& pool, u32 index)
+{
+    if (pool.blocks[index].resident)
+    {
+        mResidentBytes[size_t(pool.location)].fetch_sub(pool.blocks[index].heap.size, std::memory_order_relaxed);
+    }
+    mProvider.DestroyHeap(pool.memoryTypeKey, pool.blocks[index].heap);
+    pool.blocks[index] = Block{};
+    pool.freeBlockSlots.push_back(index);
+    ++pool.heapsReleased;
+}
+
+bool GpuMemoryAllocator::IsDedicated(const Request& request) const
+{
+    const u64 threshold =
+        IsHostVisible(request.location) ? mConfig.hostVisibleDedicatedThreshold : mConfig.dedicatedThreshold;
+    return request.forceDedicated || request.size >= threshold;
+}
+
+u64 GpuMemoryAllocator::NewBlockSize(const Pool& pool, const Request& request) const
+{
+    const u64 preferred = pool.small                        ? mConfig.smallHeapSize
+                          : IsHostVisible(request.location) ? mConfig.hostVisibleHeapSize
+                                                            : mConfig.defaultHeapSize;
+    u64 largest = 0;
+    for (const Block& block : pool.blocks)
+    {
+        if (block.alive && block.tlsf)
+        {
+            largest = std::max(largest, block.heap.size);
+        }
+    }
+    // What the request needs in the worst case: TLSF pads the front up to the alignment.
+    const u64 alignment = std::max(request.alignment, TlsfAllocator::kMinBlockSize);
+    const u64 needed = AlignUp(request.size, TlsfAllocator::kMinBlockSize) + alignment - TlsfAllocator::kMinBlockSize;
+    // The smallest step that is larger than every block of the pool and twice the request: a pool grows
+    // 32, 64, 128, 256 MiB (preferred 256 MiB) instead of reserving 256 MiB for its first few buffers.
+    u64 size = preferred;
+    for (u32 step = 0; step < mConfig.smallerBlockSteps; ++step)
+    {
+        const u64 smaller = size / 2;
+        if (smaller <= largest || smaller < 2 * needed)
+        {
+            break;
+        }
+        size = smaller;
+    }
+    size = AlignUp(std::max(size, needed), kHeapGranularity);
+    if (largest != 0 && size > largest && size > mProvider.GetBudgetRoom(request.location))
+    {
+        // It does not fit in what is left of the video memory budget: the pool stops growing its blocks
+        // (a larger block would mostly be free memory the OS has to make room for). Smaller blocks than
+        // the pool has would only leave more partly used ones.
+        size = AlignUp(std::max(largest, needed), kHeapGranularity);
+    }
+    return size;
+}
+
 std::optional<GpuAllocation> GpuMemoryAllocator::Allocate(const Request& request)
 {
     AIR_CHECK(request.size > 0, "zero sized GPU allocation");
-    Pool& pool = GetPool(request.memoryTypeKey, request.location);
+    const bool dedicated = IsDedicated(request);
+    const bool small = !dedicated && request.size < mConfig.smallAllocationThreshold;
+    Pool& pool = GetPool(request.memoryTypeKey, small, request.location);
 
     GpuAllocation result;
     result.memoryTypeKey = request.memoryTypeKey;
     result.location = request.location;
-
-    const bool dedicated = request.forceDedicated || request.size >= mConfig.dedicatedThreshold;
+    result.mSmall = small;
 
     std::lock_guard lock(pool.mutex);
     if (dedicated)
     {
-        const u64 size = AlignUp(request.size, TlsfAllocator::kMinBlockSize);
+        const u64 size = AlignUp(request.size, kHeapGranularity);
         auto heap = mProvider.CreateHeap(request.memoryTypeKey, request.location, size);
         if (!heap)
         {
@@ -402,7 +513,8 @@ std::optional<GpuAllocation> GpuMemoryAllocator::Allocate(const Request& request
 
     auto fill = [&](u32 blockIndex, const TlsfAllocator::Allocation& a)
     {
-        const Block& block = pool.blocks[blockIndex];
+        Block& block = pool.blocks[blockIndex];
+        TakeBlock(pool, block);
         result.mHeapIndex = blockIndex;
         result.mTlsfNode = a.node;
         result.nativeHeap = block.heap.native;
@@ -413,32 +525,63 @@ std::optional<GpuAllocation> GpuMemoryAllocator::Allocate(const Request& request
         ++pool.allocationCount;
     };
 
-    // Resident heaps first; the spare empty heap is paged back in only when they are full.
-    for (const bool resident : {true, false})
+    // The fullest resident block first (the fewest free bytes; ties by index): dense blocks fill up and
+    // sparse ones drain, so that blocks become empty and can go. Visited in that order without sorting.
+    const u64 needed = AlignUp(request.size, TlsfAllocator::kMinBlockSize);
+    u64 previousFree = 0;
+    u32 previous = ~0u;
+    for (;;)
     {
+        u32 best = ~0u;
+        u64 bestFree = ~0ull;
         for (u32 i = 0; i < pool.blocks.size(); ++i)
         {
-            Block& block = pool.blocks[i];
-            if (!block.alive || !block.tlsf || block.resident != resident)
+            const Block& block = pool.blocks[i];
+            if (!block.alive || !block.tlsf || !block.resident)
             {
                 continue;
             }
-            if (auto a = block.tlsf->Allocate(request.size, request.alignment))
+            const u64 free = block.tlsf->GetFreeBytes();
+            const bool tried = previous != ~0u && (free < previousFree || (free == previousFree && i <= previous));
+            if (free < needed || tried)
             {
-                if (!block.resident)
-                {
-                    mProvider.MakeResident(request.memoryTypeKey, block.heap);
-                    block.resident = true;
-                }
-                fill(i, *a);
-                return result;
+                continue;
             }
+            if (free < bestFree || (free == bestFree && i < best))
+            {
+                best = i;
+                bestFree = free;
+            }
+        }
+        if (best == ~0u)
+        {
+            break;
+        }
+        if (auto a = pool.blocks[best].tlsf->Allocate(request.size, request.alignment))
+        {
+            fill(best, *a);
+            return result;
+        }
+        previous = best;
+        previousFree = bestFree;
+    }
+    // The spare empty block is paged back in only when the resident blocks are full.
+    for (u32 i = 0; i < pool.blocks.size(); ++i)
+    {
+        Block& block = pool.blocks[i];
+        if (!block.alive || !block.tlsf || block.resident)
+        {
+            continue;
+        }
+        if (auto a = block.tlsf->Allocate(request.size, request.alignment))
+        {
+            SetBlockResident(pool, block, true);
+            fill(i, *a);
+            return result;
         }
     }
 
-    const bool hostVisible = request.location == MemoryLocation::Upload || request.location == MemoryLocation::Readback;
-    u64 heapSize = hostVisible ? mConfig.hostVisibleHeapSize : mConfig.defaultHeapSize;
-    heapSize = std::max(heapSize, AlignUp(request.size + request.alignment, TlsfAllocator::kMinBlockSize));
+    const u64 heapSize = NewBlockSize(pool, request);
     auto heap = mProvider.CreateHeap(request.memoryTypeKey, request.location, heapSize);
     if (!heap)
     {
@@ -458,7 +601,7 @@ void GpuMemoryAllocator::Free(const GpuAllocation& allocation)
     {
         return;
     }
-    Pool* pool = FindPool(allocation.memoryTypeKey);
+    Pool* pool = FindPool(allocation.memoryTypeKey, allocation.mSmall);
     AIR_CHECK(pool, "freeing allocation from unknown memory type {}", allocation.memoryTypeKey);
 
     std::lock_guard lock(pool->mutex);
@@ -468,93 +611,152 @@ void GpuMemoryAllocator::Free(const GpuAllocation& allocation)
     pool->usedBytes -= allocation.size;
     --pool->allocationCount;
 
-    auto destroyBlock = [&](u32 index)
-    {
-        mProvider.DestroyHeap(allocation.memoryTypeKey, pool->blocks[index].heap);
-        pool->blocks[index] = Block{};
-        pool->freeBlockSlots.push_back(index);
-    };
-
     if (allocation.mDedicated)
     {
         --pool->dedicatedCount;
-        destroyBlock(allocation.mHeapIndex);
+        DestroyBlock(*pool, allocation.mHeapIndex);
         return;
     }
 
     block.tlsf->Free(allocation.mTlsfNode);
-    if (mConfig.freeEmptyHeaps && block.tlsf->IsEmpty())
+    if (!block.tlsf->IsEmpty() || !mConfig.freeEmptyHeaps)
     {
-        // Keep one empty heap around to avoid create/destroy thrashing.
-        for (u32 i = 0; i < pool->blocks.size(); ++i)
+        return;
+    }
+    // Keep one empty block, to avoid create/destroy thrashing: a second one goes at once.
+    for (u32 i = 0; i < pool->blocks.size(); ++i)
+    {
+        const Block& other = pool->blocks[i];
+        if (i != allocation.mHeapIndex && other.alive && other.tlsf && other.tlsf->IsEmpty())
         {
-            const Block& other = pool->blocks[i];
-            if (i != allocation.mHeapIndex && other.alive && other.tlsf && other.tlsf->IsEmpty())
-            {
-                destroyBlock(allocation.mHeapIndex);
-                return;
-            }
+            DestroyBlock(*pool, allocation.mHeapIndex);
+            return;
         }
-        // ...out of video memory: the GPU is done with it (its last allocation was released after
-        // its frames), and paging it back in when needed costs less than creating a heap.
-        if (pool->location == MemoryLocation::DeviceLocal)
-        {
-            mProvider.Evict(allocation.memoryTypeKey, block.heap);
-            block.resident = false;
-        }
+    }
+    block.emptySince = mFrame.load(std::memory_order_relaxed);
+    // While it waits, it is the first of the process's video memory the OS pages out; Tick() pages it
+    // out itself unless the budget is relaxed, and releases it.
+    if (pool->location == MemoryLocation::DeviceLocal && !block.idle)
+    {
+        mProvider.SetIdle(allocation.memoryTypeKey, block.heap, true);
+        block.idle = true;
     }
 }
 
-void GpuMemoryAllocator::SetResident(const GpuAllocation& allocation, bool resident)
+void GpuMemoryAllocator::TakeBlock(Pool& pool, Block& block)
 {
-    AIR_CHECK(allocation.IsValid() && allocation.mDedicated, "SetResident: only dedicated allocations page alone");
-    Pool* pool = FindPool(allocation.memoryTypeKey);
-    AIR_CHECK(pool, "SetResident: unknown memory type {}", allocation.memoryTypeKey);
-    std::lock_guard lock(pool->mutex);
-    Block& block = pool->blocks[allocation.mHeapIndex];
-    AIR_CHECK(block.alive, "SetResident on a dead heap");
+    if (block.idle)
+    {
+        mProvider.SetIdle(pool.memoryTypeKey, block.heap, false);
+        block.idle = false;
+    }
+}
+
+void GpuMemoryAllocator::SetBlockResident(Pool& pool, Block& block, bool resident)
+{
     if (block.resident == resident)
     {
         return;
     }
     if (resident)
     {
-        mProvider.MakeResident(allocation.memoryTypeKey, block.heap);
+        mProvider.MakeResident(pool.memoryTypeKey, block.heap);
+        mResidentBytes[size_t(pool.location)].fetch_add(block.heap.size, std::memory_order_relaxed);
     }
     else
     {
-        mProvider.Evict(allocation.memoryTypeKey, block.heap);
+        mProvider.Evict(pool.memoryTypeKey, block.heap);
+        mResidentBytes[size_t(pool.location)].fetch_sub(block.heap.size, std::memory_order_relaxed);
     }
     block.resident = resident;
+}
+
+void GpuMemoryAllocator::Tick(MemoryPressure pressure)
+{
+    const u64 frame = mFrame.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (!mConfig.freeEmptyHeaps)
+    {
+        return;
+    }
+    // Under pressure the empty blocks go sooner: at once over the budget.
+    const u32 keepFrames = pressure.Scale(mConfig.emptyHeapFrames);
+    std::lock_guard lock(mPoolsMutex);
+    for (auto& [key, pool] : mPools)
+    {
+        std::lock_guard poolLock(pool->mutex);
+        for (u32 i = 0; i < pool->blocks.size(); ++i)
+        {
+            Block& block = pool->blocks[i];
+            if (!block.alive || !block.tlsf || !block.tlsf->IsEmpty())
+            {
+                continue;
+            }
+            if (mConfig.emptyHeapFrames != 0 && frame - block.emptySince >= keepFrames)
+            {
+                DestroyBlock(*pool, i);
+                continue;
+            }
+            // Kept: out of video memory unless the budget is relaxed. The GPU is done with it (its last
+            // allocation was released after its frames), and paging it back in when needed costs less
+            // than creating a heap.
+            if (!pressure.IsRelaxed() && pool->location == MemoryLocation::DeviceLocal)
+            {
+                SetBlockResident(*pool, block, false);
+            }
+        }
+    }
+}
+
+u64 GpuMemoryAllocator::ReleaseEmptyBlocks()
+{
+    u64 released = 0;
+    std::lock_guard lock(mPoolsMutex);
+    for (auto& [key, pool] : mPools)
+    {
+        std::lock_guard poolLock(pool->mutex);
+        for (u32 i = 0; i < pool->blocks.size(); ++i)
+        {
+            const Block& block = pool->blocks[i];
+            if (block.alive && block.tlsf && block.tlsf->IsEmpty())
+            {
+                released += block.heap.size;
+                DestroyBlock(*pool, i);
+            }
+        }
+    }
+    return released;
+}
+
+void GpuMemoryAllocator::SetResident(const GpuAllocation& allocation, bool resident)
+{
+    AIR_CHECK(allocation.IsValid() && allocation.mDedicated, "SetResident: only dedicated allocations page alone");
+    Pool* pool = FindPool(allocation.memoryTypeKey, allocation.mSmall);
+    AIR_CHECK(pool, "SetResident: unknown memory type {}", allocation.memoryTypeKey);
+    std::lock_guard lock(pool->mutex);
+    Block& block = pool->blocks[allocation.mHeapIndex];
+    AIR_CHECK(block.alive, "SetResident on a dead heap");
+    SetBlockResident(*pool, block, resident);
 }
 
 GpuMemoryAllocator::Stats GpuMemoryAllocator::GetStats(MemoryLocation location) const
 {
     Stats stats;
-    std::lock_guard lock(mPoolsMutex);
-    for (const auto& [key, pool] : mPools)
+    for (const PoolStats& pool : GetPoolStats())
     {
-        if (pool->location != location)
+        if (pool.location != location)
         {
             continue;
         }
-        std::lock_guard poolLock(pool->mutex);
-        for (const Block& block : pool->blocks)
-        {
-            if (block.alive)
-            {
-                stats.reservedBytes += block.heap.size;
-                ++stats.heapCount;
-                if (!block.resident)
-                {
-                    stats.evictedBytes += block.heap.size;
-                    ++stats.evictedHeapCount;
-                }
-            }
-        }
-        stats.usedBytes += pool->usedBytes;
-        stats.allocationCount += pool->allocationCount;
-        stats.dedicatedCount += pool->dedicatedCount;
+        stats.reservedBytes += pool.stats.reservedBytes;
+        stats.usedBytes += pool.stats.usedBytes;
+        stats.heapCount += pool.stats.heapCount;
+        stats.allocationCount += pool.stats.allocationCount;
+        stats.dedicatedCount += pool.stats.dedicatedCount;
+        stats.evictedHeapCount += pool.stats.evictedHeapCount;
+        stats.evictedBytes += pool.stats.evictedBytes;
+        stats.largestFreeBytes = std::max(stats.largestFreeBytes, pool.stats.largestFreeBytes);
+        stats.heapsCreated += pool.stats.heapsCreated;
+        stats.heapsReleased += pool.stats.heapsReleased;
     }
     return stats;
 }
@@ -563,11 +765,13 @@ std::vector<GpuMemoryAllocator::PoolStats> GpuMemoryAllocator::GetPoolStats() co
 {
     std::vector<PoolStats> result;
     std::lock_guard lock(mPoolsMutex);
+    result.reserve(mPools.size());
     for (const auto& [key, pool] : mPools)
     {
         PoolStats out;
-        out.memoryTypeKey = key;
+        out.memoryTypeKey = pool->memoryTypeKey;
         out.location = pool->location;
+        out.smallAllocations = pool->small;
         std::lock_guard poolLock(pool->mutex);
         for (const Block& block : pool->blocks)
         {
@@ -580,9 +784,11 @@ std::vector<GpuMemoryAllocator::PoolStats> GpuMemoryAllocator::GetPoolStats() co
             heap.size = block.heap.size;
             heap.dedicated = !block.tlsf;
             heap.usedBytes = block.tlsf ? block.tlsf->GetUsedBytes() : block.heap.size;
+            heap.largestFreeBytes = block.tlsf ? block.tlsf->GetLargestFreeBlock() : 0;
             heap.allocationCount = block.tlsf ? block.tlsf->GetAllocationCount() : 1;
             heap.resident = block.resident;
             out.stats.reservedBytes += heap.size;
+            out.stats.largestFreeBytes = std::max(out.stats.largestFreeBytes, heap.largestFreeBytes);
             ++out.stats.heapCount;
             if (!block.resident)
             {
@@ -594,10 +800,16 @@ std::vector<GpuMemoryAllocator::PoolStats> GpuMemoryAllocator::GetPoolStats() co
         out.stats.usedBytes = pool->usedBytes;
         out.stats.allocationCount = pool->allocationCount;
         out.stats.dedicatedCount = pool->dedicatedCount;
+        out.stats.heapsCreated = pool->heapsCreated;
+        out.stats.heapsReleased = pool->heapsReleased;
         result.push_back(std::move(out));
     }
     std::sort(result.begin(), result.end(),
-              [](const PoolStats& a, const PoolStats& b) { return a.memoryTypeKey < b.memoryTypeKey; });
+              [](const PoolStats& a, const PoolStats& b)
+              {
+                  return a.memoryTypeKey != b.memoryTypeKey ? a.memoryTypeKey < b.memoryTypeKey
+                                                            : a.smallAllocations < b.smallAllocations;
+              });
     return result;
 }
 
@@ -614,6 +826,9 @@ GpuMemoryAllocator::Stats GpuMemoryAllocator::GetTotalStats() const
         total.dedicatedCount += s.dedicatedCount;
         total.evictedHeapCount += s.evictedHeapCount;
         total.evictedBytes += s.evictedBytes;
+        total.largestFreeBytes = std::max(total.largestFreeBytes, s.largestFreeBytes);
+        total.heapsCreated += s.heapsCreated;
+        total.heapsReleased += s.heapsReleased;
     }
     return total;
 }

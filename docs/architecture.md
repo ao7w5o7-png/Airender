@@ -24,7 +24,7 @@ debuggability and AI friendliness**.
       │
  rhi                    device abstraction: D3D12 / Vulkan / Null backends, bindless, GPU memory allocator
       │
- core                   task system (Task / Pipe / ParallelFor), handle pool, logging, asserts, JSON, images
+ core                   task system (Task / Pipe / ParallelFor, lock-free), handle pool, logging, asserts, JSON, images
 ```
 
 Dependencies point strictly downwards: a layer only depends on the layers below it, `core` knows
@@ -33,9 +33,10 @@ every `#include "air/..."` against this rule and runs in CI.
 
 | Module | Directory | Contents |
 |---|---|---|
-| Task system | `src/core` | `Launch`, prerequisites, `Pipe`, `ParallelFor` |
+| Task system | `src/core` | Lock-free work-stealing scheduler: `Launch`, prerequisites, `Pipe`, `TaskEvent`, `TaskInbox`, `ParallelFor`; `LockFree.h` |
+| CPU memory | `src/core` | `Memory.h`: the general allocator (mimalloc) with per-thread statistics; `LinearAllocator.h`: recycled pages for one frame's data (§4.7) |
 | RHI | `src/rhi` | `Device` / `CommandList` / `Access` states, backends |
-| GPU memory | `src/rhi/GpuMemoryAllocator` | TLSF pools per memory type, dedicated heaps |
+| GPU memory | `src/rhi/GpuMemoryAllocator` | TLSF pools per memory type, growing blocks, small-allocation pools, dedicated heaps (§4) |
 | Render graph | `src/rdg` | `RenderGraph`, barriers, transient allocator |
 | Feature framework | `src/renderer` | `RenderFeature` plugins, `FrameRunner` |
 | Path tracer | `src/features/pathtracer` | Progressive hardware ray traced path tracer |
@@ -44,40 +45,166 @@ every `#include "air/..."` against this rule and runs in CI.
 
 ## 2. Task System (Multithreading)
 
-File: `src/core/include/air/core/TaskSystem.h`
+Files: `src/core/include/air/core/TaskSystem.h` (scheduler, `Pipe`, `TaskEvent`, `TaskInbox`),
+`src/core/include/air/core/LockFree.h` (`IndexStack`, `IndexAllocator`, `MpscStack`).
+
+Everything that runs on more than one thread runs on one scheduler, `TaskSystem::Global()` (the apps
+use it; tests may make private ones with given worker counts). Code that is handed no scheduler uses
+`TaskSystem::Current()`: the scheduler of the worker it runs on, else the global one. The design aims
+at two things: use every core when there is work, and keep threads out of each other's way by
+**design** (ownership, pipes, per-thread contexts, hand-over by completion) instead of locks.
 
 ### 2.1 Model
 
-- **Task**: `TaskSystem::Launch(name, fn, prerequisites, priority)` returns a `TaskHandle`. A task
-  is scheduled once all its prerequisites have completed; tasks form a DAG.
-- **Waiting helps**: while waiting, `TaskHandle::Wait()` executes other queued tasks (task
-  retraction). Waiting for a subtask on a worker thread therefore cannot stall
-  the pool (see `TaskSystem_NestedWaitOnSingleWorkerDoesNotDeadlock`).
-- **Pipe**: tasks launched through the same `Pipe` run **one at a time** in launch order, on any
-  thread. This is the preferred way to get thread safety: hand non-thread-safe state to a pipe and
-  submit every access as a pipe task, and no lock is needed.
-- **ParallelFor**: the calling thread participates; work is split dynamically.
-- **Priorities**: High / Normal / Background queues.
+- **Task**: `Launch(name, fn, prerequisites, priority)` returns a `TaskHandle`. A task runs once all
+  its prerequisites completed; tasks form a DAG. `WhenAll` joins handles without occupying a worker
+  (a task without a body completes in place). A `TaskEvent` is a task completed by `Trigger()`: a gate
+  other tasks wait for.
+- **Priorities**: `High` (frame work somebody waits for: recording, ParallelFor helpers), `Normal`,
+  `Background` (loading, baking, shader compiles: long work nobody waits for this frame).
+- **Workers**: `TaskSystemDesc::workers` threads (default: one per hardware thread but the caller's),
+  `foregroundWorkers` of them (default a quarter) run only High and Normal tasks, so a long Background
+  task can never hold them up; the others are background workers that run every priority, Background
+  last, at a lower OS priority while they run Background work (Windows). With no background worker the
+  foreground ones take Background tasks too.
+- **Pipe**: tasks launched through one `Pipe` run one at a time, in launch order (a task with
+  prerequisites also waits for them). Launching is lock-free: it exchanges the pipe's last task and
+  makes the new one its subsequent. `Pipe::IsInContext()` says whether the calling thread runs one of
+  the pipe's tasks: assert it where state belongs to the pipe.
+- **TaskInbox**: functions posted from any thread, run by the one thread that pumps it, in posting
+  order: how a worker hands a result to the frame thread.
+- **ParallelFor**: `ParallelFor(count, fn, batch)` runs on the caller and the workers; batches are
+  claimed with an atomic counter (`batch` 0 picks about four per thread). `ParallelForWithContext`
+  gives each participating thread its own context (`contexts[participant]`): accumulate there without
+  atomics or locks, merge afterwards. Helpers run at High priority, Background inside Background work.
 
-### 2.2 Thread-safety contract (whole codebase)
+### 2.2 Scheduling (lock-free)
+
+- **Queues**: every worker owns one Chase-Lev deque per priority (Le et al. 2013, fixed 1024 entries):
+  it pushes and pops at the bottom (newest first: the subtasks it just made, warm in its caches),
+  idle workers steal from the top. Every access to the deque's ends is sequentially consistent (the
+  paper's standalone fences are invisible to ThreadSanitizer). Threads that are not workers launch
+  into one lock-free inbox per priority (an intrusive stack taken whole); a worker that takes it keeps
+  the oldest task and hands the rest to its deque, where others steal them. A full deque overflows
+  into the inbox.
+- **Order of search**: highest priority first; within a priority: own deque, inbox, steal (from a
+  random victim on).
+- **Sleeping and waking**: an idle worker spins a little (at most four at once), then sleeps on its own
+  wake word (`std::atomic::wait`: a futex / WaitOnAddress, no mutex or condition variable). Before it
+  sleeps it sets its bit in a mask of sleepers and searches once more; a launch publishes the task,
+  then claims one sleeper's bit that can run its priority (foreground workers first) and wakes it.
+  Both sides are sequentially consistent, so either the launcher sees the bit or the sleeper sees the
+  task: no lost wake-up, and no thundering herd (one wake per launch). A worker that takes a task
+  while more are queued where it found it wakes one more, so a burst spreads over the workers.
+- **Tasks**: one allocation each (callables up to 64 bytes and the name are stored inside), intrusive
+  reference counts (handles, in flight, queue entries). A prerequisite registers its subsequents in a
+  lock-free list that closes when it completes (a late registration sees it closed and counts the
+  prerequisite done); the first subsequent it unlocks goes to the completing worker's own deque
+  without waking anyone (it runs next, on warm caches).
+- **Waiting** (`TaskHandle::Wait`): 1. *retraction*: a task that is queued but not started is run by
+  the waiting thread itself (it claims the task with a compare-exchange; the queue's entry is left
+  behind, stale); 2. *helping*: a waiting worker runs any task it may run (it must, or waits nested on
+  every worker would leave queued work nobody runs), a waiting thread that is not a worker only tasks
+  at least as urgent as the awaited one (the frame thread waiting for High recording never picks up a
+  Background bake); helping stops 32 waits deep (bounded stacks); 3. spin, then sleep until the task
+  completes. A sleeping waiting worker stays registered as a sleeper, so new work still wakes it.
+- **Shutdown**: the destructor runs what is queued until nothing is queued or running, then joins the
+  workers; tasks still waiting for prerequisites that never complete are reported.
+
+### 2.3 Rules that keep threads out of each other's way
+
+These are how the engine avoids locks; follow them in new code.
+
+1. **One owner per mutable state.** Either one thread (the frame thread owns `FrameRunner`, the
+   features, `ParameterSet`, `Scene`), or one `Pipe` (state only pipe tasks touch), or the holder of
+   an index taken from a lock-free stack (`IndexStack`: a slot belongs to whoever popped its index).
+2. **Hand results over by completion, not by shared state.** A task writes its result into an object
+   only it touches until it completes; the owner reads it after `IsCompleted()` / `Wait()` (the
+   completion is a release, the check an acquire). `Scene`'s async rebuilds and `ShaderHotReload` work
+   this way; `TaskInbox::Post` when the result must run code on the owner's thread.
+3. **Per-thread contexts for parallel accumulation**: `ParallelForWithContext`, or one slot per index
+   (`std::vector<Result>(count)`, each index writes its own): no atomics, no locks, and the merge is
+   deterministic (results in index order, not in finishing order).
+4. **Immutable after publication.** Data shared across threads is built first and never changed
+   afterwards (`std::shared_ptr<const T>`, e.g. a volume's voxels shared by a build task and the
+   scene); changes make a new object.
+5. **Publish with one atomic.** A lazily created value is made on the side and published with a
+   compare-exchange (the D3D12 descriptor views: the first thread to publish wins, a loser frees its
+   copy); lookups are then a single acquire load.
+6. **Order by dependencies, not by locks.** "B after A" is a prerequisite or a pipe; submission order
+   is the order the frame thread submits in (the render graph records in parallel and submits the
+   completed prefix in declaration order).
+
+### 2.4 Where the engine runs in parallel
+
+| Work | How |
+|---|---|
+| Render graph recording | Each chunk of passes (one command list) records as a High task, resolving its own barriers; the frame thread submits batch after batch in declaration order as soon as a batch's chunks are done, recording itself whatever no worker took yet (retraction). The GPU starts on the first batches while later ones still record (§5). |
+| Scene rebuilds (editor) | `Scene::SetAsyncRebuilds`: the sky table, the clouds and the volumes are built as Background tasks from a copy of their description (volumes in parallel with each other); the frame thread keeps drawing the old ones and swaps the new ones in when they finished, uploading them through its own `UploadQueue`. |
+| CPU precomputation | Sky tables, cloud bakes, volume bricks, texture decoding of file scenes, CPU reference rendering, network training: `ParallelFor` on the current scheduler (no thread is created per call). |
+| Shader hot reload | One Background task compiles every changed shader in parallel (a compiler process per background worker); the result is handed over by the task's completion. |
+| RHI lookups while recording | Handle lookups, descriptor views and slots, command allocators and deferred deletes are lock-free (§2.6). |
+
+### 2.5 Measuring
+
+`aircli tasks-bench [--workers N] [--foreground N] [--runs N]` times the scheduler's overheads
+(launches, dependency chains, fan-out, ParallelFor batches and latency, pipes from several producers,
+nested waits) and prints them with the scheduler's counters (`TaskSystem::GetStats`: executed,
+retracted, stolen, helped, sleeps, wakes, deque overflows) as JSON. On a 24-thread machine
+(23 workers) it measured, against the earlier scheduler (one mutex-protected queue and a condition
+variable notified for every task):
+
+| Benchmark | Before | Now |
+|---|---|---|
+| 100k independent tasks from the main thread | 1926 ms | 58 ms |
+| 10k tasks fanned out from a worker | 552 ms | 5.9 ms |
+| Chain of 20k dependent tasks | 38.7 ms | 4.6 ms |
+| Pipe, 4 producers x 25k tasks | 509 ms | 24 ms |
+| 8 threads x 20k tasks at once | 208 ms | 48 ms |
+| ParallelFor, 48 items of ~5 us | 0.50 ms (slower than serial: 0.21 ms) | 0.05 ms |
+| Binary tree of 64k tasks with nested waits | stack overflow | 7.4 ms |
+
+### 2.6 Thread-safety contract (whole codebase)
 
 | Object | Rule |
 |---|---|
-| `TaskSystem` / `TaskHandle` / `Pipe` | Every function may be called from any thread |
+| `TaskSystem` / `TaskHandle` / `TaskEvent` / `Pipe` | Every function may be called from any thread |
+| `TaskInbox` | `Post` from any thread; `Pump` only on its owner's thread |
 | `rhi::Device` | Every function is thread-safe; resources may be created on any thread; `Destroy*` is deferred until the GPU is done |
 | `rhi::CommandList` | **Not** thread-safe: one thread records a list at a time; different lists may be recorded in parallel |
 | `rhi::Device::Submit` | Thread-safe; submissions to one queue are serialised in call order |
+| `HandlePool` | Thread-safe. `Get` and `Allocate` are lock-free (chunked slots that never move, generation and liveness in one atomic word, a tagged free stack); `Free`, `Modify` and `ForEach` take a structure lock so that iteration never sees a value while it is destroyed |
 | Building an `rdg::RenderGraph` | Single threaded (the constructing thread), checked at runtime |
-| RDG pass execute lambdas | May run concurrently with other passes on workers: only use `PassContext` and by-value / immutable captures |
-| `GpuMemoryAllocator` | Thread-safe, one mutex per pool |
-| `FrameRunner` / `RenderFeature` / `ParameterSet` | Called on the thread that drives the frame loop; parameters change only between frames |
-| `HandlePool` | Thread-safe; handles carry a generation, so a stale handle is detected instead of dereferencing freed memory |
+| RDG pass execute lambdas | Run concurrently with other passes on workers: only use `PassContext` and by-value / immutable captures |
+| `rdg::UploadAllocator` | `Allocate` from any thread, lock-free (a compare-exchange bumps the current page; one thread swaps in a fresh page when it is full); `EndFrame` / `GetStats` on the frame thread between frames |
+| `memory::Allocate` / `Free` (operator new / delete) | Any thread; each thread counts in a block of its own (§4.7) |
+| `PagePool` | Any thread, lock-free (a stack of free blocks per size class) |
+| `LinearAllocator` | One thread at a time (a render graph's is its building thread's) |
+| `renderer::Scene` / `FrameRunner` / `RenderFeature` / `ParameterSet` | Called on the thread that drives the frame loop; parameters change only between frames |
+| `renderer::UploadQueue` | Thread-safe; owned by one `Scene` in practice |
+| `Profiler` | Thread-safe; each thread records into its own buffer without a lock or an allocation per scope, `EndFrame` reads behind them |
 
-### 2.3 Next steps
+The locks that remain are off the hot paths, each next to what it guards ("guards ..."):
 
-- Replace the global queue with per-thread work-stealing deques (Chase-Lev) to reduce contention.
-- Add render-thread and RHI-thread pipes for a three-stage pipeline: game logic → render command
-  building → RHI submission.
+| Lock | Why it stays |
+|---|---|
+| D3D12 queue submission (`Queue::mutex`) | `ExecuteCommandLists` and the fence `Signal` must happen in one order per queue; taken once per submission, never while recording |
+| `GpuMemoryAllocator` pools, packed small-buffer pools | TLSF allocation at resource creation (load time), a mutex per pool so pools do not contend |
+| `HandlePool` structure lock | Destruction and diagnostics iteration (see above); lookups never take it |
+| Deferred deletes and frame retirement | D3D12: the consumer side, once per frame (`DeferDelete` itself pushes lock-free); the Null device keeps one lock |
+| GPU timestamps, captured commands, residency, device-lost state | Profiling and debugging paths, once per command list or frame |
+| Null backend validation (`mSubmitMutex`) | The test device validates resource states in submission order, which is serial by nature |
+| `Log` | Lines from several threads must not interleave (I/O dominates) |
+| `UploadQueue` | Its staging ring is reserved and written under one lock; its only owner is a `Scene` (one thread) |
+
+### 2.7 Next steps
+
+- A submission thread owning the queues (the frame thread would hand finished command lists to it),
+  so `Present` and the driver's submission cost leave the frame thread too.
+- Parallel graph setup: features add their passes one after another on the frame thread; independent
+  features could set up their passes concurrently into per-task pass lists merged in feature order.
+- `UploadQueue`: reserve staging with a compare-exchange and copy outside any lock, for parallel
+  scene uploads.
 
 ---
 
@@ -109,13 +236,22 @@ Files: `src/rhi/include/air/rhi/`
    u32) from a buffer created with `BufferUsage::Indirect`, which the pass declares as
    `Access::IndirectArgs` (D3D12: `ExecuteIndirect` with one dispatch command signature). The Null
    backend validates the usage and that the buffer is in `IndirectArgs` when the dispatch executes.
+7. **Raster passes**: `Device::CreateGraphicsPipeline` (`GraphicsPipelineDesc`: a vertex or a mesh
+   shader, optionally an amplification shader, a pixel shader or none, colour and depth formats, depth
+   test, write, clip and bias, culling; D3D12 pipeline state streams) and, inside `BeginRendering` /
+   `EndRendering` (render targets, a depth texture's array layer, clears), `Draw`, `DispatchMesh` and
+   `DispatchMeshIndirect` (one `DispatchMesh` command signature). There are no vertex buffers or input
+   layouts: shaders pull vertices bindlessly. Root constants reach every stage. A shader names its stage
+   in its first line (`// air-shader-target: vs_6_6`, `ps_`, `ms_`, `as_`); raster stages compile to DXIL
+   only. The Null backend checks the targets' states and sizes, the pipeline's kind for the draw and
+   the indirect arguments.
 
 ### 3.2 Backends
 
 | Backend | Status | Notes |
 |---|---|---|
 | Null | ✅ working | No GPU; real memory bookkeeping, command capture and barrier validation. Used by unit tests, CI and GPU-less debugging |
-| D3D12 | ✅ working | Agility SDK 1.721 preview (1.619 retail without `AIR_D3D12_PREVIEW`), SM 6.6 bindless, DXR 1.1 pipelines (1.2 shader execution reordering when available), Shader Model 6.10 linear algebra (§3.4), graphics + async compute queues, per-queue GPU timestamps, debug layer and DRED with `enableValidation` |
+| D3D12 | ✅ working | Agility SDK 1.722 preview (1.620 retail without `AIR_D3D12_PREVIEW`), SM 6.6 bindless, DXR 1.1 pipelines (1.2 shader execution reordering when available), Shader Model 6.10 linear algebra (§3.4), graphics + async compute queues, per-queue GPU timestamps, debug layer and DRED with `enableValidation`, GPU crash dumps (DirectX dump files, §9.3) |
 | Vulkan | 🚧 stub | Plan: Vulkan 1.3 (dynamic rendering, sync2, timeline semaphores), KHR ray tracing pipeline + ray query |
 
 ### 3.3 Queues
@@ -141,6 +277,19 @@ Copy (§4.6).
   some queue was inside a scope (`ComputeBusyMs`). They differ by waits: a queue waiting for
   another, or, at vsync, a submission that writes a swapchain buffer waiting on the GPU for it
   (the editor's last batch, once async compute splits the frame). The editor shows busy time.
+- **Command allocators and command lists (D3D12)** are two lock-free pools per queue, not a ring of
+  per-frame allocators. A command list takes an allocator and a list object when it begins
+  recording. At `Submit` the list object goes straight back to its pool (D3D12 lets a submitted list
+  be reset while the GPU still runs it); the allocator goes back with the fence value of its
+  submission and is reset only once that fence has completed. The pools grow to what the frames
+  need: about one list object per command list recorded at once, and allocators for those times
+  the frames in flight. `MemoryStats::commandAllocators` / `commandLists` count them (e.g. sponza,
+  3 command lists a frame: 9 allocators, 4 list objects; door with probe GI: its first frame
+  records 23 lists at once, later ones 6).
+- **Frames in flight**: `DeviceDesc::framesInFlight` (default 2) frames may be on the GPU while the
+  CPU records the next one; `BeginFrame` waits for the oldest beyond that (`FrameResult::cpuWaitMilliseconds`).
+  Per-frame data that is not fenced on its own (timestamp heaps, TLAS instance rings, the scene's
+  host-visible rings) is sized from it; the swapchain has 3 buffers.
 
 ### 3.4 Linear algebra (Shader Model 6.10)
 
@@ -195,9 +344,17 @@ work (§8.11, §8.16, §8.17) and is not needed:
 
 ---
 
-## 4. GPU Memory Management (Multiple Memory Types)
+## 4. Memory Management (GPU and CPU)
 
-File: `src/rhi/include/air/rhi/GpuMemoryAllocator.h`
+Files: `src/rhi/include/air/rhi/GpuMemoryAllocator.h` (video and host-visible GPU memory),
+`src/rdg/include/air/rdg/TransientResourcePool.h` (render graph transients across frames),
+`src/core/include/air/core/Memory.h` and `LinearAllocator.h` (CPU memory, §4.7).
+
+Three rules run through all of it: memory a frame needs again is **kept and reused** instead of being
+allocated again (heaps, placed resources, pages, lists); allocations of different sizes and lifetimes
+are **kept apart** so that freeing leaves whole blocks behind instead of holes; and whatever stays
+unused is **given back** after a delay, the sooner the closer the process is to its video memory budget
+(§4.5). What a frame allocated, and where, is always measurable (§4.8).
 
 ### 4.1 Memory types
 
@@ -213,20 +370,39 @@ File: `src/rhi/include/air/rhi/GpuMemoryAllocator.h`
 ### 4.2 Structure
 
 ```
-GpuMemoryAllocator           thread-safe; one pool per memoryTypeKey, one mutex per pool
-  └─ Pool (memoryTypeKey)    D3D12: heap type × tier-1 category (buffers / RT-DS textures / other textures)
-       │                     Vulkan: memoryTypeIndex
-       ├─ Block (256 MiB)     ID3D12Heap / VkDeviceMemory created by the backend's IGpuHeapProvider
-       │    └─ TlsfAllocator  O(1) allocate/free, coalesces neighbours, any power-of-two alignment
-       └─ Dedicated           resources ≥ 64 MiB get their own heap (large render targets, huge BVHs)
+GpuMemoryAllocator           thread-safe; one mutex per pool
+  ├─ Pool (memory type key)  D3D12: location × category; placed buffers and textures share one per
+  │    │                     location (resource heap tier 2, which the device requires)
+  │    ├─ Block              ID3D12Heap / VkDeviceMemory from the backend's IGpuHeapProvider; blocks grow
+  │    │    └─ TlsfAllocator  with the pool (video memory 32, 64, 128, 256 MiB ...; host visible 8 ... 64 MiB)
+  │    └─ Dedicated          requests ≥ 64 MiB (host visible ≥ 16 MiB): a heap of their own
+  └─ Small pool (same key)   requests below 64 KiB: blocks of 1 ... 8 MiB of their own
 ```
 
 - **TLSF** (Two-Level Segregated Fit): constant-time allocation and free with low fragmentation,
   a common choice for GPU allocators in game engines. It only manages offsets and never touches
   GPU objects, so it can be stress tested on its own (`Tlsf_RandomStress`).
-- Empty heaps: each pool keeps at most one empty heap to avoid create/destroy thrashing; in a
-  `DeviceLocal` pool it is evicted until an allocation needs it (§4.5).
-- Upload / Readback use smaller blocks (64 MiB) because they consume system memory / BAR space.
+- **Blocks grow with the pool** (`Config::smallerBlockSteps`): a new block is the smallest of preferred
+  / 8, / 4, / 2, preferred that is larger than every block the pool has and at least twice the request.
+  A small scene no longer reserves a 256 MiB heap per pool for its first megabytes (cornell_box: 896 MiB
+  reserved for 115 MiB used before, 66 MiB for 51 MiB now).
+- **Fullest block first**: an allocation goes into the resident block with the fewest free bytes that
+  holds it (TLSF fails a block in O(1) when its free space is fragmented). Dense blocks fill up, sparse
+  ones drain and become empty, so that they can go.
+- **Small allocations apart** (`Config::smallAllocationThreshold`, 64 KiB): small buffers (with tight
+  alignment, 256-byte granular) and 4 KiB-aligned small textures go to the memory type's small pool.
+  Islands of them never sit between large allocations, so freeing the large ones leaves ranges that
+  merge.
+- **Empty blocks**: a pool keeps at most one empty block, so that freeing and allocating again does not
+  create and destroy heaps. `Tick()` (once per frame, in `Device::EndFrame`) releases it after
+  `Config::emptyHeapFrames` (300) frames while the budget is relaxed, sooner under pressure, and pages it
+  out meanwhile unless the budget is relaxed (§4.5); `Device::ReleaseUnusedMemory()` releases every
+  empty block at once.
+- **Near the budget**: a pool whose next, larger block would not fit in what is left of the video memory
+  budget (`IGpuHeapProvider::GetBudgetRoom`, asked when a block is made, while loading too) stops growing
+  its blocks: a larger block would mostly be free memory the OS has to make room for. Blocks only as
+  large as each request did worse, with more partly used blocks: sponza at a 400 MiB budget reserved
+  1314 MiB in 24 heaps that way, 1234 MiB in 12 heaps now (without a budget: 1234 MiB in 11).
 - Placement alignment: D3D12 places a buffer at 64 KiB granularity, so every small buffer (a
   mesh's indices, vertices, BLAS) would take 64 KiB. Where the driver reports
   `D3D12_TIGHT_ALIGNMENT_TIER_1`, every resource is created with
@@ -249,8 +425,26 @@ GpuMemoryAllocator           thread-safe; one pool per memoryTypeKey, one mutex 
   (D3D12) or reports `VALIDATION` (Null backend). Small textures that are no render target or depth
   buffer are placed at 4 KiB (`D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT`; their most detailed mip
   fits in 16 standard 4 KiB tiles). On Sponza this returns about 9 MiB.
-- Statistics: `Device::GetMemoryStats()` reports heaps / reserved bytes / used bytes / allocation
-  count / dedicated count per memory type.
+- Third-party resources go through the engine too: NRD's permanent pool (its history) are the device's
+  textures, its transient pool transients of the frame's graph (§8.14).
+- Statistics: `Device::GetMemoryStats()` reports per memory type and per pool (`PoolStats`, the small
+  pool flagged) heaps, reserved and used bytes, allocations, dedicated heaps, the largest free range
+  (fragmentation: 1 - largest free / free) and the heaps created and released so far.
+- **Not done: moving resources to compact blocks.** A resource's bindless descriptor is read by frames
+  already on the GPU and by tables the GPU holds (material texture indices), so a move would need the
+  old and new copies alive side by side until every frame that may read the old one finished, and
+  read-only resources only. With growing blocks, small pools and fullest-first placement the blocks
+  drain on their own; revisit if long editor sessions show fragmented pools (`largestFreeBytes`).
+
+Measured on an RTX 5070 at 1920x1080 (`aircli render --profile`, the report's `vramUsageBytes`), the whole
+process's video memory before and after these changes and the transient pool's (§4.3):
+
+| Scene, features | Before | Now |
+|---|---|---|
+| cornell_box, pathtracer | 888 MiB | 186 MiB |
+| sponza, pathtracer nrd taa (real time) | 2479 MiB | 1382 MiB |
+| door, pathtracer probe_gi taa | 1642 MiB | 1188 MiB |
+| braziers, pathtracer dlss | 1508 MiB | 815 MiB |
 
 ### 4.3 Transient memory in the render graph (aliasing and reuse)
 
@@ -266,8 +460,9 @@ known):
    queue by pass order, across queues when `b`'s first pass starts after a wait that covers `a`'s
    last batch (`mReach`: per batch, the latest batch of each queue it is ordered after, through
    chains of waits too);
-3. resources are packed first-fit in descending size order; two may share memory when one
-   precedes the other. A transient of an async compute pass therefore shares memory with
+3. resources are placed in descending size order, each at the lowest offset where it overlaps none
+   of the resources alive at the same time (first fit: the first gap they leave that holds it, above
+   them all when none does). Two may share memory when one precedes the other. A transient of an async compute pass therefore shares memory with
    graphics transients its waits order it against (e.g. one consumed before the pass's input was
    produced), and with nothing that may run beside it.
 
@@ -277,25 +472,40 @@ and transitions from the barrier's `before` state.
 **Across frames** (`rdg::TransientResourcePool`, owned by FrameRunner; `poolTransients = false`
 or `aircli render --no-transient-pool` turns it off):
 
-- a frame's transients go into a pooled heap whose last frame the GPU has finished (its graphics
-  fence passed); the least recently used fitting heap is taken, so with N frames in flight N heaps
-  alternate, each laid out like the frame before it. Heap sizes are rounded up to 16 MiB.
+- **One heap for the frames in flight.** A frame takes the most recently used pooled heap that holds
+  it, at once, even while the GPU still runs the frame before: consecutive frames share it instead
+  of one heap per frame in flight (sponza in real time: 368 MiB instead of 2 x 368 MiB). That is safe
+  because a queue runs the frames in order and every transient's first barrier is an aliasing barrier
+  (D3D12 waits there for the earlier work on the queue that used the memory), and because a frame's
+  queues are joined at both ends: its compute queue starts after its graphics prologue (after every
+  earlier graphics batch), and its last graphics batch waits for its compute work. The Null device
+  checks it: a discard of placed memory that another queue used last without a wait since is a
+  `VALIDATION` error (`RenderGraph_AliasedMemoryReusedOnAnotherQueueNeedsAWait`,
+  `RenderGraph_TransientPoolSharesOneHeapAcrossFrames`).
+- **Sizes**: heap sizes are multiples of 16 MiB. A frame that outgrows every heap gets a new one with
+  12% of headroom (a window being resized does not make a heap every frame), and the idle heaps
+  smaller than it go at once; a heap more than twice (and 64 MiB more than) what the frames need for
+  240 frames in a row is replaced by one that fits.
 - a transient described exactly like one placed at the same offset of that heap before reuses the
   placed resource and its bindless descriptors. The pool remembers the state the frame left it in
   and the graph patches the next first barrier's `before` to it. A transient first used on the
   compute queue that a frame would leave in a graphics-only state ends that frame in common
   (a final barrier), or the compute queue could never take it back.
-- a heap unused for 30 frames (`Config::evictAfterFrames`) is evicted (§4.5) and made resident
-  again when a frame takes it; frames prefer resident heaps.
-- heaps and resources unused for 120 frames are released; FrameRunner calls `Trim()` sooner when
-  the process uses over 95% of its VRAM budget (checked every 120 frames).
+- the size and alignment a description needs (`GetResourceAllocationInfo`, a driver call) is
+  asked once per description and remembered while frames keep asking for it.
+- a heap no frame took follows the budget (§4.5): while it is relaxed the heap stays resident until
+  its release after 120 frames (`Config::retireAfterFrames`); above 70% of it the heap is evicted after
+  30 frames (`Config::evictAfterFrames`), and released, shrunk (the 240 frames above) or given headroom
+  less and less the closer the budget; over the budget it is released after the frames in flight and
+  new heaps get no headroom. A frame takes an evicted heap back (made resident); frames prefer
+  resident heaps.
+- placed resources no frame placed for 120 frames are released.
 
 In a steady frame nothing is created: `RenderGraph::Stats` reports `transientHeapsCreated`,
 `transientResourcesCreated` and `transientResourcesReused` next to `transientHeapSize` (with
 aliasing) and `transientBytesUnaliased`; FrameResult (and its JSON) adds the pool's totals
-(`transientPool`). Measured on door at 1080p with DLSS (7 transients, D3D12 debug build): 4.7 ms
-per frame on the CPU instead of 5.7 ms, two 48 MiB heaps instead of a 41 MiB heap per frame
-(three alive at a time while the GPU catches up), and no creation after the second frame.
+(`transientPool`). `aircli render --no-aliasing` places every transient in memory of its own, to rule
+aliasing out when an image looks wrong.
 
 ### 4.4 Deferred release
 
@@ -304,27 +514,56 @@ frames ago, so the GPU never touches freed memory. The graphics and compute queu
 the frames; the copy queue's is not (§4.6): whoever submits copies keeps their resources alive until
 they are done.
 
-### 4.5 Residency
+### 4.5 Residency and the video memory budget
 
 Memory the process holds counts against its video memory budget (`MemoryStats::local`) while it
 is resident. Over the budget the OS demotes memory to system memory, and every pass touching it
-then runs at PCIe bandwidth. Memory that no frame needs for a while is therefore paged out on
-purpose, and paged back in before it is used:
+then runs at PCIe bandwidth; it may also freeze the process now and then to let other applications
+run. Memory that no frame needs for a while is therefore paged out on purpose, and paged back in
+before it is used:
 
 | | D3D12 | Null |
 |---|---|---|
 | `Device::Evict(heaps)` | `ID3D12Device::Evict`, deferred like a release until the GPU has finished the frames that may use the heap | the same bookkeeping; a barrier on a resource in an evicted heap is a `VALIDATION:` error |
 | `Device::MakeResident(heaps)` | `ID3D12Device3::EnqueueMakeResident` signals a residency fence that every queue waits for on the GPU: the CPU does not block (without `ID3D12Device3`, `MakeResident` blocks) | cancels a pending eviction, as on D3D12 |
-| priority | video memory heaps get `D3D12_RESIDENCY_PRIORITY_HIGH`: when other processes fill the GPU, idle memory goes before ours | — |
+| `Device::SetResidencyPriority(heaps, Idle / InUse)` | `ID3D12Device1::SetResidencyPriority`: video memory heaps start `HIGH`, idle ones (kept for reuse) are `MINIMUM`, so that when the OS must page out some of the process's memory it takes the idle memory first | the same bookkeeping |
+
+**Following the budget.** `Device::GetVideoMemoryBudget()` is the budget and the process's use of it
+as of the last `EndFrame()` (one `QueryVideoMemoryInfo` a frame), `MemoryBudget::Pressure()` the use
+over the budget (`rhi::MemoryPressure`). Memory kept for reuse, the spare empty block of each
+`DeviceLocal` pool (§4.2) and the transient pool's idle heaps (§4.3), follows it:
+
+| Pressure | Memory kept for reuse |
+|---|---|
+| below 70% (relaxed) | stays resident until its release (an empty block after 300 frames, an idle transient heap after 120): paging it out would only cost a page-in when it is used again |
+| 70% to 100% | paged out (an empty block at once, an idle transient heap after 30 frames); the delays (release, eviction, shrinking an oversized transient heap) and a new transient heap's headroom fall linearly to nothing at the budget (`MemoryPressure::Scale`) |
+| over 100% | released: an empty block at the next frame, an idle transient heap after the frames in flight; new transient heaps get no headroom |
+
+- Idle memory gets `ResidencyPriority::Idle` as soon as it is idle, at any pressure: when the budget
+  drops at once (another application takes video memory), the OS pages it out before what the frames
+  use, in the frames until the policy releases it.
+- A steady frame keeps nothing idle, so none of this costs it anything: sponza with NRD at 1080p ran
+  alike without a cap and with budgets it used 81%, 92% and 138% of (`--vram-budget 1700 / 1500 / 1000`):
+  no heap evicted, created or paged in after the first frame, the same GPU time (29.5 to 29.7 ms) and CPU
+  time.
+- What it cannot give back is the memory the frames use. A working set larger than the budget is
+  demoted by the OS whatever we keep (the heaps in use share one priority); the remedy is less memory
+  per frame (render scale, fewer or cheaper features).
+- `aircli render --vram-budget MIB` (`DeviceDesc::videoMemoryBudget`) caps the budget, to watch the
+  policy on a GPU with room to spare (the OS itself demotes nothing there) or to leave room for other
+  applications. Every frame's JSON has `videoMemory` (`usageBytes`, `budgetBytes`, `pressure`). Tests
+  (Null device): `GpuAllocator_EmptyBlocksFollowTheBudget`,
+  `RenderGraph_TransientPoolKeepsIdleHeapsResidentWhileTheBudgetIsRelaxed`,
+  `RenderGraph_TransientPoolEvictsIdleHeapsUnderPressure`, `RenderGraph_TransientPoolReleasesIdleHeapsOverTheBudget`.
 
 - The unit is a heap: with bindless resources a command list does not know what its shaders will
   read, so residency is decided per heap by the code that knows a heap is idle, not per command
   list. Who evicts what:
-  - the render graph's transient pool: heaps no frame took for 30 frames (`heapsEvicted`,
-    `heapsMadeResident`, `evictedBytes` in the frame JSON's `transientPool`), e.g. after a resize,
-    or once an accumulating path tracer has converged and stops rendering;
-  - `GpuMemoryAllocator`: the spare empty heap of each `DeviceLocal` pool (a whole 256 MiB block),
-    paged in when the resident heaps are full. Host visible pools stay resident (they are mapped).
+  - the render graph's transient pool: idle heaps as above (`heapsEvicted`, `heapsMadeResident`,
+    `evictedBytes` in the frame JSON's `transientPool`), e.g. after a resize, or once an accumulating
+    path tracer has converged and stops rendering;
+  - `GpuMemoryAllocator`: the spare empty block of each `DeviceLocal` pool, paged in when the resident
+    blocks are full (§4.2). Host visible pools stay resident (they are mapped).
 - An eviction can be cancelled for free: `MakeResident()` before the deferred page-out ran leaves
   the heap where it was. After the page-out the OS may still keep the memory in place while nothing
   else wants it, so a page-in is cheap until there is real pressure.
@@ -374,6 +613,9 @@ slot arithmetic. The scene's material, light and sky rings (written outside the 
   whenever 8 MiB have accumulated, so the copy engine runs while the CPU fills the ring. When the ring
   is full the writer waits on the CPU for the oldest batch (`Stats::cpuWaits`, `waitMs`): memory
   stays bounded however much is streamed. A write larger than the ring gets its own staging buffer.
+  The ring is made by the first write and released once it has been idle for 120 frames (`Trim()`,
+  which `Scene::Update` calls every frame): a loaded scene keeps no staging memory (64 MiB of system
+  memory before).
 - Each write returns a ticket (its batch). `IsComplete(ticket)` polls; `WaitOnGpu(queue, ticket)`
   makes another queue wait on the GPU; `WaitOnCpu(ticket)` blocks.
 - The copies leave the resources in `Access::None`: the users transition them on their queue after
@@ -405,6 +647,79 @@ it. Measured on an RTX 5070 (release, no debug layer), the CPU time to load the 
 None of them waited for staging memory: the copy queue kept up with the CPU. The synchronous helpers
 of `Transfer.h` (`CreateBufferWithData`, `CreateTextureWithData`, readbacks) stay for one-off data
 such as a feature's tables at initialization.
+
+### 4.7 CPU memory
+
+Two allocators serve the CPU, by how long the data lives:
+
+| | What | For |
+|---|---|---|
+| `memory::Allocate` / `Free` (`air/core/Memory.h`) | the general allocator, behind the executables' global `operator new` / `delete` | everything that outlives a frame, and what code allocates without choosing |
+| `LinearAllocator` over a `PagePool` (`air/core/LinearAllocator.h`) | bump allocation in pooled pages, all freed at once | data of one frame: the render graph, frame lists |
+
+**The general allocator.** `air_use_engine_allocator(target)` (CMake) gives an executable the engine's
+global `operator new` / `delete` (`src/core/src/OperatorNew.cpp`; aircli, aireditor and air_tests take
+it), which call `memory::Allocate` / `Free`:
+
+- Backend: mimalloc (`AIR_MIMALLOC`, on by default; off under the sanitizers, which watch the C runtime's
+  allocations): size classes in pages owned by the allocating thread, so the common path takes no lock and
+  shares no cache line; a free from another thread goes back to the owner lock-free; pages that empty
+  are returned to the OS after a short delay, so a long session does not fragment the process heap.
+  Without it the C runtime's allocator (`memory::GetBackendName()` says which).
+  `memory::ReleaseCachedMemory()` gives the backend's free memory back at once.
+- Statistics: every thread counts its allocations, frees and bytes in a 64-byte block of its own (a
+  plain load and store, no read-modify-write); `memory::GetStats()` sums the blocks of all threads,
+  `GetThreadStats()` is the calling thread's. FrameRunner reports what a frame took
+  (`FrameResult::cpuMemory`: allocations and bytes of every thread and of the frame thread, the
+  process's live allocations), the editor's Memory panel plots allocations per frame.
+- Memory third-party code allocates with `malloc` (ImGui, stb_image, ufbx) stays with the C runtime: the
+  two never mix, as every allocation is freed by its own allocator.
+
+**One frame's data.** `PagePool` keeps blocks of 64 KiB (pages) up to 16 MiB in power-of-two size
+classes, one lock-free stack of free blocks per class (`IndexStack`): taking and returning a block never
+touches the general allocator once the pool is warm; free blocks beyond 64 MiB go back to it.
+`LinearAllocator` bumps a pointer through pool pages; `New<T>()` also remembers `T`'s destructor;
+`Reset()` (or its destructor) runs the destructors, newest first, and returns every block. A request
+larger than half a page takes a pool block of its own. `ArenaAllocator<T>` / `ArenaVector<T>` put
+standard containers in one (`deallocate` does nothing: the arena frees everything).
+
+- **The render graph** allocates from a `LinearAllocator` of its own (§5): its passes and their names,
+  accesses and barriers, the execute lambdas (whatever they capture), the transient resources'
+  descriptions and every list `Compile()` and `Execute()` build. Imported resources refer to the
+  device's description instead of copying it. Destroying the graph hands the pages back.
+- Per-frame state that is not the graph's keeps its memory instead: FrameRunner's `Blackboard` keeps its
+  slots' entries from frame to frame (`Clear()` unsets them), the D3D12 backend keeps a command list's
+  pass names with the pooled list object, `Submit` uses lists of the calling thread, `Barriers()`
+  translates on the stack, the crash context (§9.3) keeps a ring of submissions and stores every pass
+  name once, and the union of the features' consumed slots is rebuilt only when it changes.
+- Formatting text costs allocations: the command stream (`SetCommandCapture`), graph dumps
+  (`FrameRunnerDesc::captureGraph`, or `FrameRunner::RequestGraphDump()` for one frame) and the profile
+  (`--profile`) are only made when asked for.
+
+Measured (RTX 5070, release, the last 10 of 120 frames at 1920x1080, without `--profile`), general
+allocations per frame:
+
+| Scene, features | Before | Now |
+|---|---|---|
+| cornell_box, pathtracer | 153 | 4 |
+| sponza, pathtracer nrd taa (real time) | 800 | 43 |
+| door, pathtracer probe_gi taa | 2093 | 49 |
+| braziers, pathtracer dlss | 533 | 22 |
+
+What remains is one command list object and one task per recorded chunk of passes, the features'
+`ConsumedSlots()` lists and a few allocations in features' `AddPasses` (`--alloc-sites` lists them).
+
+### 4.8 Measuring memory
+
+| Question | Where |
+|---|---|
+| What the process holds of video memory, and the budget | report frame `videoMemory` (usage, budget, pressure; always), `memory.vramUsageBytes` / `vramBudgetBytes` (`--profile`), editor Memory panel; `--vram-budget MIB` caps the budget (§4.5) |
+| Reserved against used per pool, fragmentation | report `memory.pools[]` (`reservedBytes`, `usedBytes`, `largestFreeBytes`, `smallAllocations`, per heap `largestFree`), profile page heap map (`--html`) |
+| Heaps made and released over a run | report `memory.locations.*.heapsCreated` / `heapsReleased` |
+| Transient memory of a frame and of the pool | report frame `transientHeapBytes`, `transientBytesUnaliased`, `transientPool` |
+| General allocations of a frame | report frame `cpuMemory` (always), editor Memory panel |
+| Where a frame's allocations come from | `aircli render --alloc-sites N`: the last frame's N busiest call stacks with functions and lines (the report's `allocationSites`; build with symbols, e.g. Debug, to see names) |
+| Whether aliasing is to blame for a wrong image | `aircli render --no-aliasing` against the same run without it |
 
 ---
 
@@ -443,9 +758,10 @@ A pass author does two things: **declare which resources are used and how**, and
 | Culling | Reverse walk: passes whose outputs nobody consumes are removed (`NeverCull` keeps them) |
 | Barriers | State changes derived in declaration order; consecutive UAV writes get UAV barriers; imported resources end in their requested final state |
 | Transient resources | Created on first use, memory aliased, released (deferred) after execution |
-| Parallel recording | Live passes are split into chunks of `passesPerCommandList`, each chunk is recorded into its own command list on the task system, and lists are submitted in declaration order |
+| Parallel recording | Live passes are split into chunks of `passesPerCommandList`, each chunk is recorded into its own command list by a High priority task that also resolves its barriers, and batches are submitted in declaration order as soon as their chunks are recorded: the GPU starts on the first batches while later ones still record, and the frame thread records whatever chunk no worker took yet (§2.4) |
 | Async compute | Passes flagged `AsyncCompute` run on the compute queue; cross-queue waits and hand-over barriers are inserted (§5.4) |
 | Cross-frame resources | `ImportTexture` (external resources) / `ExtractTexture` (keep a transient resource for the next frame, e.g. TAA history, path tracing accumulation) |
+| Memory | The graph lives one frame in a `LinearAllocator` of its own (§4.7): passes, names, accesses, barriers, the execute lambdas and the transient descriptions (`CreateTexture` takes its description by value: pass a temporary and its name is not copied). A steady frame builds its graph without general allocations |
 
 ### 5.2 Debugging and error messages (for AI)
 
@@ -565,6 +881,7 @@ right and, if not, what is wrong, without a GPU and without looking at a screen.
 | Command stream | `aircli render --dump-commands` | Every GPU command of a frame (barriers, dispatches, events) with resource names |
 | Snapshots | `tests/golden/*.txt` + `air.py golden-update` | Render graph and command stream of reference scenarios; any behaviour change is a reviewable text diff |
 | Image comparison | `aircli compare ref.pfm test.pfm --diff d.ppm` | rmse / psnr / max error / differing pixel fraction (JSON) and a diff heatmap |
+| Flicker | `aircli flicker image.ppm --map m.ppm` | Of the frames `render --output-frames N` wrote: the pixels and spots that change from frame to frame or slowly, the strongest spots' boxes (JSON) and a map |
 | Neural network kernels | `aircli mlp-check --backend d3d12` | The GPU's float32 and linear algebra network kernels against the CPU's: outputs, input and weight gradients (JSON, exit 1 when they disagree; §8.11) |
 | Scaffolding | `air.py new-feature <name>` | New feature skeleton |
 | Conventions | `air.py format` / `tidy` / `layers` | Formatting, static analysis (naming + bug patterns), module layering |
@@ -586,9 +903,23 @@ Image tests: `Image` reads and writes PFM (linear HDR, exact) and PPM (8-bit pre
 `render --output` reads the final frame back; `aircli compare` measures rmse / psnr against a
 reference (see §8.3). For what happens over time in real time (temporal filters, denoisers):
 `--output-frames N` also writes the N - 1 frames before the last (`image.<frame>.pfm`), and
-`--camera-motion RIGHT,UP,FORWARD[,YAW[,PITCH]]` moves the camera every frame (metres along its own
-axes, degrees). Flicker is the change between a static camera's frames; trails are the difference
-between a moving camera's frame and a static camera's at the same place (§8.13).
+`--camera-motion RIGHT,UP,FORWARD[,YAW[,PITCH[,FRAMES[,START]]]]` moves the camera every frame (metres
+along its own axes, degrees; for FRAMES frames, then it holds; after standing still for START frames, so
+that what the move changes is told apart from what still converges after the first frame). Flicker is the
+change between a static camera's frames; trails are the difference between a moving camera's frame and a
+static camera's at the same place (§8.13). `aircli flicker IMAGE.ppm` reads the frames `--output IMAGE.ppm
+--output-frames N` wrote (96 after the image has converged) and reports, per pixel of the displayed frame and
+of 255, at three paces: `flick` (the mean of |x(t) - (x(t-1) + x(t+1)) / 2|: what changes from one frame to the
+next), `wide` (the same over frames 8 apart: what repeats every few frames, a cycle of the frame's jitter or of
+work spread over frames; the pace the eye is most sensitive to, and what a capture of the running editor every
+60 ms sees) and `swing` (the deviation of its means over eighths of the sequence: what changes slowly); the
+pixels that flicker (flick or wide above `--threshold` 1.5, or swing above twice that) and their 8-connected
+spots of 6 pixels or more, the strongest with their boxes (`core/Image.h`'s `FlickerMeter`; `--map` writes
+flick, swing and wide as an image's red, green and blue, `--ignore-bottom ROWS` leaves an overlay out). An
+image's means hide a few spots that flash, and those are what the eye finds: judge a real-time chain by its
+spots against the chain it should look like, both from the same camera (§8.21 *History*: 868 spots where a ray
+traced frame had 121; counted without `wide`, 258 against 67, and most of what was left in the end went
+unseen: 30 spots where there were 325).
 
 ---
 
@@ -646,6 +977,8 @@ Files: `src/features/pathtracer/` (shaders in `shaders/`, tests in `tests/`). Re
   | `picapica` | SEED's PICA PICA assets: a toy factory of plastic machines, pallets, books and seven robots around the mini diorama, on a table in the afternoon sun (886k triangles, 592 instances) | real assets, many small parts and materials, decals (cutouts), emissive LEDs, a clear coat |
   | `sponza` | the Sponza atrium under the sky through its open roof (262k triangles, 25 texture sets) | textures and normal maps at scale, cutout foliage, indirect light in arcades |
   | `helmets` | the flight, damaged and sci-fi helmets of the glTF sample assets on plinths (134k triangles) | physically based texture sets (metal, roughness, normal maps) |
+  | `zorah` | NVIDIA's Zorah: a palace courtyard with gardens and the mountains around it, under its demo's sun 45 degrees high (1.63 billion triangles, 18.9 billion instanced, 16,917 instances; geometry only) | clustered geometry (§8.22): levels of detail, streaming, cluster BLAS and TLAS builds every frame |
+  | `zorah_courtyard` | the same without the mountains (its authors' advice for measuring ray tracing) | the courtyard's own cost |
 
 ### 8.2 Integrator
 
@@ -677,6 +1010,19 @@ differ.
   whatever the light count; the alias decision uses its own random number, so the selection
   probability is exactly `probability`, as MIS assumes. A light tree can choose instead (§8.6).
   Russian roulette from the third bounce ends paths without bias; `maxBounces` (32) is a cap only.
+- **Path regularization** (`pathtracer.regularize`, `regularizeShare`; `Regularize`; Kaplanyan and
+  Dachsbacher 2013): a vertex after the first is at least `regularizeShare` (0.25) times as rough as the
+  roughest vertex before it (a diffuse bounce counts as roughness 1). Light that only a narrow glossy lobe
+  leads to after a rough bounce, a caustic, reaches a unidirectional path as a rare spike: on `harbor` the
+  low sun mirrored by the calm water onto the facades, seen again in the water, left fireflies 1000 times
+  the image's mean at 1024 samples. Regularized, that light spreads over directions paths find: the
+  brightest water pixel at 1024 samples fell from 257 to 4.6 (a lamp's reflection), the fireflies' share
+  of the light from 6.6% to 0.6%. Biased (sharp caustics blur), but the GGX lobes keep their energy at any
+  roughness: the water's mean changed by -0.3% at a share of 0.25; 0.5 lost 6% (an isotropic lobe widened
+  at a grazing angle sends light under the surface). On when not accumulating (1), off when accumulating
+  so the CPU reference (`aircli reference --regularize SHARE`) stays the ground truth; the Blender
+  add-on's renders turn it on (2) like Cycles' Filter Glossy. The first vertex is never regularized: what
+  the camera sees in a mirror stays sharp.
   At 8 (the earlier default) `door`, lit through a door ajar, lacked 13% of its indirect light
   (`cornell_box` 1%, `sponza` and `picapica` under 0.05%); 32 costs 1-7% of a real-time frame.
 - **Hardware ray tracing**: a DXR ray generation shader runs the whole path (bounce loop in raygen);
@@ -721,8 +1067,8 @@ differ.
   debugger sessions held 8 GB here), WDDM pages continuously (the System process shows on a copy
   engine in `\GPU Engine(*)\Utilization Percentage`) and every pass slows down 4x to 180x:
   the same Cornell frame measured 3.17 ms of trace and 1.85 ms of resolve, against 0.91 ms and
-  0.010 ms once that memory was freed. Device-local heaps get a high residency priority, which
-  helps a little, not enough.
+  0.010 ms once that memory was freed. Device-local heaps get a high residency priority (idle ones the
+  lowest, §4.5), which helps a little, not enough.
 - **Accumulation**: a persistent `RGBA32F` buffer averages samples until `targetSamples`, then
   tracing stops. Camera, scene version or image-affecting setting changes reset it. With
   `accumulate=0` the camera is jittered (Halton) every frame for a temporal denoiser.
@@ -759,7 +1105,14 @@ radiance less the first surface's direct light and emission, plus the sky the fi
 reference, §8.21). 16 and 17 split that light by the first surface's lobes as if they were white, without
 the air in front: 16 the diffuse lobe's light divided by the diffuse albedo (the irradiance / pi; 0
 without a diffuse lobe, e.g. on metals), 17 the specular lobes' divided by their albedo (the guides'
-split sum), `probe_gi.view=2` / `3`'s references. The path splits what it found beyond the first vertex
+split sum), `probe_gi.view=2` / `3`'s references. 18 - 20 show the clustered meshes (§8.22) at the first hit,
+lit by a fixed light: 18 each cluster in a colour of its own, 19 the level of detail each comes from (its
+group's depth in the DAG, `ClusterSlotData::counts`: blue the original triangles through cyan, green and yellow
+to red eight levels coarser), 20 each triangle in a colour of its own (any mesh: the density on screen); other
+meshes are grey in 18 and 19. In real time a view of the surfaces (all but 0, 8 - 10 and 15 - 17) is rendered
+without the frames' sub-pixel jitter: DLSS and TAA let such views pass, and jittered, their edges shook (the
+cluster and triangle views changed 8-14% of their pixels from frame to frame with the camera still, none
+since). The path splits what it found beyond the first vertex
 by the share of the BSDF sample's weight its diffuse lobe gave (as the denoisers' signals do), less what
 that sample reached directly of the emitters and the sun; ReSTIR and the radiance cache, which do not
 split by lobe, stay off in both views. In the white furnace both are 0.18 (cornell_box: medians 0.177,
@@ -994,17 +1347,58 @@ vertex x2. Files: `shaders/ReSTIRGI.hlsli`, `ReSTIRGITemporal/Spatial.hlsl`, the
   it is, and that does not depend on x1, so the reuse stays unbiased on glossy x2 too.
 - **Where reconnection is allowed**: through a near-mirror vertex a moved path's value swings
   between nothing and a spike, which reuse turns into fireflies that persist. The shift exists only
-  when x1 on both sides and x2 have a roughness of at least 0.25 (`kGiMinRoughness`; ReSTIR PT
-  Enhanced, Lin et al. 2026, keeps such a threshold before the reconnection too): smoother pixels
+  when x1 on both sides and x2 are rough enough (ReSTIR PT Enhanced, Lin et al. 2026, keeps such a
+  threshold before the reconnection too): a roughness of 0.25 for a dielectric (`kGiMinRoughness`),
+  which reflects mostly through its diffuse lobe, and 0.55 for a metal (`kGiMinMetalRoughness`, in
+  between by the metallic factor), which reflects everything through its glossy one. Smoother pixels
   keep their own sample, neighbours are chosen among rough pixels, and a sample with a smooth x2
-  stays where it was found. The criteria depend on surfaces only, so the reuse stays unbiased.
-- **Passes**, sharing DI's receivers, neighbour choice, confidence cap and visibility handling (a
-  reservoir only holds samples whose x2 its surface sees; MIS weights trace the other surfaces'
-  visibility with `restirUnbiased`):
+  stays where it was found. The criteria depend on surfaces only, so the reuse stays unbiased
+  (`material_grid`, accumulated: the indirect light's mean within 0.04% of plain paths').
+- **Where the Jacobian stays bounded** (`ShiftStable`, Ouyang et al. 2021): nor does a sample move
+  between two receivers whose geometry terms towards its x2 (x2's cosine towards each over the squared
+  distance) differ more than tenfold, either way, in the choice and in the MIS weights alike. In a corner
+  (a stair's riser meeting its tread) x2 can lie millimetres from one receiver and centimetres from the
+  other; the balance heuristic keeps such a move unbiased, but worth up to the history's confidence times
+  the other receiver's value, a spike that stayed in the history while the camera moved. On Zorah's
+  stairs (2576 x 1486, DLSS Performance, moving) a bright dot in a shaded crevice, 140 of 255 over the
+  still image, fell to 100 (and went with the shorter history below). Accumulated (`restirGi=2`, 2048
+  frames) the indirect light's mean stays within 0.05% of the plain references on `cornell_box`, `door`,
+  `many_lights` and `material_grid`.
+- **Under DLSS Ray Reconstruction**: reuse makes the noise correlated across pixels and frames, which
+  the denoiser can take for detail. Zorah's gilded carvings (metal at roughness 0.5, reused while the
+  metal threshold was 0.25) shared their samples into blotches that crawled and sparkled as the camera
+  moved, though the reservoirs' own error was a third of plain paths'. With a sample of their own per
+  frame the denoiser resolves them cleanly: at 2576 x 1486 (DLSS Performance), 40 frames of a moving
+  camera against a still camera's at the same place, the pixels off by more than 32 of 255 on the
+  carvings fell from 0.80% brighter / 0.93% darker to 0.11% / 0.07% (0.07% / 0.03% without ReSTIR GI),
+  and the still image came closer to an accumulated reference (mean difference 7.25 -> 6.78). A
+  shorter history alone helped less (8 frames: 0.41% / 0.39%). (Those 8-bit values are aircli's .ppm
+  images of the time, which encoded the display values twice, lifting the darks.)
+- **A history shorter than DI's** (`restirGiHistory`, 4 frames; DI's `restirHistory` 20): a sample is
+  correlated with itself for as long as the history keeps it. On the shaded side of Zorah's
+  balustrade (sandstone in the sun's shadow, lit by the floor; 1114 x 726, DLSS Quality; 8 frames of a
+  moving camera against still references at the same cameras, display-encoded 8-bit), 20 frames left
+  a mottled pattern that crawled: mean error 2.7 - 3.0, frame-to-frame change of the error 4.6 - 4.7.
+  With 8 frames: 2.0 and 4.2, as without reuse (2.1, 4.2); 4 and 6 frames measured the same as 8,
+  12 frames 2.2 and 4.4. The raw indirect light's error per frame stayed the same there (relMSE
+  0.46 - 0.55 at 8 and at 20 frames, 1.5 without reuse), and a still camera's image settled closer to
+  its reference (64th frame against the 128th: 0.94 against 1.47). Where the history matters more, a
+  still camera's raw frames (640 x 360, no denoiser) cost 16% more relMSE on `door` and 8% on
+  `many_lights` at 8 frames than at 20 (none on `cornell_box`, `material_grid`): 8 is the knee
+  (`door` relative to 20: 1 frame 3.5x, 4 frames 1.52x, 8 frames 1.16x, 50 frames 0.97x).
+  Under the denoiser 4 frames came out ahead even so, once the sun's shadow edges stopped sparkling
+  (§8.23) and the Jacobian was bounded: a stair's shaded crevice held a bright dot for frames at 8 (140
+  of 255 over the still image, 100 with the bound) and none at 4 (25, as without reuse: 27). The same
+  measure (mean error, frame-to-frame change of the error) at 4 frames against 8: the balustrade 1.84 /
+  4.00 -> 1.69 / 3.84 (every region lower), the stairs close up (2576 x 1486, DLSS Performance) 2.58 /
+  4.35 -> 2.33 / 4.08, the stairs from afar 2.75 / 7.23 -> 2.70 / 7.19.
+- **Passes**, sharing DI's receivers, neighbour choice and visibility handling (a reservoir only
+  holds samples whose x2 its surface sees; MIS weights trace the other surfaces' visibility with
+  `restirUnbiased`):
 
   | Pass | Inputs | What it does | Shadow rays |
   |---|---|---|---|
-  | `ReSTIRGI.Temporal` | initial reservoirs, last frame's hits and history | generalized balance heuristic with the reprojected pixel | 1 + 1 |
+  | `ReSTIRGI.Temporal` | initial reservoirs, last frame's hits and history | generalized balance heuristic with the reprojected pixel, last frame's confidence capped at `restirGiHistory` | 1 + 1 |
   | `ReSTIRGI.Spatial` | temporal reservoirs | defensive pairwise MIS with neighbours; shades every candidate by its resampling weight; history | k + k |
 
 Validation (`--set pathtracer.debugView=9` isolates the indirect light):
@@ -1664,7 +2058,7 @@ tracer, at the render resolution:
 | Pass | What it does |
 |---|---|
 | `NRD.Prepare` | each lobe's light divided by its albedo (at least 0.01), sanitized and packed with NRD.hlsli (RELAX: with the hit distance; REBLUR: YCoCg and the normalized hit distance), the normal and roughness packed |
-| `NRD.Denoise` | NRD's own dispatches, recorded with D3D12 into the RHI's command list: a root signature and pipeline per NRD pipeline (root CBV, one descriptor table, static samplers), its textures (committed, states tracked across dispatches), a shader-visible descriptor heap and an upload buffer for its constants, both rings over the frames in flight. The render graph's textures end in the states it declared |
+| `NRD.Denoise` | NRD's own dispatches, recorded with D3D12 into the RHI's command list: a root signature and pipeline per NRD pipeline (root CBV, one descriptor table, static samplers), its textures (the permanent pool, its history, the device's textures; the transient pool transients of the frame's graph, declared written by the pass, so they share memory with the frame's other transients, e.g. the path tracer's reservoirs, dead by then; states tracked across dispatches), a shader-visible descriptor heap and an upload buffer for its constants, both rings over the frames in flight. The render graph's textures end in the states it declared |
 | `NRD.Composite` | `color += transmittance * (diffuseAlbedo * (denoised - noisy) + specularAlbedo * (...))`: exactly the signals NRD saw are replaced; emission, sky, volumes and anything the signals do not carry stay as they were |
 
 The editor renders below the viewport under NRD (Render panel, "Render scale", 0.67 by default) and
@@ -1756,7 +2150,8 @@ material's base colour, roughness and metallic (set those to 1 to take the textu
 the mesh's texture coordinates times `Material::uvScale`.
 
 - **Shading** (`LoadSurface`, `Integrator.hlsli`): both textures bilinear at level 0 (a path has no
-  footprint to choose a level by; the real-time denoisers and TAA filter what it aliases). The normal
+  footprint to choose a level by; accumulated samples filter what it aliases), except the camera's first
+  surface in real time (below). The normal
   map bends the shading normal in the triangle's tangent frame along increasing u and v (from its
   positions and texture coordinates), orthogonalized against the interpolated normal; a bent normal
   below the geometric surface is ignored. What its lobes send below the surface is mirrored back above
@@ -1764,6 +2159,28 @@ the mesh's texture coordinates times `Material::uvScale`.
   `StructuredBuffer<TextureSetData>`, `IntegratorParams::textureSets` from `FrameData::textureSets`)
   and `MaterialTextureSample` (bindless `Texture2D`, the static linear wrap sampler); on the CPU,
   `SampleTexture2DWrapRGBA8` emulates the hardware: 8 fractional bits, sRGB decoded before filtering.
+- **Filtered texturing** (`pathtracer.textureFilter`: on when not accumulating; `kFlagTextureFilter`): one
+  sample a frame takes one texel of the footprint a pixel covers, so a normal map finer than the pixels
+  hands every frame other normals and a glossy surface other reflections: distant water became a grain of
+  reflected town that no denoiser could tell from noise. The camera's first surface instead reads its
+  textures over the pixel's footprint: a ray cone (Akenine-Moller et al. 2021) as wide as the hit
+  distance times the pixel's angle (`IntegratorParams::pixelSpread`, from the camera's field of view and
+  the render height), stretched along the ray's slant (16 times at most, as far as the anisotropic filter
+  reaches), its axes taken to texture coordinates through the triangle's mapping and sampled with
+  `SampleGrad` (`MaterialTextureSampleGrad`, static sampler s3: anisotropic, wrapping). The textures carry
+  mip levels (`BuildMaterialTextureMips`, in parallel at upload: the colour averaged in linear values, the
+  normals as their mean direction) and a third texture per set, `TextureSetData::spread` (R8 with mips):
+  how far the normals within a texel spread, sqrt(1 - |mean of the unit normals|^2). It widens the lobes
+  (Tokuyoshi and Kaplanyan 2019: alpha^2 += 2 spread^2, at most 0.18), but only so far that a lobe stays
+  above the horizon (at most 0.25 slant^2): widened fully, an isotropic lobe at a grazing view sent most of
+  the light into the surface, and the distant water lost its reflection (a flat sea at roughness 0.4 kept
+  under half of it). The guides (normal, roughness) carry the filtered values, so a denoiser sees what the
+  pixel shows. On `harbor` (1280 x 720, DLSS Ray Reconstruction from 0.667, still camera, 96 frames): the
+  mean frame-to-frame change of the water's reflection fell from 0.41 to 0.11 levels of 255, of the open
+  water from 0.35 to 0.06, of the town from 0.36 to 0.17. Accumulating, and in the CPU reference, the
+  textures stay at level 0 (the samples filter them, unbiased); neural sets filter stochastically
+  (§8.16). Filtered against level 0 (both accumulated, `textureFilter=2` / `0`), `textured`'s mean moves by
+  +1.0%. Textures take a third more memory (`MaterialTextures_MipsAverageAndMeasureTheNormalsSpread`).
 - **Cutouts** (`Material::alphaCutoff`, `Cutout.hlsli`): where the colour texture's alpha is below
   the cutoff the surface is a hole (leaves, chains, decals). The instances of cutout materials are
   non-opaque in the TLAS (`TlasInstance::opaque`, D3D12 `FORCE_NON_OPAQUE`), every other instance is
@@ -1931,6 +2348,7 @@ there too), each with its license:
 | `picapica` | SEED (Electronic Arts), `SEED-EA/pica-pica-assets` at b433c2e (an archive, sha256 checked) | CC BY-NC 4.0 |
 | `sponza` | Crytek; `KhronosGroup/glTF-Sample-Assets` at 8f49239, `Models/Sponza` | the license that repository names for it |
 | `helmets` | the same repository: `FlightHelmet` (CC0), `DamagedHelmet` (CC BY 4.0, ctxwing), `SciFiHelmet` (CC0) | as listed |
+| `zorah`, `zorah_courtyard` | NVIDIA RTX Kit's Zorah sample, its geometry export v2 (`developer.download.nvidia.com/ProGraphics/nvpro-samples`, a 7.8 GB 7-Zip archive, sha256 checked; fetched only by name, unpacked with 7-Zip, then its clusters built: §8.22) | MIT (its `LICENSE`) |
 
 A file scene without its assets fails to load with the command that fetches them. `aircli scenes`
 lists the file scenes too (loaded when their assets are there), `aircli render|reference --model
@@ -1971,8 +2389,8 @@ FILE[,X,Y,Z[,HEIGHT[,YAW]]]` adds any model file to any scene, and the editor's 
   of it decoding textures; a real-time frame at 1920 x 1080 with `pathtracer,nrd,taa,tonemap`: `sponza`
   21 ms (`Trace` 8.2 ms), `picapica` 18 ms (5.3 ms). The D3D12 debug layer reports no errors for the
   three in real time. GPU accumulation against the CPU reference: `sponza` -0.08%, `picapica` -0.04%.
-- **Limits**: emissive textures, transmission and texture transforms are not read; textures are
-  sampled at level 0 (§8.15).
+- **Limits**: emissive textures, transmission and texture transforms' offsets and turns are not read (their
+  scale is, §8.25); textures are sampled at level 0 (§8.15).
 - **Validation**: `SceneFiles_*` (texture packing and the normal's flip, a glTF and an OBJ written by the
   test: transforms, units, v, materials replaced and skipped; the names and the missing-assets
   message), `Integrator_CutoutsLetLightThrough`.
@@ -2189,15 +2607,228 @@ does the ray-traced GI's: the frame's mean -0.9% (sponza, RELAX; REBLUR -1.6%), 
   it, not 64: its probes' rays went on in the coarser, darker cascade sooner, and the frame was 3% darker than
   a still camera's there; twice as many, half as large updates cost 0.1 ms a frame). It then voxelizes only the bricks it did not cover (`scroll`): the slots of
   the voxels it left go to a ring of free slots that new ones take first, and new voxels start from the
-  next coarser cascade's light until they are lit; they also go into a ring (`kFresh*`) that a second
-  dispatch of the lighting (`ProbeGi.VoxelLight.Fresh`, only after a move) lights every frame for their
-  first 8 frames, beside the budget (moving 3 cm a frame through sponza, the last frame against a static
+  next coarser cascade's light until they are lit; they also go into a ring (`kFresh*`) whose voxels the
+  lighting (only after a move, or observing) lights every frame for their first 8 frames, after the budget in
+  the same dispatch: `ProbeGi.VoxelLight.Args` finds the young ones (a binary search of the ring by the frame
+  each was made in) and sizes the dispatch to the widest cascade (moving 3 cm a frame through sponza, the last frame against a static
   camera's there: -4.1% before, -2.2%; lighting every voxel every frame, the bound, +0.6%). Sponza at
   1920 x 1080 moving 6 cm a frame: 0.6 - 1.8
   ms per move against 2 - 19 ms for a whole cascade (the first frame builds all six, 33 ms); the voxels
   equal a whole rebuild's. The pools grow: every cascade's counters are copied each frame into a
   readback ring, and where surface voxels or work items did not fit, the pool or the work buffer
   doubles and the cascade is built again (sponza's second cascade holds 262 000 at one end of the nave).
+- **The voxels from what the camera sees** (`source=1`; `Observe*.hlsl`, `VoxelScene::AddObserve`): no
+  triangles at all. Every frame every cascade compares its voxels with the depth buffer, so any geometry the
+  first surface shows takes part (clustered meshes, rasterized or traced, whatever moves), at a constant cost
+  instead of the triangles' spikes, and none of the scene's meshes or textures is read. A geometry texture
+  (R32_UINT, 128^3, toroidal) keeps per voxel a state (fog: never seen; occluded: in view but far behind
+  what it shows; propagated; observed) and a check point, the nearest surface point it knows (8-bit offsets of
+  1/32 voxel, up to 3.9 voxels away), from which its distance follows.
+  - *One dispatch for every cascade*: each of the observation's passes (the bricks' choice, the observation, the
+    surfaces, each axis of the bricks' distances) runs once a frame over all the cascades observed, their constants
+    in a table (`ObserveTable`; the listed bricks carry their cascade's slot): a cascade's passes alone were too
+    small to fill the GPU and waited for each other (sponza at 960 x 540: the choice 0.046 -> 0.020 ms, the
+    observation 0.096 -> 0.072, the surfaces 0.041 -> 0.029, the bricks 0.048 -> 0.032; the image alike).
+  - *Which bricks* (`ObserveSelect`, one thread per brick of 4^3 voxels): only those a view may show are
+    observed (the next two passes run a group per listed brick, an indirect dispatch): in a view's frustum
+    (its five planes), and not wholly farther than the farthest depth of the tiles their box covers plus the
+    thickness and a check point's reach (`ObserveTiles`: 16 x 16 pixels for the camera, 4 x 4 for the
+    auxiliary views, whose pixels are larger), or moved into, or around the camera. A voxel no view shows
+    learns nothing (one far behind what a view shows only that it is hidden: fog and hidden alike stop rays,
+    and its check point still holds), so its state, slot, distance and brick occupancy (kept per cascade now)
+    stay. Sponza at 960 x 540: the observation 0.42 -> 0.10 ms a frame, the surfaces' 0.11 -> 0.04, the view
+    from the sun's frame 0.62 -> 0.32 (it spans the finer cascades whole, but the roofs hide the inside); the
+    image, the flicker and a moving camera alike. An auxiliary view whose pixel spans more than 4 voxels at a
+    cascade's centre (`kAuxFootprint`: the view from the sun, 0.75 m pixels, for the finest two) is left out of
+    it: its coarse samples piled up beside the edges (as a moving camera's did), and without them sponza's GI
+    came nearer the reference (mean 0.897 -> 0.944, error 0.481 -> 0.462, over 16 x 16 blocks 0.307 -> 0.277),
+    and the sun's frame cost 0.1 ms less; Zorah's courtyard alike.
+  - *Observing* (`ObserveUpdate`): a voxel in a view looks up the depth on its centre's ray (in front of that
+    surface: empty; up to `thickness` (1) voxels behind: inside; farther: occluded), the foot of the
+    perpendicular on that pixel's tangent plane where the view shows a surface there (a voxel beside a wall
+    seen at a grazing angle), and the surface on the ray through a random spot of the voxel (one crossing it
+    away from the centre's ray); the nearest of them is its check point. The candidates lie on the surface
+    even where a pixel spans a voxel: the point a pixel's sample shows, and points of its tangent plane through
+    that sample (where the centre's ray meets it within the pixel, and the foot), which stands for the surface
+    over the pixel, so that every voxel near a surface a coarse view shows gets a point, not only those its
+    samples fall in. The point at the pixel's depth on the centre's ray, as before, lay off a sloped surface by
+    up to half a pixel times its slope, and the camera's view took it away again; the samples alone left the
+    coarse views' surfaces sparse (Zorah's darkest corners, lit through the gaps, rose from 1.9 to 3.2 times
+    the reference; with the planes 1.9).
+  - *Remembering*: what it knew stays while its check point holds in every view: a view that sees past it
+    drops it (what moved away), and a voxel a view shows in front of every surface cannot be inside one (a
+    mesh seen from one side only looked thick). A view sees past a point only where each of the 2 x 2 pixels
+    around it shows something farther (by 0.75 voxels and two pixels' footprint; silhouettes and grazing
+    surfaces keep theirs) and its pixels span half a voxel at most there (a coarser view misses thin surfaces
+    between its samples). The camera's view decides what it observes; the auxiliary views only tell of the
+    rest. Then the more trusted state wins, and between equals the nearer check point. One step of a flood a
+    frame takes a neighbour's nearer check point (where it holds), so distances are exact within the band after
+    a few frames. With any one of the 2 x 2 pixels enough to drop a point, the coarse auxiliary views took away
+    what the camera had found every few frames, and the camera's jitter at every silhouette: on sponza, still,
+    18% of the pixels of the voxels' albedo (`view=4`) changed by more than 16 of 255 in 4 or more of 15
+    frames (the triangles: 1.6%), 38% of the steps view (`view=6`, triangles 9.3%); now 3.6% and 9.3% (lowering
+    `observeBlend` to 0.02 changed neither). Most of that was the views themselves: they traced through the
+    frame's jittered sample, and nothing averages them, so the edges of distant voxels moved from pixel to pixel;
+    through the pixels' centres 0.2% and 0.8% (the voxels barely change once seen).
+  - *Surfaces*: a voxel whose check point lies in it gets a slot once a view shows that surface
+    (`ObserveSurface`): one of its own candidates, or, for a check point it took from a neighbour or remembers,
+    a view's pixel at the check point showing the surface there. With its own candidates only, the surfaces a
+    view saw at a grazing angle, whose voxels mostly hold their neighbours' points, had no material in whole
+    patches: looking along sponza's aisle, 4.2% of the camera's rays through the voxels (`view=4`) hit a
+    surface without a face around (magenta), now none (the GI's mean 0.92 -> 0.95, Zorah's alike, the
+    flicker alike). Each frame a view shows it, the faces its normal faces take the pixel's albedo
+    (diffuse plus specular), normal, plane and coverage at 20%, and its **direct light** at 25%: what the view
+    shows of the surface before the GI, without its emission and the air in front (`kGiScreenDirect`). The
+    voxels need no shadow rays (`VoxelLight` gathers only their indirect light), and their direct light has
+    the frame's shadows: the maps of a rasterized first surface, the sun's disc, every emitter. A voxel that
+    loses its surface frees its slot; new ones are lit at once (the fresh ring, every frame).
+  - *Fog*: space never seen stops rays (`fog`, on: occlusion over leaks). A ray that meets fog goes on in the
+    next coarser cascade (`FogHit`: it may have seen more), in the coarsest it ends there, dark. A hit that
+    lies in a fog voxel is fog whatever surface voxels stand beside it (`FogHit`, `VoxelRadiance`): taken as a
+    hit of that surface, every lit surface a coarse view had found reached a voxel further into what no view
+    saw around it, and, the ray going on in the coarser cascade, a voxel of that one's. From inside sponza's
+    upper gallery, 18 m from the camera, the two patches of sunlight on its floor (3 m^2, seen by the view from
+    the sun alone, 0.75 m pixels) lit rays over 14 m^2, and the gallery's irradiance was 1.8 times the path
+    tracer's. Four views of sponza, the irradiance against the reference in linear values (blocks of 8 x 8
+    pixels, the lighter preset / the full one): the mean 1.15 / 1.14 -> 1.09 / 1.07 of it, the relative error
+    0.40 / 0.40 -> 0.37 / 0.35, the blocks within 25% of it 56% / 55% -> 60% / 63%. (Counting the fog voxels
+    around a hit as dark surfaces instead darkened every surface seen at a grazing angle, whose own voxels have
+    fog right behind them: the mean 0.92. More `thickness` did nothing at 2 and opened holes at 3. Auxiliary
+    views of 256 pixels made it brighter, 1.19, of 64 darker, 1.03: more is seen, and what is seen is lit.)
+    The voxels around the camera are empty (it is never inside a surface); a cascade that moved starts the
+    voxels it did not cover as fog, or empty where the next coarser one saw no surface within 1.5 of its voxels.
+  - *Auxiliary views* (`auxView`, on; `slots::kAuxView`): the camera alone left sponza's GI at 19% of the
+    reference (everything above and behind the camera fog; with `fog=0`, 342%: the sky through every unseen
+    wall). So the path tracer also traces one low-resolution view a frame (`PathTracer.AuxView`,
+    `pathtracer.auxResolution` 128, 0.06 ms) through the same kernel, which probe_gi observes beside the
+    frame: in turn the six faces of a cube around the camera (`renderer::AuxViewCamera`) and, under a sun, a
+    view from 2 km towards it back at the camera, 2 x `auxSunExtent` (48 m) wide, nearly orthographic (what
+    the sun lights: the air above a courtyard the camera stands beside, through which its sky comes), centred
+    on the camera to a whole texel across it. Sponza (1280 x 720, 200 frames, the GI alone against
+    `pathtracer.debugView=15`): camera only 0.2, with the cube 0.77 (the courtyard's floor 0.34; measured
+    before the rules of *Remembering*), with the sun's view too **0.91** (triangles: 0.93); per ninth of the
+    image 0.87 - 1.12 (triangles 0.85 - 0.99). Zorah's courtyard, rasterized (whose clustered meshes the
+    triangles cannot voxelize: 2.9, the sky through every wall): **1.14**, too bright in its darkest corners.
+  - *A moving camera*: the coarse views' samples stand for the surface around them (the tangent planes of
+    *Observing*), beside an edge for some air too, and nothing coarse takes that away again (*Remembering*:
+    only views whose pixels span half a voxel see past a point). A view that moved with the camera brought a
+    new set of samples every frame and the air they stood for piled up: sponza, the camera moving sideways
+    1 cm a frame for 200 frames, the GI fell to 0.69 of the reference (the vault over the camera to a quarter;
+    the voxels the camera sees unchanged, the rays of the probes and the cache meeting the extra surfaces),
+    and to 0.62 after holding still for 200 more frames, against 1.13 for a camera that had stood there all
+    along; moving 1 mm a frame (no cascade scrolled) 0.68 of the still camera's. The sun's view now keeps its
+    texels in place (`PathTracer.AuxView`): 0.93 at the end of the move, 0.91 after holding, 0.91 for 4 cm a
+    frame (the still camera 1.07, the triangles 0.93). What remains differs both ways, by place: the still
+    camera's GI leaks where it never saw (the far end of the aisle 4 - 7x the reference, the moving one's
+    2.5x), the moving one's vault is darker (0.74 against 0.98). Things tried that did not help: snapping the
+    cube's centre to a grid (it then stood in pillars: 1.22 still), jittering the auxiliary views (the
+    still camera's samples piled up like a moving one's: 0.70), no tangent planes beside edges (the samples
+    alone leave holes: still 1.51), letting the coarse views see past points (0.93, more flicker risk).
+  - *Cost* (RTX 5070, sponza 1280 x 720 rasterized, with `ssr`; the median of each pass over 100 frames: other
+    programs on this machine stall passes now and then, and means jumped by 2x): probe_gi 3.3 ms before
+    2026-11-13 (the probes' trace 1.4, observing 0.65, `VoxelLight` 0.39, the gather 0.23), **1.8 ms** with the
+    probes on 32 x 32 tiles (`probeTile`, was 16: the trace 0.40, the GI's mean alike), a lighting budget of 2048
+    voxels a frame (`lightingBudget`, was 8192: 0.26 ms, the GI 1% lower; four times that for 240 frames after a
+    cascade was lit whole, `kWarmFrames`: the further bounces converge over cycles through every voxel, and door
+    after loading was at 0.61 of the reference after 400 frames with 2048 alone, 0.74 so, 0.77 with 8192 always,
+    converged 0.80) and the cascades from the third on
+    observing every second frame (`kObserveEveryFrame`; one that moved observes at once: 0.43 ms); then
+    **1.67 ms** with the new voxels lit in the budget's dispatch (`VoxelLight` 0.25 -> 0.14 ms, the GI alike). The
+    lighting's time is that of its longest radiosity rays more than of its voxels (a budget of 512: 0.22 ms
+    against 0.25): the second dispatch over the whole ring, which the observing cascades ran every frame, cost
+    0.12 ms, and 0.07 ms sized to its young voxels. Then **1.47 ms** with the pixels' light at half the size each
+    way (`halfRes`, `kGiHalfRes`): the gather and the history take the top left pixel of every 2 x 2 (the gather
+    0.24 -> 0.08 ms, the history 0.09 -> 0.03), the composite brings it back to each pixel from the 2 x 2 texels
+    around, as far as each one's surface (view depth, normal) is the pixel's, else the 3 x 3's nearest (+0.01 ms);
+    last frame's surfaces, which the screen traces check, have that size too. The GI's mean alike (0.874 against
+    0.879), its error against the reference 0.484 -> 0.492 (relative RMS; 8 x 8 blocks 0.355 -> 0.364), mostly in
+    foliage; the flicker and a moving camera alike. ssr reads the irradiance at whatever size it is. The GI's mean
+    0.90 -> 0.88 (0.89 without ssr; the triangles' 0.93 -> 0.89 with the same probes and budget); Zorah 1.14 ->
+    0.84, its ninths nearer the reference (mean |log| 0.44 -> 0.34: the dark corners less bright); the flicker
+    and a moving camera alike. Culling the observation per thread group to the views' frustums gave the same
+    voxels and cost more (the groups still ran); a list of the bricks to observe (*Which bricks* above) does not.
+    The auxiliary view 0.06 ms. 8 MB more per cascade (the geometry texture).
+    Then, at 960 x 540 (a phone's render size) and 1280 x 720: 1.27 / 1.47 ms -> **0.73 / 0.89 ms** (medians;
+    90th percentiles 0.94 / 1.10, the view from the sun's frames), the GI nearer the reference (error 0.484 ->
+    0.462): the observation over listed bricks only, the sun's view left out of the finest cascades, 6 x 6 rays a
+    probe, and the traces' reads issued together (VoxelTrace.hlsli: the 2 x 2 x 2 voxels' loops unrolled, a
+    step's brick and distance read at once: the probes' trace 0.22 -> 0.13 ms). The traces are chains of
+    dependent reads, so their time is the longest chain, not the work: halving the cache's probes saved 0.02 ms,
+    larger probe tiles (48: 240 probes) left the probes' trace at 0.19 ms, a step limit of 24 a cascade or a
+    larger least step changed nothing, and neither did running the voxels' lighting and the cache's rays in one
+    pass without a barrier (the sum), packing several probes' rays in a group (slower: they diverge), nor reading
+    only the faces towards a ray (slower: local arrays). Parameters for a lighter preset (`probeTile=48
+    adaptiveProbes=0 cacheProbes=64 lightingBudget=1024 cascades=5`): 0.58 / 0.65 ms, the error 7% higher.
+  - *The lighter preset* (`mobile`, on by default with `source=1`, the path for a phone's renderer; the triangles
+    keep their parameters; for a phone's budget: the GPU time of a 5070 taken as some ten times a phone's, 0.25 ms
+    at 960 x 540): it sets the parameters (`mobile=0` restores them: the full preset, 0.69 ms) to 5 cascades, 32 pixel probe tiles without
+    adaptive ones, and the
+    world's work in turns (`schedule=6`: the observation, the probes, the voxels' lighting, the probes, the cache's
+    update, the probes; 4: the observation, the lighting, the cache, the probes, a frame each; 5: the observation,
+    the probes, the lighting, the probes, the cache; the probes' turns under ssr only, whose specular light reads no
+    probe rays; a cascade lit whole does everything at once. With the probes every 4th frame, those a moving camera
+    passed jumped where their light changes much from one place to the next: sponza's potted plant moving sideways
+    1.2 cm a frame, the largest change of a 16 x 16 block over 8 frames 5.4 -> 1.9 levels, ray traced 1.5; the
+    start view's blocks above a level 15 -> 12, ray traced 14; 0.01 ms a frame more on average, the probes' frames
+    as before), the coarse cascades observed every 8th turn and the finest two every second
+    (`observeEvery`, `fineObserveEvery`), with budgets the latency-bound lighting and cache take at no cost
+    (`lightingBudget=2048`, `cacheProbes=128`: at 512 / 32 the same time, the error 0.519 against 0.503).
+    The still pixels' history is 4 times as long (`staticBlend=0.0025`, GiTemporal.hlsl's `kMaxHistory` 512), as
+    the probes trace a quarter as often, once the light has converged (`kConvergingFrames`, 600 after a reset or a
+    change of the lights: before, the voxels' rising light left it behind, the error after 400 frames 0.478 -> 0.50):
+    their noise between a still camera's frames 20 apart 1.38 -> 0.76 of 255 (the full preset's 0.95), the error
+    after 1200 frames 0.478 -> 0.489 (the history's reprojection blurs).
+    Sponza at 960 x 540: every frame 0.16 - 0.20 ms (median 0.17, the probes' frame 0.20) against the defaults'
+    0.67; the error against the reference after 400 frames 0.480 against 0.453 (40 pixel tiles 0.486, 48 0.503;
+    the turns converge slower), after 1200 0.489 against 0.455; the mean 0.96 against 0.99. With the pixels'
+    occlusion and normals (below), their light at half the size and the probes every second frame, 0.22 - 0.27 ms
+    (mean 0.25, the probes' frames 0.27; the user's view through dlss, 836 x 623, 0.27 against 0.72; the occlusion's
+    filter 0.005, the texels' hold test 0.005). The light was kept at a quarter of the size
+    each way at first (`quarterRes`, `kGiQuarterRes`, 0.03 ms less): patches of it jumped under a moving camera
+    (History, below: 16 x 16 blocks that changed by more than a level over 8 frames 20, at half the size 13, ray
+    traced 10). What did not fit: 3 cascades (the sky
+    leaked: error 0.92), 6 (the cache's frame 0.21 ms), adaptive probes (0.22 ms), 28
+    or 24 pixel tiles (the probes' frame 0.26 ms, error 0.472), a budget of 8192 (the lighting's frame 0.23 ms). The probes' state on the frames between is last frame's (positions in the world: a pixel's
+    fit to them holds as the camera moves); the counters of the budgets' and the cache's cycles count their own
+    updates, not frames, and so do the sequences that move what they sample: the probes' placement (an R2 index
+    stepped by frames, read every 4th, moved a probe 2% of its tile a time and swept it across in some 200 frames:
+    a wall's light swung slowly), the coarser cascades' rested voxels (lit every 8th of the budget's cycles). Placed
+    every few frames, a probe takes the centres of its tile's 2 x 2 quarters in turn: the pixels' longer history
+    averages the four evenly (a still view's slow swing of 16 x 16 blocks over 240 frames 3.5 -> 3.1 of 255, a wall's
+    10 -> 5; the full preset's 1.8: its probes trace every frame). Its noise is what is left: four times fewer probe
+    traces a second. Tracing a quarter of the probes every frame instead, reusing the others where they still lie on
+    their tile's surface, cost as much a frame as tracing them all (the traces are chains of dependent reads: the time
+    is the longest wave's, 0.09 ms for 84 probes as for 336; the voxel march 3.7 us a step, its plane test 22%), and
+    left the noise as it was.
+    The probes are what a moving camera shows: every pixel's light steps with them, while the voxels' and the
+    cache's light, bounces behind them, changes slowly. Sponza through dlss (836 x 623 to 1254 x 934), the camera
+    moving 1 cm a frame sideways, the second difference of the lit frame over time (a steady change cancels), of
+    255: its 16 x 16 blocks' means with `schedule` 4 / 5 / 6 0.032 / 0.031 / 0.029 (a ray traced frame's 0.028, the
+    full preset's 0.025), its pixels 0.31 / 0.28 / 0.27 (0.28, 0.25). The preset keeps 4: with 6 half the frames
+    are the probes', the longest (the mean 0.01 ms more), and the world's work comes every 6th frame.
+    With the pixels' occlusion and normals (below) every frame costs 0.02 ms more. Sponza at 960 x 540 now, by the
+    frame's turn (the cache, the lighting, the observation, the probes): 0.19 / 0.18 / 0.19 / 0.23 ms (0.17 / 0.15 /
+    0.17 / 0.20 before), the median 0.19 (0.17); the full preset 0.67 (0.66). Through dlss at 836 x 623: 0.19 /
+    0.18 / 0.21 / 0.24 ms, the median 0.20 (0.18), the full preset 0.72 (0.71). `occlusion=0` gives 0.02 ms back.
+  - *A start* (`kStartFrames`): after cascades were built whole (the first frame, another scene, a camera that
+    jumped further than a cascade is wide) every cascade observes every frame for 8 frames, each auxiliary view
+    once, and everything is lit whole on each (a bounce a frame); the pixels keep the short history of a change of
+    the lights for a while after. At the schedule's turns a cascade waited hundreds of frames for its first sight
+    of each view (the coarsest for the view from the sun: frame 48 with `schedule=4`, 216 with 6), the light rising
+    from dark all the while, and slower since rays that end in fog are dark (*Fog*): sponza's irradiance at frames
+    30 / 60 / 150 of a still camera, of its value at frame 1000, the lighter preset 0.42 / 0.51 / 0.78 -> 0.80 /
+    0.94 / 0.98 (`schedule=6`: 0.43 / 0.46 / 0.57 -> 0.82 / 0.96 / 0.98; before 2026-11-14: 0.55 / 0.62 / 0.84), the
+    full one 0.65 / 0.79 / 0.90 -> 0.81 / 0.93 / 0.96. The start's frames cost 1.2 - 2.2 ms each (the full preset 1.8
+    - 4.1). A move must be measured from a converged image, not from a start (`--camera-motion ...,FRAMES,START`
+    stands still for START frames first): a camera moving 1 cm and 0.1 degrees a frame for 150 frames after 600
+    still ones shows 1.02 - 1.03 of a still camera's irradiance at the same place with every `schedule` (the full
+    preset 0.99), where the same move from the first frame showed 0.86 with 4 and 0.61 with 6: the start's
+    convergence, not the move.
+  - *Limits*: what no view has seen is dark (a camera that never looked behind a pillar); the views'
+    resolution limits small or thin things; a face's direct light is that of the last view that showed it
+    (a light that changes leaves faces out of view stale until seen again); specular highlights the views
+    show go into the voxels' light; the auxiliary views are traced (a renderer without ray tracing would
+    rasterize them, like the frame).
 - **Tracing** (`VoxelTrace.hlsli`): from the finest cascade holding the origin (or a given coarser
   one) on to the next coarser one where it leaves a box (or runs out of 48 steps); empty bricks are
   leapt over, the others sphere traced. Under 0.35 voxels is a hit; under 0.65 the surface voxel's
@@ -2239,9 +2870,24 @@ does the ray-traced GI's: the frame's mean -0.9% (sponza, RELAX; REBLUR -1.6%), 
   towards where it leaves a sphere of 2.6 spacings around each, without visibility weights, probes behind
   the surface left out): still darker everywhere (sunset -12%, sponza -6%, many_lights -11%, door -27%):
   8 x 8 directions and 32 frames between a probe's updates are too coarse, and a probe near a surface sees
-  its back beyond that start.
-- **Screen probes** (`Probe*.hlsl`): one per 16 x 16 pixel tile, at a pixel jittered per frame (R2);
-  its 8 x 8 rays cover the hemisphere of its normal (cosine-weighted, hemi-octahedral, jittered): first
+  its back beyond that start. With voxels from what the views saw (`source=1`) a probe ray that ends in fog
+  tells nothing of the light that way: it keeps the texel's radiance, and the texel's weight becomes how much
+  of what its rays found was known; `CacheRadiance` uses the probes that knew (half the weight at least), else
+  the ray traces on (the screen probes' rays handed over at 2 spacings: the GI 0.73 of the reference before,
+  0.86 after; to the end 0.88). There the voxels' radiosity rays end in it after 4 voxels
+  (`observedRadiosityDistance`): traced on they mostly end in fog, and the GI's mean rose 0.877 -> 0.894 of the
+  reference, its error 0.491 -> 0.482 (the triangles keep 0: door converged 0.80 -> 0.72 with 4). On Zorah's
+  courtyard the fog had darkened the cache's light everywhere (the GI 0.66 of the reference, error 1.60): with
+  it known 0.95 and 1.46, but its corners 1.6 - 2.5 times too bright, where the fog had stood in for the
+  shadows of geometry no view saw.
+- **Screen probes** (`Probe*.hlsl`): one per 32 x 32 pixel tile (`probeTile`), at a pixel jittered per frame
+  (R2); its 6 x 6 rays (`kScreenProbeTexels`: 8 x 8 cost a fifth more, and gave the same error) cover the hemisphere of its surface's normal (the depth buffer's, not a normal map's: *The pixels' own occlusion and normals* below; cosine-weighted, hemi-octahedral, jittered), 32 of them
+  a frame, a 32-wide wave's (`ProbeRays.hlsli`'s `ProbeSkip`: the 4 cells left are another 4 for each of the 3 x 3
+  probes around, and take the light of those probes' rays that way in the ray filter; turned every frame they
+  flickered, a direction's light there one frame and borrowed the next: 1.61 against 1.54 of 255 between a still
+  camera's frames 20 apart; the probe's
+  group ran a second wave for the 4, as long as the first, and with 32 pixel tiles twice the waves the GPU holds at
+  once: the trace 0.15 -> 0.09 ms at 960 x 540, the full preset's error 0.452 -> 0.453): first
   along the depth buffer (16 steps over up to half the screen; a hit within 3% of a pixel's depth takes
   the previous frame's reflected light there, the lit pixel less its emission, divided by exposure and
   the transmittance in front, less the inscattering, where last frame's pixel showed that surface too,
@@ -2275,10 +2921,64 @@ does the ray-traced GI's: the frame's mean -0.9% (sponza, RELAX; REBLUR -1.6%), 
   it was drawn with (Stachowiak 2015) and by its pixel's fit (mirror-like pixels without the density
   ratio), blended in from roughness 0.4 down to 0.3 (the specular light of pixels below 0.4, 4 x 4 blocks
   within 25%: cornell_box 65% -> 75%, textured 47% -> 60%; sponza, door, many_lights alike; 0.1 - 1.1 ms).
+  With `ssr` among the features (§8.24) none of this specular light is made: ssr takes the specular lobe over
+  (`slots::kExternalSpecular`) and this feature hands it its irradiance.
   History: at least 1% a frame where the pixel stays (`staticBlend`, up to 128 frames), 3% from a pixel of
   motion on (`temporalBlend`), 8% everywhere for 48 frames after the lights change, traced reflections 25%; reprojected where
-  depth and normal agree (the depth's tolerance widened on surfaces seen at a grazing angle), a frame where
-  no probe fitted at a quarter of that; stored rounded stochastically to half floats (rounded to the
+  depth and normal agree (the surface's normal, the depth buffer's: above; the depth's tolerance widened on
+  surfaces seen at a grazing angle), a frame where no probe fitted at a quarter of that; where none of the four
+  texels there shows the pixel's surface, the nearest texel of the 3 x 3 around that does lends its history (64
+  frames of it at most). A texel stands for 2 x 2 or 4 x 4 pixels, and at an edge the frame's jitter moves its
+  sample from one surface to the other and back: its history was the other surface's every time and it started
+  over each frame, as it did on a normal map whenever the sample landed on another brick: blocks of pixels
+  flickering along every arch, relief and leaf, which is what read as noise through dlss. A texel of a pixel that
+  stands still keeps the surface it stood for, and its light, while its sample shows another, this frame's
+  sample left out, until the sample is back on it (the jitter's 32 phases repeat; after `kHeldFrames`, 32, in a
+  row it takes the new surface): lent a neighbour's history of the other face each time, its light went between
+  the two faces' every few frames, a dot around the sample on every edge. Only while the surface it stood for
+  still shows within a pixel of its sample (`HeldSurfaceStays`: one of the 3 x 3 pixels around lies in its plane,
+  near its point): with the pixel's own motion below half a pixel as the only test, a camera that moved shifted a
+  near column over what lay behind it, whose pixels barely moved, and their texels kept the column's light, blocks
+  of it trailing every column passed; held under a still camera only, the edges' dots came back as the camera
+  moved. Sponza's upper gallery moving sideways 1.2 cm a frame, motion compensated: flickering pixels 3.3% -> 2.1%
+  (ray traced 5.1%), 16 x 16 blocks that changed by more than a level over 8 frames 43 -> 0 (ray traced 0), single
+  frames' jumps of more than 32 levels 162 -> 139 a frame (ray traced 68). (Changing the pixel the texel stands
+  for, to one of its block that still shows the surface, or to the block's nearest and farthest on a
+  checkerboard, did not help: an edge's two faces differ by their normals, not their depths, and the thin
+  things got texels of their own that no probe fits.) Normals match within a cosine of 0.8 (0.9 before: a move's
+  error against a still camera there 0.214 -> 0.198, a still camera's flicker alike). At a quarter of the size
+  (`quarterRes`) the texels' samples lie 4 pixels apart, and on curved and bumpy surfaces (fluted columns,
+  mouldings, leaves) their normals parted by more than 0.9 allowed: under a moving camera 3.7% of the pixels lent or
+  restarted their history every frame (at half the size 2.4%), patches of light that jumped as the camera moved.
+  There a texel matches normals within a cosine of 0.6 and takes their light at its own normal by the gradient
+  (`HistoryAtNormal`). Sponza moving sideways 1.2 cm a frame (the editor's 1.5 m/s), the displayed frames motion
+  compensated through the depth of the same camera path: 16 x 16 blocks whose light changed by more than a level
+  over 8 frames 76 -> 20 (at half the size 13, the full preset 9, ray traced 10), the largest such change 3.5 -> 1.5
+  levels (half the size 1.2, ray traced 1.2); a move's error against a still camera there 0.216 -> 0.175. The
+  lighter preset keeps the light at half the size since. At half the size, a cosine of 0.6 and the light taken at
+  the texel's normal each made a still camera's flicker worse (7410 -> 8017, -> 8036 flickering pixels). Sponza, a
+  still camera's lit frame through dlss, the
+  lighter preset, of 255: the deviation of its 16 x 16 blocks' means between frames 20 apart 0.28 -> 0.12, a
+  ray traced frame's 0.14; their change from one frame to the next 0.052 -> 0.019, ray traced 0.016; the full
+  preset 0.25 -> 0.20 and 0.025 -> 0.020; without the pixels' normals the first stayed at 0.27. Its flickering
+  spots (`aircli flicker`, §7: 8-connected pixels that change by more than 1.5 of 255 from frame to frame or
+  over frames 8 apart, or 3 slowly) 868 -> 230, their pixels 49524 -> 3301, the flickering pixels 55605 -> 6473
+  (0.61% of the frame; a ray traced frame's 121, 1223 and 4109, 0.39%; the full preset's 232, 3654 and 7151).
+  Step by step, counted from frame to frame and slowly alone (258 spots, 8698 pixels; ray traced 67, 3044):
+  ssr's few and bright rays (§8.24) -> 125 spots, the kept surfaces -> 34, the occlusion kept over frames and
+  ssr's step -> 30, the occlusion's texels keeping their surfaces -> 20; with frames 8 apart too, the quarter
+  size's looser match 325 -> 266 spots, 9384 -> 7601 flickering pixels, the light at half the size and the match's
+  0.8 -> 230, 6473. What is left repeats with the
+  jitter's 32 phases (two thirds of the deviation over time of the pixels that vary; a ray traced frame's
+  drifts instead, an eighth): edge pixels whose sample goes from one surface to the other take each one's
+  light, right as that is, and dlss averages it less than it does a noisy frame's; a quarter of it is the
+  occlusion's (`occlusion=0`: 7107 flickering pixels), the brocade's edge ssr's rays. Half of those pixels are
+  10 levels or more brighter than the ray traced frame's: thin gaps behind the banners and curtains, whose
+  irradiance is 10 times the path tracer's there (0.2 for 0.02; 28 times without the occlusion), with voxels
+  from the views or from the triangles alike, smaller probe tiles, the light at the full size, without screen
+  traces or the rays' filter (nor did screen trace hits on a surface's back take its light: none had): an
+  estimate that is wrong there, and unsteady with it, the next thing to mend. Stored rounded
+  stochastically to half floats (rounded to the
   nearest, a blend's step below half a unit stopped the history short of its mean: the white furnace
   0.4% darker at 3%, 0.3% at 8%). The probes sit at another pixel of their tiles every frame, so what a
   pixel interpolates between them changes with them: the probes' own history (`probeBlend`) does not
@@ -2325,6 +3025,89 @@ does the ray-traced GI's: the frame's mean -0.9% (sponza, RELAX; REBLUR -1.6%), 
   after frame it diffused the light over the hemi-octahedral square, whose cells differ in solid angle
   (sunset's bright horizon crept to the zenith, +18% over 60 frames), and a cell's mean light, however
   looked up, loses how light and direction correlate within the cell (sunset +5%).
+- **The pixels' own occlusion and normals** (`GiOcclusion.hlsl`, `GiOcclusion.hlsli`, `GiComposite.hlsl`;
+  `occlusion`, `normalDetail`, both on): the probes are a tile (32 pixels) apart, and the light the pixels take
+  from them is smooth and, at half or a quarter of the size, kept for one normal per texel. Against the path
+  tracer's irradiance (`pathtracer.debugView=16`, in linear values) sponza's had a sixth of the local contrast in
+  the view the frame was judged flat in (the slope of its high-pass, log luminance less its blur of 16 pixels, on
+  the reference's: 0.16; 0.41 over four views): no folds in the curtains, no relief, no bricks, no contact.
+  - *Occlusion*: per 2 x 2 pixels one slice a frame of the hemisphere of their top left pixel, over the depth
+    buffer within `occlusionRadius` pixels (a probe tile by default: what the probes do not resolve; in metres it
+    grows with the distance as the probes' spacing does). A horizon search along the slice (Jimenez et al. 2016)
+    whose samples are slabs `occlusionThickness` deep (2, of the reach in metres), the sectors of the slice they
+    hide kept as 32 bits (Therrien et al. 2023: what is thin hides its own sectors only), sectors of equal
+    weight in the slice's integral (the cosine around the normal times the sine of the angle from the view
+    vector); around the normal of the surface the depth buffer shows (a normal map's would count the surface's
+    own plane as an occluder). The slices' directions come from a 4 x 4 pattern that moves on every frame (7 of
+    its 16 steps, and a turn within a sixteenth: fixed to the texels, each pixel kept its own four directions and
+    the pattern showed along cornell_box's corners), and a texel's visibility is its slices' over frames: an
+    eighth of this frame's blended into what the texel kept (the texel the pixel was in last frame, by its motion
+    alone, where it held this surface, else the four around the pixel's place: `ProbeGi.Occlusion[2]`). A pixel
+    takes the four texels around it that lie at its depth (kept beside the visibility; where none does, the
+    four's that hold any surface: taken as open there, a pixel in a crevice flashed with all of the crevice's
+    light on the jitter's phases that had moved its texels' samples to the surface beside it). One slice a frame
+    alone, left to dlss or taa, is a visibility of 0 or 1 by the frame: they average the diffuse light, but not
+    the specular light that takes the pixels' irradiance (ssr's fallback) on metal, gold thread in sponza's
+    banners (a still camera through dlss, the pixels that flicker from frame to frame or slowly: 1400 of a
+    banner's, 49 so; the image's 2683 -> 1596; 0.003 ms). Under a camera that stands still a texel keeps the
+    surface it held, and its visibility, while its sample shows another (for 32 frames in a row at most, counted
+    in the texture's third channel; as the texels of the light do, *History*): the pixels of an arch's edge that
+    deviate by more than 3 of 255 over 96 frames 1038 -> 429 (ray traced 832). A texel with no history of its
+    surface takes this frame's slices of the 3 x 3 texels around it on it (each another direction; shared within
+    the 8 x 8 group). The composite and the probes read the texels averaged over the 5 x 5 around each on its
+    surface (`GiOcclusionFilter.hlsl`, 0.005 ms; the texels' own values stay the history): what is left of the
+    directions' differences in a texel's visibility differs from texel to texel, and under a moving camera, whose
+    texels' histories are short, the light of leaves jumped from one frame to the next. Sponza's potted plant moving
+    sideways 1.2 cm a frame, motion compensated, 16 x 16 blocks that changed by more than a level over 8 frames:
+    the irradiance view 143 -> 94 (without the occlusion 34), the lit frame through dlss 55 -> 38 (ray traced 50);
+    the irradiance's local contrast over four views 0.533 -> 0.521. (Starting a texel without history from
+    nothing hidden instead faded the occlusion in over some 16 frames wherever something came into view: a moving
+    camera's blocks 12 -> 26; its history taken bilinearly from the four texels around while it moves: 143 -> 170.)
+    A probe's harmonics are divided by
+    what the surroundings
+    of its own pixel leave it (`ProbeSh.hlsl` takes the pixels' estimate there) and every pixel's light is
+    multiplied by its own: at a probe nothing changes (its rays met the same occluders: no light is taken twice), between the
+    probes the light follows the occlusion, and the probes' light, without the folds each happened to sit in, is
+    smoother. The occluders' own light comes back by the albedo (all the surface reflects, both lobes):
+    visibility / (1 - albedo (1 - visibility)), the series of their bounces were they lit as the surface is; a
+    white surface among white ones keeps everything, as the white furnace demands (the polynomial fitted by
+    Jimenez et al. keeps 0.9 at half the visibility there; from albedo 0.3 to 0.7 the two agree within 2%).
+    Thinner slabs (0.5) kept less of the reference's contrast (the upper gallery's slope 0.21 against 0.49, the
+    left curtains' 0.51 against 0.78: a curtain is a continuous surface and nothing passes behind its folds); a
+    reach of 16 pixels gave a slope of 0.42 over two views, 32 gave 0.46, 64 gave 0.47.
+  - *Normals*: the probes' normals are the surface's (the depth buffer's, `ProbeFit.hlsli`'s `SurfaceNormal`;
+    the shading normal where the two lean more than 60 degrees apart, a thing a pixel wide), not a normal map's:
+    the probes of a wall share one hemisphere, fit each other and every pixel of it alike, whatever its bricks'
+    normals. The gather sums the probes' harmonics by their weights and evaluates them once (each probe's hold
+    for any normal: the irradiance at its own, exact by its rays' quadrature, is folded into their constant
+    term), for the surface's normal, with the gradient of their luminance over the normal; the history keeps
+    both, and the composite moves each texel's light to the pixel's own normal by the gradient (first order,
+    within 0.25 to 3 times the texel's). The texels' surfaces are told apart by the plane of the surface's
+    normal, which the frame's jitter does not move as it does a normal map's: with the pixel's own normal a
+    texel's history was dropped whenever the jitter landed on another brick (below, *History*).
+  - *Measured* (sponza, the voxels from the views, four views, the irradiance against the reference in linear
+    values over 8 x 8 pixel blocks; the lighter preset / the full one; before: the fog's hits as before too):
+    the mean 1.15 / 1.14 -> 1.06 / 1.06 of the reference, the relative error 0.40 / 0.40 -> 0.33 / 0.33, the
+    blocks within 25% 56% / 55% -> 65% / 65%, the slope of the local contrast 0.41 / 0.43 -> 0.54 / 0.51 (the
+    view above 0.16 -> 0.30); the lit frame through taa against the accumulated one: the error 0.21 / 0.21 ->
+    0.17 / 0.17, the slope 0.69 / 0.72 -> 0.80 / 0.79. Of that, without the occlusion: the error 0.38 against 0.34 and the slope 0.39
+    against 0.46 (two views); without the pixels' normals the slope 0.43. With the voxels from the triangles
+    (640 x 360): sponza's error 0.215 -> 0.201 and its blocks within 10% 50% -> 54%; cornell_box 0.282 -> 0.296
+    and 68% -> 64%, sunset 0.423 -> 0.436, the white furnace's lit frame 0.025 -> 0.031 (its blocks within 10%:
+    all -> 99%): the occlusion takes the far light to be the same from every side, and darkens a corner whose
+    light comes from the room (a bent normal's direction against the light's would tell; not done). Cost
+    (RTX 5070, 836 x 623): the occlusion 0.018 ms, the composite 0.036 -> 0.051 ms, the gather 0.028 -> 0.020 ms
+    (one evaluation of the harmonics for four). The occlusion's pass comes after the probes' trace, and the probes
+    take its estimate at their pixels when their harmonics are made: just ahead of the trace (for the placement to
+    read it) it left the trace at 0.146 ms instead of 0.101 on most frames, whatever it read (the trace's time is
+    its longest chain's while all its threads are in flight at once, and they no longer were). These passes wait for their longest chain of reads more than for
+    their work, so each reads what it can before the first read is back: the occlusion its slice's depths and the
+    four neighbours' (the surface's normal in view space, `ViewSurfaceNormal`, without their world positions:
+    0.025 -> 0.018 ms), the composite the texels' surfaces, light and gradients before the pixel's depth (0.055 ->
+    0.049 ms), and a texel's plane is told from the pixel's view ray without rebuilding its position (0.064 ->
+    0.055 ms). The gather's harmonics stay read where a probe fits (read for all four at once: 5% slower, 128
+    bytes each). A slice per pixel filtered over 4 x 4 pixels cost 0.065 ms and 0.03 ms more in the composite;
+    slices of the probes' own (4 or 8 at their pixel) 0.02 ms in their placement.
 - **Tried and dropped** (measured): voxel hits the camera sees taking last frame's image instead of the
   voxels' light (cornell_box -6%, many_lights +11%: the image holds glossy surfaces' light towards the
   camera); the probe trace split into a depth-buffer pass and a voxel pass over a list of the unfinished
@@ -2353,7 +3136,8 @@ does the ray-traced GI's: the frame's mean -0.9% (sponza, RELAX; REBLUR -1.6%), 
   half float truncates on store.
 - **Views** (`probe_gi.view`): 1 the GI alone (against `pathtracer.debugView=15`), 2 irradiance, 3
   specular light, 4 the voxels' albedo, 5 their light, 6 steps, 7 cascades, 8 probes, 9 the cache's
-  irradiance. TAA's history starts over when the view changes and then filters views 1 - 3 as it does the
+  irradiance, 10 what the pixels' surroundings leave of their light (the occlusion with the bounces' return, per
+  colour). TAA's history starts over when the view changes and then filters views 1 - 3 as it does the
   frame: reset every frame, their edges flickered with the camera's jitter (sponza's `view=2` through taa:
   16 x 16 blocks 1.5% -> 0.6%, the largest frame-to-frame step of a block 11% -> 0.6%). `multiBounce=0` leaves the voxels their direct light (one bounce, against the path
   tracer's `maxBounces=2`).
@@ -2423,6 +3207,466 @@ Not modelled, or poorly:
 - Far detail (coarse cascades) and thin diagonal panels, whose two sides share axis faces.
 - Moving geometry: a change of the scene's instances voxelizes every cascade again (there is no edit
   that moves an instance yet: `renderer::Scene` changes geometry only by a new `SceneDesc`).
+- Light that comes from one side past a near occluder: the pixels' occlusion weighs every direction alike, and
+  the probes' hemispheres are their own surface's: a fold turned from the light takes the light of the fold that
+  faces it, mirrored. Sponza's irradiance keeps half the path tracer's local contrast (a slope of 0.55), its
+  curtains' folds a third. Next: the slices' free sectors as a bent direction against the gradient the texels
+  already keep, and probes whose rays cover the sphere.
+- With the voxels from the views (`source=1`): recesses the views see little of stay too bright (sponza: 5% of
+  the 8 x 8 blocks at more than 2.3 times the reference, before the fog's hits 2.9 times): a surface the view
+  from the sun found is lit, and what would shade it was not seen.
+
+### 8.22 Clustered geometry: scenes larger than video memory
+
+A BLAS per mesh at full detail cannot hold a scene like `zorah` (1.63 billion unique triangles, 18.9
+billion instanced, 16,917 instances): its clusters alone take 61 GB. Clustered meshes are built at
+many levels of detail offline, stream in by what the frames need, and are ray traced through DXR's
+clustered geometry: an acceleration structure per cluster of at most 128 triangles (a CLAS), built
+once when the cluster arrives, and per instance a cluster BLAS built every frame from the CLAS of the
+clusters its level of detail picks. Files: `renderer/ClusterGeometry.h` (builder, cache),
+`ClusterImport.cpp` (glTF), `src/renderer/src/ClusterScene.*` and `shaders/Cluster*.hlsl` (the frame's
+passes), `shader/ClusterShared.h`.
+
+- **Device**: D3D12 with the preview Agility SDK (`AIR_D3D12_PREVIEW`, 1.722.0-preview), whose
+  experimental `D3D12RaytracingPreview` feature the device enables beside the shader models
+  (`DeviceDesc::clusteredGeometry`, on unless `--no-clustered-geometry`); `DeviceCaps::clusteredGeometry`
+  is `ClustersAndPTLASSupported` (an RTX 5070 with driver 621.01 has it). The RHI's
+  `ExecuteClusterOperations` runs the operations (`ClusterOpType`: build CLAS, measure their sizes,
+  BLAS from CLAS; implicit or explicit destinations) and `BuildTlasFromBuffer` builds a TLAS from
+  descriptors the GPU wrote; the Null backend validates both. Without the capability a clustered scene
+  does not load (`aircli` exits with 2); Vulkan has no implementation.
+- **Ray queries** opt in: shaders below Shader Model 6.9 by a pipeline flag
+  (`RAYQUERY_ALLOW_CLUSTERED_GEOMETRY_ON_PRE_SM69_SHADERS` on every compute pipeline and ray tracing
+  state object of a device with the capability), 6.9 and above by `RayQuery<flags, 2>` (`AIR_RAYQUERY`;
+  the DXIL builds define `AIR_CLUSTERED_GEOMETRY`). A cluster's CLAS carries its resident slot as its
+  geometry index, so a hit's `primitive` is `slot << 8 | triangle` (`ClusterHitPrimitive`), and
+  `LoadTriangle` (SceneAccess.hlsli) reads a clustered instance's triangle (`InstanceData::flags &
+  kInstanceClustered`) from the slot table and the geometry pool. The flag costs nothing measurable
+  on regular scenes (sponza within noise).
+- **Build** (`BuildClusteredMesh`, the cluster LOD builder of meshoptimizer 1.3, `demo/clusterlod.h`,
+  in its ray tracing configuration; `cmake/AirThirdParty.cmake` downloads it, MIT, into
+  `air_meshoptimizer`): each part (a glTF primitive) is split into clusters, which are grouped and each group
+  simplified to half and split again, level by level, into a DAG; groups are the unit of streaming.
+  A group's clusters are drawn where its simplified version is too coarse while the cluster is fine
+  enough (the group it was simplified from is not too coarse, or not resident); errors grow with
+  coarseness, so every cut is a closed surface (`Cluster_EveryLevelOfDetailOfAClosedMeshIsClosed`). A
+  cluster's 16-byte vertices (position, octahedral normal) and its triangles' 8-bit indices lie in its
+  group's block; a tree per part and level (8 wide) bounds the groups' errors for the traversal.
+- **Errors are measured** (`MeasureSimplificationErrors`, `kClusterBuilderVersion` 2): the builder's
+  error of a simplified group is an estimate, and on Zorah it came out far below what simplification
+  moved (a lantern floated off its chain, floors broke into shards, a portal melted). Each group's error
+  is raised to the two-sided deviation between its clusters and their simplified version: the original
+  vertices simplification removed against the simplified triangles (a removed disconnected piece
+  counts at most its own size), the simplified triangles' centroids and longest edges' midpoints
+  against the original ones, through a BVH over the triangles; then errors are made monotonic up the
+  DAG again. It raised 99.3-99.5% of the groups of Zorah's largest meshes.
+  `Cluster_ErrorsBoundWhatTheLevelsOfDetailMove` checks the bound against a brute-force distance.
+- **Every level's own normals** (`LevelNormals`, `kClusterBuilderVersion` 3 and 4): a coarse level's vertices
+  are a subset of the source's, and a vertex's source normal describes the fine surface around it (a
+  bump's flank, the far side of a thin plate whose two sides simplification merged), so interpolated
+  over a coarse triangle it leaned far from it. On the courtyard's dome roof
+  (`SM_CeilingDome_Small_A1_Roof`, 1.68 million triangles) the levels a pixel's error picks from a few
+  metres (4 and 5) leaned 27 and 46 degrees from their faces on average, 10% and 26% of their area past
+  60 degrees and up to a fifth past 90 (behind the face): the dark and bright wedges on its plates. Now
+  each level's corners take normals from that level's own triangles (its clusters' and the coarsest
+  clusters of earlier levels its border meets, matched by position across clusters and groups): at each
+  corner the faces there within 45 degrees of its own, weighted by their angle. Corners at one position
+  whose normals lie within 10 degrees share their mean. Where they differ (a crease) the cluster's vertex
+  takes the normal most of its corners there share, and the others take their triangle's face normal: a
+  byte per triangle after its indices flags them (`LoadTriangle`, SceneAccess.hlsli). Builder 3 split such
+  vertices instead, one per side: the coarse levels went from 0.9 to up to 2 vertices per triangle
+  (geometry and CLAS 21% larger for all of Zorah, 35 bytes per triangle of the cut against 20 at the
+  coarse levels a full pool picks), and a close-up at 2576 x 1683 needed 2.7 times the set error rather
+  than 1.9. The builder emits the levels in order, so each is finished (normals, then its groups'
+  blocks) as the next begins and only its corners are held. Most positions are smooth (every face there
+  within half the crease of their mean: one normal, no pairs compared), so on the largest mesh (32 million
+  triangles) the normals and blocks take 22 of its 102 s. The dome's levels 4 and 5 now lean 5.9 and 3.4
+  degrees, none of it past 60, with as many vertices as before. A source's own normals still shade its
+  original triangles. (A shader reading the flags of a cache without them, as the editor's hot reload once
+  did, shades random corners flat: raise `kClusterBuilderVersion` with any change of the blocks.) `aircli clusters
+  FILE --only M --levels M` reports a mesh's levels (triangles, vertices, errors, how far the normals
+  lean); `Cluster_EveryLevelIsShadedByItsOwnFaces` checks ripples the coarse levels flatten, a cube's
+  creased edges and a thin plate whose sides merge (where the source's normals turn up to 180 degrees).
+- **Cache**: a model's clusters are written next to it (`<file>.clusters`, or
+  `ClusterImportOptions::cache`): the groups' blocks, then the metadata; a fingerprint of the source
+  files' sizes and times and `kClusterBuilderVersion` makes a stale cache rebuild. The build runs on
+  every worker, largest meshes first with at most `buildTriangleBudget` source triangles in flight
+  (100 million: memory stays bounded at about 230 bytes of commit per triangle in flight, the geometry's
+  room reserved up front; `aircli clusters` reports the peak, `processMemory`), and writes meshes as they
+  finish. A mesh whose allocations fail while others are in flight (the machine's commit limit reached) is
+  built again alone at the end; any other failure fails the build. A cache in which a mesh with triangles
+  has no clusters is rebuilt: a task's exception used to leave its mesh empty in a cache that loaded as
+  complete (14 meshes ran out of memory beside the editor and other programs). Zorah (builder 4): 565 s
+  on 24 threads with 80 million in flight and nothing else running (peak commit 19.4 GB; builder 3 took
+  1446 s beside other work), 60.0 GB of blocks in a 60.7 GB file (57.5 with the source's normals, 69.5
+  with builder 3's split vertices), 29.0 million clusters in 1.80 million groups, DAG depth up to 18, the
+  coarsest level 259k triangles; the cache is mapped, not read: it opens in 0.4 s.
+- **Import** (`ImportClusteredModel`): glTF with `EXT_meshopt_compression` (decoded by meshoptimizer),
+  buffers mapped (Zorah's is 10 GB); normals the file lacks come from the faces (every level's own, above); materials by name
+  (`materialFor`) or from glTF's factors; a clustered instance per node (`skipNode` leaves some out).
+- **Streaming** (each frame, before the features: `GpuScene::framePasses`): the traversal marks the
+  groups it would have refined into; read back a few frames later, they are read from the mapped
+  cache on Normal-priority tasks (as Background work, at its lower OS priority, other processes keeping
+  every core busy starved them: 600 frames streamed in no more than the coarsest levels), coarse before
+  fine and once their parents are loading or resident, copied
+  into the geometry pool, their CLAS sizes measured on the GPU and, once read back and their parents are
+  resident (or built in the same frame), built at places the CPU allocated in the CLAS pool; a load whose
+  parent went (no room, no longer needed) is dropped. The feedback names every level the camera needs, so
+  a chain of levels streams in together, one round trip of feedback and CLAS sizes (about 7 frames) for
+  all of them: when each level waited for the one above to be resident, a camera closing in saw the cut
+  refine level by level, popping at each, and a cold start at 2576 x 1683 took 85 frames to settle, now 33.
+  The coarsest groups stay resident. A full pool evicts the groups needed longest ago that no resident or
+  loading group depends on; loads no feedback needed lately are dropped before their upload or CLAS build.
+  Limits (`ClusterSettings`, `--cluster-memory G[,C]` in MiB): the pools from the process's video memory
+  budget (`ClusterPoolBytes`: 45% of it split evenly between geometry and CLAS, 2 - 6 GiB in all: 2.5 GiB
+  each of a 12 GB GPU's 11.7 GB budget; a group's CLAS take 1.0-1.2 times its geometry), 2 million resident
+  clusters, 64 MiB uploaded and 4096 groups read per frame. Groups streaming in or out bump
+  `GpuScene::geometryVersion`, which restarts accumulated images and shadow maps but not the reuse of
+  earlier frames: as part of `GpuScene::version` it reset ReSTIR's reservoirs, DLSS's and NRD's history
+  and the radiance caches in every frame a moving camera streamed, the image shimmering without any
+  temporal reuse and ReSTIR GI's spatial pass taking 19 ms instead of 8 (eight neighbours where a pixel
+  has no history); a camera closing in on the courtyard's railings at 2576 x 1683 went from 49 to 43 ms
+  of GPU time a frame, 35 standing still.
+- **Memory-driven level of detail** (`NextClusterLodScale`): the traversal marks every group too coarse
+  for the camera, resident or not, so each feedback holds all its cut needs (every group's parents
+  included); their bytes against the pools are `neededFill`. Above 0.9 of a pool, `lodPixels` and
+  `shadowLodPixels` grow by `lodScale` (at most 1.1 times a frame: steps of 25% made a camera closing in
+  on dense ornaments jump from level to level) to what would fill 0.8, the bytes
+  going as 1 / scale^2 (a surface's triangles as 1 / error^2); below 0.65 they come back by at most 2% a
+  frame, not before 60 frames after the last growth, so the level of detail does not swing, and not while
+  the camera moves (until it has stood still for 8 frames): each step finer changes the cut everywhere at
+  once, and a camera closing in on a wall saw 25 of them in a row, the whole image shimmering; now its scale
+  holds while it moves and comes down in the 9 frames after it stops (`aircli render --camera-motion`, the
+  report's `frames[i].clusters`: scale, requested and loading groups, loads and evictions per frame). Every
+  part of the image coarsens alike instead of streaming stalling half refined: before, at 2576 x 1683
+  Zorah's roofs needed 2.9 pools, 19,520 read groups waited for room for ever, 73,530 more were
+  requested, what had arrived stayed as coarse as it was (faceted, gilded domes broken into dark wedges,
+  which the coarse levels' normals made: see above) and a moving camera evicted and reloaded groups every
+  frame (popping). The report's `clusters` and the editor's Scene panel show the scale; the panel's sliders
+  set `lodPixels` and `shadowLodPixels` (`aireditor --lod-error` as aircli's).
+- **Level of detail** (`ClusterSeed` / `ClusterTraverse.hlsl`, the test in `shader/ClusterLod.hlsli`): a
+  cluster is fine enough when its error, projected at its distance, is below `lodPixels` (`--lod-error
+  PIXELS[,SHADOW_PIXELS[,OFFSCREEN_SCALE]]`, the editor's Scene panel; 1 pixel of the render height:
+  `ClusterErrorAngles`, below) in the view's cone (around the frustum's
+  corners, 0.2 radians wider), `offscreenLodScale` (4) times that wholly outside it: rays leave the view
+  (reflections, shadows, indirect light), but what is seen first takes the memory. A sphere holding
+  another is never outside when that one is not and is nearer, so coarser groups stay at least as far
+  from fine enough as finer ones and the cut stays closed (`Cluster_LevelOfDetailIsCoarserOnlyOutOfView`).
+  At 2576 x 1683 a dome seen from its roof needed the scale above at 2.24 with every direction alike (and
+  1.5 GiB of geometry), 1.08 with the cone (and 1.75 GiB); a factor of 4 and a cone 0.15 radians wider
+  gave 1.00, but a camera turning at 45 degrees a second showed walls two levels coarse for a few frames.
+  With chains of levels streaming together a turn catches up within about 7 frames, and the factor is 4:
+  close up to the courtyard's gilded railings (`--camera -15.240,2.134,-0.199,-14.517,1.845,0.428,60`) the
+  view needed 3.51 times the set error with every direction alike, 2.68 with a factor of 2, 2.51 with 4,
+  2.47 with 16 (the view itself takes most), 2.07 with pools of 2.75 and 3 GiB and 1.86 with both.
+  Those errors were pixels of the output height, so an upscaler kept the output's detail; once the
+  editor's DLSS chose Performance for its maximized 2576 x 1683 (rendering 1288 x 842) that was half a
+  render pixel, triangles of a pixel or two over much of the image. At the default view the median covered
+  pixel lay in a triangle of 4 render pixels and 43% of them in triangles of at most 2 (`aircli
+  triangle-sizes`, Tools), 86.3 million triangles were resident (scale 1.08, the pools nearly full) and a
+  still frame with the raster first surface took 37.6 ms. In pixels of the render height: 9 pixels and 34%,
+  29.9 million triangles (scale 1, a quarter of the pools, settled in 17 frames rather than 41) and 32.1 ms
+  (visibility 5.1 to 2.7 ms, BLAS builds 3.1 to 1.6), the lit image hardly different; 2 render pixels
+  flattened the carving of gilded columns a few metres away. The railings' close-up now fits at scale 1
+  (about the cut the pools forced before), the carved arches hold 29.9 million triangles instead of 76.1.
+  What stays dense is relief whose removal moves the surface by more than a pixel: ornaments, gravel,
+  leaves (the errors are measured maxima, made monotonic by taking the larger, never summed). The shadow
+  maps' cut stays in pixels of the output height (`shadowLodPixels`: their resolution does not follow the
+  render's, and their bias is the sum of both cuts' errors) and never finer than the camera's.
+  An instance whose finer groups are all
+  fine enough takes its mesh's coarse BLAS (built once from the coarsest clusters); the others traverse
+  their trees, a wavefront step per level (`DispatchIndirect`), into per-instance ranges of the picked
+  list, a cluster BLAS each (`ClusterScan`, `ClusterFill`), then the TLAS's descriptors
+  (`ClusterInstances.hlsl`) and the TLAS. The TLAS changes every frame: passes on the compute queue
+  that trace it wait for its build (`slots::kSceneTlasBuilt`). What the cluster operations and the TLAS
+  build read by address (the BLAS arguments, the TLAS instances, the CLAS sizes) lives in persistent
+  buffers, not transients: aliased placements share addresses, and the debug layer can then neither
+  tell which resource an address means (a warning per call) nor check its state.
+- **Tools**: `aircli clusters FILE [--cache PATH] [--budget MILLIONS] [--meshes] [--only M,...] [--levels M,...]
+  [--check N]` builds or opens a cache and reports it (`--check`: N groups spread over it, their indices
+  in range and vertices inside their mesh's bounds; `--only` builds some meshes in memory; `--levels`: per
+  level of those meshes, triangles, vertices, errors and the normals' lean from their faces); `aircli render
+  --stream-frames N` (600) renders until streaming settles before the measured frames (the report's
+  `clusterStreaming`) and reports `clusters` (resident groups and triangles, the pools, picked clusters,
+  overflows), and every measured frame's streaming in `frames[i].clusters` (with `--camera-motion`: how
+  far a moving camera's cut lags and how soon it settles); `--cluster-validate` reads every BLAS's
+  arguments back and checks them against the resident clusters (slow). `aircli triangle-sizes IMAGE.pfm`
+  measures how dense a cut looks: a `debugView=20` image gives each triangle a hash colour times its
+  shading, so its regions of one chromaticity (`ChromaticityRegions`) are the visible triangles; it reports
+  their count, `pixelsPerTriangle`, `medianPixelTriangle` (the triangle the median covered pixel lies in)
+  and the share of covered pixels in triangles of at most 2, 8 and 32 pixels (`debugView=18`: clusters).
+  Render the image at the render size without tone mapping or upscaling (`--features pathtracer --width
+  1288 --height 842` for the maximized editor under DLSS Performance).
+- **Measured** (RTX 5070, 1920 x 1080, `zorah`): streaming settles in 90 frames (3.8 s), 70.3 million
+  triangles in 640k clusters resident (CLAS 1.69 GB, geometry 1.38 GB: near the pools' limits), 1.23
+  million clusters picked over 9981 traversed instances. The CLAS pool holds 24 bytes per triangle (the
+  prebuild bound says 45), a cluster BLAS 44 bytes per CLAS. Real time (`pathtracer,tonemap`,
+  `accumulate=0`, 1 spp: ReSTIR DI and GI, no denoiser; `--profile`, the mean of the last 30 of 60
+  frames after streaming settled): 48.6 ms per frame, of it the trace 24.9 ms and ReSTIR GI 20.1 ms, the
+  clusters' passes 3.6 ms (BLAS builds 2.8, the TLAS 0.27, the traversal 0.26). With the builder's
+  estimated errors 11.5 million triangles were resident and a frame took 37.8 ms: the estimates had
+  coarsened the meshes about six times too early. (Those 1080p figures predate the view's cone and
+  the memory-driven scale.) At 2576 x 1683 (the editor maximized; `pathtracer,dlss,tonemap`, rendering
+  at 1717 x 1122) with both: the default view settles in 85 frames at scale 1.27 (68.2 million triangles,
+  geometry 1.50 GB, CLAS 1.77 GB, 1.26 million clusters picked), the dome close-up in 90 at 1.08 (56.0
+  million); a frame with the raster first surface and the camera moving takes 73 ms (the trace 32 ms).
+  With every level's own normals (builder 3, 21% more geometry: the vertices split at creases) the
+  default view settles in 85 frames at 1.51 (52.1 million triangles, geometry 1.62 GB, CLAS 1.64 GB), the
+  courtyard's copper dome from a few metres (`--camera 32.361,16.329,23.953,37.422,16.442,15.329,60`) in
+  86 at 1.17; at 1114 x 923 that view needs 47% of the pools (scale 1, 28.2 million triangles). Chains of
+  levels streaming together took those cold starts to 33 and 32 frames (the same cut). A camera closing in
+  on the courtyard's carved arches at 0.1 m a frame (`zorah_courtyard`, `--camera
+  -12.787,4.827,7.886,-17.680,5.805,8.205,60 --camera-motion 0,0,0.1,0,0,60`) lags by 30-120 groups while it
+  moves and settles 8 frames after it stops, then refines from 2.31 to 1.92; turning 1 degree a frame there
+  it settles 7 frames after the turn (the scale grew from 1.76 to 1.88 where the view filled the pools).
+  With the error in pixels of the render height and the editor's DLSS Performance at that size (1288 x
+  842), the default view settles in 17 frames at scale 1 (29.9 million triangles, geometry 0.64 GB, CLAS
+  0.72 GB, 639k clusters picked); a still frame with the raster first surface takes 32.1 ms (the trace
+  12.8, ReSTIR GI 11.0, visibility 2.7, DLSS 3.0, BLAS builds 1.6).
+- **Limits**: no texture coordinates (Zorah's public export has positions only: its materials are made
+  from their names, its ornamental metal gilded like the gold beside it; the textured export was not
+  downloadable); the CPU reference (`aircli reference`)
+  and probe_gi's triangle voxels leave clustered instances out (its depth source sees them, §8.21);
+  clustered meshes do not emit light. A prefix scan
+  over the instances in one thread group gave offsets that changed from run to run (not understood):
+  the ranges come from atomic adds instead.
+- **Validation**: `Cluster_*` (the DAG and its trees; a closed mesh's cuts closed at thresholds across
+  its groups' errors, every directed edge matched by its reverse once, and the check failing on a hole;
+  the measured errors against brute force; the cache read back; the normal encoding and every level's
+  normals close to its faces; the range
+  allocator; a scene's instances; streaming and the TLAS on the Null backend, and the raster passes of
+  §8.23; the level of detail's view cone on the CPU and the memory-driven scale's steps); on the GPU
+  `--cluster-validate`, and after a change to streaming or the level of detail a maximized-editor size
+  (`--width 2576 --height 1683 --render-scale 0.5`, the editor's DLSS Auto there: Performance):
+  `clusterStreaming.settled` and `lodScale`.
+
+### 8.23 Rasterized first surface and the sun's shadow maps
+
+`pathtracer.raster` (off by default; real time and accumulating) takes the camera rays' first hits from a
+visibility buffer rasterized each frame instead of tracing them, and lights those surfaces by the sun
+through cascaded shadow maps. Everything else (the sun's light itself, other lights, every later bounce,
+ReSTIR, the denoisers' guides) stays the path tracer's: a frame differs from a traced one only by its
+sun shadows at the first surface. Files: `src/features/pathtracer/src/PrimaryRaster.*`,
+`shaders/Raster*.hlsl`, `RasterShadows.hlsli`, `RasterShared.h`; the RHI's raster passes (§3.1).
+
+| Pass | What it does |
+|---|---|
+| `PathTracer.RasterCull` | Compute, clustered scenes: the camera's cut (`slots::kClusterDrawList`, the TLAS's) into its view, those behind last frame's depth pyramid deferred; the shadow cut into the cascades it touches |
+| `PathTracer.RasterArgs` | the lists' mesh dispatches (rows of 32768 groups) |
+| `PathTracer.Visibility` | RG32_UINT (scene instance + 1, `HitInfo::primitive`) and depth: mesh instances by vertex pulling, clusters by mesh shaders |
+| `PathTracer.RasterHzb` | a pass per mip: the depth's pyramid, each texel the farthest of the 2 x 2 below |
+| `PathTracer.RasterCullLate`, `RasterArgsLate`, `VisibilityLate` | the deferred clusters the pyramid does not hide, drawn into the same targets |
+| `PathTracer.SunShadows` | depth only, a layer per cascade, when the maps changed |
+
+- **Visibility**: mesh instances are culled by their world boxes on the CPU and drawn without an input
+  layout (`RasterInstance.hlsl`: `SV_VertexID` walks the index buffer; cutouts discarded with
+  `SV_Barycentrics`). Clustered instances draw the same cut as their BLAS, a mesh shader group per
+  cluster (`RasterClusters.hlsl`: 128 threads, the positions and 8-bit indices from the geometry pool, the
+  hit's `ClusterHitPrimitive` per primitive), so raster and rays see the same geometry. The camera has
+  reversed infinite depth and the trace's jitter in its projection: a pixel centre samples the ray the
+  kernel would trace. The kernel (`kFlagRaster`) rebuilds the hit from the ids (`RasterHit`: the ray
+  against that triangle, barycentrics clamped) and traces where the buffer is empty.
+- **Occlusion culling** (`rasterOcclusion`, on): two passes. The early pass draws the clusters in
+  front of last frame's depth pyramid as last frame's camera saw it and defers the others; the
+  pyramid of the early depth then tests the deferred ones, and the late pass draws those it does not
+  hide. A cluster's bound is its group's sphere (which holds every cluster of the group, dilated borders
+  included); the rectangle of its box is read at the mip whose texels cover it with 2 x 2 at most;
+  boxes reaching behind the camera or off the last frame's screen are drawn early. Only this frame's
+  depth can hide a cluster, so the image does not change: Zorah's first-hit normals came out identical
+  with the camera moving and turning (still: the same 6-7 of 2 million pixels that differ between any
+  two runs, depth ties).
+- **Sun shadow maps** (`rasterShadows`, on; off traces the sun's shadows): `shadowCascades` (4) of
+  `shadowResolution` (2048) texels over `shadowDistance` (150 m) of view distance, split mostly
+  logarithmically (lambda 0.8). Each cascade is a sphere around its slice of the view (its size does not
+  change as the camera turns) centred on the map's texel grid (shadows do not crawl as it moves); its
+  depth runs from the sphere's far side to the scene's top towards the sun, with depth clamping (casters
+  beyond the near plane flatten onto it and still cast). The casters drawn are those over the receivers
+  the cascade shades: the camera's frustum between its distances, widened by what the filter reaches;
+  the far cascades' square boxes are mostly outside it. Clustered meshes cast from a coarser cut
+  (`ClusterSettings::shadowLodPixels`, 4 pixels of the output height and never finer than the camera's cut,
+  §8.22: `slots::kClusterShadowDrawList`, traversed beside the
+  camera's from what is resident, every direction alike), and the receiver's bias adds how far apart the
+  two cuts may lie (`slots::kClusterShadowError`, both errors times the memory-driven scale, §8.22). A
+  finer shadow cut costs what the maps save: at 2576 x 1683 with the camera moving they took 7.2 ms at 4
+  pixels, 16.8 at 2 and 33.0 at 1.
+- **Filtering** (`RasterShadows.hlsli`, PCSS): a blocker search (the 2 x 2 texels around the point,
+  so a thin shadow is never missed, and 16 taps over the penumbra the farthest blocker,
+  `shadowFilterRadius` 30 m, would cast through the sun's disc), then 24 taps over the penumbra of the
+  blockers found, each a bilinear comparison of the 2 x 2 texels around it (`GatherRed`; the binding
+  has no comparison sampler); Vogel discs turned per pixel and frame (interleaved gradient noise), for
+  the denoisers and accumulation to average. Beyond the maps the sun's shadow is traced.
+- **Edges traced** (`shadowEdges`, on): where the filter finds a point partly lit and the penumbra's
+  radius is under 1.5 texels, the kernel traces 8 shadow rays across the sun's disc (`SunDiscVisibility`:
+  a Fibonacci lattice over equal areas, shifted per pixel and frame) and takes the fraction that reach it.
+  One ray, as without the maps, gave each such pixel all or nothing: a still camera's denoiser averages
+  that, a moving one's history is too short, and the edges of every shadow sparkled, most of all a carved
+  railing's cast on stairs (2576 x 1486, DLSS Performance; pixels per 10 000 a frame whose error against a
+  still image departs from its 5 x 5 neighbourhood's and from its own a frame before by more than 24 of
+  255: 28.6 with one ray, 20.4 with 8, the same with 16, 16.9 with the maps' steps instead; on the
+  balustrade the floor between the balusters' shadows changed its error from frame to frame by 5.8, now
+  4.6). The light keeps the direction the caller sampled: across half a degree the BSDF barely changes.
+  Near the camera
+  a texel spans several pixels (the first cascade's 8.9 mm against 1.5 - 3 mm a pixel at 2 - 4 m in the
+  maximized editor: 60 degrees, 2576 x 1486), and a sharp edge, whose penumbra is millimetres wide, was
+  drawn as steps of texels; filtering wide enough to hide them blurs every contact shadow, and bilinear
+  taps alone only soften the steps (4096 texels halve them). The traced edge is where the geometry puts
+  it; plainly lit or shadowed points and wider penumbrae (smooth under the filter, and noise a moving
+  camera shows when traced: tracing every partly lit point doubled the floor's frame-to-frame error under
+  the dappled shade of a grille) keep the maps' noise-free answer. Cost at the balustrade view, 2576 x
+  1486 with DLSS Performance: 0.01 ms still, 0.1-0.3 ms moving (one ray); with 8 rays at the stairs close
+  up, where the railing's shadow is all edges: 0.2 ms moving, 0.3 ms still.
+- **Cache**: the maps persist and are rendered again only when what they show changed (the cascades'
+  places, the camera's position and view, the sun, the scene, the settings): a still camera renders
+  none (`GetShadowRenders`).
+- **Measured** (RTX 5070, `zorah`, 1920 x 1080, real time, 1 spp, the mean of 30 frames after streaming
+  settled): visibility 3.4-3.6 ms (6.3-6.9 ms without occlusion culling; the pyramid and the late pass
+  0.2 ms more), the culling 0.1 ms, the shadow maps 0 ms still and 5.5 ms with the camera moving (6.9
+  ms without the casters' bound); the frame 52.9 ms against 48.6 ms traced. The trace pass costs the same
+  either way (24.9 ms): rays through the cluster BLASes find Zorah's first hits about as fast as the
+  raster draws them, and the sun's shadow ray is one of many per path (on `sponza` primary rays were
+  about 1 ms of a frame, §8.14). What the mode buys is the sun's first-surface shadows without noise,
+  at the cost of the maps' resolution. `sunset`: the mean of the image within 0.02% of the traced one
+  (0.01% with the sun's shadows traced), the median 16 x 16 block within 0.07%.
+- **Limits**: D3D12 (the raster shaders are DXIL only; mesh shaders for clusters); without the
+  pipelines the first surface is traced. Shadow maps for the sun only; triangle lights keep their
+  traced shadow rays. Clusters have no cutouts (no texture coordinates). Small shadows far away are
+  lost: the bias that covers the casters' coarser cut (5 pixels of view distance: half a metre at 150 m)
+  is deeper than the reliefs there, so in Zorah's courtyard (the palace 100 m and more away) the maps
+  let 10% more of the sun's direct light through than traced shadow rays (`debugView=8`, 2576 x 1683);
+  near the camera only the thin contact shadows of crevices differ. A short traced ray towards the sun
+  could give them back (not done).
+- **Validation**: `Raster_MeshesDrawWithTheSunsShadowMapsHeadless` and
+  `Cluster_RasterDrawsTheCutInTwoPassesHeadless` (the passes, the cache, no validation errors on the
+  Null backend); on the GPU, `--set pathtracer.rasterShadows=0` against `pathtracer.raster=0` (the same
+  light) and `rasterOcclusion=0` against `=1` (the same image, compare a debug view such as normals).
+
+### 8.24 Screen-space reflections
+
+`src/features/ssr`: the first surface's specular indirect light from the depth buffer, where a GI that adds the
+indirect light at the first surface leaves its specular lobe to another feature: `--features
+pathtracer,probe_gi,ssr,taa,tonemap` (before `nrd` / `taa`). A diffuse-only GI with screen-space reflections for
+the specular light is the usual split of a renderer without ray tracing hardware; probe_gi's own specular light
+(the probes' GGX lobes and its traced reflections) flickered more than its diffuse light.
+
+- **Hand-over** (`slots::kExternalSpecular`): ssr consumes it; probe_gi then adds the diffuse lobe alone (its
+  reflection rays and the probes' specular lobes are skipped, `kGiExternalSpecular`), sets the value to 1 and
+  publishes its irradiance (`slots::kIndirectIrradiance`, times `kIndirectIrradianceScale`: the pixels' as its
+  composite made it, at their own normals and under their own occlusion, §8.21; the fallback then keeps the
+  folds and contacts the diffuse light has). Without that
+  value ssr stands aside (the frame has its specular light already); `ssr.enabled=0` gives probe_gi its
+  specular lobe back.
+- **Rays** (`SsrTrace`): one per 2 x 2 pixels, from one of the four in turn, for surfaces smoother than
+  `maxRoughness` (0.6, fading over `roughnessFade` 0.15): a direction from the pixel's GGX lobe (visible
+  normals; the mirror direction below 0.05), marched over the depth buffer in screen space (`steps` 32,
+  growing towards the end, up to `reach` half the image's width; depth interpolated as 1 / z), the step that
+  went behind a surface refined by bisection. A hit within `thickness` (3% of the view depth) behind the
+  surface there, on its front, takes the light the frame shows there without its emission: this frame's
+  direct light and diffuse GI (probe_gi has composed it; the specular light is not yet in). A ray that leaves
+  the image, goes behind something or meets a back takes the fallback, the GI's irradiance / pi at the pixel,
+  as do hits within 5% of the image's height of its border, in part.
+- **Resolve, history, composite** (`SsrResolve`, `SsrTemporal`, `SsrComposite`): as probe_gi's traced
+  reflections, every pixel takes the 3 x 3 rays around weighed by its own lobe's density towards each hit over
+  the density it was drawn with (Stachowiak 2015) and by how well their surfaces fit; a history that follows the
+  surface (motion vectors, last frame's view depth) blends in 20% a frame, clipped to the 3 x 3 neighbourhood's
+  mean +- 1 (mirrors) to 3 (at `maxRoughness`) deviations. The light, the rays' fading into the fallback with
+  roughness, times the specular albedo (the split sum's) is added to `sceneColor` and to `kSpecularSignal`.
+  `ssr.view=1` shows the light alone (`pathtracer.debugView=17` is its reference), `2` the rays: green hits,
+  red the fallback.
+- **Few rays, bright rays** (what flashed): the rays count as far as all 9 around a pixel fit it
+  (`kFullSupport`; fewer: in proportion, the rest the fallback). Smooth pixels scattered among rough ones, gold
+  thread in a curtain, trace a ray only on the frames their turn comes and find one or two around, some frames
+  none: an estimate of one sample, bright or dark by the frame. And this frame's light enters the history a step
+  at a time (`kStep`, twice the brighter of the light kept and of what the whole neighbourhood shows, its mean
+  less a deviation) where it is brighter than that: one ray of a rough lobe that met a sunlit floor among eight
+  that did not shone a fifth of its light for a frame, and the clip took it away the next (the thread flashed to
+  4 times its light every few frames; unclipped, or kept longer, the same rays swing slowly instead: their
+  estimate has too few samples for a rough lobe). Sponza through dlss, a still camera (`aircli flicker`, the
+  changes from frame to frame and the slow ones): the flickering spots 258 -> 120 (111 with no rays at all),
+  the brocade's edge at the foot of a curtain 857 flickering pixels -> 230; where the rays are dense their light against the path tracer's changed by a
+  hundredth (`material_grid` by roughness band: the error over 8 x 8 blocks 0.41 / 0.34 / 0.27 / 0.19 -> 0.41 /
+  0.35 / 0.28 / 0.19; `cornell_box`'s glossy block 0.37 -> 0.38). The thread's light is 0.49 of the reference's
+  (0.63 before, flashing; the fallback alone 0.45). Lowering `maxRoughness` instead (0.3) lost the rays where
+  they help: `material_grid`'s error from roughness 0.3 to 0.45 0.27 -> 0.42, `cornell_box`'s 0.37 -> 0.81.
+- **Under a view of the GI**: where probe_gi shows a view of its light instead of the frame (its irradiance, its GI
+  alone: `slots::kFrameIsView`), the composite adds nothing over it (it added its specular light, and its noise,
+  to what read as the irradiance); the other passes run on, their history kept, and a view of ssr's own
+  (`ssr.view`) still replaces the frame. The irradiance view under ssr still differs from probe_gi's alone: there its
+  probes trace every second frame, alone every frame, for its own reflections.
+- **Measured** (sponza 1280 x 720, rasterized, the depth source, against probe_gi's specular light): the
+  specular light's mean 0.99 of the reference (probe_gi's 1.00), per ninth of the image 0.77 - 1.31 (0.91 -
+  1.20: sponza is mostly rougher than 0.6, where the fallback's irradiance has no direction); its pixels
+  flickering (more than 4 of 255 in 4 of 15 still frames) 0.09% against 0.42%; moving 1 cm a frame, single
+  pixels off their neighbourhood against a still camera there 0.19% against 0.47%. The lit frame's flicker is
+  the direct light's (1.14% either way). `material_grid`: 1.07 against 1.11; the smooth spheres' lower halves
+  reflect the floor, their upper halves, facing what the image does not show, take the fallback. Cost 0.16 ms
+  (trace 0.035, resolve 0.085), probe_gi 0.27 ms less (RTX 5070).
+- **Limits**: only what the image shows is reflected (what is behind the camera or off screen: the fallback,
+  which has no direction, so a mirror shows the average light around instead of its surroundings); no air
+  between the surface and what it reflects; one ray per 4 pixels, so rough surfaces up to `maxRoughness` are
+  noisy before the history.
+- **Validation**: `Ssr_TakesTheSpecularLightFromProbeGi`, `Ssr_StandsAsideWithoutAnExternalGi`,
+  `Ssr_AddsToTheDenoisersSpecularSignal` (Null backend); on the GPU `ssr.view=1` against
+  `pathtracer.debugView=17` accumulated.
+
+### 8.25 Blender
+
+Models, materials and whole scenes made in Blender reach the renderer through Blender's own glTF exporter.
+The add-on in `tools/blender/airender` (Blender 4.2 and later) fills in what glTF has no place for, in the
+`airender` object of the extras, and the renderer opens a glTF file as a whole scene. Nothing runs between
+the two: no server and no protocol (an MCP server would let an agent drive an open Blender; scripts in
+`blender --background --python` already do everything here without one).
+
+- **A file as a scene** (`MakeScene` with a path, `MakeModelScene`): `--scene FILE.glb|gltf|fbx|obj` in aircli
+  and aireditor. Besides the import of §8.18 it takes from a glTF file the camera its settings name (the
+  add-on's: Blender's active one; else the first; else a view of the bounds), the first directional light as
+  the physical sky's sun (its direction and the add-on's angular radius; the brightness stays the real sun's),
+  point and spot lights as emissive spheres of the add-on's radius (5 cm without it) emitting their intensity
+  (radiance = candela / (pi r^2); a spot without its cone), the add-on's area lights as one-sided quads and
+  discs, and the settings: EV100 (14 with a sun, 10 without), haze, clouds, and for a scene without a sun a
+  uniform environment (Blender's world colour). New for every glTF: images in the file's buffers (.glb) and
+  the scale of `KHR_texture_transform` (as `uvScale`; offsets and turns are left out).
+- **Units**: Blender's watts at 683 lumens each, as the exporter's standard lighting mode converts its lights:
+  an emission strength S of colour C is 683 S luminance(C) nits; an area light of power P over area A
+  radiates 683 P / (pi A) nits.
+- **Materials** (the Principled BSDF that drives the surface): constant emission (an emission texture stays
+  out, §8.18), subsurface (weight above 0.5: radius times scale in metres, anisotropy), the coat (weight above
+  0.5: roughness, its tint as `coatColor`); custom properties `airender_<key>` pass the renderer's own
+  values (`airender_flakes`, `airender_flakeColor`, ...). The renderer has no coat over subsurface light and
+  no subsurface metal: such a material keeps its subsurface light (dielectric) or its metal. Glass
+  (transmission) is not rendered.
+- **The add-on** (`python3 tools/air.py blender-install` links it into Blender's user extensions and enables
+  it), in Properties > Render > Airender and the Render menu: exposure, haze and clouds; **Render in Airender**
+  exports, runs `aircli render` at the output resolution (path traced, or real time under DLSS) and shows the
+  image in an Image Editor (saved as `airender/<blend>.png` beside the .blend); **Open in Airender Editor**
+  runs `aireditor --scene` on the export; **Live Link** exports again 0.8 s after the last change. Every
+  export is written beside the file and renamed over it, and the editor loads a scene file again when its
+  write time changes (checked twice a second; the view follows the file's camera until it is moved there).
+- **Without Blender's window**: `python3 tools/air.py blender-export X.blend X.glb` (`tools/blender/export.py`);
+  scripts that build scenes run with `--factory-startup` and enable the add-on themselves. `air.py` finds
+  Blender through `AIR_BLENDER`, the PATH or its installer's registry entry.
+- **harbor** (`python3 tools/air.py fetch-scenes harbor`, or `blender-scene harbor` to build it again;
+  `tools/blender/scenes/harbor.py`): a Mediterranean town on the terraced slope of a bay at the end of the
+  day, generated with fixed seeds, its textures too (`harbor_textures.py`: tileable noise, cells and
+  patterns in numpy, colour, normal and roughness; cards of leaves with alpha). 564 houses whose
+  windows and doors are openings through the walls with their reveals, filled by instanced inserts
+  (`harbor_detail.py`: frames and glazing bars, louvred shutters folded, ajar or closed, sills, panelled
+  doors with steps, pots; 11,147 instances of 53 kinds, some windows lit), string courses, cornices, quoins,
+  drainpipes, gable roofs of stepped tile courses with ridge caps and chimneys or terraces with parapets,
+  tanks and aerials, balconies with iron railings, pots of flowers; a church with its tower and dome, a fort
+  and a lighthouse on the headlands, a quay with 179 lamps, piers, a breakwater and 80 boats; trees of
+  branches carrying cut-out leaf cards (cypresses, umbrella pines, olives, shrubs; some 23,000 with the
+  rocks); a 3.6 km terrain of 2.4 million triangles rising to mountains, the sea, a sun 7.5 degrees high and
+  cumulus: 2.7 million triangles in 100 meshes, 45 million placed by 35,900 instances, 57 materials on 16
+  generated texture sets. Beside `harbor.glb` in `.deps/scenes/harbor` is `harbor.blend` to edit it with its
+  cameras (Harbour, Promenade, Overview, ChurchView). Building takes 5 - 6 minutes (the exporter's Python
+  spends half of it on the objects); the .glb is 160 MB, the .blend 50 MB. RTX 5070, 1920 x 1080: 1024
+  samples a pixel accumulate in 96 s (`pathtracer,tonemap` with `regularize=2`, as the add-on renders;
+  loading included); in real time (`pathtracer,dlss,tonemap`, 1 sample at render scale 0.667) a frame takes
+  22.3 ms of GPU (`Trace` 7.1; the leaf cards' any-hit tests and the windows took it from 15.7) and 1.8 GB
+  of video memory. Seen from a few hundred metres up, a hairline of the sky model's ground stays at the
+  horizon beyond the 200 km sea.
+- **Validation**: `SceneFiles_ModelScene` (a file as the add-on writes it: camera, sun, settings, lights,
+  material extras, an image in a buffer), `Editor_ReloadsAChangedModelFile`.
 
 ---
 
@@ -2437,8 +3681,8 @@ Not modelled, or poorly:
   through `FrameRunner::RenderFrame`'s `extraPasses` hook, so it gets automatic barriers like any
   other pass.
 
-Panels: Viewport (fly camera: hold right mouse to look, WASD/QE to move, wheel for speed, Shift
-for fast; F12 saves a screenshot), Scene (scene picker, camera,
+Panels: Viewport (fly camera: WASD/QE to move while the viewport is hovered or focused, hold right mouse
+to look, wheel for speed, Shift for fast; F12 saves a screenshot), Scene (scene picker, camera,
 EV100, materials), Render (VSync, the denoiser: accumulation, NRD with TAA (the default where NRD
 runs) or DLSS Ray Reconstruction and its mode; shader hot reload, feature parameters),
 Debug (debug views, furnace, NEE), Profiler (GPU pass timeline with one lane per queue, per-thread CPU scopes,
@@ -2447,7 +3691,12 @@ HTML writes the profile report of §9.2), Profiler (HTML) (that report, live, in
 Memory (VRAM budget, process memory, allocator pools and heaps, a filterable resource table) and Log.
 Command line (default features `pathtracer,nrd,taa,tonemap`, real time where nrd runs):
 `aireditor [--scene NAME] [--features pathtracer,example,tonemap] [--no-vsync] [--dlss]
-[--dlss-mode quality|...] [--focus WINDOW]`; `--features` replaces the feature chain, e.g. to try a
+[--dlss-mode auto|quality|...] [--focus WINDOW] [--lod-error PIXELS[,SHADOW[,OFFSCREEN]]]
+[--camera EX,EY,EZ,TX,TY,TZ[,FOV]]` (`--lod-error` for clustered meshes, §8.22; `--camera` the view the scene
+opens with, as aircli's, e.g. a report's `finalCamera`); DLSS's mode is Auto unless set: by the viewport's height as
+NVIDIA recommends, Quality up to 1080 lines, Balanced up to 1440, Performance above (a maximized editor on a
+4K display, 2576 x 1683: Zorah's courtyard took 52.5 ms a frame in Quality, 34.4 in Performance, ReSTIR GI's
+and the trace's cost following the pixels traced); `--features` replaces the feature chain, e.g. to try a
 new feature or an async compute pass in the editor; `--focus "Profiler (HTML)"` selects that
 window's dock tab at startup (handy for screenshots, as nothing else selects a tab without a click).
 
@@ -2546,6 +3795,63 @@ editor captures a frame every `htmlProfilerInterval` seconds (1 s) and posts its
 `PostWebMessageAsJson`; the page's `window.chrome.webview` message listener redraws everything,
 keeping the selected pass and a zoomed timeline. Capture takes one now, Open in browser writes
 the file of the export. Without a web view (other platforms, tests) the panel offers the browser.
+
+### 9.3 GPU crash dumps (DirectX dump files)
+
+When the GPU fails (a hang the OS times out, a page fault), the D3D12 runtime (Agility SDK 1.620 and
+later) writes a DirectX dump file, `.dxdmp`: the OS, adapter and driver, DRED's breadcrumbs and page
+fault when DRED is on, the D3D12 objects (resources with their GPU addresses and names, fences with
+their completed values, queues, pipelines), the runtime's journal of errors, what the driver collected
+(hardware state, shader waves and registers, at the driver's tier and options), and blobs the
+application adds. PIX opens it on any PC; PIX's `DxDmp.exe` reads it from the command line (text,
+JSON, Markdown) and `DxDmpMcp.exe` serves the same as MCP tools.
+
+- **Configuration** (`rhi::DeviceDesc::crashDumps`, `aircli render --crash-dumps off|on|full`,
+  `aireditor --crash-dumps ...`; `D3D12CrashDumps.cpp`). `On` (the default) keeps every dump and
+  leaves the driver at its no-overhead collection; `Full` also asks the driver for its high
+  overhead level, shader registers, resource tracking and event markers (what it offers,
+  `D3D12_FEATURE_DATA_DUMP_FILE::DumpFileDriverOptionsMask`), turns DRED on, and puts the driver in
+  retail annotation mode (`ID3D12DeviceTools2::SetUserDefinedAnnotationMode`, before the queues and
+  command lists exist), so that PIX's events, the passes, are in the dump. `Full` costs frame time:
+  use it to reproduce a crash. D3DConfig and PIX's connection settings can override the options
+  without code changes (`d3dconfig apps --add aircli.exe`, `d3dconfig device dump-file-driver-options=65`;
+  `d3dconfig.exe` is in the Agility SDK package's `bin`).
+- **Where they go**: the runtime calls our end callback with the file's path; aircli and the editor
+  copy it to `out/crashes/<exe>-<date>-<time>.dxdmp` (`DeviceDesc::crashDumpDirectory`; empty: the
+  runtime keeps it in `%LOCALAPPDATA%\CrashDumps`).
+- **What we add**: every device keeps a `CrashContext` (`src/rhi/src/CrashContext.h`): per queue the
+  last fence value it signalled and the last it saw completed, and for the latest 64 submissions
+  their fence value, device frame, the waits queued before them and their passes (the command lists'
+  outermost events, which the render graph names after its passes), with the application's values
+  (`Device::SetCrashContext`: aircli's command line and scene, the editor's scene, FrameRunner's
+  feature chain and resolutions). The begin callback adds it to the dump as JSON (blob metadata
+  `AIRC`, below 2 MiB); `Device::DescribeCrashContext()` returns the same. The queues' fences are
+  named (`Graphics Fence`, ...), so the dump's fence table, the completed values at the crash, lines
+  up with the submissions' fence values.
+- **When the device is lost** the first call that sees it (`LogDeviceRemoved`) logs the reason
+  (with `ID3D12DeviceDumpFile::GetDeviceErrorCode`: hung, page fault), the passes of the
+  submissions not seen completed on each queue, DRED's unfinished lists and page fault, and waits
+  for the dump (up to 10 s for it to start, 60 s to finish; a failed `AIR_D3D12_CHECK` waits too
+  before it ends the process, which would end the dump). `Device::GetDeviceLost()` returns the
+  reason and the dump's path: `aircli render` then fails with `deviceLost` in its report (the reason,
+  the dump, the crash context).
+- **Reading one**: `python3 tools/air.py dxdmp [FILE]` (default: the newest in `out/crashes`, then
+  `%LOCALAPPDATA%\CrashDumps`) runs `DxDmp summary` (crash type, fidelity, and the content map of
+  which sections hold data) and prints our crash context's unfinished submissions per queue. Then
+  follow the content map with DxDmp (`page-faults`, `resources --address 0x...`, `waves --filter
+  faulting`, `queues`, `events --queue N`, `dred`, `journal`); for a shader's HLSL pass the wave's
+  DXIL and PDB: `DxDmp shader X.dxdmp --wave N --type HLSL --shader-object build/shaders/<feature>/<file>.dxil
+  --pdb build/shaders/pdb/<hash>.pdb`. PIX ships a diagnosis workflow for agents in
+  `<PIX>\Tools\DxDmp\agent-kit` (`skills/pix-diagnose/SKILL.md` and a knowledge base). For Claude
+  Code, outside the repository (both are PIX's and name its versioned folder): copy
+  `skills/pix-diagnose` to `~/.claude/skills/` and point its Step 4 at `<PIX>\Tools\DxDmp\agent-kit\knowledge`;
+  `claude mcp add -s user pix-dxdmp -- "<PIX>\DxDmpMcp.exe"` registers the MCP server, which keeps dumps
+  open across queries and serves the knowledge base. `DxDmp.exe` needs the .NET 10 runtime,
+  `DxDmpMcp.exe` the ASP.NET Core 10 runtime as well.
+- **Requirements**: Windows 11 24H2 / 25H2 from build 26100.8524 / 26200.8524 (KB5089573) writes them
+  (`DeviceCaps::crashDumps`; the device logs whether it does), any driver; the driver's own data needs
+  its support (`DeviceCaps::crashDumpDriverTier`: NVIDIA from Turing with R620 drivers, AMD RX 7000 and
+  9000). Removals the runtime detects itself (invalid API use), not the OS, write no dump yet.
 
 ---
 

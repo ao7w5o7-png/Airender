@@ -6,6 +6,7 @@
 
 #include "air/renderer/SceneFiles.h"
 
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -163,6 +164,111 @@ TEST(SceneFiles_ImportsGltf)
     EXPECT(m.name == "Paint" && std::abs(m.roughness - 0.3f) < 1e-6f && std::abs(m.metallic - 0.7f) < 1e-6f);
     EXPECT(std::abs(m.baseColor.y - 0.25f) < 1e-6f && m.emissionNits > 0.0f && m.textures == renderer::kNoTextures);
     EXPECT(renderer::Validate(scene).empty());
+}
+
+// A glTF as tools/blender's add-on writes it (docs/architecture.md §8.25), opened as a scene by its path:
+// the camera its settings name, the sun and its angular radius, exposure, haze and clouds; a point light
+// as a sphere of its radius emitting its candela, an area light as a disc; a material's extras
+// (subsurface, emission in nits, coat colour; no coat over subsurface), its texture transform's scale and an
+// image in a buffer.
+TEST(SceneFiles_ModelScene)
+{
+    if (!renderer::ModelFilesAvailable())
+    {
+        return;
+    }
+    std::vector<u8> buffer;
+    auto put = [&](const void* data, size_t size)
+    {
+        const u8* p = static_cast<const u8*>(data);
+        buffer.insert(buffer.end(), p, p + size);
+    };
+    const float positions[12] = {0, 0, 0, 1, 0, 0, 1, 0, -1, 0, 0, -1};
+    const float uvs[8] = {0, 0, 1, 0, 1, 1, 0, 1};
+    const u16 indices[6] = {0, 1, 2, 0, 2, 3};
+    // A 2 x 2 TGA, uncompressed BGRA from the top row: every texel red.
+    const u8 tga[18 + 16] = {0,    0, 2, 0,   0,   0, 0, 0,   0,   0, 0, 0,   2,   0, 2, 0,   32,
+                             0x28, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255};
+    put(positions, sizeof(positions));
+    put(uvs, sizeof(uvs));
+    put(indices, sizeof(indices));
+    put(tga, sizeof(tga));
+    const std::string json = R"({
+  "asset": {"version": "2.0"},
+  "extensionsUsed": ["KHR_lights_punctual", "KHR_texture_transform"],
+  "extensions": {"KHR_lights_punctual": {"lights": [
+    {"type": "point", "intensity": 100, "color": [1, 1, 1]},
+    {"type": "directional", "intensity": 1000, "color": [1, 1, 1]}]}},
+  "scene": 0,
+  "scenes": [{"nodes": [0, 1, 2, 3, 4, 5], "extras": {"airender": {"camera": "Cam", "ev100": 9.5,
+    "aerosolDepth": 0.2, "clouds": {"coverage": 0.4, "bottom": 2000, "top": 3000}}}}],
+  "nodes": [
+    {"name": "Other", "camera": 0, "translation": [9, 9, 9]},
+    {"name": "Cam", "camera": 0, "translation": [0, 1, 5]},
+    {"mesh": 0},
+    {"name": "Bulb", "translation": [0, 3, 0], "extensions": {"KHR_lights_punctual": {"light": 0}},
+     "extras": {"airender": {"radius": 0.1}}},
+    {"name": "Sun", "rotation": [-0.5, 0, 0, 0.8660254], "extensions": {"KHR_lights_punctual": {"light": 1}},
+     "extras": {"airender": {"angularRadius": 0.5}}},
+    {"name": "Softbox", "translation": [5, 4, 0], "rotation": [-0.7071068, 0, 0, 0.7071068],
+     "extras": {"airender": {"area": {"shape": "disk", "size": [2, 1], "nits": 1000, "color": [1, 1, 1]}}}}],
+  "cameras": [{"type": "perspective", "perspective": {"yfov": 0.5, "znear": 0.1}}],
+  "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 1}, "indices": 2, "material": 0}]}],
+  "materials": [{"name": "Jade", "pbrMetallicRoughness": {"metallicFactor": 0, "baseColorTexture": {"index": 0,
+                 "extensions": {"KHR_texture_transform": {"scale": [4, 4], "offset": [0, -3]}}}},
+                 "extras": {"airender": {"subsurfaceRadius": [0.1, 0.02, 0.01], "emissionNits": 500,
+                 "emissionColor": [1, 0.5, 0.25], "coat": true, "coatColor": [1, 0.9, 0.7]}}}],
+  "textures": [{"source": 0}],
+  "images": [{"bufferView": 3, "mimeType": "image/x-tga"}],
+  "accessors": [
+    {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [0, 0, -1], "max": [1, 0, 0]},
+    {"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC2"},
+    {"bufferView": 2, "componentType": 5123, "count": 6, "type": "SCALAR"}],
+  "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 48}, {"buffer": 0, "byteOffset": 48, "byteLength": 32},
+                  {"buffer": 0, "byteOffset": 80, "byteLength": 12}, {"buffer": 0, "byteOffset": 92, "byteLength": 34}],
+  "buffers": [{"byteLength": 126, "uri": "data:application/octet-stream;base64,)" +
+                             Base64(buffer) + R"("}]
+})";
+    const std::filesystem::path file = TempDir("model_scene") / "scene.gltf";
+    std::ofstream(file) << json;
+    EXPECT(renderer::IsModelFile(file.string()) && renderer::IsModelFile("A.GLB") && !renderer::IsModelFile("sponza"));
+    std::string error;
+    const std::optional<renderer::SceneDesc> scene = renderer::MakeScene(file.string(), &error);
+    EXPECT(scene.has_value());
+    if (!scene)
+    {
+        std::fprintf(stderr, "  %s\n", error.c_str());
+        return;
+    }
+    const renderer::Camera& camera = scene->camera;
+    EXPECT(std::abs(camera.position.y - 1.0f) < 1e-5f && std::abs(camera.position.z - 5.0f) < 1e-5f);
+    EXPECT(std::abs(camera.yaw) < 1e-5f && std::abs(camera.pitch) < 1e-5f &&
+           std::abs(camera.verticalFov - 0.5f) < 1e-6f);
+    EXPECT(std::abs(camera.ev100 - 9.5f) < 1e-6f);
+    EXPECT(scene->sky.physical && std::abs(scene->sky.sunElevation - 60.0f) < 1e-3f &&
+           std::abs(scene->sky.sunAzimuth) < 1e-3f);
+    EXPECT(std::abs(scene->sky.sunAngularRadius - 0.5f) < 1e-6f && std::abs(scene->sky.aerosolDepth - 0.2f) < 1e-6f);
+    EXPECT(scene->clouds.enabled && std::abs(scene->clouds.coverage - 0.4f) < 1e-6f && scene->clouds.bottom == 2000.0f);
+    EXPECT(scene->instances.size() == 3); // the quad and two lights
+    const renderer::Material& jade = scene->materials[scene->instances[0].material];
+    EXPECT(jade.name == "Jade" && std::abs(jade.subsurfaceRadius.x - 0.1f) < 1e-6f && jade.emissionNits == 500.0f);
+    // No coat over light beneath the surface: the subsurface light wins.
+    EXPECT(!jade.coat && std::abs(jade.coatColor.y - 0.9f) < 1e-6f && jade.uvScale == 4.0f);
+    EXPECT(jade.textures != renderer::kNoTextures);
+    if (jade.textures != renderer::kNoTextures)
+    {
+        const renderer::MaterialTextures& t = scene->textureSets[jade.textures];
+        EXPECT(t.width == 2 && t.height == 2 && t.color[0] == 0xFF0000FFu); // red, from the buffer's image
+    }
+    const renderer::Instance& bulb = scene->instances[1];
+    const float nits = 100.0f / (3.14159265f * 0.1f * 0.1f);
+    EXPECT(std::abs(scene->materials[bulb.material].emissionNits - nits) < nits * 1e-5f);
+    EXPECT(std::abs(bulb.transform[0][0] - 0.1f) < 1e-6f && std::abs(bulb.transform[1][3] - 3.0f) < 1e-6f);
+    const renderer::Instance& softbox = scene->instances[2];
+    EXPECT(scene->materials[softbox.material].emissionNits == 1000.0f);
+    // The disc's x scaled to 2 m, its -z (emitting) turned down to -y.
+    EXPECT(std::abs(softbox.transform[0][0] - 2.0f) < 1e-5f && std::abs(softbox.transform[1][2] - 1.0f) < 1e-5f);
+    EXPECT(renderer::Validate(*scene).empty());
 }
 
 // An OBJ through ufbx: centimetres to metres by an override, texture coordinates counted from the

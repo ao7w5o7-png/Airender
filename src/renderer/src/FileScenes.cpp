@@ -5,6 +5,7 @@
 
 #include "SceneBuilders.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <format>
@@ -398,16 +399,127 @@ SceneDesc MakeHelmets(const std::filesystem::path& root, std::string* error)
     return scene;
 }
 
+// --- zorah -----------------------------------------------------------------------------------------
+// The geometry export of NVIDIA's RTX Kit Zorah sample (MIT): a palace courtyard of 1.6 billion triangles
+// (19 billion instanced) in 2068 meshes, clustered at many levels of detail (ClusterGeometry.h). The
+// file has positions only and material names: these make physically based materials of the names.
+Material ZorahMaterial(std::string_view name)
+{
+    struct Look
+    {
+        std::string_view word;
+        float3 srgb;
+        float roughness;
+        float metallic;
+    };
+    // The most specific word first. Ornamental metal (grates, the portals' column parts, dormers, rails,
+    // lamps) is gilded brass, as the many gold parts beside it: grey steel at this roughness mirrored the dark
+    // arcades and read as black patches.
+    static const Look kLooks[] = {
+        {"MarbleDarkGrey", {0.16f, 0.16f, 0.17f}, 0.2f, 0.0f},
+        {"Marble", {0.86f, 0.83f, 0.77f}, 0.22f, 0.0f},
+        {"Gold", {1.0f, 0.86f, 0.57f}, 0.3f, 1.0f},
+        {"Copper", {0.45f, 0.66f, 0.58f}, 0.6f, 0.0f}, // oxidised: verdigris
+        {"Oxidised", {0.45f, 0.66f, 0.58f}, 0.6f, 0.0f},
+        {"Grate", {0.94f, 0.84f, 0.6f}, 0.5f, 1.0f},
+        {"Metal", {0.94f, 0.84f, 0.6f}, 0.45f, 1.0f},
+        {"Iron", {0.62f, 0.6f, 0.56f}, 0.6f, 1.0f},
+        {"HandRail", {0.94f, 0.84f, 0.6f}, 0.45f, 1.0f},
+        {"Lamp", {0.94f, 0.84f, 0.6f}, 0.45f, 1.0f},
+        {"DryLEaves", {0.5f, 0.38f, 0.22f}, 0.7f, 0.0f},
+        {"LeafPile", {0.5f, 0.38f, 0.22f}, 0.7f, 0.0f},
+        {"Flower", {0.62f, 0.36f, 0.42f}, 0.6f, 0.0f},
+        {"Hedge", {0.2f, 0.33f, 0.12f}, 0.65f, 0.0f},
+        {"Bush", {0.22f, 0.36f, 0.13f}, 0.65f, 0.0f},
+        {"Leaves", {0.2f, 0.34f, 0.12f}, 0.6f, 0.0f},
+        {"Leaf", {0.2f, 0.34f, 0.12f}, 0.6f, 0.0f},
+        {"Grass", {0.27f, 0.4f, 0.14f}, 0.7f, 0.0f},
+        {"Algae", {0.35f, 0.42f, 0.25f}, 0.7f, 0.0f},
+        {"Tree", {0.24f, 0.36f, 0.14f}, 0.65f, 0.0f},
+        {"Soil", {0.33f, 0.27f, 0.22f}, 0.9f, 0.0f},
+        {"Dirt", {0.36f, 0.3f, 0.24f}, 0.9f, 0.0f},
+        {"Wood", {0.42f, 0.3f, 0.2f}, 0.75f, 0.0f},
+        {"Branches", {0.4f, 0.3f, 0.2f}, 0.8f, 0.0f},
+        {"Firewood", {0.4f, 0.3f, 0.2f}, 0.8f, 0.0f},
+        {"Stem", {0.3f, 0.36f, 0.18f}, 0.7f, 0.0f},
+        {"Mountain", {0.5f, 0.46f, 0.42f}, 0.9f, 0.0f},
+        {"StoneFloor", {0.62f, 0.6f, 0.56f}, 0.75f, 0.0f},
+        {"Stairs", {0.7f, 0.64f, 0.55f}, 0.7f, 0.0f},
+    };
+    Material m;
+    m.baseColor = Srgb(0.78f, 0.7f, 0.58f); // sandstone: walls, arches, columns, domes, cornices
+    m.roughness = 0.7f;
+    for (const Look& look : kLooks)
+    {
+        if (Contains(name, look.word))
+        {
+            m.baseColor = Srgb(look.srgb.x, look.srgb.y, look.srgb.z);
+            m.roughness = look.roughness;
+            m.metallic = look.metallic;
+            break;
+        }
+    }
+    return m;
+}
+
+SceneDesc MakeZorahScene(const std::filesystem::path& root, std::string* error, bool mountains)
+{
+    SceneDesc scene;
+    scene.name = mountains ? "zorah" : "zorah_courtyard";
+    ClusterImportOptions options;
+    options.materialFor = ZorahMaterial;
+    // Fog cards are volumes' stand-ins of the demo (transparent quads): without their shading, walls.
+    options.skipNode = [mountains](std::string_view node)
+    { return node.starts_with("FogCard") || (!mountains && node.starts_with("SM_Mountains")); };
+    if (!ImportClusteredModel(scene, root / "zorah_main_public.v2.gltf", options, error))
+    {
+        return scene;
+    }
+    // The demo's view and sun (its configuration file): eye, target, 60 degrees; sun towards (0.6, 0.7, 0.36).
+    AddSun(scene, 45.0f, 59.0f);
+    LookAt(scene.camera, {55.34291f, 6.4527273f, 0.32432523f}, {46.38051f, 5.7994967f, 0.5308178f});
+    scene.camera.verticalFov = 60.0f * std::numbers::pi_v<float> / 180.0f;
+    scene.camera.ev100 = 14.0f;
+    return scene;
+}
+
+SceneDesc MakeZorah(const std::filesystem::path& root, std::string* error)
+{
+    return MakeZorahScene(root, error, true);
+}
+
+SceneDesc MakeZorahCourtyard(const std::filesystem::path& root, std::string* error)
+{
+    return MakeZorahScene(root, error, false);
+}
+
 struct FileScene
 {
     std::string_view name;
     SceneDesc (*make)(const std::filesystem::path& root, std::string* error);
+    std::string_view assets; // their folder in the assets directory (empty: the name)
 };
 
+// --- harbor ----------------------------------------------------------------------------------------
+// Built in Blender by tools/blender/scenes/harbor.py (`air.py fetch-scenes harbor`): the file is the whole
+// scene, its camera, sun, exposure and clouds included (MakeModelScene, docs/architecture.md §8.25).
+SceneDesc MakeHarbor(const std::filesystem::path& root, std::string* error)
+{
+    std::optional<SceneDesc> scene = MakeModelScene(root / "harbor.glb", error);
+    if (scene)
+    {
+        scene->name = "harbor";
+    }
+    return scene ? std::move(*scene) : SceneDesc{};
+}
+
 const FileScene kFileScenes[] = {
-    {"picapica", MakePicaPica},
-    {"sponza", MakeSponza},
-    {"helmets", MakeHelmets},
+    {"picapica", MakePicaPica, {}},
+    {"sponza", MakeSponza, {}},
+    {"helmets", MakeHelmets, {}},
+    {"zorah", MakeZorah, {}},
+    {"zorah_courtyard", MakeZorahCourtyard, "zorah"},
+    {"harbor", MakeHarbor, {}},
 };
 
 } // namespace
@@ -468,14 +580,15 @@ std::optional<SceneDesc> MakeFileScene(std::string_view name, std::string* error
         {
             continue;
         }
-        const std::filesystem::path root = SceneAssetsDirectory() / scene.name;
+        const std::string_view folder = scene.assets.empty() ? scene.name : scene.assets;
+        const std::filesystem::path root = SceneAssetsDirectory() / folder;
         std::error_code ec;
         if (!std::filesystem::exists(root / ".complete", ec))
         {
             if (error)
             {
                 *error = std::format("scene '{}' needs its assets in {}: run `python3 tools/air.py fetch-scenes {}`",
-                                     name, root.string(), name);
+                                     name, root.string(), folder);
             }
             return std::nullopt;
         }
@@ -508,8 +621,70 @@ std::vector<std::string> SceneNames()
     return names;
 }
 
+std::optional<SceneDesc> MakeModelScene(const std::filesystem::path& file, std::string* error)
+{
+    SceneDesc scene;
+    scene.name = file.stem().string();
+    const std::optional<ImportedModel> model = ImportModel(scene, file, {}, error);
+    if (!model)
+    {
+        return std::nullopt;
+    }
+    auto number = [](const json::Value& object, const char* key, float fallback)
+    {
+        const json::Value* v = object.Find(key);
+        return v ? float(v->AsNumber(fallback)) : fallback;
+    };
+    const json::Value& settings = model->settings;
+    if (model->sun)
+    {
+        constexpr float kDegrees = 180.0f / std::numbers::pi_v<float>;
+        const float3 d = *model->sun;
+        AddSun(scene, std::asin(std::clamp(d.y, -1.0f, 1.0f)) * kDegrees, std::atan2(d.x, d.z) * kDegrees);
+        scene.sky.sunAngularRadius = number(model->sunSettings, "angularRadius", scene.sky.sunAngularRadius);
+        scene.sky.aerosolDepth = number(settings, "aerosolDepth", scene.sky.aerosolDepth);
+        scene.sky.altitude = number(settings, "altitude", scene.sky.altitude);
+        scene.sky.groundAlbedo = number(settings, "groundAlbedo", scene.sky.groundAlbedo);
+        if (const json::Value* clouds = settings.Find("clouds"); clouds && clouds->IsObject())
+        {
+            scene.clouds.enabled = true;
+            scene.clouds.coverage = number(*clouds, "coverage", scene.clouds.coverage);
+            scene.clouds.bottom = number(*clouds, "bottom", scene.clouds.bottom);
+            scene.clouds.top = std::max(number(*clouds, "top", scene.clouds.top), scene.clouds.bottom + 100.0f);
+        }
+    }
+    else
+    {
+        // Without a sun: the uniform environment the settings give (nits), else an overcast one.
+        const json::Value* environment = settings.Find("environment");
+        const bool given = environment && environment->AsArray().size() == 3;
+        scene.environment =
+            given ? float3(float(environment->AsArray()[0].AsNumber()), float(environment->AsArray()[1].AsNumber()),
+                           float(environment->AsArray()[2].AsNumber()))
+                  : float3(1000.0f);
+    }
+    if (model->camera)
+    {
+        scene.camera = *model->camera;
+    }
+    else
+    {
+        // A view of the whole model from above one corner.
+        const float3 centre = (model->boundsMin + model->boundsMax) * 0.5f;
+        const float radius = std::max(hlsl::length(model->boundsMax - model->boundsMin) * 0.5f, 0.01f);
+        LookAt(scene.camera, centre + hlsl::normalize(float3(0.8f, 0.5f, 1.2f)) * radius * 2.2f, centre);
+        scene.camera.verticalFov = 0.7f;
+    }
+    scene.camera.ev100 = number(settings, "ev100", model->sun ? 14.0f : 10.0f);
+    return scene;
+}
+
 std::optional<SceneDesc> MakeScene(std::string_view name, std::string* error)
 {
+    if (IsModelFile(name))
+    {
+        return MakeModelScene(std::string(name), error);
+    }
     if (std::optional<SceneDesc> builtin = MakeBuiltinScene(name))
     {
         return builtin;

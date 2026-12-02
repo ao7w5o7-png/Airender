@@ -5,10 +5,15 @@
 // The including code defines, before including this file:
 //   HitInfo       TraceClosest(float3 origin, float3 direction, uint bounce)
 //   bool          TraceVisible(float3 origin, float3 direction, float tMax)
+//   float         SunVisibility(float3 origin, float3 direction, float3 normal, uint bounce)
+//                                                     the part of the sun's disc a surface vertex sees (a
+//                                                     shadow ray; or the shadow maps of a rasterized first
+//                                                     surface, PathTracerKernel.hlsli)
 //   InstanceData  LoadInstance(uint instance)
 //   uint          LoadInstanceLight(uint instance)   first light-list entry, kInvalidIndex if none
-//   uint          LoadIndex(InstanceData instance, uint index)
-//   Vertex        LoadVertex(InstanceData instance, uint index)
+//   void          LoadTriangle(InstanceData instance, uint primitive, out Vertex v0, out Vertex v1, out Vertex v2,
+//                              out uint material)   a hit's triangle (HitInfo::primitive, ClusterHitPrimitive)
+//                                                   and its material: a mesh's or a clustered mesh's
 //   MaterialData  LoadMaterial(uint material)
 //   TextureSetData LoadTextureSet(uint table, uint set)  a material's textures (IntegratorParams::textureSets)
 //   float4        MaterialTextureSample(uint texture, float2 uv)  one of them, bilinear, repeating
@@ -146,7 +151,25 @@ struct IntegratorParams
     float nrcSpread;       // kFlagNrc: NrcData::spread
     uint nrcSlot;          // kFlagNrcTrain: the path's first training record
     uint nrcRecords;       // training records per path
+    // Path regularization (Kaplanyan and Dachsbacher 2013), 0: none. A vertex after the first is at least this
+    // share of the roughest vertex before it as rough (Regularize).
+    float regularization;
+    // kFlagTextureFilter: the camera rays' angle per pixel (radians), for the first surface's footprint; 0: the
+    // textures at level 0.
+    float pixelSpread;
 };
+
+// Path regularization: light that only a narrow lobe leads to after a rough bounce (the low sun mirrored by
+// water onto a wall, seen again in the water; a glossy floor's caustic) reaches a path as a rare spike that
+// no sample count or denoiser smooths. Making the narrow lobe at least as rough as the path before it spreads
+// that light over directions a path finds. Biased (such caustics blur), but the energy stays: the GGX lobes
+// keep their multiple-scattering compensation at any roughness.
+void Regularize(AIR_INOUT(BsdfMaterial) m, float roughness)
+{
+    m.roughness = max(m.roughness, roughness);
+    m.coatRoughness = max(m.coatRoughness, roughness);
+    m.flakeRoughness = max(m.flakeRoughness, roughness);
+}
 
 struct Surface
 {
@@ -440,15 +463,21 @@ AIR_CONST uint kSurfaceGeometry = 0u; // none: the material's constants and the 
 AIR_CONST uint kSurfaceDetail = 1u;
 AIR_CONST uint kSurfaceCoarse = 2u;
 
+// A perceptual roughness whose GGX alpha^2 grows by `add`.
+float WidenRoughness(float roughness, float add)
+{
+    float alpha = roughness * roughness;
+    return saturate(sqrt(sqrt(alpha * alpha + add)));
+}
+
 Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, uint textures)
 {
     InstanceData instance = LoadInstance(hit.instance);
-    uint i0 = LoadIndex(instance, hit.primitive * 3u);
-    uint i1 = LoadIndex(instance, hit.primitive * 3u + 1u);
-    uint i2 = LoadIndex(instance, hit.primitive * 3u + 2u);
-    Vertex v0 = LoadVertex(instance, i0);
-    Vertex v1 = LoadVertex(instance, i1);
-    Vertex v2 = LoadVertex(instance, i2);
+    Vertex v0;
+    Vertex v1;
+    Vertex v2;
+    uint materialIndex;
+    LoadTriangle(instance, hit.primitive, v0, v1, v2, materialIndex);
     float b1 = hit.barycentrics.x;
     float b2 = hit.barycentrics.y;
     float b0 = 1.0f - b1 - b2;
@@ -467,7 +496,7 @@ Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, u
                                         objectNormal, 0.0f));
     s.shadingNormal = dot(ns, s.geometricNormal) < 0.0f ? -ns : ns;
 
-    MaterialData m = LoadMaterial(instance.materialIndex);
+    MaterialData m = LoadMaterial(materialIndex);
     s.material.baseColor = m.baseColor;
     s.material.roughness = m.roughness;
     s.material.metallic = m.metallic;
@@ -477,6 +506,8 @@ Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, u
     s.material.flakes = m.flakes;
     s.material.flakeRoughness = m.flakeRoughness;
     s.material.flakeColor = m.flakeColor;
+    // The first surface (the trace's, or ReSTIR's reading of it) of a mirror whose reflection is drawn elsewhere.
+    s.material.mirror = (params.flags & kFlagMirrorElsewhere) != 0u && textures != kSurfaceCoarse ? m.mirror : 0u;
     // The coat's random walks (kCoatRandomWalk): new for every hit and frame, the same wherever the
     // frame loads the hit again.
     s.material.coatSeed = Pcg(hit.instance * 0x9e3779b9u ^ Pcg(hit.primitive ^ Pcg(asuint(hit.barycentrics.x) ^
@@ -484,14 +515,29 @@ Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, u
                                                                                     params.textureSeed))));
     if (m.textureSet != kInvalidIndex && textures != kSurfaceGeometry)
     {
-        // The textures at the hit's texture coordinates (level 0: a path has no footprint to filter by).
+        // The textures at the hit's texture coordinates: at level 0 (a path has no footprint to filter by; the
+        // samples filter as they accumulate), but for the camera's first surface in real time.
         float2 uv0 = float2(v0.u, v0.v) * m.uvScale;
         float2 uv1 = float2(v1.u, v1.v) * m.uvScale;
         float2 uv2 = float2(v2.u, v2.v) * m.uvScale;
         TextureSetData set = LoadTextureSet(params.textureSets, m.textureSet);
         float2 uv = uv0 * b0 + uv1 * b1 + uv2 * b2;
+        float2 d1 = uv1 - uv0;
+        float2 d2 = uv2 - uv0;
+        float det = d1.x * d2.y - d1.y * d2.x;
         float4 color;
         float4 surface;
+        float spread = 0.0f; // of the normals the footprint covers (TextureSetData::spread)
+        float slant = 1.0f;  // |cos| of the ray to the surface
+        float3 e1 = p1 - p0;
+        float3 e2 = p2 - p0;
+        float g11 = dot(e1, e1);
+        float g12 = dot(e1, e2);
+        float g22 = dot(e2, e2);
+        float gram = g11 * g22 - g12 * g12;
+        // (A neural set has no spread texture: it filters stochastically, NeuralTextureSample.)
+        bool footprint = textures == kSurfaceDetail && params.pixelSpread > 0.0f && set.spread != kInvalidIndex &&
+                         abs(det) > 1e-12f && gram > 1e-20f;
 #if AIR_PT_NTC
         if (textures == kSurfaceDetail && set.latents != kInvalidIndex)
         {
@@ -504,6 +550,30 @@ Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, u
         }
         else
 #endif
+        if (footprint)
+        {
+            // The pixel's footprint (a ray cone, Akenine-Moller et al. 2021): a disc as wide as the cone at the
+            // hit, stretched along the ray's slant over the surface (16 times at most), its axes taken to texture
+            // coordinates through the triangle's mapping (in-plane X = a e1 + b e2 -> a d1 + b d2).
+            float3 n = s.geometricNormal;
+            float width = hit.t * params.pixelSpread;
+            slant = abs(dot(rayDirection, n));
+            float3 along = rayDirection - n * dot(rayDirection, n);
+            along = dot(along, along) > 1e-12f ? normalize(along) : normalize(e1);
+            float3 across = cross(n, along);
+            float3 axes[2] = {along * (width / max(slant, 1.0f / 16.0f)), across * width}; // the filter takes 16
+            float2 grad[2];
+            for (uint k = 0u; k < 2u; ++k)
+            {
+                float a = (g22 * dot(axes[k], e1) - g12 * dot(axes[k], e2)) / gram;
+                float b = (g11 * dot(axes[k], e2) - g12 * dot(axes[k], e1)) / gram;
+                grad[k] = d1 * a + d2 * b;
+            }
+            color = MaterialTextureSampleGrad(set.color, uv, grad[0], grad[1]);
+            surface = MaterialTextureSampleGrad(set.surface, uv, grad[0], grad[1]);
+            spread = MaterialNormalSpread(set.spread, uv, grad[0], grad[1]);
+        }
+        else
         {
             color = MaterialTextureSample(set.color, uv);
             surface = MaterialTextureSample(set.surface, uv);
@@ -511,11 +581,20 @@ Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, u
         s.material.baseColor *= float3(color.x, color.y, color.z);
         s.material.roughness = saturate(s.material.roughness * surface.z);
         s.material.metallic = saturate(s.material.metallic * surface.w);
+        if (spread > 0.0f)
+        {
+            // The normals the footprint averages widen the lobes (Tokuyoshi and Kaplanyan 2019): alpha^2 grows by
+            // twice their variance (1 - |mean|^2 = spread^2), at most by 0.18, and only so far that the lobe stays
+            // above the horizon (alpha within the reflection's elevation, about the slant): an isotropic lobe
+            // widened at a grazing view sends most of the light into the surface, where waves would reflect it
+            // again (distant water lost its reflection, at roughness 0.4 more than half of it).
+            float widen = min(2.0f * spread * spread, min(0.18f, 0.25f * slant * slant));
+            s.material.roughness = WidenRoughness(s.material.roughness, widen);
+            s.material.coatRoughness = WidenRoughness(s.material.coatRoughness, widen);
+            s.material.flakeRoughness = WidenRoughness(s.material.flakeRoughness, widen);
+        }
         // The normal map in the triangle's tangent frame (along increasing u and v), around the
         // shading normal.
-        float2 d1 = uv1 - uv0;
-        float2 d2 = uv2 - uv0;
-        float det = d1.x * d2.y - d1.y * d2.x;
         float2 bend = float2(surface.x, surface.y) * 2.0f - 1.0f;
         if (abs(det) > 1e-12f && (bend.x != 0.0f || bend.y != 0.0f))
         {
@@ -959,6 +1038,7 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
     // left: ReSTIR's estimates at the first surface do not cover it (they see the specular lobes).
     bool beneath = false;
     float lobeProbability = 1.0f; // of the first vertex's lobes the path took (ReSTIR GI's pdf)
+    float pathRoughness = 0.0f;   // the least roughness of the vertices to come (params.regularization)
 
     for (uint bounce = 0u; bounce <= params.maxBounces + events; ++bounce)
     {
@@ -1143,6 +1223,10 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
             break;
         }
         Surface s = LoadSurface(hit, direction, params, bounce == 0u ? kSurfaceDetail : kSurfaceCoarse);
+        if (bounce > 0u)
+        {
+            Regularize(s.material, pathRoughness);
+        }
         if (bounce == 0u)
         {
             result.hit = true;
@@ -1421,10 +1505,11 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
             if (dot(wi, ng) > 0.0f)
             {
                 BsdfEval e = EvaluateSurfaceBsdf(s.material, woLocal, ngLocal, ToLocal(frame, wi));
-                if (any(e.fCos) && TraceVisible(rayOrigin, wi, 1e30f))
+                float visible = any(e.fCos) ? SunVisibility(rayOrigin, wi, ng, bounce) : 0.0f;
+                if (visible > 0.0f)
                 {
                     // One estimate after the other: the operands of * are unsequenced in C++.
-                    float transmittance = CloudSunTransmittance(params, rayOrigin, wi, seed);
+                    float transmittance = visible * CloudSunTransmittance(params, rayOrigin, wi, seed);
                     transmittance *= SunTransmittance(params, rayOrigin, wi, seed);
                     float3 sunRadiance = params.sky.sunRadiance * transmittance;
                     float weight = PowerHeuristic(sunPdf, e.pdf);
@@ -1471,6 +1556,12 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
             break; // shading normal sent the ray into the surface
         }
         throughput *= bs.weight;
+        if (params.regularization > 0.0f)
+        {
+            // This vertex's roughness as the lobe it took: a diffuse bounce is as rough as it gets.
+            float diffuse = saturate(Luminance(bs.diffuseWeight) / max(Luminance(bs.weight), 1e-30f));
+            pathRoughness = max(pathRoughness, params.regularization * lerp(s.material.roughness, 1.0f, diffuse));
+        }
         if (bounce == 0u && !beneath)
         {
             reflected = true;

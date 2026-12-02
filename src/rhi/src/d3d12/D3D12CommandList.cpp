@@ -14,35 +14,41 @@ namespace air::rhi::d3d12
 
 D3D12CommandList::~D3D12CommandList()
 {
-    if (mContext)
+    if (mNative)
     {
         if (mRecording)
         {
             mList->Close();
         }
-        mDevice.ReleaseContext(mQueue, std::move(mContext)); // never submitted: reusable right away
+        // Never submitted: both are reusable at once (the allocator's fence is an old one).
+        mDevice.ReleaseList(mQueue, std::move(mNative));
+        mDevice.ReleaseAllocator(mQueue, std::move(mAllocator));
     }
 }
 
 void D3D12CommandList::Begin()
 {
     AIR_CHECK(!mRecording, "Begin() on a command list that is already recording");
-    if (!mContext)
+    if (!mNative)
     {
-        mContext = mDevice.AcquireContext(mQueue);
+        mAllocator = mDevice.AcquireAllocator(mQueue);
+        mNative = mDevice.AcquireList(mQueue);
     }
-    AIR_D3D12_CHECK(mContext->allocator->Reset());
-    AIR_D3D12_CHECK(mContext->list->Reset(mContext->allocator.Get(), nullptr));
-    mList = mContext->list.Get();
+    AIR_D3D12_CHECK(mAllocator->allocator->Reset());
+    AIR_D3D12_CHECK(mNative->list->Reset(mAllocator->allocator.Get(), nullptr));
+    mList = mNative->list.Get();
     mRecording = true;
     mRootStateBound = false;
     mEventDepth = 0;
     mRayTracingPipeline = nullptr;
+    mGraphicsPipeline = false;
     mCapture = mDevice.CaptureEnabled();
     mTimestamps = mQueue == QueueType::Copy ? nullptr : mDevice.CurrentTimestampFrame();
     mTimestampBlocks.clear();
     mOpenScopes.clear();
     mClosedScopes.clear();
+    mNative->passNames.clear(); // the memory stays with the pooled list
+    mNative->passEnds.clear();
 }
 
 void D3D12CommandList::End()
@@ -65,11 +71,11 @@ void D3D12CommandList::End()
     mRecording = false;
 }
 
-std::unique_ptr<CommandContext> D3D12CommandList::DetachContext()
+D3D12CommandList::Recording D3D12CommandList::DetachRecording()
 {
     AIR_CHECK(!mRecording, "Submit() of a command list that is still recording (missing End())");
     mList = nullptr;
-    return std::move(mContext);
+    return {std::move(mAllocator), std::move(mNative)};
 }
 
 void D3D12CommandList::BindRootState()
@@ -88,24 +94,26 @@ void D3D12CommandList::BindRootState()
     mRootStateBound = true;
 }
 
-void D3D12CommandList::Capture(std::string text)
-{
-    if (mCapture)
-    {
-        mCaptured.push_back(std::move(text));
-    }
-}
-
 void D3D12CommandList::Barriers(std::span<const Barrier> barriers)
 {
-    std::vector<D3D12_RESOURCE_BARRIER> native;
-    native.reserve(barriers.size() * 2);
+    // On the stack, handed to the list in batches: no allocation per call.
+    D3D12_RESOURCE_BARRIER native[64];
+    u32 count = 0;
+    auto push = [&](const D3D12_RESOURCE_BARRIER& b)
+    {
+        if (count == std::size(native))
+        {
+            mList->ResourceBarrier(count, native); // in order, as one call would
+            count = 0;
+        }
+        native[count++] = b;
+    };
     auto uavBarrier = [&](ID3D12Resource* resource)
     {
         D3D12_RESOURCE_BARRIER b = {};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
         b.UAV.pResource = resource;
-        native.push_back(b);
+        push(b);
     };
     auto transition = [&](ID3D12Resource* resource, Access before, Access after)
     {
@@ -119,7 +127,10 @@ void D3D12CommandList::Barriers(std::span<const Barrier> barriers)
         const D3D12_RESOURCE_STATES to = ToStates(after);
         if (from == to)
         {
-            if (to == D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+            // Acceleration structure memory never leaves its state: a build and its use are ordered by a
+            // UAV barrier, like UAV writes.
+            if (to == D3D12_RESOURCE_STATE_UNORDERED_ACCESS ||
+                (to == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE && IsWriteAccess(before)))
             {
                 uavBarrier(resource);
             }
@@ -131,7 +142,7 @@ void D3D12CommandList::Barriers(std::span<const Barrier> barriers)
         b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         b.Transition.StateBefore = from;
         b.Transition.StateAfter = to;
-        native.push_back(b);
+        push(b);
     };
 
     for (const Barrier& barrier : barriers)
@@ -150,11 +161,14 @@ void D3D12CommandList::Barriers(std::span<const Barrier> barriers)
                 D3D12_RESOURCE_BARRIER aliasing = {};
                 aliasing.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
                 aliasing.Aliasing.pResourceAfter = texture->resource.Get();
-                native.push_back(aliasing);
+                push(aliasing);
             }
             transition(texture->resource.Get(), barrier.before, barrier.after);
-            Capture(std::format("Barrier tex '{}' {} -> {}{}", texture->desc.debugName, ToString(barrier.before),
-                                ToString(barrier.after), barrier.discard ? " discard" : ""));
+            if (mCapture) // the arguments format (allocate) before Capture() could look
+            {
+                Capture("Barrier tex '{}' {} -> {}{}", texture->desc.debugName, ToString(barrier.before),
+                        ToString(barrier.after), barrier.discard ? " discard" : "");
+            }
             break;
         }
         case Barrier::Type::Buffer:
@@ -172,11 +186,26 @@ void D3D12CommandList::Barriers(std::span<const Barrier> barriers)
                 D3D12_RESOURCE_BARRIER aliasing = {};
                 aliasing.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
                 aliasing.Aliasing.pResourceAfter = buffer->resource.Get();
-                native.push_back(aliasing);
+                push(aliasing);
             }
-            transition(buffer->resource.Get(), barrier.before, barrier.after);
-            Capture(std::format("Barrier buf '{}' {} -> {}", buffer->desc.debugName, ToString(barrier.before),
-                                ToString(barrier.after)));
+            if (Any(buffer->desc.usage & BufferUsage::AccelStructStorage))
+            {
+                // Acceleration structure memory is created in its state and never leaves it: what orders
+                // its builds and uses is a UAV barrier.
+                if (IsWriteAccess(barrier.before) || IsWriteAccess(barrier.after))
+                {
+                    uavBarrier(buffer->resource.Get());
+                }
+            }
+            else
+            {
+                transition(buffer->resource.Get(), barrier.before, barrier.after);
+            }
+            if (mCapture)
+            {
+                Capture("Barrier buf '{}' {} -> {}", buffer->desc.debugName, ToString(barrier.before),
+                        ToString(barrier.after));
+            }
             break;
         }
         case Barrier::Type::AccelStruct:
@@ -190,21 +219,21 @@ void D3D12CommandList::Barriers(std::span<const Barrier> barriers)
         {
             D3D12_RESOURCE_BARRIER aliasing = {};
             aliasing.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
-            native.push_back(aliasing);
+            push(aliasing);
             break;
         }
         }
     }
-    if (!native.empty())
+    if (count > 0)
     {
-        mList->ResourceBarrier(UINT(native.size()), native.data());
+        mList->ResourceBarrier(count, native);
     }
 }
 
 void D3D12CommandList::ConvertMatrices(std::span<const MatrixConversion> conversions)
 {
 #if AIR_D3D12_LINEAR_ALGEBRA
-    AIR_CHECK(mContext->preview, "ConvertMatrices needs DeviceCaps::linearAlgebra");
+    AIR_CHECK(mNative->preview, "ConvertMatrices needs DeviceCaps::linearAlgebra");
     std::vector<D3D12_LINEAR_ALGEBRA_MATRIX_CONVERSION_INFO> infos;
     infos.reserve(conversions.size());
     for (const MatrixConversion& c : conversions)
@@ -232,11 +261,10 @@ void D3D12CommandList::ConvertMatrices(std::span<const MatrixConversion> convers
                   "ConvertMatrices: {}x{} matrix out of the bounds of '{}' or '{}'", c.rows, c.columns,
                   src->desc.debugName, dst->desc.debugName);
         infos.push_back(info);
-        Capture(std::format("ConvertMatrix {}x{} '{}'+{} {} <- '{}'+{} {}", c.rows, c.columns, dst->desc.debugName,
-                            c.dstOffset, ToString(c.dstLayout), src->desc.debugName, c.srcOffset,
-                            ToString(c.srcLayout)));
+        Capture("ConvertMatrix {}x{} '{}'+{} {} <- '{}'+{} {}", c.rows, c.columns, dst->desc.debugName, c.dstOffset,
+                ToString(c.dstLayout), src->desc.debugName, c.srcOffset, ToString(c.srcLayout));
     }
-    mContext->preview->ConvertLinearAlgebraMatrix(infos.data(), UINT(infos.size()));
+    mNative->preview->ConvertLinearAlgebraMatrix(infos.data(), UINT(infos.size()));
 #else
     (void)conversions;
     AIR_CHECK(false, "ConvertMatrices needs the preview Agility SDK (AIR_D3D12_PREVIEW)");
@@ -254,7 +282,7 @@ void D3D12CommandList::CopyBuffer(BufferHandle dst, u64 dstOffset, BufferHandle 
               "CopyBuffer: '{}' is Immutable, written only on the copy queue", d->desc.debugName);
     mList->CopyBufferRegion(d->resource.Get(), d->packed.offset + dstOffset, s->resource.Get(),
                             s->packed.offset + srcOffset, size);
-    Capture(std::format("CopyBuffer '{}' <- '{}' ({} bytes)", d->desc.debugName, s->desc.debugName, size));
+    Capture("CopyBuffer '{}' <- '{}' ({} bytes)", d->desc.debugName, s->desc.debugName, size);
 }
 
 namespace
@@ -294,10 +322,14 @@ void D3D12CommandList::CopyBufferToTexture(TextureHandle dst, u32 mip, u32 layer
     from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     from.PlacedFootprint = Footprint(t->desc, mip, srcOffset);
     mList->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
-    Capture(layer == 0
-                ? std::format("CopyBufferToTexture '{}' mip {} <- '{}'", t->desc.debugName, mip, b->desc.debugName)
-                : std::format("CopyBufferToTexture '{}' mip {} layer {} <- '{}'", t->desc.debugName, mip, layer,
-                              b->desc.debugName));
+    if (layer == 0)
+    {
+        Capture("CopyBufferToTexture '{}' mip {} <- '{}'", t->desc.debugName, mip, b->desc.debugName);
+    }
+    else
+    {
+        Capture("CopyBufferToTexture '{}' mip {} layer {} <- '{}'", t->desc.debugName, mip, layer, b->desc.debugName);
+    }
 }
 
 void D3D12CommandList::CopyTextureToBuffer(BufferHandle dst, u64 dstOffset, TextureHandle src, u32 mip)
@@ -319,7 +351,7 @@ void D3D12CommandList::CopyTextureToBuffer(BufferHandle dst, u64 dstOffset, Text
     from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     from.SubresourceIndex = mip;
     mList->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
-    Capture(std::format("CopyTextureToBuffer '{}' <- '{}' mip {}", b->desc.debugName, t->desc.debugName, mip));
+    Capture("CopyTextureToBuffer '{}' <- '{}' mip {}", b->desc.debugName, t->desc.debugName, mip);
 }
 
 void D3D12CommandList::CopyTexture(TextureHandle dst, TextureHandle src)
@@ -328,7 +360,7 @@ void D3D12CommandList::CopyTexture(TextureHandle dst, TextureHandle src)
     D3D12Texture* s = mDevice.Texture(src);
     AIR_CHECK(d && s, "CopyTexture: invalid texture");
     mList->CopyResource(d->resource.Get(), s->resource.Get());
-    Capture(std::format("CopyTexture '{}' <- '{}'", d->desc.debugName, s->desc.debugName));
+    Capture("CopyTexture '{}' <- '{}'", d->desc.debugName, s->desc.debugName);
 }
 
 void D3D12CommandList::ClearTexture(TextureHandle handle, const float color[4])
@@ -349,7 +381,7 @@ void D3D12CommandList::ClearTexture(TextureHandle handle, const float color[4])
         mList->ClearUnorderedAccessViewFloat(D3D12_GPU_DESCRIPTOR_HANDLE{handles.gpu}, mDevice.GetUavCpuMirror(uav),
                                              t->resource.Get(), color, 0, nullptr);
     }
-    Capture(std::format("ClearTexture '{}'", t->desc.debugName));
+    Capture("ClearTexture '{}'", t->desc.debugName);
 }
 
 void D3D12CommandList::SetPipeline(PipelineHandle handle)
@@ -367,7 +399,8 @@ void D3D12CommandList::SetPipeline(PipelineHandle handle)
         mList->SetPipelineState(pipeline->pso.Get());
         mRayTracingPipeline = nullptr;
     }
-    Capture(std::format("SetPipeline '{}'", pipeline->name));
+    mGraphicsPipeline = pipeline->graphics;
+    Capture("SetPipeline '{}'", pipeline->name);
 }
 
 void D3D12CommandList::PushConstants(const void* data, u32 size)
@@ -377,13 +410,20 @@ void D3D12CommandList::PushConstants(const void* data, u32 size)
     BindRootState();
     u32 words[kRootConstantCount] = {};
     std::memcpy(words, data, size);
-    mList->SetComputeRoot32BitConstants(0, (size + 3) / 4, words, 0);
+    if (mGraphicsPipeline)
+    {
+        mList->SetGraphicsRoot32BitConstants(0, (size + 3) / 4, words, 0);
+    }
+    else
+    {
+        mList->SetComputeRoot32BitConstants(0, (size + 3) / 4, words, 0);
+    }
 }
 
 void D3D12CommandList::Dispatch(u32 x, u32 y, u32 z)
 {
     mList->Dispatch(x, y, z);
-    Capture(std::format("Dispatch {}x{}x{}", x, y, z));
+    Capture("Dispatch {}x{}x{}", x, y, z);
 }
 
 void D3D12CommandList::DispatchIndirect(BufferHandle args, u64 offset)
@@ -395,7 +435,7 @@ void D3D12CommandList::DispatchIndirect(BufferHandle args, u64 offset)
     AIR_CHECK(offset % 4 == 0 && offset + 12 <= b->desc.size, "DispatchIndirect: offset {} out of '{}' ({} bytes)",
               offset, b->desc.debugName, b->desc.size);
     mList->ExecuteIndirect(mDevice.DispatchSignature(), 1, b->resource.Get(), b->packed.offset + offset, nullptr, 0);
-    Capture(std::format("DispatchIndirect '{}' +{}", b->desc.debugName, offset));
+    Capture("DispatchIndirect '{}' +{}", b->desc.debugName, offset);
 }
 
 void D3D12CommandList::DispatchRays(u32 width, u32 height, u32 depth)
@@ -409,7 +449,7 @@ void D3D12CommandList::DispatchRays(u32 width, u32 height, u32 depth)
     desc.Height = height;
     desc.Depth = depth;
     mList->DispatchRays(&desc);
-    Capture(std::format("DispatchRays {}x{}x{}", width, height, depth));
+    Capture("DispatchRays {}x{}x{}", width, height, depth);
 }
 
 void D3D12CommandList::BeginRenderPass(TextureHandle target, const float* clearColor)
@@ -427,12 +467,96 @@ void D3D12CommandList::BeginRenderPass(TextureHandle target, const float* clearC
     {
         mList->ClearRenderTargetView(rtv, clearColor, 0, nullptr);
     }
-    Capture(std::format("BeginRenderPass '{}'", t->desc.debugName));
+    Capture("BeginRenderPass '{}'", t->desc.debugName);
 }
 
 void D3D12CommandList::EndRenderPass()
 {
     Capture("EndRenderPass");
+}
+
+void D3D12CommandList::BeginRendering(const RenderingDesc& desc)
+{
+    AIR_CHECK(mQueue == QueueType::Graphics, "BeginRendering on the {} queue", ToString(mQueue));
+    AIR_CHECK(desc.colorCount <= RenderingDesc::kMaxColors && (desc.colorCount > 0 || desc.depth.IsValid()),
+              "BeginRendering: {} render targets{}", desc.colorCount, desc.depth.IsValid() ? " and depth" : "");
+    BindRootState();
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvs[RenderingDesc::kMaxColors] = {};
+    u32 width = desc.width;
+    u32 height = desc.height;
+    for (u32 i = 0; i < desc.colorCount; ++i)
+    {
+        rtvs[i] = mDevice.GetRtv(desc.colors[i]);
+        if (width == 0)
+        {
+            width = mDevice.Texture(desc.colors[i])->desc.width;
+            height = mDevice.Texture(desc.colors[i])->desc.height;
+        }
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE dsv = {};
+    if (desc.depth.IsValid())
+    {
+        dsv = mDevice.GetDsv(desc.depth, desc.depthLayer, desc.depthReadOnly);
+        if (width == 0)
+        {
+            width = mDevice.Texture(desc.depth)->desc.width;
+            height = mDevice.Texture(desc.depth)->desc.height;
+        }
+    }
+    mList->OMSetRenderTargets(desc.colorCount, rtvs, FALSE, desc.depth.IsValid() ? &dsv : nullptr);
+    const D3D12_VIEWPORT viewport = {0, 0, float(width), float(height), 0, 1};
+    const D3D12_RECT scissor = {0, 0, LONG(width), LONG(height)};
+    mList->RSSetViewports(1, &viewport);
+    mList->RSSetScissorRects(1, &scissor);
+    mList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    if (desc.clearColor)
+    {
+        for (u32 i = 0; i < desc.colorCount; ++i)
+        {
+            mList->ClearRenderTargetView(rtvs[i], desc.clearColor, 0, nullptr);
+        }
+    }
+    if (desc.depth.IsValid() && desc.clearDepth)
+    {
+        mList->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, desc.depthClear, 0, 0, nullptr);
+    }
+    Capture("BeginRendering {} targets{} {}x{}", desc.colorCount, desc.depth.IsValid() ? " and depth" : "", width,
+            height);
+}
+
+void D3D12CommandList::EndRendering()
+{
+    mList->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+    Capture("EndRendering");
+}
+
+void D3D12CommandList::Draw(u32 vertexCount, u32 instanceCount, u32 firstVertex, u32 firstInstance)
+{
+    AIR_CHECK(mGraphicsPipeline, "Draw without a graphics pipeline");
+    mList->DrawInstanced(vertexCount, instanceCount, firstVertex, firstInstance);
+    Capture("Draw {} x{}", vertexCount, instanceCount);
+}
+
+void D3D12CommandList::DispatchMesh(u32 x, u32 y, u32 z)
+{
+    AIR_CHECK(mGraphicsPipeline && mNative->list6, "DispatchMesh without a mesh pipeline on a mesh shader device");
+    mNative->list6->DispatchMesh(x, y, z);
+    Capture("DispatchMesh {}x{}x{}", x, y, z);
+}
+
+void D3D12CommandList::DispatchMeshIndirect(BufferHandle args, u64 offset)
+{
+    AIR_CHECK(mGraphicsPipeline && mNative->list6,
+              "DispatchMeshIndirect without a mesh pipeline on a mesh shader device");
+    D3D12Buffer* b = mDevice.Buffer(args);
+    AIR_CHECK(b, "DispatchMeshIndirect: invalid buffer");
+    AIR_CHECK(Any(b->desc.usage & BufferUsage::Indirect), "DispatchMeshIndirect: '{}' lacks BufferUsage::Indirect",
+              b->desc.debugName);
+    AIR_CHECK(offset % 4 == 0 && offset + 12 <= b->desc.size, "DispatchMeshIndirect: offset {} out of '{}' ({} bytes)",
+              offset, b->desc.debugName, b->desc.size);
+    mList->ExecuteIndirect(mDevice.DispatchMeshSignature(), 1, b->resource.Get(), b->packed.offset + offset, nullptr,
+                           0);
+    Capture("DispatchMeshIndirect '{}' +{}", b->desc.debugName, offset);
 }
 
 u32 D3D12CommandList::AllocateTimestamp()
@@ -451,16 +575,25 @@ u32 D3D12CommandList::AllocateTimestamp()
 
 void D3D12CommandList::BeginEvent(std::string_view name)
 {
-    ++mEventDepth;
-    std::string text(name);
+    if (mEventDepth++ == 0)
+    {
+        // A render graph pass: the device's crash context lists it.
+        mNative->passNames.append(name);
+        mNative->passEnds.push_back(u32(mNative->passNames.size()));
+    }
+    // Null-terminated on the stack (long names are cut): no allocation per event.
+    char text[256];
+    const size_t length = std::min(name.size(), sizeof(text) - 1);
+    std::memcpy(text, name.data(), length);
+    text[length] = '\0';
 #if AIR_WITH_PIX
     // PIX's own event format (also a CPU timing event), one colour per feature: the name up to its first '.'.
     const std::string_view feature = name.substr(0, name.find('.'));
     const BYTE colour = BYTE(std::hash<std::string_view>{}(feature));
-    PIXBeginEvent(mList, PIX_COLOR_INDEX(colour), "%s", text.c_str());
+    PIXBeginEvent(mList, PIX_COLOR_INDEX(colour), "%s", text);
 #else
     // PIX convention: metadata 1 = ANSI string (also shown by RenderDoc and Nsight).
-    mList->BeginEvent(1, text.c_str(), UINT(text.size() + 1));
+    mList->BeginEvent(1, text, UINT(length + 1));
 #endif
     if (mTimestamps)
     {
@@ -469,9 +602,9 @@ void D3D12CommandList::BeginEvent(std::string_view name)
         {
             mList->EndQuery(mTimestamps->queues[size_t(mQueue)].heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, index);
         }
-        mOpenScopes.push_back({std::move(text), index});
+        mOpenScopes.push_back({std::string(name), index}); // profiling only
     }
-    Capture(std::format("BeginEvent '{}'", name));
+    Capture("BeginEvent '{}'", name);
 }
 
 void D3D12CommandList::EndEvent()

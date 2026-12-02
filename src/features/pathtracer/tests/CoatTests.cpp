@@ -40,8 +40,9 @@ air::pt::Direction FromCos(float mu, float phi = 0.0f)
 } // namespace
 
 // A coat over a white base that absorbs nothing reflects all the light (the interface's single
-// scattering loses a little at grazing angles when rough): the walk neither loses nor creates energy
-// on its way between the interface and the base.
+// scattering loses a little at grazing angles when rough: 0.940 at mu 0.2, coat roughness 0.3, a little
+// below on Linux's math library): the walk neither loses nor creates energy on its way between the
+// interface and the base.
 TEST(Coat_WhiteFurnaceRandomWalk)
 {
     float lowest = 2.0f;
@@ -56,7 +57,7 @@ TEST(Coat_WhiteFurnaceRandomWalk)
                 const float albedo = air::pt::EstimateAlbedo(m, mu, 1 << 15)[1];
                 lowest = std::min(lowest, albedo);
                 highest = std::max(highest, albedo);
-                const bool ok = albedo > 0.94f && albedo < 1.02f;
+                const bool ok = albedo > 0.93f && albedo < 1.02f;
                 if (!ok)
                 {
                     std::fprintf(stderr, "  albedo %.4f (coat roughness %.2f metallic %.0f mu %.1f)\n", albedo,

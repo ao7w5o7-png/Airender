@@ -36,6 +36,33 @@ public:
         mParameters.Add(
             "ser", &mSettings.shaderExecutionReordering,
             "Shader execution reordering (DXR 1.2) where the GPU reorders; slower with today's cheap shading");
+        mParameters.Group("Raster");
+        mParameters.Add("raster", &mSettings.raster.enabled,
+                        "Rasterize the first surface (a visibility buffer; clustered meshes by mesh shaders) and "
+                        "light it by the sun through cascaded shadow maps; the rest of each path is traced");
+        mParameters.Add("rasterOcclusion", &mSettings.raster.occlusionCulling,
+                        "With raster: skip the clusters behind the depth of those drawn first (same image)");
+        mParameters.Add("rasterShadows", &mSettings.raster.sunShadowMaps,
+                        "With raster: the sun's shadows at the first surface from shadow maps (off: traced)");
+        mParameters.Add("shadowCascades", &mSettings.raster.cascades, "Shadow map cascades over the view distance", 1,
+                        gpu::kRasterMaxCascades);
+        mParameters.Add("shadowResolution", &mSettings.raster.shadowResolution, "Texels along a shadow cascade's side",
+                        256, 8192);
+        mParameters.Add("shadowDistance", &mSettings.raster.shadowDistance,
+                        "Metres of view distance the shadow maps cover (beyond, the sun's shadows are traced)", 1.0f,
+                        10000.0f);
+        mParameters.Add("shadowFilterRadius", &mSettings.raster.shadowFilterRadius,
+                        "Metres: the farthest blocker whose penumbra the shadow filter searches for", 0.0f, 1000.0f);
+        mParameters.Add("shadowEdges", &mSettings.raster.traceShadowEdges,
+                        "With raster shadows: trace the points the maps' filter finds partly lit (a shadow's edges, "
+                        "else steps of the maps' texels); off: the filter's value");
+        mParameters.Add("auxResolution", &mSettings.auxResolution,
+                        "Texels on a side of the auxiliary views (a cube face a frame around the camera, for a GI "
+                        "that builds its scene from what it sees: probe_gi.source=1)",
+                        16, 1024);
+        mParameters.Add("auxSunExtent", &mSettings.auxSunExtent,
+                        "Metres around the camera the auxiliary view from the sun covers (half its side)", 1.0f,
+                        1000.0f);
         mParameters.Group("Denoiser inputs");
         mParameters.Add("denoiseDirect", &mSettings.denoiseDirect,
                         "Real time: the first surface's direct light goes to the denoiser with the indirect light "
@@ -45,6 +72,19 @@ public:
                         "(fireflies a denoiser without history cannot spread, e.g. where a moving camera uncovers "
                         "the scene); 0: no limit. Accumulating it is never limited",
                         0.0f, 1e4f);
+        mParameters.Add("regularize", &mSettings.regularize,
+                        "Path regularization: a vertex after the first is at least regularizeShare times as rough as "
+                        "the roughest before it, so caustics (the sun mirrored by water onto walls) spread instead of "
+                        "sparkling; biased (0 off, 1 when not accumulating, 2 always)",
+                        0, kReSTIRAlways);
+        mParameters.Add("regularizeShare", &mSettings.regularizeShare,
+                        "Path regularization: the share of the roughest vertex so far that later ones keep at least",
+                        0.0f, 1.0f);
+        mParameters.Add("textureFilter", &mSettings.textureFilter,
+                        "The camera's first surface reads its textures filtered over the pixel's footprint, the normal "
+                        "map's spread within it as roughness (against shimmering normal maps: distant water); 0 off, "
+                        "1 when not accumulating, 2 always",
+                        0, kReSTIRAlways);
         mParameters.Add("guides", &mSettings.guides,
                         "Write denoiser guide textures (albedo, normals, depth, motion) when a feature reads them");
         mParameters.Group("ReSTIR");
@@ -68,7 +108,11 @@ public:
         mParameters.Add("restirRadius", &mSettings.restir.spatialRadius, "ReSTIR neighbour radius in pixels", 1.0f,
                         256.0f);
         mParameters.Add("restirHistory", &mSettings.restir.maxConfidence,
-                        "ReSTIR temporal history cap, in frames' worth of candidates", 1, 254);
+                        "ReSTIR DI temporal history cap, in frames' worth of candidates", 1, 254);
+        mParameters.Add("restirGiHistory", &mSettings.restir.giMaxConfidence,
+                        "ReSTIR GI temporal history cap, in frames' worth of candidates (shorter than DI's: a "
+                        "denoiser keeps long-lived samples' correlated noise, which crawls while the camera moves)",
+                        1, 254);
         mParameters.Add("restirUnbiased", &mSettings.restir.unbiased,
                         "ReSTIR MIS weights trace the visibility they need (off: fewer rays, darker penumbrae)");
         mParameters.Group("Neural radiance cache");
@@ -181,7 +225,8 @@ public:
                         "red: it brightens / darkens the approximation), 15 the light an external GI adds (the "
                         "first surface's reflection of the sky and of other surfaces' light; probe_gi's reference), "
                         "16 / 17 that light's diffuse irradiance / pi and specular light, as if the surfaces were "
-                        "white (probe_gi.view=2 / 3's references)",
+                        "white (probe_gi.view=2 / 3's references), 18 clustered meshes' clusters, 19 their level of "
+                        "detail (blue the original triangles, to red 8 levels coarser), 20 triangles",
                         0, gpu::kDebugViewCount - 1);
         mParameters.Add("debugScale", &mSettings.debugScale,
                         "Full scale of the depth (metres) and intersection heatmap views", 1e-3f, 1e6f);
@@ -222,6 +267,8 @@ public:
         live.transparencyGuides = live.guides && context.Consumes(slots::kColorBeforeTransparency);
         live.emissionGuide = live.guides && context.Consumes(slots::kEmission);
         live.externalGi = context.Consumes(slots::kExternalGi);
+        live.mirrorElsewhere = context.Consumes(slots::kMirrorSurfaces);
+        live.auxView = context.Consumes(slots::kAuxView);
         mTracer->AddPasses(context.graph, context.scene, context.camera, context.blackboard, context.sceneColor);
         // Real-time frames advance the clouds' clock.
         mSettings.cloudMarch.time = live.cloudMarch.time;

@@ -5,6 +5,7 @@
 #ifndef AIR_RENDERER_SCENE_SHARED_H
 #define AIR_RENDERER_SCENE_SHARED_H
 
+#include "air/renderer/shader/ClusterShared.h"
 #include "air/renderer/shader/HlslCompat.h"
 
 #ifdef __cplusplus
@@ -52,7 +53,9 @@ struct MaterialData
     // of its scattering inside. Dielectric only.
     float3 subsurfaceRadius;
     float subsurfaceAnisotropy;
-    float pad0;
+    // 1: a mirror (renderer::Material::mirror) whose reflection a feature after the denoiser draws when one
+    // consumes slots::kMirrorSurfaces.
+    uint mirror;
     float pad1;
     float pad2;
 };
@@ -62,19 +65,26 @@ struct MaterialData
 // compression, NeuralTextures.h) has no colour and surface textures but its latents and data instead.
 struct TextureSetData
 {
-    uint color;   // RGBA8 sRGB: the base colour
-    uint surface; // RGBA8: the tangent-space normal's x and y (0.5 = 0, z follows), roughness, metallic
+    uint color;   // RGBA8 sRGB: the base colour, with its mip levels
+    uint surface; // RGBA8: the tangent-space normal's x and y (0.5 = 0, z follows), roughness, metallic; mips
     uint latents; // kInvalidIndex, or Texture2DArray<float4> (RGBA8): the neural set's latents
     uint neural;  // ByteAddressBuffer: its NtcTextureSetConstants (336 bytes), then its int8 weights
+    // Texture2D<float> (R8): how far the normals within a texel of each mip level spread (MaterialTextureMips),
+    // for filtering over a pixel's footprint; kInvalidIndex: none (a neural set).
+    uint spread;
 };
 
 // One TLAS instance. InstanceID() indexes this array.
 struct InstanceData
 {
-    uint vertexBuffer; // bindless StructuredBuffer<Vertex>
-    uint indexBuffer;  // bindless StructuredBuffer<uint>
-    uint materialIndex;
-    uint reserved; // the light-list offset changes with materials: GpuScene::instanceLights
+    // A mesh: bindless StructuredBuffer<Vertex> and StructuredBuffer<uint>. A clustered mesh (flags &
+    // kInstanceClustered, ClusterShared.h): its triangles come from the hit's cluster slot (HitInfo::primitive
+    // >> kClusterTriangleBits), vertexBuffer is then the StructuredBuffer<ClusterSlotData> of the slots and
+    // indexBuffer the ByteAddressBuffer of the geometry pool.
+    uint vertexBuffer;
+    uint indexBuffer;
+    uint materialIndex; // a clustered mesh's come from its clusters
+    uint flags;         // kInstanceClustered (the light-list offset changes with materials: GpuScene::instanceLights)
     // Row-major 3x4 object-to-world transform and the 3x3 inverse transpose for normals.
     float4 objectToWorld0;
     float4 objectToWorld1;
@@ -146,7 +156,7 @@ struct LightTreeNode
 #ifdef __cplusplus
 static_assert(sizeof(Vertex) == 32);
 static_assert(sizeof(MaterialData) == 112);
-static_assert(sizeof(TextureSetData) == 16);
+static_assert(sizeof(TextureSetData) == 20);
 static_assert(sizeof(InstanceData) == 112);
 static_assert(sizeof(LightTriangle) == 80);
 static_assert(sizeof(LightGroup) == 64);

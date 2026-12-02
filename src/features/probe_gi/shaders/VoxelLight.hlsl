@@ -8,14 +8,30 @@
 // 2005) from kLightCandidates drawn by power from the light list's alias table, in proportion to their
 // unshadowed light here: one draw alone mostly picks a light far away. Each face averages its first estimates
 // and then blends new ones in (CascadeData::lightBlend; its age counts them). A frame lights
-// CascadeData::lightBudget voxels of each cascade, cycling through them (all when 0); and, in a second dispatch per
-// cascade, the voxels new where it moved, every frame while they are young (kFreshFrames, ProbeGiShared.h).
-//   GiConstants: lights, input1 radiosity rays per face (0: the cache), input2 radiosity distance (voxels); for the
-//   new voxels cascade and input3 their ring (StructuredBuffer<uint2>), else input3 kInvalidIndex.
+// CascadeData::lightBudget voxels of each cascade, cycling through them (all when 0), and after them the voxels new
+// where it moved or what it observed, every frame while they are young (kFreshFrames, ProbeGiShared.h), the newest
+// first, unless the budget lights them this frame anyway. With new voxels the dispatch is indirect, as wide as the
+// widest cascade's budget and young voxels (VoxelFreshArgs.hlsl): a second dispatch for them alone cost about as
+// much as the first, the time of its longest radiosity rays.
+//   GiConstants: lights, input5 the lightings so far (where the budgets' cycle is), input1 radiosity rays per face (0:
+//   the cache), input2 radiosity distance (voxels), input3
+//   ByteAddressBuffer of kMaxCascades uints at byte input4: each cascade's ring of new voxels
+//   (StructuredBuffer<uint2>; kInvalidIndex: none lit), or input3 kInvalidIndex: no new voxels lit.
 
 #include "VoxelTrace.hlsli"
 
 [[vk::push_constant]] ConstantBuffer<GiConstants> g : register(b0);
+
+// The ring of new voxels lit in a cascade, or kInvalidIndex.
+uint FreshRing(uint cascade)
+{
+    if (g.input3 == kInvalidIndex)
+    {
+        return kInvalidIndex;
+    }
+    ByteAddressBuffer rings = ResourceDescriptorHeap[g.input3];
+    return rings.Load(g.input4 + cascade * 4u);
+}
 
 static const float kShadowOffset = 1.0f;  // voxels along the face's normal where its shadow rays start
 static const float kSurfaceJitter = 0.8f; // voxels: the lighting point's range over the face (+-0.4)
@@ -54,8 +70,7 @@ struct FaceLight
 bool LightFace(GiFrame f, uint3 id, out FaceLight r)
 {
     r = (FaceLight)0;
-    bool fresh = g.input3 != kInvalidIndex; // the new voxels of cascade g.cascade, else the budgets (y: the cascade)
-    uint cascade = fresh ? g.cascade : id.y;
+    uint cascade = id.y;
     if (cascade >= f.cascadeCount || f.cascades[cascade].valid == 0u)
     {
         return false;
@@ -69,16 +84,20 @@ bool LightFace(GiFrame f, uint3 id, out FaceLight r)
     uint limit = min(counters.Load(kCounterVoxels), capacity);
     uint index = id.x / 6u;
     uint face = id.x % 6u;
+    uint budget = c.lightBudget == 0u ? limit : min(c.lightBudget, limit);
+    bool fresh = index >= budget; // one of the new voxels, else the budget's
     uint slot;
     if (fresh)
     {
         // The newest first, while they are kFreshFrames frames young.
+        uint rings = FreshRing(cascade);
         uint head = counters.Load(kCounterFreshHead);
-        if (index >= min(head, kFreshWindow))
+        index -= budget;
+        if (rings == kInvalidIndex || c.lightBudget == 0u || index >= min(head, kFreshWindow))
         {
             return false;
         }
-        StructuredBuffer<uint2> ring = ResourceDescriptorHeap[g.input3];
+        StructuredBuffer<uint2> ring = ResourceDescriptorHeap[rings];
         uint2 entry = ring[(head - 1u - index) % kFreshCapacity];
         if (f.frameIndex - entry.y >= kFreshFrames || entry.x >= limit)
         {
@@ -88,11 +107,7 @@ bool LightFace(GiFrame f, uint3 id, out FaceLight r)
     }
     else
     {
-        if (index >= (c.lightBudget == 0u ? limit : min(c.lightBudget, limit)))
-        {
-            return false;
-        }
-        slot = c.lightBudget == 0u ? index : (f.frameIndex * c.lightBudget + index) % limit;
+        slot = c.lightBudget == 0u ? index : (g.input5 * c.lightBudget + index) % limit;
     }
     uint coord = voxels[slot].coord;
     if (((coord >> 24) & (1u << face)) == 0u)
@@ -106,9 +121,13 @@ bool LightFace(GiFrame f, uint3 id, out FaceLight r)
     int3 local = int3((storage - uint3(origin & int(kVoxelResolution - 1u))) & (kVoxelResolution - 1u));
     float3 centre = (float3(origin + local) + 0.5f) * c.voxelSize;
     // A voxel inside the next finer cascade is rarely seen (rays that start there trace the finer one): it is lit
-    // eight times less often.
-    if (!fresh && c.lightBudget != 0u && cascade > 0u && f.cascades[cascade - 1u].valid != 0u &&
-        InCascade(f.cascades[cascade - 1u], centre, kInteriorMargin) && ((f.frameIndex + slot) & 7u) != 0u)
+    // on every eighth of the budget's cycles through them all (counted in lightings, not frames: lit every few
+    // frames, a frame count would skip some voxels for good). A new voxel the budget lights this frame is left to
+    // it (one thread a face).
+    uint cycle = (g.input5 * c.lightBudget) / max(limit, 1u);
+    bool rested = c.lightBudget != 0u && cascade > 0u && f.cascades[cascade - 1u].valid != 0u &&
+                  InCascade(f.cascades[cascade - 1u], centre, kInteriorMargin) && ((cycle + slot) & 7u) != 0u;
+    if (fresh ? !rested && (slot + limit - (g.input5 * c.lightBudget) % limit) % limit < budget : rested)
     {
         return false;
     }
@@ -136,7 +155,9 @@ bool LightFace(GiFrame f, uint3 id, out FaceLight r)
         surface = moved;
     }
     float3 irradiance = float3(0.0f, 0.0f, 0.0f);
-    if (HasSun(f.sky) && (f.flags & kGiFurnace) == 0u)
+    // kGiScreenDirect: the direct light is what the frame showed of the face (ObserveSurface.hlsl), kept as it is.
+    bool traced = (f.flags & (kGiFurnace | kGiScreenDirect)) == 0u;
+    if (HasSun(f.sky) && traced)
     {
         float3 wi = SampleSunDirection(f.sky, Rand2(seed));
         float cosine = dot(n, wi);
@@ -145,7 +166,7 @@ bool LightFace(GiFrame f, uint3 id, out FaceLight r)
             irradiance += f.sky.sunRadiance * (SunSolidAngle(f.sky) * cosine);
         }
     }
-    if (f.lightCount > 0u && (f.flags & kGiFurnace) == 0u)
+    if (f.lightCount > 0u && traced)
     {
         StructuredBuffer<LightTriangle> lights = ResourceDescriptorHeap[g.lights];
         // The candidates' weights: unshadowed luminance here per their density (area measure).
@@ -257,7 +278,7 @@ bool LightFace(GiFrame f, uint3 id, out FaceLight r)
 void Main(uint3 id : SV_DispatchThreadID)
 {
     GiFrame f = LoadFrame(g.frameData, g.frameOffset);
-    uint cascade = g.input3 != kInvalidIndex ? g.cascade : id.y;
+    uint cascade = id.y;
     if (cascade >= f.cascadeCount || f.cascades[cascade].valid == 0u)
     {
         return;
@@ -309,7 +330,9 @@ void Main(uint3 id : SV_DispatchThreadID)
     float average = 1.0f / float(age + 1u);
     float3 oldDirect = UnpackRadiance(voxels[slot].direct[face]);
     float3 oldIndirect = max(UnpackRadiance(voxels[slot].radiance[face]) - oldDirect, 0.0f);
-    float3 newDirect = lerp(oldDirect, r.albedo * kInvPi * direct, max(c.lightBlend * kDirectBlendScale, average));
+    float3 newDirect = (f.flags & kGiScreenDirect) != 0u
+                           ? oldDirect
+                           : lerp(oldDirect, r.albedo * kInvPi * direct, max(c.lightBlend * kDirectBlendScale, average));
     float3 bounced = lerp(oldIndirect, r.albedo * kInvPi * indirect, max(c.lightBlend, average));
     uint packedDirect = PackRadiance(newDirect, Rand(seed));
     voxels[slot].direct[face] = packedDirect;

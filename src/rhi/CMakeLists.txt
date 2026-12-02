@@ -1,5 +1,6 @@
 add_library(air_rhi
     src/RHI.cpp
+    src/CrashContext.cpp
     src/GpuMemoryAllocator.cpp
     src/null/NullDevice.cpp
 )
@@ -11,6 +12,7 @@ if(AIR_RHI_D3D12)
     target_sources(air_rhi PRIVATE
         src/d3d12/D3D12Device.cpp
         src/d3d12/D3D12CommandList.cpp
+        src/d3d12/D3D12CrashDumps.cpp
         src/d3d12/D3D12RayTracing.cpp
         src/d3d12/D3D12Swapchain.cpp
     )

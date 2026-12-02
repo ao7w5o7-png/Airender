@@ -10,6 +10,7 @@
 // Static samplers of the bindless root signature.
 SamplerState gLinearClamp : register(s0);
 SamplerState gLinearWrap : register(s2);
+SamplerState gAnisotropicWrap : register(s3);
 
 float BsdfLutLoad(uint index)
 {
@@ -41,6 +42,54 @@ Vertex LoadVertex(InstanceData instance, uint index)
     return vertices[index];
 }
 
+Vertex LoadClusterVertex(ByteAddressBuffer pool, uint vertex)
+{
+    uint4 w = pool.Load4(vertex * 16u); // ClusterVertex
+    Vertex v;
+    v.position = asfloat(w.xyz);
+    v.normal = ClusterDecodeNormal(w.w);
+    v.u = 0.0f;
+    v.v = 0.0f;
+    return v;
+}
+
+// A hit's triangle and material: a mesh's from its buffers, a clustered mesh's from the hit cluster's
+// slot (ClusterShared.h): its three uint8 vertex indices in the geometry pool, then its vertices; the
+// corners its flags byte names (across a crease from their vertex's normal) take the face's normal.
+void LoadTriangle(InstanceData instance, uint primitive, out Vertex v0, out Vertex v1, out Vertex v2, out uint material)
+{
+    if ((instance.flags & kInstanceClustered) != 0u)
+    {
+        StructuredBuffer<ClusterSlotData> slots = ResourceDescriptorHeap[NonUniformResourceIndex(instance.vertexBuffer)];
+        ByteAddressBuffer pool = ResourceDescriptorHeap[NonUniformResourceIndex(instance.indexBuffer)];
+        ClusterSlotData s = slots[primitive >> kClusterTriangleBits];
+        uint tri = primitive & 0xFFu;
+        uint at = s.indexOffset + tri * 3u;
+        uint2 words = pool.Load2(at & ~3u);
+        uint shift = (at & 3u) * 8u;
+        uint bits = shift == 0u ? words.x : (words.x >> shift) | (words.y << (32u - shift));
+        v0 = LoadClusterVertex(pool, s.vertexOffset + (bits & 0xFFu));
+        v1 = LoadClusterVertex(pool, s.vertexOffset + ((bits >> 8u) & 0xFFu));
+        v2 = LoadClusterVertex(pool, s.vertexOffset + ((bits >> 16u) & 0xFFu));
+        uint flagsAt = s.indexOffset + ClusterTriangleCount(s.counts) * 3u + tri;
+        uint flags = (pool.Load(flagsAt & ~3u) >> ((flagsAt & 3u) * 8u)) & 7u;
+        float3 face = cross(v1.position - v0.position, v2.position - v0.position);
+        if (flags != 0u && dot(face, face) > 0.0f)
+        {
+            face = normalize(face);
+            v0.normal = (flags & 1u) != 0u ? face : v0.normal;
+            v1.normal = (flags & 2u) != 0u ? face : v1.normal;
+            v2.normal = (flags & 4u) != 0u ? face : v2.normal;
+        }
+        material = s.material;
+        return;
+    }
+    v0 = LoadVertex(instance, LoadIndex(instance, primitive * 3u));
+    v1 = LoadVertex(instance, LoadIndex(instance, primitive * 3u + 1u));
+    v2 = LoadVertex(instance, LoadIndex(instance, primitive * 3u + 2u));
+    material = instance.materialIndex;
+}
+
 MaterialData LoadMaterial(uint material)
 {
     StructuredBuffer<MaterialData> materials = ResourceDescriptorHeap[g.materials];
@@ -57,6 +106,23 @@ float4 MaterialTextureSample(uint texture, float2 uv)
 {
     Texture2D<float4> t = ResourceDescriptorHeap[NonUniformResourceIndex(texture)];
     return t.SampleLevel(gLinearWrap, uv, 0.0f);
+}
+
+// The camera's first surface, filtered over the pixel's footprint (Integrator.hlsli LoadSurface): its
+// texture-coordinate derivatives along the footprint's axes, the anisotropic filter's samples along the longer.
+float4 MaterialTextureSampleGrad(uint texture, float2 uv, float2 dx, float2 dy)
+{
+    Texture2D<float4> t = ResourceDescriptorHeap[NonUniformResourceIndex(texture)];
+    return t.SampleGrad(gAnisotropicWrap, uv, dx, dy);
+}
+
+// TextureSetData::spread over the whole footprint: isotropic at its longer axis, so that it covers the normals the
+// anisotropic filter averages along that axis.
+float MaterialNormalSpread(uint texture, float2 uv, float2 dx, float2 dy)
+{
+    Texture2D<float> t = ResourceDescriptorHeap[NonUniformResourceIndex(texture)];
+    float axis = max(length(dx), length(dy));
+    return t.SampleGrad(gLinearWrap, uv, float2(axis, 0.0f), float2(0.0f, axis));
 }
 
 // The kernels with the neural parts (AIR_PT_NEURAL: PathTracerNeural.hlsl, PathTracerGiNeural.hlsl,
@@ -215,7 +281,7 @@ bool TraceVisible(float3 origin, float3 direction, float tMax)
     ray.Direction = direction;
     ray.TMin = 0.0f;
     ray.TMax = tMax;
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
+    AIR_RAYQUERY(RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES) query;
     query.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, ray);
     while (query.Proceed())
     {
@@ -227,5 +293,14 @@ bool TraceVisible(float3 origin, float3 direction, float tMax)
     }
     return query.CommittedStatus() == COMMITTED_NOTHING;
 }
+
+// How much of the sun's disc a surface point sees towards `direction`: a shadow ray. The trace kernel
+// defines AIR_PT_SUN_VISIBILITY and its own, which reads the shadow maps of a rasterized first surface.
+#ifndef AIR_PT_SUN_VISIBILITY
+float SunVisibility(float3 origin, float3 direction, float3 normal, uint bounce)
+{
+    return TraceVisible(origin, direction, 1e30f) ? 1.0f : 0.0f;
+}
+#endif
 
 #endif

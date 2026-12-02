@@ -3,6 +3,7 @@
 // validated against tracked resource state. Used by tests, CI and headless AI debugging sessions.
 
 #include "../Backends.h"
+#include "../CrashContext.h"
 
 #include "air/core/Assert.h"
 #include "air/core/Log.h"
@@ -20,23 +21,14 @@ namespace air::rhi
 namespace
 {
 
-enum class HeapCategory : u32
-{
-    Buffer = 0,
-    RenderTargetTexture = 1,
-    Texture = 2
-};
-
-// Same encoding the D3D12 backend uses: heap tier 1 separates these categories.
-u32 MemoryTypeKey(MemoryLocation location, HeapCategory category)
-{
-    return u32(location) * 4 + u32(category);
-}
+// The pools the D3D12 backend uses (resource heap tier 2): placed buffers and textures share one per
+// location, CreateHeap() heaps have their own.
+constexpr HeapCategory kPlacedCategory = HeapCategory::All;
 
 class NullHeapProvider final : public IGpuHeapProvider
 {
 public:
-    std::optional<GpuHeap> CreateHeap(u32 memoryTypeKey, MemoryLocation location, u64 size) override
+    std::optional<GpuHeap> CreateHeap(u32 /*memoryTypeKey*/, MemoryLocation location, u64 size) override
     {
         GpuHeap heap;
         heap.size = size;
@@ -52,7 +44,7 @@ public:
         }
         return heap;
     }
-    void DestroyHeap(u32 memoryTypeKey, const GpuHeap& heap) override
+    void DestroyHeap(u32 /*memoryTypeKey*/, const GpuHeap& heap) override
     {
         if (heap.mapped)
         {
@@ -63,6 +55,17 @@ public:
             delete static_cast<u64*>(heap.native);
         }
     }
+    u64 GetBudgetRoom(MemoryLocation location) override
+    {
+        if (location != MemoryLocation::DeviceLocal || !budget)
+        {
+            return ~0ull;
+        }
+        const MemoryBudget vram = budget();
+        return vram.budgetBytes > vram.usageBytes ? vram.budgetBytes - vram.usageBytes : 0;
+    }
+
+    std::function<MemoryBudget()> budget; // the device's (lock-free: called with a pool's lock held)
 };
 
 struct NullBuffer
@@ -97,6 +100,7 @@ struct NullHeap
     bool destroyed = false; // Destroy*() called, the release waits for the GPU (hidden from GetResourceList)
     bool resident = true;   // false from Evict() until MakeResident()
     u64 evictRequest = 0;   // the Evict() whose deferred page-out may run
+    bool idle = false;      // SetResidencyPriority(Idle)
 };
 
 struct NullAccelStruct
@@ -112,6 +116,10 @@ struct NullPipeline
 {
     bool rayTracing = false;
     std::string name;
+    bool graphics = false;
+    bool mesh = false; // a mesh pipeline (graphics)
+    u32 colorCount = 0;
+    bool depth = false;
 };
 
 class NullDevice;
@@ -156,7 +164,7 @@ public:
     {
         AIR_CHECK(mRecording, "End() without Begin()");
         AIR_CHECK(mEventDepth == 0, "{} unbalanced BeginEvent()", mEventDepth);
-        AIR_CHECK(!mRenderPassTarget.IsValid(), "End() inside a render pass");
+        AIR_CHECK(!mRenderPassTarget.IsValid() && !mRendering, "End() inside a render pass");
         mRecording = false;
     }
 
@@ -185,6 +193,9 @@ public:
     }
     void BuildBlas(AccelStructHandle blas, BufferHandle scratch) override;
     void BuildTlas(AccelStructHandle tlas, std::span<const TlasInstance> instances, BufferHandle scratch) override;
+    void BuildTlasFromBuffer(AccelStructHandle tlas, BufferHandle instances, u64 offset, u32 count,
+                             BufferHandle scratch) override;
+    void ExecuteClusterOperations(std::span<const ClusterOperation> operations) override;
     void ConvertMatrices(std::span<const MatrixConversion> conversions) override;
     void BeginRenderPass(TextureHandle target, const float* clearColor) override;
     void EndRenderPass() override
@@ -193,6 +204,16 @@ public:
         mRenderPassTarget = {};
         Record("EndRenderPass");
     }
+    void BeginRendering(const RenderingDesc& desc) override;
+    void EndRendering() override
+    {
+        AIR_CHECK(mRendering, "EndRendering without BeginRendering");
+        mRendering = false;
+        Record("EndRendering");
+    }
+    void Draw(u32 vertexCount, u32 instanceCount, u32 firstVertex, u32 firstInstance) override;
+    void DispatchMesh(u32 x, u32 y, u32 z) override;
+    void DispatchMeshIndirect(BufferHandle args, u64 offset) override;
     void* GetNativeHandle() override { return nullptr; }
     void BeginEvent(std::string_view name) override
     {
@@ -224,6 +245,11 @@ private:
     u32 mEventDepth = 0;
     PipelineHandle mPipeline;
     TextureHandle mRenderPassTarget;
+    bool mRendering = false; // between BeginRendering and EndRendering
+    u32 mRenderingColors = 0;
+    bool mRenderingDepth = false;
+    // A raster command's pipeline must match the bound targets.
+    void CheckRasterCommand(const char* command);
     std::vector<RecordedCommand> mCommands;
 };
 
@@ -266,8 +292,11 @@ class NullDevice final : public Device
 public:
     explicit NullDevice(const DeviceDesc& desc) : mDesc(desc), mAllocator(mHeapProvider)
     {
+        mHeapProvider.budget = [this] { return GetVideoMemoryBudget(); };
         mCaps.rayTracing = true;    // pretend, so ray tracing code paths can be exercised headless
         mCaps.linearAlgebra = true; // likewise for the matrix conversions of neural network passes
+        mCaps.clusteredGeometry = desc.clusteredGeometry; // and the cluster operations' arguments and states
+        mCaps.meshShaders = true;                         // and raster passes of mesh pipelines
         mCaps.bindless = true;
         mCaps.rebar = true;
         mCaps.dedicatedVideoMemory = 8ull << 30;
@@ -290,8 +319,8 @@ public:
         NullBuffer buffer;
         buffer.desc = desc;
         const AllocationInfo info = GetBufferAllocationInfo(desc);
-        auto allocation = mAllocator.Allocate(
-            {MemoryTypeKey(desc.memory, HeapCategory::Buffer), desc.memory, info.size, info.alignment});
+        auto allocation =
+            mAllocator.Allocate({MemoryTypeKey(desc.memory, kPlacedCategory), desc.memory, info.size, info.alignment});
         if (!allocation)
         {
             return {};
@@ -305,7 +334,7 @@ public:
         NullTexture texture;
         texture.desc = desc;
         const AllocationInfo info = GetTextureAllocationInfo(desc);
-        auto allocation = mAllocator.Allocate({MemoryTypeKey(MemoryLocation::DeviceLocal, TextureCategory(desc)),
+        auto allocation = mAllocator.Allocate({MemoryTypeKey(MemoryLocation::DeviceLocal, kPlacedCategory),
                                                MemoryLocation::DeviceLocal, info.size, info.alignment});
         if (!allocation)
         {
@@ -395,7 +424,7 @@ public:
         heap.name = std::string(debugName);
         // Transient heaps hold every resource category (D3D12 heap tier 2 / Vulkan).
         auto allocation = mAllocator.Allocate(
-            {MemoryTypeKey(location, HeapCategory::Texture) + 100, location, size, 64 * 1024, /*forceDedicated*/ true});
+            {MemoryTypeKey(location, HeapCategory::Heap), location, size, 64 * 1024, /*forceDedicated*/ true});
         if (!allocation)
         {
             return {};
@@ -432,7 +461,9 @@ public:
         texture.allocation = heap->allocation;
         texture.allocation.offset += offset;
         texture.allocation.size = info.size;
-        return mTextures.Allocate(std::move(texture));
+        const TextureHandle handle = mTextures.Allocate(std::move(texture));
+        RegisterPlaced(StateKey(handle), heapHandle, offset, info.size, desc.debugName);
+        return handle;
     }
 
     BufferHandle CreatePlacedBuffer(const BufferDesc& desc, HeapHandle heapHandle, u64 offset) override
@@ -453,7 +484,9 @@ public:
         {
             buffer.allocation.mapped += offset;
         }
-        return mBuffers.Allocate(std::move(buffer));
+        const BufferHandle handle = mBuffers.Allocate(std::move(buffer));
+        RegisterPlaced(StateKey(handle), heapHandle, offset, info.size, desc.debugName);
+        return handle;
     }
 
     // Residency, as on D3D12: the page-out waits for the frames in flight; barriers on resources in
@@ -539,6 +572,40 @@ public:
         bool resident = false;
         mHeaps.Modify(handle, [&](NullHeap& heap) { resident = heap.resident; });
         return resident;
+    }
+
+    void SetResidencyPriority(std::span<const HeapHandle> heaps, ResidencyPriority priority) override
+    {
+        const bool idle = priority == ResidencyPriority::Idle;
+        for (HeapHandle handle : heaps)
+        {
+            std::string name;
+            bool changed = false;
+            const bool live =
+                mHeaps.Modify(handle,
+                              [&](NullHeap& heap)
+                              {
+                                  AIR_CHECK(!heap.destroyed, "SetResidencyPriority on destroyed heap '{}'", heap.name);
+                                  changed = heap.idle != idle;
+                                  heap.idle = idle;
+                                  name = heap.name;
+                              });
+            AIR_CHECK(live, "SetResidencyPriority on stale heap handle");
+            if (changed)
+            {
+                CaptureLine(std::format("[Residency] Priority of heap '{}': {}", name, idle ? "idle" : "in use"));
+            }
+        }
+    }
+
+    // As a real device's budget query would see it: the resident video memory of the allocator's heaps
+    // against the budget (DeviceCaps::dedicatedVideoMemory, capped by DeviceDesc::videoMemoryBudget).
+    MemoryBudget GetVideoMemoryBudget() const override
+    {
+        const u64 budget = mDesc.videoMemoryBudget != 0
+                               ? std::min<u64>(mCaps.dedicatedVideoMemory, mDesc.videoMemoryBudget)
+                               : mCaps.dedicatedVideoMemory;
+        return {budget, mAllocator.GetResidentBytes(MemoryLocation::DeviceLocal)};
     }
 
     BindlessIndex GetBindlessSRV(TextureHandle handle) override
@@ -629,6 +696,43 @@ public:
     {
         return PackedMatrixSize(rows, columns, type, layout, stride);
     }
+    // Sizes of the order a driver reports (64 bytes per triangle, a little per cluster).
+    ClusterOpSizes GetClusterOperationSizes(const ClusterOpLimits& l) override
+    {
+        AIR_CHECK(mCaps.clusteredGeometry, "GetClusterOperationSizes needs DeviceCaps::clusteredGeometry");
+        ClusterOpSizes sizes;
+        const bool implicit = l.mode == ClusterOpMode::ImplicitDestinations;
+        if (l.type == ClusterOpType::BuildClas)
+        {
+            const u64 one = AlignUp(u64(l.maxTrianglesPerCluster) * 64 + 256, kClasAlignment);
+            sizes.resultBytes =
+                l.mode == ClusterOpMode::GetSizes ? 0
+                : implicit
+                    ? std::max<u64>(one, AlignUp(u64(l.maxTotalTriangles) * 64 + u64(l.maxArgs) * 256, kClasAlignment))
+                    : one;
+        }
+        else
+        {
+            const u64 one = AlignUp(u64(l.maxClasPerBlas) * 64 + 256, kClusterBlasAlignment);
+            sizes.resultBytes = l.mode == ClusterOpMode::GetSizes ? 0
+                                : implicit
+                                    ? AlignUp(u64(l.maxTotalClas) * 64 + u64(l.maxArgs) * 256, kClusterBlasAlignment)
+                                    : one;
+        }
+        sizes.scratchBytes = AlignUp(4096 + u64(l.maxArgs) * 64, 256);
+        return sizes;
+    }
+    // Made up, stable while the buffer lives: 1 TiB apart, so offsets never reach the next buffer's.
+    u64 GetGpuAddress(BufferHandle handle) override
+    {
+        AIR_CHECK(mBuffers.Get(handle), "GetGpuAddress: invalid buffer");
+        return (u64(handle.index) + 1) << 40;
+    }
+    u64 GetGpuAddress(AccelStructHandle handle) override
+    {
+        AIR_CHECK(mAccelStructs.Get(handle), "GetGpuAddress: invalid acceleration structure");
+        return (u64(handle.index) + 1) << 32;
+    }
     u64 GetAccelStructScratchSize(AccelStructHandle handle) override
     {
         NullAccelStruct* as = mAccelStructs.Get(handle);
@@ -649,6 +753,28 @@ public:
     {
         return mPipelines.Allocate(NullPipeline{false, desc.debugName});
     }
+    PipelineHandle CreateGraphicsPipeline(const GraphicsPipelineDesc& desc) override
+    {
+        // Shaders may be missing headless (nothing compiled them): the description's shape is what counts.
+        const bool mesh = !desc.mesh.entryPoint.empty() || !desc.mesh.bytecode.empty();
+        const bool vertex = !desc.vertex.entryPoint.empty() || !desc.vertex.bytecode.empty();
+        AIR_CHECK(!(mesh && vertex), "graphics pipeline '{}': a vertex and a mesh shader", desc.debugName);
+        AIR_CHECK(desc.colorFormats.size() <= RenderingDesc::kMaxColors, "graphics pipeline '{}': {} render targets",
+                  desc.debugName, desc.colorFormats.size());
+        AIR_CHECK(desc.depthFormat == Format::Unknown || IsDepthFormat(desc.depthFormat),
+                  "graphics pipeline '{}': depth format {}", desc.debugName, ToString(desc.depthFormat));
+        AIR_CHECK(desc.pushConstantBytes <= 128, "graphics pipeline '{}': {} push constant bytes", desc.debugName,
+                  desc.pushConstantBytes);
+        AIR_CHECK(!desc.colorFormats.empty() || desc.depthFormat != Format::Unknown,
+                  "graphics pipeline '{}' writes nothing", desc.debugName);
+        NullPipeline pipeline{false, desc.debugName};
+        pipeline.graphics = true;
+        pipeline.mesh = !vertex;
+        pipeline.colorCount = u32(desc.colorFormats.size());
+        pipeline.depth = desc.depthFormat != Format::Unknown;
+        return mPipelines.Allocate(std::move(pipeline));
+    }
+    const NullPipeline* Pipeline(PipelineHandle handle) { return mPipelines.Get(handle); }
     PipelineHandle CreateRayTracingPipeline(const RayTracingPipelineDesc& desc) override
     {
         AIR_CHECK(!desc.rayGen.empty(), "ray tracing pipeline '{}' has no raygen shader", desc.debugName);
@@ -679,11 +805,21 @@ public:
     u64 Submit(QueueType queue, std::span<CommandList* const> lists) override
     {
         std::lock_guard lock(mSubmitMutex);
+        std::vector<std::string_view> passes; // the lists' outermost events, for the crash context
         for (CommandList* list : lists)
         {
             AIR_CHECK(list->GetQueueType() == queue, "command list submitted to the wrong queue");
+            u32 depth = 0;
             for (RecordedCommand& command : static_cast<NullCommandList*>(list)->Commands())
             {
+                if (command.event == RecordedCommand::Event::Begin && depth++ == 0)
+                {
+                    passes.push_back(command.eventName);
+                }
+                else if (command.event == RecordedCommand::Event::End && depth > 0)
+                {
+                    --depth;
+                }
                 for (const Barrier& barrier : command.barriers)
                 {
                     ValidateBarrierLocked(queue, barrier, mFence[size_t(queue)] + 1);
@@ -708,13 +844,16 @@ public:
                 {
                     --mScopeDepth;
                 }
-                if (mCapture)
+                if (mCapture || command.text.starts_with("VALIDATION"))
                 {
                     mCaptured.push_back(std::format("[{}] {}", QueueName(queue), command.text));
                 }
             }
         }
-        return ++mFence[size_t(queue)]; // the null GPU finishes instantly
+        const u64 fence = ++mFence[size_t(queue)];
+        mCrashContext.RecordSubmission(queue, fence, mFrameIndex.load(), passes);
+        mCrashContext.RecordCompleted(queue, fence); // the null GPU finishes instantly
+        return fence;
     }
 
     void QueueWait(QueueType waiter, QueueType signaler, u64 value) override
@@ -728,6 +867,7 @@ public:
         }
         u64& waited = mWaited[size_t(waiter)][size_t(signaler)];
         waited = std::max(waited, value);
+        mCrashContext.RecordWait(waiter, signaler, value);
         if (mCapture)
         {
             mCaptured.push_back(std::format("[{}] Wait {} fence {}", QueueName(waiter), QueueName(signaler), value));
@@ -762,9 +902,13 @@ public:
         {
             FlushDeferredDeletes(frame - mDesc.framesInFlight);
         }
+        // Pages out and releases the empty blocks the pools keep, as the budget allows.
+        mAllocator.Tick(GetVideoMemoryBudget().Pressure());
     }
     u64 GetFrameIndex() const override { return mFrameIndex.load(); }
     u32 GetFramesInFlight() const override { return mDesc.framesInFlight; }
+
+    u64 ReleaseUnusedMemory() override { return mAllocator.ReleaseEmptyBlocks(); }
 
     MemoryStats GetMemoryStats() override
     {
@@ -774,8 +918,7 @@ public:
             stats.perLocation[i] = mAllocator.GetStats(MemoryLocation(i));
         }
         stats.pools = mAllocator.GetPoolStats();
-        const GpuMemoryAllocator::Stats& local = stats.perLocation[size_t(MemoryLocation::DeviceLocal)];
-        stats.local = {mCaps.dedicatedVideoMemory, local.reservedBytes - local.evictedBytes}; // evicted: paged out
+        stats.local = GetVideoMemoryBudget(); // evicted heaps are paged out: not counted
         stats.liveBuffers = mBuffers.LiveCount();
         stats.liveTextures = mTextures.LiveCount();
         stats.liveAccelStructs = mAccelStructs.LiveCount();
@@ -859,6 +1002,17 @@ public:
     bool CanCaptureGpuFrames() const override { return false; }
     bool CaptureGpuFrames(const std::filesystem::path&, u32) override { return false; }
 
+    // The null GPU never fails, but keeps the same account a crash dump would carry.
+    void SetCrashContext(const std::string& key, json::Value value) override
+    {
+        mCrashContext.Set(key, std::move(value));
+    }
+    json::Value DescribeCrashContext() override
+    {
+        return json::Parse(mCrashContext.Serialize()).value_or(json::Value());
+    }
+    DeviceLost GetDeviceLost() override { return {}; }
+
     // --- helpers used by the command list ----------------------------------------------------
     std::string Describe(TextureHandle handle)
     {
@@ -904,13 +1058,6 @@ public:
     }
 
 private:
-    static HeapCategory TextureCategory(const TextureDesc& desc)
-    {
-        return Any(desc.usage & (TextureUsage::RenderTarget | TextureUsage::DepthStencil))
-                   ? HeapCategory::RenderTargetTexture
-                   : HeapCategory::Texture;
-    }
-
     static u64 StateKey(TextureHandle h) { return (1ull << 62) | (u64(h.index) << 32) | h.generation; }
     static u64 StateKey(BufferHandle h) { return (2ull << 62) | (u64(h.index) << 32) | h.generation; }
 
@@ -951,13 +1098,11 @@ private:
         return heap.IsValid() ? EvictedHeapOf(heap) : std::nullopt;
     }
 
+    // Validation lines are collected with or without command capture.
     void Report(QueueType queue, const std::string& message)
     {
         AIR_LOG(Error, "NullRHI", "{}", message);
-        if (mCapture)
-        {
-            mCaptured.push_back(std::format("[{}] {}", QueueName(queue), message));
-        }
+        mCaptured.push_back(std::format("[{}] {}", QueueName(queue), message));
     }
 
     // `fence` is the value the submission containing the barrier will signal on `queue`.
@@ -992,6 +1137,13 @@ private:
                                       describe(), QueueName(last.queue), last.fence, QueueName(queue)));
         }
         last = {queue, fence};
+        // A discard activates a placed resource in memory that other resources of its heap used (the
+        // render graph aliases transients, within a frame and from frame to frame): their last uses on
+        // other queues must be waited for too. On one queue the aliasing barrier orders them.
+        if (barrier.discard)
+        {
+            ValidateAliasingLocked(queue, key, describe());
+        }
         // A discarding barrier too: like D3D12 it transitions from `before`, which for a reused
         // placed resource is the state an earlier frame left it in.
         auto [it, inserted] = mTrackedState.try_emplace(key, Access::None);
@@ -1002,10 +1154,7 @@ private:
             const std::string message = std::format("VALIDATION: barrier on {} expects {} but resource is in {}", name,
                                                     ToString(barrier.before), ToString(it->second));
             AIR_LOG(Error, "NullRHI", "{}", message);
-            if (mCapture)
-            {
-                mCaptured.push_back(std::format("[{}] {}", QueueName(queue), message));
-            }
+            mCaptured.push_back(std::format("[{}] {}", QueueName(queue), message));
         }
         it->second = barrier.after;
     }
@@ -1026,10 +1175,7 @@ private:
             const std::string message = std::format("VALIDATION: '{}' needs {} in {} but it is in {}", what, name,
                                                     ToString(expected), ToString(actual));
             AIR_LOG(Error, "NullRHI", "{}", message);
-            if (mCapture)
-            {
-                mCaptured.push_back(std::format("[{}] {}", where, message));
-            }
+            mCaptured.push_back(std::format("[{}] {}", where, message));
         }
     }
 
@@ -1038,6 +1184,54 @@ private:
         std::lock_guard lock(mSubmitMutex);
         mTrackedState.erase(key);
         mLastUse.erase(key);
+        if (const auto it = mHeapOfPlaced.find(key); it != mHeapOfPlaced.end())
+        {
+            std::erase_if(mPlacedByHeap[it->second], [&](const PlacedRange& range) { return range.key == key; });
+            mHeapOfPlaced.erase(it);
+        }
+    }
+
+    static u64 HeapKey(HeapHandle h) { return (3ull << 62) | (u64(h.index) << 32) | h.generation; }
+
+    void RegisterPlaced(u64 key, HeapHandle heap, u64 offset, u64 size, const std::string& name)
+    {
+        std::lock_guard lock(mSubmitMutex);
+        mPlacedByHeap[HeapKey(heap)].push_back({key, offset, offset + size, name});
+        mHeapOfPlaced[key] = HeapKey(heap);
+    }
+
+    // The resources of the heap whose memory overlaps `key`'s, last used on another queue that `queue`
+    // has not waited for since.
+    void ValidateAliasingLocked(QueueType queue, u64 key, const std::string& name)
+    {
+        const auto heap = mHeapOfPlaced.find(key);
+        if (heap == mHeapOfPlaced.end())
+        {
+            return;
+        }
+        const std::vector<PlacedRange>& placed = mPlacedByHeap[heap->second];
+        const auto self =
+            std::find_if(placed.begin(), placed.end(), [&](const PlacedRange& r) { return r.key == key; });
+        if (self == placed.end())
+        {
+            return;
+        }
+        for (const PlacedRange& other : placed)
+        {
+            if (other.key == key || other.end <= self->begin || self->end <= other.begin)
+            {
+                continue;
+            }
+            const auto use = mLastUse.find(other.key);
+            if (use != mLastUse.end() && use->second.fence != 0 && use->second.queue != queue &&
+                mWaited[size_t(queue)][size_t(use->second.queue)] < use->second.fence)
+            {
+                Report(queue, std::format("VALIDATION: {} takes over memory '{}' used last on the {} queue (fence {}): "
+                                          "the {} queue reuses it without waiting for that use",
+                                          name, other.name, QueueName(use->second.queue), use->second.fence,
+                                          QueueName(queue)));
+            }
+        }
     }
 
     void DeferDelete(std::function<void()> fn)
@@ -1117,6 +1311,16 @@ private:
     };
     std::unordered_map<u64, LastUse> mLastUse; // barrier-visible uses, by StateKey
     std::unordered_map<u64, Access> mTrackedState;
+    // Placed resources by heap (HeapKey), with their byte ranges in it: what a discard barrier aliases.
+    struct PlacedRange
+    {
+        u64 key = 0; // StateKey
+        u64 begin = 0;
+        u64 end = 0;
+        std::string name;
+    };
+    std::unordered_map<u64, std::vector<PlacedRange>> mPlacedByHeap;
+    std::unordered_map<u64, u64> mHeapOfPlaced; // StateKey -> HeapKey
     bool mCapture = false;
     std::vector<std::string> mCaptured;
     bool mProfiling = false;
@@ -1127,6 +1331,7 @@ private:
     std::mutex mDeferredMutex;
     std::vector<std::pair<u64, std::function<void()>>> mDeferred;
     std::atomic<u64> mFrameIndex{0};
+    CrashContext mCrashContext;
 
     mutable std::mutex mBindlessMutex;
     BindlessIndex mNextBindless = 0;
@@ -1224,6 +1429,107 @@ void NullCommandList::BeginRenderPass(TextureHandle target, const float* clearCo
     }
     Record(std::move(text), {}, {{target, Access::RenderTarget}});
 }
+void NullCommandList::BeginRendering(const RenderingDesc& desc)
+{
+    AIR_CHECK(!mRendering && !mRenderPassTarget.IsValid(), "BeginRendering inside a render pass");
+    AIR_CHECK(mQueue == QueueType::Graphics, "BeginRendering on the {} queue", ToString(mQueue));
+    AIR_CHECK(desc.colorCount <= RenderingDesc::kMaxColors, "BeginRendering: {} render targets", desc.colorCount);
+    AIR_CHECK(desc.colorCount > 0 || desc.depth.IsValid(), "BeginRendering without targets");
+    std::vector<StateRequirement> requirements;
+    std::string text = "BeginRendering";
+    u32 width = 0;
+    u32 height = 0;
+    auto size = [&](TextureHandle t)
+    {
+        const TextureDesc* d = mDevice.GetTextureDesc(t);
+        if (width == 0)
+        {
+            width = d->width;
+            height = d->height;
+        }
+        else
+        {
+            AIR_CHECK(d->width == width && d->height == height, "BeginRendering: {} is {}x{}, the first target {}x{}",
+                      mDevice.Describe(t), d->width, d->height, width, height);
+        }
+    };
+    for (u32 i = 0; i < desc.colorCount; ++i)
+    {
+        AIR_CHECK(mDevice.IsValid(desc.colors[i]), "BeginRendering: invalid render target {}", i);
+        const TextureDesc* d = mDevice.GetTextureDesc(desc.colors[i]);
+        AIR_CHECK(Any(d->usage & TextureUsage::RenderTarget), "BeginRendering: {} lacks TextureUsage::RenderTarget",
+                  mDevice.Describe(desc.colors[i]));
+        size(desc.colors[i]);
+        requirements.push_back({desc.colors[i], Access::RenderTarget});
+        text += std::format(" {}", mDevice.Describe(desc.colors[i]));
+    }
+    if (desc.depth.IsValid())
+    {
+        AIR_CHECK(mDevice.IsValid(desc.depth), "BeginRendering: invalid depth target");
+        const TextureDesc* d = mDevice.GetTextureDesc(desc.depth);
+        AIR_CHECK(Any(d->usage & TextureUsage::DepthStencil) && IsDepthFormat(d->format),
+                  "BeginRendering: {} is no depth target", mDevice.Describe(desc.depth));
+        AIR_CHECK(desc.depthLayer < d->depthOrArraySize, "BeginRendering: layer {} of {} ({} layers)", desc.depthLayer,
+                  mDevice.Describe(desc.depth), d->depthOrArraySize);
+        size(desc.depth);
+        requirements.push_back({desc.depth, desc.depthReadOnly ? Access::DepthRead : Access::DepthWrite});
+        text += std::format(" depth {}[{}]{}", mDevice.Describe(desc.depth), desc.depthLayer,
+                            desc.clearDepth ? std::format(" clear {}", desc.depthClear) : std::string());
+    }
+    AIR_CHECK(!(desc.clearDepth && desc.depthReadOnly), "BeginRendering: clearing a read-only depth target");
+    if (desc.clearColor)
+    {
+        text += std::format(" clear ({}, {}, {}, {})", desc.clearColor[0], desc.clearColor[1], desc.clearColor[2],
+                            desc.clearColor[3]);
+    }
+    mRendering = true;
+    mRenderingColors = desc.colorCount;
+    mRenderingDepth = desc.depth.IsValid();
+    Record(std::move(text), {}, std::move(requirements));
+}
+void NullCommandList::CheckRasterCommand(const char* command)
+{
+    AIR_CHECK(mRendering, "{} outside BeginRendering", command);
+    const NullPipeline* pipeline = mDevice.Pipeline(mPipeline);
+    AIR_CHECK(pipeline && pipeline->graphics, "{} without a graphics pipeline", command);
+    AIR_CHECK(pipeline->colorCount == mRenderingColors && pipeline->depth == mRenderingDepth,
+              "{}: pipeline '{}' writes {} render targets{}, the pass binds {}{}", command, pipeline->name,
+              pipeline->colorCount, pipeline->depth ? " and depth" : "", mRenderingColors,
+              mRenderingDepth ? " and depth" : "");
+}
+void NullCommandList::Draw(u32 vertexCount, u32 instanceCount, u32 firstVertex, u32 firstInstance)
+{
+    CheckRasterCommand("Draw");
+    AIR_CHECK(!mDevice.Pipeline(mPipeline)->mesh, "Draw with mesh pipeline '{}'", mDevice.Pipeline(mPipeline)->name);
+    Record(std::format("Draw {} vertices x{} from {} instance {}", vertexCount, instanceCount, firstVertex,
+                       firstInstance));
+}
+void NullCommandList::DispatchMesh(u32 x, u32 y, u32 z)
+{
+    CheckRasterCommand("DispatchMesh");
+    AIR_CHECK(mDevice.Pipeline(mPipeline)->mesh, "DispatchMesh with vertex pipeline '{}'",
+              mDevice.Pipeline(mPipeline)->name);
+    Record(std::format("DispatchMesh {}x{}x{}", x, y, z));
+}
+void NullCommandList::DispatchMeshIndirect(BufferHandle args, u64 offset)
+{
+    CheckRasterCommand("DispatchMeshIndirect");
+    AIR_CHECK(mDevice.Pipeline(mPipeline)->mesh, "DispatchMeshIndirect with vertex pipeline '{}'",
+              mDevice.Pipeline(mPipeline)->name);
+    const BufferDesc* desc = mDevice.GetBufferDesc(args);
+    AIR_CHECK(desc, "DispatchMeshIndirect: invalid buffer");
+    AIR_CHECK(offset % 4 == 0 && offset + 12 <= desc->size, "DispatchMeshIndirect: offset {} out of {}", offset,
+              mDevice.Describe(args));
+    std::vector<StateRequirement> requirements = {{.access = Access::IndirectArgs, .buffer = args}};
+    Record(std::format("DispatchMeshIndirect {}+{}", mDevice.Describe(args), offset), {}, std::move(requirements));
+    if (!Any(desc->usage & BufferUsage::Indirect))
+    {
+        const std::string message = std::format(
+            "VALIDATION: DispatchMeshIndirect from {} without BufferUsage::Indirect", mDevice.Describe(args));
+        AIR_LOG(Error, "NullRHI", "{}", message);
+        Record(message);
+    }
+}
 void NullCommandList::ClearTexture(TextureHandle texture, const float c[4])
 {
     Record(std::format("ClearTexture {} ({}, {}, {}, {})", mDevice.Describe(texture), c[0], c[1], c[2], c[3]));
@@ -1242,6 +1548,103 @@ void NullCommandList::BuildTlas(AccelStructHandle tlas, std::span<const TlasInst
     Record(std::format("BuildTlas {} instances {} scratch {}", mDevice.Describe(tlas), instances.size(),
                        mDevice.Describe(scratch)));
 }
+void NullCommandList::BuildTlasFromBuffer(AccelStructHandle tlas, BufferHandle instances, u64 offset, u32 count,
+                                          BufferHandle scratch)
+{
+    const BufferDesc* desc = mDevice.GetBufferDesc(instances);
+    AIR_CHECK(desc, "BuildTlasFromBuffer: invalid instance buffer");
+    AIR_CHECK(offset % 16 == 0 && offset + u64(count) * kTlasInstanceBytes <= desc->size,
+              "BuildTlasFromBuffer: {} does not hold {} instances at offset {}", mDevice.Describe(instances), count,
+              offset);
+    Record(std::format("BuildTlasFromBuffer {} instances {} from {}+{} scratch {}", mDevice.Describe(tlas), count,
+                       mDevice.Describe(instances), offset, mDevice.Describe(scratch)),
+           {},
+           {{.access = Access::SRVCompute, .buffer = instances}, {.access = Access::UAVCompute, .buffer = scratch}});
+}
+
+void NullCommandList::ExecuteClusterOperations(std::span<const ClusterOperation> operations)
+{
+    AIR_CHECK(mDevice.GetCapabilities().clusteredGeometry,
+              "ExecuteClusterOperations needs DeviceCaps::clusteredGeometry");
+    AIR_CHECK(mQueue != QueueType::Copy, "ExecuteClusterOperations on the copy queue");
+    for (const ClusterOperation& op : operations)
+    {
+        const ClusterOpLimits& l = op.limits;
+        const bool implicit = l.mode == ClusterOpMode::ImplicitDestinations;
+        const bool sizesOnly = l.mode == ClusterOpMode::GetSizes;
+        const u32 argBytes = l.type == ClusterOpType::BuildClas ? kClusterBuildArgsBytes : kBlasFromClasArgsBytes;
+        std::vector<StateRequirement> requirements;
+        std::vector<std::string> problems;
+        // Every span used must lie in a buffer with the usage its access needs.
+        auto check = [&](const BufferSpan& span, bool required, u64 elementBytes, u64 count, Access access,
+                         BufferUsage usage, const char* what)
+        {
+            if (!span.buffer.IsValid())
+            {
+                if (required)
+                {
+                    problems.push_back(std::format("no {} buffer", what));
+                }
+                return;
+            }
+            const BufferDesc* desc = mDevice.GetBufferDesc(span.buffer);
+            AIR_CHECK(desc, "ExecuteClusterOperations: invalid {} buffer", what);
+            const u64 stride = span.stride ? span.stride : elementBytes;
+            if (span.offset + (count > 0 ? (count - 1) * stride + elementBytes : 0) > desc->size)
+            {
+                problems.push_back(std::format("{} {} holds {} bytes, {} from {} need {}", what,
+                                               mDevice.Describe(span.buffer), desc->size, count, span.offset,
+                                               span.offset + (count - 1) * stride + elementBytes));
+            }
+            if (!Any(desc->usage & usage))
+            {
+                problems.push_back(std::format("{} {} lacks the usage it needs", what, mDevice.Describe(span.buffer)));
+            }
+            if (desc->memory == MemoryLocation::DeviceLocal) // upload memory has its one state for good
+            {
+                requirements.push_back({.access = access, .buffer = span.buffer});
+            }
+        };
+        check(op.args, true, argBytes, l.maxArgs, Access::SRVCompute, BufferUsage::ShaderResource, "argument");
+        check(op.argCount, false, 4, 1, Access::SRVCompute, BufferUsage::ShaderResource, "argument count");
+        if (implicit)
+        {
+            const u64 bytes = mDevice.GetClusterOperationSizes(l).resultBytes;
+            check(op.result, true, bytes, 1, Access::AccelStructWrite, BufferUsage::AccelStructStorage, "result");
+            if (op.result.offset % (l.type == ClusterOpType::BuildClas ? kClasAlignment : kClusterBlasAlignment) != 0)
+            {
+                problems.push_back("a misaligned result buffer");
+            }
+        }
+        if (!sizesOnly)
+        {
+            check(op.addresses, true, 8, l.maxArgs, implicit ? Access::UAVCompute : Access::SRVCompute,
+                  implicit ? BufferUsage::UnorderedAccess : BufferUsage::ShaderResource, "address");
+        }
+        check(op.sizes, sizesOnly, 8, l.maxArgs, Access::UAVCompute, BufferUsage::UnorderedAccess, "size");
+        check(op.scratch, true, mDevice.GetClusterOperationSizes(l).scratchBytes, 1, Access::UAVCompute,
+              BufferUsage::UnorderedAccess, "scratch");
+        if (l.type == ClusterOpType::BuildClas &&
+            (l.maxTrianglesPerCluster > 256 || l.maxVerticesPerCluster > 256 || l.maxGeometryIndex > 0xFFFFFF))
+        {
+            problems.push_back("cluster limits over 256 triangles / 256 vertices / 24-bit geometry indices");
+        }
+        Record(std::format("ClusterOperation {} {} args {}",
+                           l.type == ClusterOpType::BuildClas ? "BuildClas" : "BuildBlasFromClas",
+                           implicit    ? "implicit"
+                           : sizesOnly ? "sizes"
+                                       : "explicit",
+                           l.maxArgs),
+               {}, std::move(requirements));
+        for (const std::string& problem : problems)
+        {
+            const std::string message = std::format("VALIDATION: ExecuteClusterOperations: {}", problem);
+            AIR_LOG(Error, "NullRHI", "{}", message);
+            Record(message);
+        }
+    }
+}
+
 void NullCommandList::ConvertMatrices(std::span<const MatrixConversion> conversions)
 {
     for (const MatrixConversion& c : conversions)

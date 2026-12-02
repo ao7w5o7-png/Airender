@@ -34,6 +34,7 @@ public:
     {
         std::lock_guard lock(mutex);
         ++created;
+        sizes.push_back(size);
         GpuHeap heap;
         heap.size = size;
         heap.mapped = location == MemoryLocation::DeviceLocal ? nullptr : new u8[size];
@@ -63,12 +64,25 @@ public:
         std::lock_guard lock(mutex);
         ++madeResident;
     }
+    void SetIdle(u32, const GpuHeap&, bool idle) override
+    {
+        std::lock_guard lock(mutex);
+        ++(idle ? idled : reused);
+    }
+    u64 GetBudgetRoom(MemoryLocation) override { return room; }
+    u64 room = ~0ull; // what GetBudgetRoom() says
     std::mutex mutex;
     int created = 0;
     int destroyed = 0;
     int evicted = 0;
     int madeResident = 0;
+    int idled = 0;          // SetIdle(true): a block kept empty for reuse
+    int reused = 0;         // SetIdle(false): it holds allocations again
+    std::vector<u64> sizes; // of every heap created, in order
 };
+
+constexpr u64 kKiB = 1024;
+constexpr u64 kMiB = 1024 * 1024;
 
 } // namespace
 
@@ -146,6 +160,157 @@ TEST(Tlsf_RandomStress)
     EXPECT(tlsf.Validate() && tlsf.IsEmpty());
 }
 
+TEST(Tlsf_LargestFreeBlockMeasuresFragmentation)
+{
+    TlsfAllocator tlsf(1 * kMiB);
+    EXPECT(tlsf.GetLargestFreeBlock() == 1 * kMiB && tlsf.GetFreeBytes() == 1 * kMiB);
+    std::vector<TlsfAllocator::Allocation> blocks;
+    for (int i = 0; i < 16; ++i)
+    {
+        blocks.push_back(*tlsf.Allocate(64 * kKiB, 256)); // fills it
+    }
+    EXPECT(tlsf.GetLargestFreeBlock() == 0 && tlsf.GetFreeBytes() == 0);
+    for (int i = 0; i < 16; i += 2)
+    {
+        tlsf.Free(blocks[i].node); // every other one: 512 KiB free in 64 KiB pieces
+    }
+    EXPECT(tlsf.GetFreeBytes() == 512 * kKiB && tlsf.GetLargestFreeBlock() == 64 * kKiB);
+    tlsf.Free(blocks[1].node); // joins blocks 0..2
+    EXPECT(tlsf.GetLargestFreeBlock() == 192 * kKiB);
+    EXPECT(tlsf.Validate());
+}
+
+// A pool starts with small blocks and grows them as it fills: 1/8, 1/4, 1/2 of the preferred size, then
+// the preferred size; a request needs a block at least twice its size.
+TEST(GpuAllocator_BlocksGrowWithThePool)
+{
+    CountingProvider provider;
+    {
+        GpuMemoryAllocator allocator(provider, {.defaultHeapSize = 1 * kMiB, .dedicatedThreshold = 512 * kKiB});
+        std::vector<GpuAllocation> live;
+        for (int i = 0; i < 15 * 2 + 4; ++i) // 64 KiB each: 2 + 4 + 8 + 16 fill four blocks, 4 go into a fifth
+        {
+            auto a = allocator.Allocate({.location = MemoryLocation::DeviceLocal, .size = 64 * kKiB});
+            EXPECT(a.has_value());
+            live.push_back(*a);
+        }
+        const std::vector<u64> expected = {128 * kKiB, 256 * kKiB, 512 * kKiB, 1 * kMiB, 1 * kMiB};
+        EXPECT(provider.sizes == expected);
+        // A large first request skips the small steps: a 200 KiB buffer needs at least 400 KiB.
+        auto big =
+            allocator.Allocate({.memoryTypeKey = 1, .location = MemoryLocation::DeviceLocal, .size = 200 * kKiB});
+        EXPECT(big && provider.sizes.back() == 512 * kKiB);
+        allocator.Free(*big);
+        for (const GpuAllocation& a : live)
+        {
+            allocator.Free(a);
+        }
+    }
+    EXPECT(provider.created == provider.destroyed);
+}
+
+// An allocation goes into the fullest block it fits in, so that sparse blocks drain.
+TEST(GpuAllocator_FillsTheFullestBlockFirst)
+{
+    CountingProvider provider;
+    GpuMemoryAllocator allocator(
+        provider,
+        {.defaultHeapSize = 1 * kMiB, .dedicatedThreshold = 1 * kMiB, .smallerBlockSteps = 0}); // every block 1 MiB
+    const GpuMemoryAllocator::Request request{.location = MemoryLocation::DeviceLocal, .size = 256 * kKiB};
+    auto a0 = allocator.Allocate(request);
+    auto a1 = allocator.Allocate(request);
+    auto a2 = allocator.Allocate(request);
+    auto a3 = allocator.Allocate(request);
+    auto b0 = allocator.Allocate(request); // the first block is full: a second one
+    auto b1 = allocator.Allocate(request);
+    EXPECT(a0 && a3 && b0 && b1 && provider.created == 2 && b0->nativeHeap != a0->nativeHeap);
+    allocator.Free(*a1); // first block: 768 KiB used; second: 512 KiB used
+    auto c = allocator.Allocate(request);
+    EXPECT(c && c->nativeHeap == a0->nativeHeap); // the fuller one, although the other has more room
+    allocator.Free(*a0);
+    allocator.Free(*a2);
+    allocator.Free(*a3);
+    allocator.Free(*c); // the first block is empty and kept as the spare: idle, still resident
+    EXPECT(provider.idled == 1 && provider.evicted == 0 && provider.destroyed == 0);
+    auto d = allocator.Allocate(request);
+    EXPECT(d && d->nativeHeap == b0->nativeHeap && provider.reused == 0); // the fuller block, not the spare
+    allocator.Free(*b0);
+    allocator.Free(*b1);
+    allocator.Free(*d); // a second empty block goes at once
+    EXPECT(provider.destroyed == 1);
+}
+
+// The empty block a pool keeps is released after Config::emptyHeapFrames frames (Tick()), unless an
+// allocation took it meanwhile.
+TEST(GpuAllocator_TickReleasesTheSpareBlock)
+{
+    CountingProvider provider;
+    GpuMemoryAllocator allocator(provider, {.defaultHeapSize = 1 * kMiB, .emptyHeapFrames = 3});
+    auto a = allocator.Allocate({.location = MemoryLocation::DeviceLocal, .size = 1000});
+    auto up = allocator.Allocate({.memoryTypeKey = 4, .location = MemoryLocation::Upload, .size = 1000});
+    allocator.Free(*a);
+    allocator.Free(*up);
+    allocator.Tick();
+    allocator.Tick();
+    EXPECT(provider.destroyed == 0 && allocator.GetTotalStats().heapCount == 2);
+    auto again = allocator.Allocate({.location = MemoryLocation::DeviceLocal, .size = 1000}); // takes it back
+    allocator.Tick();
+    EXPECT(provider.destroyed == 1 && provider.created == 2); // the upload block went, the other is in use
+    allocator.Free(*again);
+    for (int i = 0; i < 3; ++i)
+    {
+        allocator.Tick();
+    }
+    const GpuMemoryAllocator::Stats total = allocator.GetTotalStats();
+    EXPECT(provider.destroyed == 2 && total.heapCount == 0 && total.heapsCreated == 2 && total.heapsReleased == 2);
+}
+
+// The spare block follows the video memory budget: kept resident while it is relaxed, paged out and
+// released sooner under pressure (80%: 10 Ticks -> 6), released at the next Tick() over the budget. A pool
+// whose next, larger block would not fit in what is left of the budget stops growing its blocks.
+TEST(GpuAllocator_EmptyBlocksFollowTheBudget)
+{
+    CountingProvider provider;
+    GpuMemoryAllocator allocator(provider, {.defaultHeapSize = 1 * kMiB, .emptyHeapFrames = 10});
+    const GpuMemoryAllocator::Request request{.location = MemoryLocation::DeviceLocal, .size = 64 * kKiB};
+    auto a = allocator.Allocate(request);
+    EXPECT(a && provider.sizes.back() == 128 * kKiB); // the first step: twice the request
+    allocator.Free(*a);
+    for (int i = 0; i < 3; ++i)
+    {
+        allocator.Tick(); // relaxed
+    }
+    EXPECT(provider.evicted == 0 && provider.destroyed == 0);
+    const MemoryPressure pressure{.ratio = 0.8};
+    EXPECT(pressure.Scale(10) == 6 && !pressure.IsRelaxed() && !pressure.IsOverBudget());
+    allocator.Tick(pressure); // empty for 4 Ticks: paged out
+    EXPECT(provider.evicted == 1 && provider.destroyed == 0);
+    allocator.Tick(pressure);
+    EXPECT(provider.destroyed == 0);
+    allocator.Tick(pressure); // 6 Ticks
+    EXPECT(provider.destroyed == 1 && allocator.GetTotalStats().heapCount == 0);
+
+    // Three blocks: 128 KiB, then 256 KiB, then (with room) 512 KiB; without room for that, 256 KiB again.
+    std::vector<GpuAllocation> live;
+    for (int i = 0; i < 2 + 4; ++i)
+    {
+        live.push_back(*allocator.Allocate(request));
+    }
+    EXPECT(provider.sizes.size() == 3 && provider.sizes[1] == 128 * kKiB && provider.sizes[2] == 256 * kKiB);
+    provider.room = 300 * kKiB;
+    live.push_back(*allocator.Allocate(request));
+    EXPECT(provider.sizes.size() == 4 && provider.sizes.back() == 256 * kKiB);
+    provider.room = ~0ull;
+    for (const GpuAllocation& allocation : live)
+    {
+        allocator.Free(allocation);
+    }
+    const MemoryPressure over{.ratio = 1.5};
+    EXPECT(over.IsOverBudget() && over.Scale(10) == 0);
+    allocator.Tick(over); // the empty block left goes at once
+    EXPECT(provider.destroyed == provider.created && allocator.GetResidentBytes(MemoryLocation::DeviceLocal) == 0);
+}
+
 TEST(GpuAllocator_PoolsDedicatedAndMapping)
 {
     CountingProvider provider;
@@ -180,8 +345,9 @@ TEST(GpuAllocator_PoolsDedicatedAndMapping)
     EXPECT(provider.created == provider.destroyed);
 }
 
-// The spare empty heap a video memory pool keeps is paged out, and back in when an allocation lands
-// in it; resident heaps are filled first. Host visible pools keep theirs mapped and resident.
+// The spare empty heap a video memory pool keeps is paged out once the budget is not relaxed, and back
+// in when an allocation lands in it; resident heaps are filled first. Host visible pools keep theirs
+// mapped and resident.
 TEST(GpuAllocator_SpareHeapIsEvictedUntilReused)
 {
     CountingProvider provider;
@@ -195,6 +361,9 @@ TEST(GpuAllocator_SpareHeapIsEvictedUntilReused)
         auto c = allocator.Allocate(request); // the first heap holds two: a second heap
         EXPECT(a && b && c && provider.created == 2 && c->nativeHeap != a->nativeHeap);
         allocator.Free(*c);
+        allocator.Tick(); // a relaxed budget: it stays resident
+        EXPECT(provider.evicted == 0 && provider.idled == 1);
+        allocator.Tick({.ratio = 0.8}); // 80% of the budget: paged out
         EXPECT(provider.evicted == 1);
         auto stats = allocator.GetStats(MemoryLocation::DeviceLocal);
         EXPECT(stats.heapCount == 2 && stats.evictedHeapCount == 1 && stats.evictedBytes == (1u << 20));
@@ -205,6 +374,7 @@ TEST(GpuAllocator_SpareHeapIsEvictedUntilReused)
         EXPECT(d && d->nativeHeap == a->nativeHeap && provider.madeResident == 0);
         auto e = allocator.Allocate(request); // the resident heap is full again: page the spare in
         EXPECT(e && e->nativeHeap == c->nativeHeap && provider.madeResident == 1 && provider.created == 2);
+        EXPECT(provider.reused == 1); // in use again
         EXPECT(allocator.GetStats(MemoryLocation::DeviceLocal).evictedHeapCount == 0);
 
         // A dedicated allocation pages alone.

@@ -5,8 +5,10 @@
 //                  in NRD's encodings (Prepare.hlsl, with NRD.hlsli)
 //   NRD.Denoise    NRD's own dispatches (RELAX or REBLUR, diffuse and specular), recorded here with
 //                  D3D12 into the RHI's command list: a root signature and pipeline per NRD pipeline,
-//                  NRD's textures, a shader-visible descriptor heap and an upload buffer for its
-//                  constants, both rings over the frames in flight
+//                  a shader-visible descriptor heap and an upload buffer for its constants, both rings
+//                  over the frames in flight. NRD's textures are the engine's: its permanent pool (its
+//                  history) the device's textures, its transient pool transients of the frame's graph,
+//                  which share memory with the frame's other transients
 //   NRD.Composite  the frame with the denoised light in place of the noisy (Composite.hlsl)
 // It steps aside when a feature that denoises the whole frame runs (one that consumes
 // slots::kColorBeforeTransparency, DLSS Ray Reconstruction).
@@ -29,6 +31,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <format>
 #include <vector>
 
 namespace air::nrdf
@@ -73,58 +76,30 @@ void ViewMatrices(const renderer::Camera& camera, float aspect, Matrix& worldToV
     // clang-format on
 }
 
-DXGI_FORMAT ToDxgi(nrd::Format format)
+// The engine's format of an NRD pool texture: the formats NRD's denoisers ask for (Unknown: not one of
+// the RHI's formats, the instance is refused).
+rhi::Format ToRhiFormat(nrd::Format format)
 {
     switch (format)
     {
-    case nrd::Format::R8_UNORM: return DXGI_FORMAT_R8_UNORM;
-    case nrd::Format::R8_SNORM: return DXGI_FORMAT_R8_SNORM;
-    case nrd::Format::R8_UINT: return DXGI_FORMAT_R8_UINT;
-    case nrd::Format::R8_SINT: return DXGI_FORMAT_R8_SINT;
-    case nrd::Format::RG8_UNORM: return DXGI_FORMAT_R8G8_UNORM;
-    case nrd::Format::RG8_SNORM: return DXGI_FORMAT_R8G8_SNORM;
-    case nrd::Format::RG8_UINT: return DXGI_FORMAT_R8G8_UINT;
-    case nrd::Format::RG8_SINT: return DXGI_FORMAT_R8G8_SINT;
-    case nrd::Format::RGBA8_UNORM: return DXGI_FORMAT_R8G8B8A8_UNORM;
-    case nrd::Format::RGBA8_SNORM: return DXGI_FORMAT_R8G8B8A8_SNORM;
-    case nrd::Format::RGBA8_UINT: return DXGI_FORMAT_R8G8B8A8_UINT;
-    case nrd::Format::RGBA8_SINT: return DXGI_FORMAT_R8G8B8A8_SINT;
-    case nrd::Format::RGBA8_SRGB: return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
-    case nrd::Format::R16_UNORM: return DXGI_FORMAT_R16_UNORM;
-    case nrd::Format::R16_SNORM: return DXGI_FORMAT_R16_SNORM;
-    case nrd::Format::R16_UINT: return DXGI_FORMAT_R16_UINT;
-    case nrd::Format::R16_SINT: return DXGI_FORMAT_R16_SINT;
-    case nrd::Format::R16_SFLOAT: return DXGI_FORMAT_R16_FLOAT;
-    case nrd::Format::RG16_UNORM: return DXGI_FORMAT_R16G16_UNORM;
-    case nrd::Format::RG16_SNORM: return DXGI_FORMAT_R16G16_SNORM;
-    case nrd::Format::RG16_UINT: return DXGI_FORMAT_R16G16_UINT;
-    case nrd::Format::RG16_SINT: return DXGI_FORMAT_R16G16_SINT;
-    case nrd::Format::RG16_SFLOAT: return DXGI_FORMAT_R16G16_FLOAT;
-    case nrd::Format::RGBA16_UNORM: return DXGI_FORMAT_R16G16B16A16_UNORM;
-    case nrd::Format::RGBA16_SNORM: return DXGI_FORMAT_R16G16B16A16_SNORM;
-    case nrd::Format::RGBA16_UINT: return DXGI_FORMAT_R16G16B16A16_UINT;
-    case nrd::Format::RGBA16_SINT: return DXGI_FORMAT_R16G16B16A16_SINT;
-    case nrd::Format::RGBA16_SFLOAT: return DXGI_FORMAT_R16G16B16A16_FLOAT;
-    case nrd::Format::R32_UINT: return DXGI_FORMAT_R32_UINT;
-    case nrd::Format::R32_SINT: return DXGI_FORMAT_R32_SINT;
-    case nrd::Format::R32_SFLOAT: return DXGI_FORMAT_R32_FLOAT;
-    case nrd::Format::RG32_UINT: return DXGI_FORMAT_R32G32_UINT;
-    case nrd::Format::RG32_SINT: return DXGI_FORMAT_R32G32_SINT;
-    case nrd::Format::RG32_SFLOAT: return DXGI_FORMAT_R32G32_FLOAT;
-    case nrd::Format::RGB32_UINT: return DXGI_FORMAT_R32G32B32_UINT;
-    case nrd::Format::RGB32_SINT: return DXGI_FORMAT_R32G32B32_SINT;
-    case nrd::Format::RGB32_SFLOAT: return DXGI_FORMAT_R32G32B32_FLOAT;
-    case nrd::Format::RGBA32_UINT: return DXGI_FORMAT_R32G32B32A32_UINT;
-    case nrd::Format::RGBA32_SINT: return DXGI_FORMAT_R32G32B32A32_SINT;
-    case nrd::Format::RGBA32_SFLOAT: return DXGI_FORMAT_R32G32B32A32_FLOAT;
-    case nrd::Format::R10_G10_B10_A2_UNORM: return DXGI_FORMAT_R10G10B10A2_UNORM;
-    case nrd::Format::R10_G10_B10_A2_UINT: return DXGI_FORMAT_R10G10B10A2_UINT;
-    case nrd::Format::R11_G11_B10_UFLOAT: return DXGI_FORMAT_R11G11B10_FLOAT;
-    case nrd::Format::R9_G9_B9_E5_UFLOAT: return DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
-    default: return DXGI_FORMAT_UNKNOWN;
+    case nrd::Format::R8_UNORM: return rhi::Format::R8_UNORM;
+    case nrd::Format::R8_UINT: return rhi::Format::R8_UINT;
+    case nrd::Format::RG8_UNORM: return rhi::Format::RG8_UNORM;
+    case nrd::Format::RGBA8_UNORM: return rhi::Format::RGBA8_UNORM;
+    case nrd::Format::R16_SFLOAT: return rhi::Format::R16_FLOAT;
+    case nrd::Format::RG16_SFLOAT: return rhi::Format::RG16_FLOAT;
+    case nrd::Format::RGBA16_SFLOAT: return rhi::Format::RGBA16_FLOAT;
+    case nrd::Format::R32_UINT: return rhi::Format::R32_UINT;
+    case nrd::Format::RG32_UINT: return rhi::Format::RG32_UINT;
+    case nrd::Format::RGBA32_UINT: return rhi::Format::RGBA32_UINT;
+    case nrd::Format::R32_SFLOAT: return rhi::Format::R32_FLOAT;
+    case nrd::Format::RG32_SFLOAT: return rhi::Format::RG32_FLOAT;
+    case nrd::Format::RGBA32_SFLOAT: return rhi::Format::RGBA32_FLOAT;
+    case nrd::Format::R10_G10_B10_A2_UNORM: return rhi::Format::R10G10B10A2_UNORM;
+    case nrd::Format::R11_G11_B10_UFLOAT: return rhi::Format::R11G11B10_FLOAT;
+    default: return rhi::Format::Unknown;
     }
 }
-
 u32 AlignUp(u32 value, u32 alignment)
 {
     return (value + alignment - 1) / alignment * alignment;
@@ -133,7 +108,12 @@ u32 AlignUp(u32 value, u32 alignment)
 // The textures of one dispatch the RHI's render graph owns, in the states it declared for the pass.
 struct Inputs
 {
+    static constexpr u32 kMaxTransient = 32;
     rdg::TextureRef motion, normalRoughness, viewDepth, diffuse, specular, outDiffuse, outSpecular;
+    // NRD's transient pool: transients of this frame's graph, which share memory with the frame's other
+    // transients (the path tracer's reservoirs, which are dead by then).
+    std::array<rdg::TextureRef, kMaxTransient> transient{};
+    u32 transientCount = 0;
 };
 
 class NrdFeature final : public renderer::RenderFeature
@@ -262,6 +242,11 @@ public:
         in.specular = make(rhi::Format::RGBA16_FLOAT, "NRD.InSpecular");
         in.outDiffuse = make(rhi::Format::RGBA16_FLOAT, "NRD.OutDiffuse");
         in.outSpecular = make(rhi::Format::RGBA16_FLOAT, "NRD.OutSpecular");
+        in.transientCount = u32(mTransientDescs.size());
+        for (u32 i = 0; i < in.transientCount; ++i)
+        {
+            in.transient[i] = graph.CreateTexture(mTransientDescs[i]);
+        }
         const u32 groupsX = (mWidth + 7) / 8;
         const u32 groupsY = (mHeight + 7) / 8;
         const nrd::ReblurHitDistanceParameters hitDistance;
@@ -370,6 +355,10 @@ public:
                 }
                 b.Write(in.outDiffuse, Access::UAVCompute);
                 b.Write(in.outSpecular, Access::UAVCompute);
+                for (u32 i = 0; i < in.transientCount; ++i)
+                {
+                    b.Write(in.transient[i], Access::UAVCompute); // NRD's scratch: written before it is read
+                }
             },
             [this, in, common, relax, reblur](rdg::PassContext& ctx)
             {
@@ -436,9 +425,12 @@ private:
         bool table = false; // has a descriptor table (root parameter 1)
     };
 
+    // A texture of NRD's permanent pool (its history): an RHI texture placed by the device's allocator,
+    // whose state NRD's dispatches change and this feature tracks.
     struct PoolTexture
     {
-        ComPtr<ID3D12Resource> resource;
+        rhi::TextureHandle texture;
+        ID3D12Resource* resource = nullptr; // the texture's
         D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
     };
 
@@ -541,39 +533,52 @@ private:
             mPipelines.push_back(std::move(out));
         }
 
-        // NRD's own textures, at the render resolution divided by their downsample factors.
-        auto createPool = [&](const nrd::TextureDesc* textures, u32 count, std::vector<PoolTexture>& pool)
+        // NRD's own textures, at the render resolution divided by their downsample factors. The permanent
+        // pool (its history) are the device's textures, placed by its allocator; the transient pool is made
+        // of render graph transients every frame (AddPasses), which share memory with the frame's others.
+        auto poolDesc = [&](const nrd::TextureDesc& texture, const char* pool, u32 index, rhi::TextureDesc& out)
         {
-            for (u32 i = 0; i < count; ++i)
+            const u32 factor = std::max<u32>(texture.downsampleFactor, 1u);
+            out = {.format = ToRhiFormat(texture.format),
+                   .width = (mWidth + factor - 1) / factor,
+                   .height = (mHeight + factor - 1) / factor,
+                   .usage = rhi::TextureUsage::UnorderedAccess | rhi::TextureUsage::ShaderResource,
+                   .debugName = std::format("NRD.{}[{}]", pool, index)};
+            if (out.format == rhi::Format::Unknown)
             {
-                const u32 factor = std::max<u32>(textures[i].downsampleFactor, 1u);
-                D3D12_RESOURCE_DESC r{};
-                r.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-                r.Width = (mWidth + factor - 1) / factor;
-                r.Height = (mHeight + factor - 1) / factor;
-                r.DepthOrArraySize = 1;
-                r.MipLevels = 1;
-                r.Format = ToDxgi(textures[i].format);
-                r.SampleDesc.Count = 1;
-                r.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-                const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
-                PoolTexture t;
-                if (r.Format == DXGI_FORMAT_UNKNOWN ||
-                    FAILED(mD3d->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &r, D3D12_RESOURCE_STATE_COMMON,
-                                                         nullptr, IID_PPV_ARGS(&t.resource))))
-                {
-                    AIR_LOG(Error, "NRD", "texture {} of its pool (format {}) failed", i, u32(textures[i].format));
-                    return false;
-                }
-                t.resource->SetName(L"NRD.Pool");
-                pool.push_back(std::move(t));
+                AIR_LOG(Error, "NRD", "texture {} of its {} pool has a format the RHI lacks ({})", index, pool,
+                        u32(texture.format));
+                return false;
             }
             return true;
         };
-        if (!createPool(desc.permanentPool, desc.permanentPoolSize, mPermanent) ||
-            !createPool(desc.transientPool, desc.transientPoolSize, mTransient))
+        for (u32 i = 0; i < desc.permanentPoolSize; ++i)
         {
-            return false;
+            rhi::TextureDesc texture;
+            if (!poolDesc(desc.permanentPool[i], "Permanent", i, texture))
+            {
+                return false;
+            }
+            PoolTexture t;
+            t.texture = mDevice->CreateTexture(texture);
+            if (!t.texture.IsValid())
+            {
+                AIR_LOG(Error, "NRD", "out of video memory for '{}'", texture.debugName);
+                return false;
+            }
+            t.resource = static_cast<ID3D12Resource*>(mDevice->GetNativeResource(t.texture));
+            mPermanent.push_back(t);
+        }
+        AIR_CHECK(desc.transientPoolSize <= Inputs::kMaxTransient, "NRD: {} transient textures, more than {}",
+                  desc.transientPoolSize, Inputs::kMaxTransient);
+        for (u32 i = 0; i < desc.transientPoolSize; ++i)
+        {
+            rhi::TextureDesc texture;
+            if (!poolDesc(desc.transientPool[i], "Transient", i, texture))
+            {
+                return false;
+            }
+            mTransientDescs.push_back(std::move(texture));
         }
 
         // A frame's descriptors and constants, one ring slot per frame in flight (and one more).
@@ -623,8 +628,12 @@ private:
         mConstants.Reset();
         mHeap.Reset();
         mPipelines.clear();
+        for (const PoolTexture& t : mPermanent)
+        {
+            mDevice->DestroyTexture(t.texture); // deferred by the device until the GPU is done with it
+        }
         mPermanent.clear();
-        mTransient.clear();
+        mTransientDescs.clear();
         if (mInstance)
         {
             nrd::DestroyInstance(*mInstance);
@@ -653,32 +662,39 @@ private:
         };
         constexpr D3D12_RESOURCE_STATES kRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         constexpr D3D12_RESOURCE_STATES kWrite = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        Tracked graphTextures[] = {{native(in.motion), kRead},      {native(in.normalRoughness), kRead},
-                                   {native(in.viewDepth), kRead},   {native(in.diffuse), kRead},
-                                   {native(in.specular), kRead},    {native(in.outDiffuse), kWrite},
-                                   {native(in.outSpecular), kWrite}};
-        const Tracked declared[std::size(graphTextures)] = {graphTextures[0], graphTextures[1], graphTextures[2],
-                                                            graphTextures[3], graphTextures[4], graphTextures[5],
-                                                            graphTextures[6]};
+        // The inputs and outputs, then NRD's transient pool (declared written: UNORDERED_ACCESS).
+        constexpr u32 kTransientBase = 7;
+        std::array<Tracked, kTransientBase + Inputs::kMaxTransient> graphTextures{{{native(in.motion), kRead},
+                                                                                   {native(in.normalRoughness), kRead},
+                                                                                   {native(in.viewDepth), kRead},
+                                                                                   {native(in.diffuse), kRead},
+                                                                                   {native(in.specular), kRead},
+                                                                                   {native(in.outDiffuse), kWrite},
+                                                                                   {native(in.outSpecular), kWrite}}};
+        const u32 graphCount = kTransientBase + in.transientCount;
+        for (u32 i = 0; i < in.transientCount; ++i)
+        {
+            graphTextures[kTransientBase + i] = {native(in.transient[i]), kWrite};
+        }
+        const std::array<Tracked, kTransientBase + Inputs::kMaxTransient> declared = graphTextures;
         auto lookup = [&](const nrd::ResourceDesc& r) -> std::pair<ID3D12Resource*, D3D12_RESOURCE_STATES*>
         {
+            auto graph = [&](u32 i) { return std::pair{graphTextures[i].resource, &graphTextures[i].state}; };
             switch (r.type)
             {
-            case nrd::ResourceType::IN_MV: return {graphTextures[0].resource, &graphTextures[0].state};
-            case nrd::ResourceType::IN_NORMAL_ROUGHNESS: return {graphTextures[1].resource, &graphTextures[1].state};
-            case nrd::ResourceType::IN_VIEWZ: return {graphTextures[2].resource, &graphTextures[2].state};
-            case nrd::ResourceType::IN_DIFF_RADIANCE_HITDIST:
-                return {graphTextures[3].resource, &graphTextures[3].state};
-            case nrd::ResourceType::IN_SPEC_RADIANCE_HITDIST:
-                return {graphTextures[4].resource, &graphTextures[4].state};
-            case nrd::ResourceType::OUT_DIFF_RADIANCE_HITDIST:
-                return {graphTextures[5].resource, &graphTextures[5].state};
-            case nrd::ResourceType::OUT_SPEC_RADIANCE_HITDIST:
-                return {graphTextures[6].resource, &graphTextures[6].state};
+            case nrd::ResourceType::IN_MV: return graph(0);
+            case nrd::ResourceType::IN_NORMAL_ROUGHNESS: return graph(1);
+            case nrd::ResourceType::IN_VIEWZ: return graph(2);
+            case nrd::ResourceType::IN_DIFF_RADIANCE_HITDIST: return graph(3);
+            case nrd::ResourceType::IN_SPEC_RADIANCE_HITDIST: return graph(4);
+            case nrd::ResourceType::OUT_DIFF_RADIANCE_HITDIST: return graph(5);
+            case nrd::ResourceType::OUT_SPEC_RADIANCE_HITDIST: return graph(6);
             case nrd::ResourceType::TRANSIENT_POOL:
-                return {mTransient[r.indexInPool].resource.Get(), &mTransient[r.indexInPool].state};
+                AIR_CHECK(r.indexInPool < in.transientCount, "NRD: transient texture {} of {}", r.indexInPool,
+                          in.transientCount);
+                return graph(kTransientBase + r.indexInPool);
             case nrd::ResourceType::PERMANENT_POOL:
-                return {mPermanent[r.indexInPool].resource.Get(), &mPermanent[r.indexInPool].state};
+                return {mPermanent[r.indexInPool].resource, &mPermanent[r.indexInPool].state};
             default: AIR_CHECK(false, "NRD asks for {}", nrd::GetResourceTypeString(r.type)); return {nullptr, nullptr};
             }
         };
@@ -754,7 +770,7 @@ private:
         D3D12_RESOURCE_BARRIER uav{};
         uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
         barriers.push_back(uav);
-        for (size_t i = 0; i < std::size(graphTextures); ++i)
+        for (u32 i = 0; i < graphCount; ++i)
         {
             if (graphTextures[i].state != declared[i].state)
             {
@@ -791,7 +807,7 @@ private:
     u32 mInstanceKind = ~0u;
     std::vector<Pipeline> mPipelines;
     std::vector<PoolTexture> mPermanent;
-    std::vector<PoolTexture> mTransient;
+    std::vector<rhi::TextureDesc> mTransientDescs; // NRD's transient pool, made in each frame's graph
     ComPtr<ID3D12DescriptorHeap> mHeap;
     u32 mDescriptorSize = 0;
     u32 mDescriptorsPerFrame = 0;

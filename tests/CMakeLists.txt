@@ -3,6 +3,8 @@ get_property(feature_tests GLOBAL PROPERTY AIR_FEATURE_TESTS)
 add_executable(air_tests
     TestMain.cpp
     CoreTests.cpp
+    MemoryTests.cpp
+    CrashContextTests.cpp
     TaskSystemTests.cpp
     GpuMemoryTests.cpp
     RenderGraphTests.cpp
@@ -14,6 +16,9 @@ add_executable(air_tests
     ShaderHotReloadTests.cpp
     SceneTests.cpp
     SceneFilesTests.cpp
+    ClusterTests.cpp
+    ClusterLodTests.cpp
+    RasterTests.cpp
     MaterialTexturesTests.cpp
     NeuralTexturesTests.cpp
     SkyTests.cpp
@@ -30,6 +35,7 @@ target_compile_definitions(air_tests PRIVATE AIR_SOURCE_DIR="${PROJECT_SOURCE_DI
                                              AIR_BUILD_SHADER_DIR="${AIR_SHADER_OUTPUT_DIR}")
 target_link_libraries(air_tests PRIVATE air_builtin_features)
 air_target_defaults(air_tests)
+air_use_engine_allocator(air_tests)
 air_target_d3d12_runtime(air_tests)
 air_target_ntc_runtime(air_tests)
 add_test(NAME air_tests COMMAND air_tests)

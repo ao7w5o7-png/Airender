@@ -1,5 +1,6 @@
 #include "DiagnosticsPanels.h"
 
+#include "air/core/Memory.h"
 #include "air/renderer/Diagnostics.h"
 
 #include <algorithm>
@@ -64,7 +65,8 @@ void DiagnosticsPanels::Update(const renderer::FrameResult& frame, double wallMs
     }
     mCapturedUpdate = mUpdateCount;
     mWallMs.Push(float(wallMs));
-    mCpuMs.Push(float(frame.cpuMilliseconds));
+    // The frame thread's work: RenderFrame without its wait for the GPU (vsync shows up there).
+    mCpuMs.Push(float(frame.cpuMilliseconds - frame.cpuWaitMilliseconds));
     if (wallMs > 0.0)
     {
         mSamplesPerSecond.Push(samplesPerSecond);
@@ -87,6 +89,10 @@ void DiagnosticsPanels::Update(const renderer::FrameResult& frame, double wallMs
     mLastCpu = Profiler::Get().GetLastFrame();
     mMemory = frame.memory;
     mProcess = frame.processMemory;
+    mCpuMemory = frame.cpuMemory;
+    mTransientPool = frame.transientPool;
+    mGraphStats = frame.graphStats;
+    mAllocationsPerFrame.Push(float(frame.cpuMemory.allocations));
     mVramUsageMb.Push(float(double(mMemory.local.usageBytes) / kMb));
     mProcessMb.Push(float(double(mProcess.residentBytes) / kMb));
 }
@@ -153,11 +159,11 @@ void DiagnosticsPanels::BuildProfiler(bool* open)
         ImGui::TextDisabled("%s", mReportStatus.c_str());
     }
     const float averageMs = mWallMs.Average(); // of the captured frames, not the live ones
-    ImGui::Text("%.1f fps   frame %s   GPU %s   CPU record %s", averageMs > 0.0f ? 1000.0f / averageMs : 0.0f,
+    ImGui::Text("%.1f fps   frame %s   GPU %s   CPU work %s", averageMs > 0.0f ? 1000.0f / averageMs : 0.0f,
                 FormatMs(mWallMs.Last()).c_str(), FormatMs(mLastGpu.busyMs).c_str(), FormatMs(mCpuMs.Last()).c_str());
     PlotHistory("Frame", mWallMs, "ms", kGraphHeight);
     PlotHistory("GPU", mGpuMs, "ms", kGraphHeight);
-    PlotHistory("CPU", mCpuMs, "ms", kGraphHeight);
+    PlotHistory("CPU work", mCpuMs, "ms", kGraphHeight);
     PlotHistory("Samples/s", mSamplesPerSecond, "spp/s", kGraphHeight);
 
     if (ImGui::BeginTabBar("profiler"))
@@ -368,6 +374,22 @@ void DiagnosticsPanels::BuildMemory(rhi::Device& device, bool* open)
     ImGui::Text("Resident %s, peak %s", renderer::FormatBytes(mProcess.residentBytes).c_str(),
                 renderer::FormatBytes(mProcess.peakResidentBytes).c_str());
     PlotHistory("Process memory", mProcessMb, "MiB", kGraphHeight);
+    // The engine's general allocator (air/core/Memory.h) and what one frame took from it.
+    ImGui::Text("General allocator (%s): %s in %llu allocations", memory::GetBackendName(),
+                renderer::FormatBytes(u64(std::max<i64>(mCpuMemory.liveBytes, 0))).c_str(),
+                static_cast<unsigned long long>(mCpuMemory.liveAllocations));
+    ImGui::Text("This frame: %llu allocations (%llu on the frame thread), %s",
+                static_cast<unsigned long long>(mCpuMemory.allocations),
+                static_cast<unsigned long long>(mCpuMemory.frameThreadAllocations),
+                renderer::FormatBytes(mCpuMemory.allocatedBytes).c_str());
+    PlotHistory("Allocations per frame", mAllocationsPerFrame, "", kGraphHeight);
+
+    ImGui::SeparatorText("Render graph transients");
+    ImGui::Text("Frame: %u resources in %s (%s without aliasing)", mGraphStats.transientResourceCount,
+                renderer::FormatBytes(mGraphStats.transientHeapSize).c_str(),
+                renderer::FormatBytes(mGraphStats.transientBytesUnaliased).c_str());
+    ImGui::Text("Pool: %u heaps, %s (shared by the frames in flight), %u placed resources kept", mTransientPool.heaps,
+                renderer::FormatBytes(mTransientPool.heapBytes).c_str(), mTransientPool.resources);
 
     ImGui::SeparatorText("Objects");
     ImGui::Text("Buffers %u   Textures %u   Accel structs %u (%s)   Pipelines %u   Bindless slots %u", m.liveBuffers,
@@ -396,19 +418,21 @@ void DiagnosticsPanels::BuildMemory(rhi::Device& device, bool* open)
     {
         for (const auto& pool : m.pools)
         {
-            const std::string title =
-                std::format("type {} ({}): {} / {}###pool{}", pool.memoryTypeKey, rhi::ToString(pool.location),
-                            renderer::FormatBytes(pool.stats.usedBytes),
-                            renderer::FormatBytes(pool.stats.reservedBytes), pool.memoryTypeKey);
+            const std::string title = std::format(
+                "{} ({}): {} / {}, largest free {}###pool{}{}", renderer::PoolName(pool), rhi::ToString(pool.location),
+                renderer::FormatBytes(pool.stats.usedBytes), renderer::FormatBytes(pool.stats.reservedBytes),
+                renderer::FormatBytes(pool.stats.largestFreeBytes), pool.memoryTypeKey,
+                pool.smallAllocations ? "s" : "");
             if (ImGui::TreeNode(title.c_str()))
             {
                 for (size_t h = 0; h < pool.heaps.size(); ++h)
                 {
                     const auto& heap = pool.heaps[h];
                     const std::string text =
-                        std::format("heap {}{}{}: {} / {}, {} allocations", h, heap.dedicated ? " (dedicated)" : "",
-                                    heap.resident ? "" : " (evicted)", renderer::FormatBytes(heap.usedBytes),
-                                    renderer::FormatBytes(heap.size), heap.allocationCount);
+                        std::format("heap {}{}{}: {} / {}, {} allocations, largest free {}", h,
+                                    heap.dedicated ? " (dedicated)" : "", heap.resident ? "" : " (evicted)",
+                                    renderer::FormatBytes(heap.usedBytes), renderer::FormatBytes(heap.size),
+                                    heap.allocationCount, renderer::FormatBytes(heap.largestFreeBytes));
                     UsageBar(heap.size ? float(double(heap.usedBytes) / double(heap.size)) : 0.0f, text.c_str());
                 }
                 ImGui::TreePop();
