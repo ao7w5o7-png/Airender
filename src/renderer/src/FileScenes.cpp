@@ -3,12 +3,17 @@
 
 #include "air/renderer/SceneFiles.h"
 
+#include "air/core/Log.h"
+#include "air/renderer/ClusterGeometry.h"
+
 #include "SceneBuilders.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <map>
 #include <numbers>
 
 namespace air::renderer
@@ -350,61 +355,30 @@ SceneDesc MakeSponza(const std::filesystem::path& root, std::string* error)
     return scene;
 }
 
-// --- helmets ---------------------------------------------------------------------------------------
-SceneDesc MakeHelmets(const std::filesystem::path& root, std::string* error)
-{
-    SceneDesc scene;
-    scene.name = "helmets";
-    struct Helmet
-    {
-        const char* file;
-        float height; // metres
-        float yaw;
-        float3 at;
-    };
-    const Helmet helmets[] = {
-        {"FlightHelmet/FlightHelmet.gltf", 0.62f, 20.0f, {-0.62f, 0.0f, 0.0f}},
-        {"DamagedHelmet/DamagedHelmet.gltf", 0.36f, -10.0f, {0.0f, 0.25f, 0.1f}},
-        {"SciFiHelmet/SciFiHelmet.gltf", 0.36f, -15.0f, {0.62f, 0.25f, 0.0f}},
-    };
-    ImportOptions options;
-    options.maxTextureSize = 2048;
-    for (const Helmet& h : helmets)
-    {
-        const std::optional<ImportedModel> model = ImportModel(scene, root / h.file, options, error);
-        if (!model)
-        {
-            return scene;
-        }
-        const float size = model->boundsMax.y - model->boundsMin.y;
-        PlaceModel(scene, *model, size > 0.0f ? h.height / size : 1.0f, h.yaw, h.at);
-    }
-    // Plinths under the two helmets without a stand, and the floor.
-    const u32 stone = AddMaterial(scene, {.name = "Plinth", .baseColor = Srgb(0.55f, 0.55f, 0.56f), .roughness = 0.7f});
-    for (float x : {0.0f, 0.62f})
-    {
-        Instance& plinth =
-            AddInstance(scene, "Plinth", AddMesh(scene, MakeBox("Plinth", {0.16f, 0.125f, 0.16f})), stone);
-        SetTransform(plinth, {x, 0.125f, x == 0.0f ? 0.1f : 0.0f});
-    }
-    const u32 floor = AddMaterial(scene, {.name = "Floor", .baseColor = Srgb(0.55f, 0.53f, 0.5f), .roughness = 0.5f});
-    AddInstance(scene, "Floor",
-                AddMesh(scene, MakeQuad("Floor", {-30.0f, 0.0f, 30.0f}, {30.0f, 0.0f, 30.0f}, {30.0f, 0.0f, -30.0f},
-                                        {-30.0f, 0.0f, -30.0f}, {0.0f, 1.0f, 0.0f})),
-                floor);
-    AddSun(scene, 28.0f, 140.0f);
-    LookAt(scene.camera, {0.15f, 0.62f, 1.75f}, {0.0f, 0.36f, 0.0f});
-    scene.camera.verticalFov = 0.7f;
-    scene.camera.ev100 = 14.0f;
-    return scene;
-}
-
 // --- zorah -----------------------------------------------------------------------------------------
 // The geometry export of NVIDIA's RTX Kit Zorah sample (MIT): a palace courtyard of 1.6 billion triangles
 // (19 billion instanced) in 2068 meshes, clustered at many levels of detail (ClusterGeometry.h). The
 // file has positions only and material names: these make physically based materials of the names.
+
+// Still water, the ponds' and the fountains': a smooth surface's reflection over a dark base, the light that the
+// water and the floor under it send back through the surface. A mirror (Material::mirror) where the mirror feature
+// draws the reflection, which reads ordinary meshes only: clustered ones keep the path tracer's.
+Material ZorahWater(bool mirror)
+{
+    Material m;
+    m.name = "Water";
+    m.baseColor = Srgb(0.1f, 0.17f, 0.16f);
+    m.roughness = 0.03f;
+    m.mirror = mirror;
+    return m;
+}
+
 Material ZorahMaterial(std::string_view name)
 {
+    if (name.starts_with("Water")) // the fountains' water (WaterMID_1, WaterMID_4), clustered meshes
+    {
+        return ZorahWater(false);
+    }
     struct Look
     {
         std::string_view word;
@@ -412,23 +386,79 @@ Material ZorahMaterial(std::string_view name)
         float roughness;
         float metallic;
     };
-    // The most specific word first. Ornamental metal (grates, the portals' column parts, dormers, rails,
-    // lamps) is gilded brass, as the many gold parts beside it: grey steel at this roughness mirrored the dark
-    // arcades and read as black patches.
+    // The most specific word first; the colours are those of the demo's published renders and asset sheets.
+    // Ornamental metal (most grates, rails, lamps) is gilded brass, as the many gold parts beside it: grey steel at
+    // this roughness mirrored the dark arcades and read as black patches. The grilles, the portals' slender columns
+    // and the fire pots are patinated bronze, as in the demo, the dormers' caps slate. A clustered mesh emits no
+    // light (docs/architecture.md §8.22): the lamps' glass and the fire pots' coal are unlit.
     static const Look kLooks[] = {
+        // Glass, mirrors, the fountain's orb.
+        {"Mirror", {0.92f, 0.92f, 0.9f}, 0.04f, 1.0f}, // the walls' and portals' mirrors, the dormers' glass
+        {"StainedGlass", {0.12f, 0.22f, 0.45f}, 0.05f, 0.0f},
+        {"Glass", {0.62f, 0.42f, 0.16f}, 0.1f, 0.0f}, // the lamps' amber glass
+        {"EmissiveSphericalLamp", {0.62f, 0.42f, 0.16f}, 0.1f, 0.0f},
+        {"Fountain_Rings_Gem", {0.5f, 0.04f, 0.06f}, 0.05f, 0.0f},
+        {"Fountain_Rings", {1.0f, 0.86f, 0.57f}, 0.25f, 1.0f},
+        {"CourtyardFountain_Sphere", {0.1f, 0.17f, 0.16f}, 0.03f, 0.0f}, // a ball of water
+        // Fabrics: dragon kites of brown leather, peacock silk ribbons, teal banners, canvas awnings.
+        {"Kite_VAT_Cloth", {0.44f, 0.28f, 0.15f}, 0.7f, 0.0f},
+        {"Kite_VAT_Ropes", {0.72f, 0.66f, 0.55f}, 0.8f, 0.0f},
+        {"Kite_Frame", {0.28f, 0.2f, 0.13f}, 0.6f, 0.0f},
+        {"Ribbon", {0.07f, 0.36f, 0.45f}, 0.35f, 0.0f},
+        {"FlagStaff", {0.9f, 0.76f, 0.5f}, 0.35f, 1.0f},
+        {"Flag", {0.12f, 0.42f, 0.47f}, 0.6f, 0.0f},
+        {"Banner", {0.12f, 0.42f, 0.47f}, 0.6f, 0.0f},
+        {"Cape", {0.12f, 0.42f, 0.47f}, 0.6f, 0.0f},
+        {"Tarp", {0.8f, 0.74f, 0.62f}, 0.8f, 0.0f},
+        // Metal.
+        {"FloatingBowl", {0.92f, 0.76f, 0.46f}, 0.3f, 1.0f},
+        {"Coal", {0.04f, 0.04f, 0.04f}, 0.9f, 0.0f},
+        {"FirePot", {0.42f, 0.36f, 0.27f}, 0.45f, 1.0f},
+        {"FireGrate", {0.42f, 0.36f, 0.27f}, 0.45f, 1.0f},
+        {"A1_Candles", {0.88f, 0.82f, 0.68f}, 0.5f, 0.0f}, // wax
+        {"CandlesHanging", {0.92f, 0.76f, 0.46f}, 0.3f, 1.0f},
+        {"Incen", {0.6f, 0.6f, 0.58f}, 0.35f, 1.0f}, // the incense holders' silver
+        {"MetalGrate", {0.42f, 0.36f, 0.27f}, 0.45f, 1.0f},
+        {"VerticalGrate", {0.42f, 0.36f, 0.27f}, 0.45f, 1.0f},
+        {"ColumnPart1_Metal", {0.42f, 0.36f, 0.27f}, 0.45f, 1.0f},
+        {"ColumnPart3_Metal", {0.42f, 0.36f, 0.27f}, 0.45f, 1.0f},
+        {"Lucarne_Metal", {0.42f, 0.47f, 0.52f}, 0.55f, 0.0f},
+        // Stone: pale limestone, grey-white and green marble (its floor inlaid with gold), a turquoise fountain.
+        {"MarbleFloor", {0.2f, 0.42f, 0.38f}, 0.15f, 0.0f},
         {"MarbleDarkGrey", {0.16f, 0.16f, 0.17f}, 0.2f, 0.0f},
-        {"Marble", {0.86f, 0.83f, 0.77f}, 0.22f, 0.0f},
+        {"Marble", {0.77f, 0.78f, 0.78f}, 0.25f, 0.0f},     // the facades' grey-white slabs
+        {"Mosaic_Wall", {0.82f, 0.62f, 0.3f}, 0.35f, 0.5f}, // the facades' gilded mosaics
+        {"Fountain_Mid2_White", {0.86f, 0.84f, 0.79f}, 0.22f, 0.0f},
+        {"Courtyard_Fountain", {0.36f, 0.6f, 0.64f}, 0.2f, 0.0f},
         {"Gold", {1.0f, 0.86f, 0.57f}, 0.3f, 1.0f},
-        {"Copper", {0.45f, 0.66f, 0.58f}, 0.6f, 0.0f}, // oxidised: verdigris
-        {"Oxidised", {0.45f, 0.66f, 0.58f}, 0.6f, 0.0f},
+        {"Copper", {0.3f, 0.4f, 0.45f}, 0.5f, 0.0f}, // oxidised: a blue-green patina
+        {"Oxidised", {0.3f, 0.4f, 0.45f}, 0.5f, 0.0f},
         {"Grate", {0.94f, 0.84f, 0.6f}, 0.5f, 1.0f},
         {"Metal", {0.94f, 0.84f, 0.6f}, 0.45f, 1.0f},
         {"Iron", {0.62f, 0.6f, 0.56f}, 0.6f, 1.0f},
         {"HandRail", {0.94f, 0.84f, 0.6f}, 0.45f, 1.0f},
         {"Lamp", {0.94f, 0.84f, 0.6f}, 0.45f, 1.0f},
+        {"Guard", {0.62f, 0.52f, 0.38f}, 0.4f, 1.0f}, // the guards' bronze armour
+        {"TreeOrnament", {1.0f, 0.86f, 0.57f}, 0.3f, 1.0f},
+        // Roofs of slate round the copper's patina, the dome and the dormers of grey-white stone.
+        {"Roof", {0.42f, 0.47f, 0.52f}, 0.55f, 0.0f},
+        {"Courtyard_Dome", {0.72f, 0.73f, 0.73f}, 0.5f, 0.0f},
+        {"Lucarne_Stone", {0.8f, 0.8f, 0.78f}, 0.55f, 0.0f},
+        {"TreePlatform", {0.76f, 0.72f, 0.64f}, 0.65f, 0.0f}, // stone, the trees' planters
+        // Plants and ground; MI_Leaves are the fallen leaves of the leaf piles. The potted palms (Howea, Dypsis,
+        // Strelitzia) and ferns (Dryopteris) are named by their species.
+        {"MI_Leaves", {0.5f, 0.36f, 0.2f}, 0.7f, 0.0f},
         {"DryLEaves", {0.5f, 0.38f, 0.22f}, 0.7f, 0.0f},
         {"LeafPile", {0.5f, 0.38f, 0.22f}, 0.7f, 0.0f},
         {"Flower", {0.62f, 0.36f, 0.42f}, 0.6f, 0.0f},
+        {"Bark", {0.33f, 0.27f, 0.21f}, 0.85f, 0.0f},
+        {"Trunk", {0.33f, 0.27f, 0.21f}, 0.85f, 0.0f},
+        {"Roots", {0.33f, 0.27f, 0.21f}, 0.85f, 0.0f},
+        {"Howea", {0.2f, 0.35f, 0.13f}, 0.55f, 0.0f},
+        {"Dypsis", {0.26f, 0.4f, 0.15f}, 0.55f, 0.0f},
+        {"Strelitzia", {0.2f, 0.36f, 0.16f}, 0.55f, 0.0f},
+        {"Dryopteris", {0.22f, 0.38f, 0.14f}, 0.6f, 0.0f},
+        {"WoodSorrel", {0.24f, 0.4f, 0.14f}, 0.6f, 0.0f},
         {"Hedge", {0.2f, 0.33f, 0.12f}, 0.65f, 0.0f},
         {"Bush", {0.22f, 0.36f, 0.13f}, 0.65f, 0.0f},
         {"Leaves", {0.2f, 0.34f, 0.12f}, 0.6f, 0.0f},
@@ -442,13 +472,14 @@ Material ZorahMaterial(std::string_view name)
         {"Branches", {0.4f, 0.3f, 0.2f}, 0.8f, 0.0f},
         {"Firewood", {0.4f, 0.3f, 0.2f}, 0.8f, 0.0f},
         {"Stem", {0.3f, 0.36f, 0.18f}, 0.7f, 0.0f},
-        {"Mountain", {0.5f, 0.46f, 0.42f}, 0.9f, 0.0f},
-        {"StoneFloor", {0.62f, 0.6f, 0.56f}, 0.75f, 0.0f},
-        {"Stairs", {0.7f, 0.64f, 0.55f}, 0.7f, 0.0f},
+        {"Palm", {0.22f, 0.36f, 0.14f}, 0.55f, 0.0f},
+        {"Mountain", {0.8f, 0.81f, 0.84f}, 0.85f, 0.0f}, // snow and rock
+        {"StoneFloor", {0.7f, 0.67f, 0.61f}, 0.7f, 0.0f},
+        {"Stairs", {0.74f, 0.7f, 0.62f}, 0.7f, 0.0f},
     };
     Material m;
-    m.baseColor = Srgb(0.78f, 0.7f, 0.58f); // sandstone: walls, arches, columns, domes, cornices
-    m.roughness = 0.7f;
+    m.baseColor = Srgb(0.76f, 0.72f, 0.64f); // limestone: walls, arches, columns, cornices
+    m.roughness = 0.65f;
     for (const Look& look : kLooks)
     {
         if (Contains(name, look.word))
@@ -459,7 +490,162 @@ Material ZorahMaterial(std::string_view name)
             break;
         }
     }
+    // Plants (opaque blades of ground cover and hedges among them) and the cards of the leaf piles (up to 30 cm deep)
+    // are loose: the simulated leaves settle in among them, where a leaf tumbled from card to card for seconds, never
+    // at rest. Trunks, bark, stems and roots hold them, and so do the planters' stone ("Plant_", not "Plant": as
+    // loose, their rims let the leaves that lay on them through to nothing).
+    static constexpr std::string_view kLoose[] = {"Leaves",     "Leaf",       "Grass",  "Hedge",  "Bush",
+                                                  "Plant_",     "Branches",   "Howea",  "Dypsis", "Strelitzia",
+                                                  "Dryopteris", "WoodSorrel", "Flower", "Palm"};
+    static constexpr std::string_view kFirm[] = {"Trunk", "Bark", "Stem", "Root"};
+    m.foliage = std::ranges::any_of(kLoose, [&](std::string_view w) { return Contains(name, w); }) &&
+                std::ranges::none_of(kFirm, [&](std::string_view w) { return Contains(name, w); });
     return m;
+}
+
+// Whether all of a clustered instance's mesh is of one material.
+bool AllOfMaterial(const SceneDesc& scene, const ClusterInstance& in, std::string_view material)
+{
+    const std::vector<u32>& parts = scene.clusterGeometry->meshes[in.mesh].partMaterials;
+    return !parts.empty() && std::ranges::all_of(parts, [&](u32 part)
+                                                 { return scene.materials[in.materialBase + part].name == material; });
+}
+
+// The demo's water bodies (three reflection ponds, the sunken pond round the central fountain) came as boxes of its
+// placeholder material named after the component that made them, their tops the water's surface (the floating
+// bowls rest on it): each becomes that surface, a quad of still water. Some came two or three times over. Returns
+// the surfaces.
+std::vector<std::array<float3, 4>> AddZorahWater(SceneDesc& scene)
+{
+    const ClusterGeometry& geometry = *scene.clusterGeometry;
+    auto waterBox = [&](const ClusterInstance& in)
+    { return in.name == "CustomMeshComponent" && AllOfMaterial(scene, in, "Placeholder"); };
+    std::vector<std::array<float3, 4>> surfaces;
+    for (const ClusterInstance& in : scene.clusterInstances)
+    {
+        if (!waterBox(in))
+        {
+            continue;
+        }
+        const float3 lo = geometry.meshes[in.mesh].boundsMin;
+        const float3 hi = geometry.meshes[in.mesh].boundsMax;
+        const std::array<float3, 4> top = {TransformPoint(in.transform, float3(lo.x, hi.y, lo.z)),
+                                           TransformPoint(in.transform, float3(hi.x, hi.y, lo.z)),
+                                           TransformPoint(in.transform, float3(hi.x, hi.y, hi.z)),
+                                           TransformPoint(in.transform, float3(lo.x, hi.y, hi.z))};
+        auto same = [&](const std::array<float3, 4>& s)
+        { return hlsl::length(s[0] - top[0]) + hlsl::length(s[2] - top[2]) < 1e-3f; };
+        if (std::ranges::none_of(surfaces, same))
+        {
+            surfaces.push_back(top);
+        }
+    }
+    std::erase_if(scene.clusterInstances, waterBox);
+    if (surfaces.empty())
+    {
+        return surfaces;
+    }
+    const u32 water = AddMaterial(scene, ZorahWater(true));
+    for (const std::array<float3, 4>& s : surfaces)
+    {
+        const std::string name = std::format("Water{}", scene.meshes.size());
+        AddInstance(scene, name, AddMesh(scene, MakeQuad(name, s[0], s[1], s[2], s[3], float3(0.0f, 1.0f, 0.0f))),
+                    water);
+    }
+    return surfaces;
+}
+
+// The demo's fallen leaves came as patches of a few hundred modelled dry leaves each, over its terraces, planters and
+// walks: each becomes leaves the dynamics move (Dynamics.h, docs/architecture.md §8.28), over the ellipse in its
+// footprint, as dense as a carpet with gaps in it (kLeavesPerSquareMetre, fewer where they would pass kMaxLeaves).
+// Besides them, single leaves strewn over its floors and steps came as meshes of thousands (material MI_Leaves alone,
+// read as triangles at the import: `strewn`): each of their leaves becomes one the dynamics move where it lay, of the
+// kind closest to its shape (LeafPosesOf, PlaceLeaves; some 21000, a share of them at random where they would pass
+// kMaxStrewn). Those modelled into one mesh with twigs (MI_SmallWoodenBranches_A) stay as they are. Returns how many.
+u32 AddZorahLeaves(SceneDesc& scene, const std::map<u32, ImportedClusters::Triangles>& strewn)
+{
+    constexpr u32 kMaxStrewn = 24000;
+    constexpr float kLeavesPerSquareMetre = 260.0f;
+    constexpr float kMaxLeaves = 20000.0f;
+    const ClusterGeometry& geometry = *scene.clusterGeometry;
+    auto dryLeaves = [&](const ClusterInstance& in)
+    {
+        const std::vector<u32>& parts = geometry.meshes[in.mesh].partMaterials;
+        return !parts.empty() &&
+               std::ranges::all_of(parts,
+                                   [&](u32 part)
+                                   {
+                                       const std::string& name = scene.materials[in.materialBase + part].name;
+                                       return Contains(name, "DryLEaves") || Contains(name, "DryLeaves");
+                                   });
+    };
+    std::vector<LeafPatch> patches;
+    float area = 0.0f;
+    for (const ClusterInstance& in : scene.clusterInstances)
+    {
+        if (!dryLeaves(in))
+        {
+            continue;
+        }
+        const float3 lo = geometry.meshes[in.mesh].boundsMin;
+        const float3 hi = geometry.meshes[in.mesh].boundsMax;
+        const float3 middle((lo.x + hi.x) * 0.5f, hi.y, (lo.z + hi.z) * 0.5f);
+        const float3 centre = TransformPoint(in.transform, middle);
+        const float3 u = TransformPoint(in.transform, middle + float3((hi.x - lo.x) * 0.5f, 0.0f, 0.0f)) - centre;
+        const float3 v = TransformPoint(in.transform, middle + float3(0.0f, 0.0f, (hi.z - lo.z) * 0.5f)) - centre;
+        LeafPatch patch;
+        patch.centre = centre + float3(0.0f, 0.3f, 0.0f); // dropped from just above the patch
+        patch.reach = 1.0f; // onto what the patch lay on: the ellipse's edge past a ledge drops none to the valley
+        patch.u = hlsl::float2(u.x, u.z);
+        patch.v = hlsl::float2(v.x, v.z);
+        const float patchArea = std::numbers::pi_v<float> * std::abs(u.x * v.z - u.z * v.x);
+        patch.count = u32(patchArea * kLeavesPerSquareMetre + 0.5f);
+        area += patchArea;
+        patches.push_back(patch);
+    }
+    std::erase_if(scene.clusterInstances, dryLeaves);
+    // The strewn leaves where they lay.
+    std::vector<LeafPose> poses;
+    for (const ClusterInstance& in : scene.clusterInstances)
+    {
+        const auto at = strewn.find(in.mesh);
+        if (at != strewn.end())
+        {
+            const std::vector<LeafPose> mesh = LeafPosesOf(at->second.positions, at->second.indices, in.transform);
+            poses.insert(poses.end(), mesh.begin(), mesh.end());
+        }
+    }
+    const size_t pieces = poses.size();
+    std::erase_if(scene.clusterInstances, [&](const ClusterInstance& in) { return strewn.contains(in.mesh); });
+    if (pieces > kMaxStrewn)
+    {
+        const float keep = float(kMaxStrewn) / float(pieces);
+        detail::Random random(0x57e1u);
+        std::erase_if(poses, [&](const LeafPose&) { return random.Next() >= keep; });
+    }
+    const float total = area * kLeavesPerSquareMetre;
+    if (total > kMaxLeaves)
+    {
+        for (LeafPatch& patch : patches)
+        {
+            patch.count = u32(float(patch.count) * kMaxLeaves / total);
+        }
+    }
+    if (patches.empty() && poses.empty())
+    {
+        return 0;
+    }
+    const u32 before = scene.dynamics.leafCount;
+    const LeafKinds kinds = AddLeafKinds(scene);
+    ScatterLeaves(scene, kinds, patches, 0x1eafu);
+    const u32 scattered = scene.dynamics.leafCount - before;
+    PlaceLeaves(scene, kinds, poses, 0.3f, 0x57e2u);
+    AIR_LOG(Info, "Scene",
+            "'{}': {} leaf patches ({:.1f} square metres) became {} leaves the dynamics move, {} meshes of strewn "
+            "leaves {} more where they lay ({} found)",
+            scene.name, patches.size(), area, scattered, strewn.size(), scene.dynamics.leafCount - before - scattered,
+            pieces);
+    return scene.dynamics.leafCount - before;
 }
 
 SceneDesc MakeZorahScene(const std::filesystem::path& root, std::string* error, bool mountains)
@@ -468,18 +654,61 @@ SceneDesc MakeZorahScene(const std::filesystem::path& root, std::string* error, 
     scene.name = mountains ? "zorah" : "zorah_courtyard";
     ClusterImportOptions options;
     options.materialFor = ZorahMaterial;
-    // Fog cards are volumes' stand-ins of the demo (transparent quads): without their shading, walls.
-    options.skipNode = [mountains](std::string_view node)
-    { return node.starts_with("FogCard") || (!mountains && node.starts_with("SM_Mountains")); };
-    if (!ImportClusteredModel(scene, root / "zorah_main_public.v2.gltf", options, error))
+    // Fog cards are volumes' stand-ins of the demo and decals its dirt, both blended through their textures: without
+    // those, walls and dark slabs over the stone.
+    options.skipNode = [mountains](std::string_view node) {
+        return node.starts_with("FogCard") || Contains(node, "Decal") ||
+               (!mountains && node.starts_with("SM_Mountains"));
+    };
+    // The fallen leaves strewn over floors and steps, which become leaves the dynamics move (AddZorahLeaves).
+    options.readMeshesOf = [](std::string_view material) { return material == "MI_Leaves"; };
+    const std::optional<ImportedClusters> imported =
+        ImportClusteredModel(scene, root / "zorah_main_public.v2.gltf", options, error);
+    if (!imported)
     {
         return scene;
     }
-    // The demo's view and sun (its configuration file): eye, target, 60 degrees; sun towards (0.6, 0.7, 0.36).
+    const std::vector<std::array<float3, 4>> ponds = AddZorahWater(scene);
+    // Cards of an animated texture (flickering reflections, as their material's name says) by its lamps and pools.
+    std::erase_if(scene.clusterInstances,
+                  [&](const ClusterInstance& in) { return AllOfMaterial(scene, in, "M_Subuvreflections_01"); });
+    // The demo's ponds hold water lilies among the floating bowls, which its public export leaves out: instances of
+    // the templates made from photos where they are built, else meshes made here.
+    std::string lilyProblem;
+    const std::optional<SceneDesc> lilies = ponds.empty() ? std::nullopt : LoadLilyModels(&lilyProblem);
+    if (!ponds.empty() && !lilies)
+    {
+        AIR_LOG(Info, "Scene", "'{}': lily pads made here: {}", scene.name, lilyProblem);
+    }
+    const size_t meshesBefore = scene.meshes.size();
+    const size_t instancesBefore = scene.instances.size();
+    u32 pads = 0;
+    for (size_t i = 0; i < ponds.size(); ++i)
+    {
+        pads += AddLilyPads(scene, ponds[i], 0x7ad5u + i, lilies ? &*lilies : nullptr);
+    }
+    size_t triangles = 0;
+    for (size_t i = instancesBefore; i < scene.instances.size(); ++i)
+    {
+        triangles += scene.meshes[scene.instances[i].mesh].indices.size() / 3;
+    }
+    AIR_LOG(Info, "Scene", "'{}': {} lily pads on {} ponds ({}), {} instances of {} meshes, {} triangles", scene.name,
+            pads, ponds.size(), lilies ? "templates made from photos" : "made here",
+            scene.instances.size() - instancesBefore, scene.meshes.size() - meshesBefore, triangles);
+    // The leaves last (the dynamics keep them at the end of the instances), stirred by a light breeze's gusts.
+    AddZorahLeaves(scene, imported->meshTriangles);
+    scene.dynamics.wind.speed = 4.0f;
+    scene.dynamics.wind.heading = 35.0f;
+    // The demo's view and sun (its configuration file): eye, target, 60 degrees; sun towards (0.6, 0.7, 0.36). The
+    // air of a mountain valley's summer day, hazy enough to pale the sky and fade the mountains. A depth of 0.4
+    // veiled the courtyard itself: its shade's darkest pixels showed at 35 of 255 (24 at 0.2) and its upper floors
+    // read washed out. The exposure is the view's, framed by a shaded arcade: views of sunlit stone alone take one
+    // stop less light (EV100 13.5).
     AddSun(scene, 45.0f, 59.0f);
+    scene.sky.aerosolDepth = 0.25f;
     LookAt(scene.camera, {55.34291f, 6.4527273f, 0.32432523f}, {46.38051f, 5.7994967f, 0.5308178f});
     scene.camera.verticalFov = 60.0f * std::numbers::pi_v<float> / 180.0f;
-    scene.camera.ev100 = 14.0f;
+    scene.camera.ev100 = 12.5f;
     return scene;
 }
 
@@ -500,26 +729,11 @@ struct FileScene
     std::string_view assets; // their folder in the assets directory (empty: the name)
 };
 
-// --- harbor ----------------------------------------------------------------------------------------
-// Built in Blender by tools/blender/scenes/harbor.py (`air.py fetch-scenes harbor`): the file is the whole
-// scene, its camera, sun, exposure and clouds included (MakeModelScene, docs/architecture.md §8.25).
-SceneDesc MakeHarbor(const std::filesystem::path& root, std::string* error)
-{
-    std::optional<SceneDesc> scene = MakeModelScene(root / "harbor.glb", error);
-    if (scene)
-    {
-        scene->name = "harbor";
-    }
-    return scene ? std::move(*scene) : SceneDesc{};
-}
-
 const FileScene kFileScenes[] = {
     {"picapica", MakePicaPica, {}},
     {"sponza", MakeSponza, {}},
-    {"helmets", MakeHelmets, {}},
     {"zorah", MakeZorah, {}},
     {"zorah_courtyard", MakeZorahCourtyard, "zorah"},
-    {"harbor", MakeHarbor, {}},
 };
 
 } // namespace
@@ -613,7 +827,14 @@ std::optional<SceneDesc> MakeFileScene(std::string_view name, std::string* error
 
 std::vector<std::string> SceneNames()
 {
-    std::vector<std::string> names = BuiltinSceneNames();
+    std::vector<std::string> names;
+    for (std::string& name : BuiltinSceneNames())
+    {
+        if (!IsTestScene(name))
+        {
+            names.push_back(std::move(name));
+        }
+    }
     for (std::string& name : FileSceneNames())
     {
         names.push_back(std::move(name));

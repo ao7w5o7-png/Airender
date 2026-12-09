@@ -1,0 +1,95 @@
+{
+  "about": [
+    "The photos the fallen leaves' templates are made from (build_leaves.py, leafphoto.py; docs/architecture.md",
+    "section 8.28). `python3 tools/air.py fetch-scenes leaves` downloads them into .deps/scenes/leaves/photos and",
+    "checks their sha256; they and what is made of them are never committed. Points are pixels of a photo, x right",
+    "and y down. A leaf: its photo, a box round it on a plain background, its blade's base (where the stalk meets it)",
+    "and tip, the blade's length from one to the other (metres; a coin beside it gives the scale where there is one)",
+    "and what leafphoto.make_leaf takes besides (cuts keep neighbours and the stalk's far end out, clones paint over",
+    "what lies on it: a coin for the scale and its shadow). `colours`: its looks, each a material, `age` browning it as it dries further (leafphoto.age), each",
+    "made into `shapes` templates curled differently."
+  ],
+  "photos": {
+    "maple_red": {
+      "url": "https://upload.wikimedia.org/wikipedia/commons/4/45/Red_maple_leaf_on_a_white_background.jpg",
+      "sha256": "46e590856d7cf347a05dbb03f15ba0edd59d7dd1e84ba013e0218ae81f2d8a8f",
+      "page": "https://commons.wikimedia.org/wiki/File:Red_maple_leaf_on_a_white_background.jpg",
+      "author": "Wilfredo Rodriguez (Wilfredor)",
+      "license": "CC0 1.0"
+    },
+    "beech": {
+      "url": "https://upload.wikimedia.org/wikipedia/commons/7/74/Baden-Baden-Herbstlaub-570-Fagus_sylvatica-Buche-2017-gje.jpg",
+      "sha256": "bc98c52f79496e412a94144dc46e954a537ea41cf04a3651b8b2667f6ce88afc",
+      "page": "https://commons.wikimedia.org/wiki/File:Baden-Baden-Herbstlaub-570-Fagus_sylvatica-Buche-2017-gje.jpg",
+      "author": "Gerd Eichmann",
+      "license": "CC BY 4.0"
+    },
+    "linden": {
+      "url": "https://upload.wikimedia.org/wikipedia/commons/b/bc/Baden-Baden-Herbstlaub-540-Tilia-Linde-Quercus_robur-Stiel-Eiche-2017-gje.jpg",
+      "sha256": "92b18b8ccc40c5011bb666d54cfd43d54e3b62e2cd69b35addd6c37ffa61cd60",
+      "page": "https://commons.wikimedia.org/wiki/File:Baden-Baden-Herbstlaub-540-Tilia-Linde-Quercus_robur-Stiel-Eiche-2017-gje.jpg",
+      "author": "Gerd Eichmann",
+      "license": "CC BY 4.0"
+    },
+    "sycamore": {
+      "url": "https://upload.wikimedia.org/wikipedia/commons/f/f3/Baden-Baden-Herbstlaub-650-Acer_pseudoplatanus-Bergahorn-2017-gje.jpg",
+      "sha256": "7dc9d9cf2ed8a4c37c52cee297ac4858d26913475b20d57b7a7b8d6d24b0d502",
+      "page": "https://commons.wikimedia.org/wiki/File:Baden-Baden-Herbstlaub-650-Acer_pseudoplatanus-Bergahorn-2017-gje.jpg",
+      "author": "Gerd Eichmann",
+      "license": "CC BY 4.0"
+    },
+    "dry_paper": {
+      "url": "https://upload.wikimedia.org/wikipedia/commons/8/86/Dry_leaf_on_paper.jpg",
+      "sha256": "ad7b4e23d974fbd23d67efb0bc75a1dc8fc9827d76108124368284922b8f0f8c",
+      "page": "https://commons.wikimedia.org/wiki/File:Dry_leaf_on_paper.jpg",
+      "author": "Enr-v",
+      "license": "Public domain"
+    },
+    "studio": {
+      "url": "https://upload.wikimedia.org/wikipedia/commons/f/f8/Autumn_Studio_Colour_%284035688996%29.jpg",
+      "sha256": "a6fa4d2cc9d8454ae8046544fed247fdbcdff648970de1e3a557f3ef09224add",
+      "page": "https://commons.wikimedia.org/wiki/File:Autumn_Studio_Colour_(4035688996).jpg",
+      "author": "THOR",
+      "license": "CC BY 2.0"
+    }
+  },
+  "leaves": {
+    "Maple": {
+      "photo": "maple_red", "box": [2200, 1200, 6100, 5050], "inside": [4100, 2800], "light": "none",
+      "threshold": 10.0, "smooth": 1.5,
+      "base": [4110, 3750], "tip": [4020, 1360], "length": 0.085,
+      "cuts": [[4400, 4436, 3500, 4436]],
+      "colours": {"Red": {"luminance": 0.09}, "Russet": {"age": 0.55, "luminance": 0.075, "seed": 11}}
+    },
+    "Beech": {
+      "photo": "beech", "box": [560, 520, 5080, 2960], "inside": [3000, 1700],
+      "base": [1249, 1810], "tip": [4948, 1862], "length": 0.098,
+      "colours": {"Gold": {"luminance": 0.24}, "Brown": {"age": 0.85, "luminance": 0.1, "seed": 21}}
+    },
+    "Linden": {
+      "photo": "linden", "box": [1000, 2440, 3000, 4360], "inside": [2000, 3400],
+      "base": [1870, 2650], "tip": [2561, 4279], "length": 0.09,
+      "cuts": [[1000, 2600, 2000, 2470]],
+      "colours": {"Yellow": {"luminance": 0.22}, "Brown": {"age": 0.8, "luminance": 0.09, "seed": 31}}
+    },
+    "Sycamore": {
+      "photo": "sycamore", "box": [480, 200, 3860, 3100], "inside": [2200, 1600],
+      "base": [2727, 2363], "tip": [2931, 326], "length": 0.11,
+      "cuts": [[3279, 2746, 2751, 3034]],
+      "clone": [[[1830, 1010, 1977, 1169], 360, [-120, 400]]],
+      "colours": {"Yellow": {"luminance": 0.2}, "Brown": {"age": 0.8, "luminance": 0.09, "seed": 41}}
+    },
+    "Ovate": {
+      "photo": "dry_paper", "box": [0, 0, 640, 400], "inside": [250, 200], "light": "none",
+      "relative": true, "threshold": 7.5,
+      "base": [512, 204], "tip": [17, 198], "length": 0.08,
+      "colours": {"Tan": {"luminance": 0.16}}
+    },
+    "Ginkgo": {
+      "photo": "studio", "box": [960, 600, 1380, 960], "inside": [1180, 720], "light": "none", "threshold": 10.0,
+      "base": [1169, 818], "tip": [1193, 634], "length": 0.038,
+      "cuts": [[1450, 922, 900, 922]],
+      "colours": {"Yellow": {"luminance": 0.26}}
+    }
+  }
+}

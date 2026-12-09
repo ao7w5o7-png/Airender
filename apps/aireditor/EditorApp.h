@@ -58,8 +58,9 @@ struct EditorOptions
     std::filesystem::path shaderRoot = AIR_DEFAULT_SHADER_DIR;
     std::string scene = "cornell_box";
     // NRD denoises real-time frames and TAA smooths their edges by default (where they run: D3D12);
-    // "dlss" is inserted in their place when chosen.
-    std::vector<std::string> features = {"pathtracer", "nrd", "taa", "tonemap"};
+    // "dlss" is inserted in their place when chosen. exposure adapts the exposure to the view and moves bright
+    // and dark regions towards middle grey before the tone curve.
+    std::vector<std::string> features = {"pathtracer", "nrd", "taa", "exposure", "tonemap"};
     u32 width = 1280; // initial render resolution; follows the viewport afterwards
     u32 height = 720;
     bool vsync = true;        // off: present as fast as possible (uncapped frame rate, tearing when supported)
@@ -167,6 +168,14 @@ public:
     void SetDenoiser(Denoiser denoiser);
     // A feature parameter as text ("" if the feature or parameter is missing).
     std::string GetParameter(std::string_view feature, std::string_view name) const;
+    // The dynamics (docs/architecture.md §8.28): every scene loaded here gets balls to throw (hidden until thrown).
+    // ThrowBall() throws the next from the camera along its view (B in the viewport; false without one free);
+    // DropLeaves() loads the scene again with `count` more dry leaves dropped onto what lies below a disc of `radius`
+    // metres ahead of the camera, kept until another scene loads or ClearLeaves() takes them away. The simulation
+    // advances by the wall time between frames (at most 50 ms).
+    bool ThrowBall();
+    bool DropLeaves(u32 count, float radius);
+    bool ClearLeaves();
     // Shader hot reload: polled every BuildUi(); a successful compile recreates the runner.
     renderer::ShaderHotReload& GetShaderReload() { return *mShaderReload; }
     bool HasShaderError() const { return mShaderFailed; }
@@ -185,6 +194,16 @@ private:
     // it anew after every edit; docs/architecture.md §8.25), checked every half second.
     void PollSceneFile(float deltaSeconds);
     void BuildShaderSection();
+    void BuildDynamicsSection();
+    // Loads the scene again (the dropped leaves changed), keeping the view.
+    bool ReloadScene();
+    // A world's render origin follows the camera (Scene::FollowCamera, docs/architecture.md §8.29): mCamera is relative
+    // to it, the description's places (its camera, leaves, volumes, aircli's --camera) are not.
+    renderer::float3 ToDescription(renderer::float3 p) const { return (mScene->RenderOrigin() + p).ToFloat(); }
+    renderer::float3 FromDescription(renderer::float3 p) const
+    {
+        return (renderer::WorldPosition{} + p - mScene->RenderOrigin()).ToFloat();
+    }
     // Parameters the panels edit with their own controls: left out of the Render panel's feature lists.
     static bool IsEditedElsewhere(std::string_view feature, std::string_view parameter);
     void BuildHtmlProfiler();
@@ -233,6 +252,18 @@ private:
     std::optional<renderer::Clouds> mCloudsEdit;
     // And the volumes (Scene::SetVolumes rebuilds the ones that changed).
     std::optional<std::vector<renderer::Volume>> mVolumesEdit;
+    // Leaves dropped onto the loaded scene (DropLeaves), scattered again whenever it loads, and the next drop's
+    // count and radius.
+    struct LeafDrop
+    {
+        renderer::float3 centre{0.0f};
+        float radius = 1.0f;
+        u32 count = 0;
+        u32 seed = 1;
+    };
+    std::vector<LeafDrop> mLeafDrops;
+    int mDropCount = 600;
+    float mDropRadius = 2.5f;
     float mSceneTop = 0.0f;
     // Path tracer settings from before DLSS was enabled, restored when it is disabled.
     std::string mPreDlssAccumulate;

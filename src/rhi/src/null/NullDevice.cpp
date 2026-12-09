@@ -10,7 +10,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <format>
+#include <fstream>
 #include <functional>
 #include <optional>
 #include <unordered_map>
@@ -103,13 +105,33 @@ struct NullHeap
     bool idle = false;      // SetResidencyPriority(Idle)
 };
 
+// A cluster template built on this device (ExecuteClusterOperations, explicit destinations), by its address: what
+// checking an instantiation of it needs. The highest vertex index is 255 when its indices were not readable; the
+// highest geometry index its instances may have is the build's limit (ClusterOpLimits::maxGeometryIndex).
+struct NullClusterTemplate
+{
+    u32 triangles = 0;
+    u32 vertices = 0;
+    u32 highestIndex = 0;
+    u32 geometryIndex = 0;
+    u32 maxGeometryIndex = 0;
+};
+
 struct NullAccelStruct
 {
     bool isTlas = false;
-    bool destroyed = false; // Destroy*() called, the release waits for the GPU (hidden from GetResourceList)
+    bool partitioned = false; // a partitioned TLAS (`ptlas`; also isTlas, `tlas` holding its name and instances)
+    bool destroyed = false;   // Destroy*() called, the release waits for the GPU (hidden from GetResourceList)
     BlasDesc blas;
     TlasDesc tlas;
+    PartitionedTlasDesc ptlas;
     BindlessIndex srv = kInvalidBindless;
+    // An array of opacity micromaps (`micromaps`, named by blas.debugName): its description and whether a command list
+    // built it (atomic_ref). The problems of an array's or a BLAS's micromaps, which its build reports.
+    bool micromaps = false;
+    OpacityMicromapArrayDesc omm;
+    u32 built = 0;
+    std::vector<std::string> problems;
 };
 
 struct NullPipeline
@@ -138,6 +160,9 @@ struct RecordedCommand
     std::string text;
     std::vector<Barrier> barriers;              // non-empty for barrier batches, validated at submit
     std::vector<StateRequirement> requirements; // validated at submit
+    // Checks that depend on what the commands submitted before did (the cluster templates built), run at submit in
+    // the order the GPU would run them: the graph records its passes in parallel. Fills in the problems found.
+    std::function<void(std::vector<std::string>& problems)> atSubmit;
     enum class Event : u8
     {
         None,
@@ -192,10 +217,16 @@ public:
         Record(std::format("DispatchRays {}x{}x{}", w, h, d));
     }
     void BuildBlas(AccelStructHandle blas, BufferHandle scratch) override;
+    void BuildOpacityMicromapArray(AccelStructHandle array, BufferHandle scratch) override;
     void BuildTlas(AccelStructHandle tlas, std::span<const TlasInstance> instances, BufferHandle scratch) override;
     void BuildTlasFromBuffer(AccelStructHandle tlas, BufferHandle instances, u64 offset, u32 count,
                              BufferHandle scratch) override;
     void ExecuteClusterOperations(std::span<const ClusterOperation> operations) override;
+    void CheckClusterTemplates(const ClusterOperation& op, std::vector<std::string>& problems,
+                               std::vector<StateRequirement>& requirements,
+                               std::function<void(std::vector<std::string>&)>& atSubmit);
+    void BuildPartitionedTlas(AccelStructHandle tlas, BufferSpan ops, BufferSpan opCount, BufferHandle scratch,
+                              bool initial) override;
     void ConvertMatrices(std::span<const MatrixConversion> conversions) override;
     void BeginRenderPass(TextureHandle target, const float* clearColor) override;
     void EndRenderPass() override
@@ -250,6 +281,7 @@ private:
     bool mRenderingDepth = false;
     // A raster command's pipeline must match the bound targets.
     void CheckRasterCommand(const char* command);
+    void ValidateRegularTlas(const char* command, AccelStructHandle tlas);
     std::vector<RecordedCommand> mCommands;
 };
 
@@ -296,6 +328,7 @@ public:
         mCaps.rayTracing = true;    // pretend, so ray tracing code paths can be exercised headless
         mCaps.linearAlgebra = true; // likewise for the matrix conversions of neural network passes
         mCaps.clusteredGeometry = desc.clusteredGeometry; // and the cluster operations' arguments and states
+        mCaps.opacityMicromaps = desc.opacityMicromaps;   // and the micromaps' inputs and links
         mCaps.meshShaders = true;                         // and raster passes of mesh pipelines
         mCaps.bindless = true;
         mCaps.rebar = true;
@@ -360,6 +393,7 @@ public:
                 ReleaseBindless(buffer->uav);
                 ReleaseBindless(buffer->cbv);
                 ForgetState(StateKey(handle));
+                ForgetClusterTemplates(handle);
                 mBuffers.Free(handle);
             });
     }
@@ -670,13 +704,151 @@ public:
     {
         NullAccelStruct as;
         as.blas = desc;
+        for (size_t i = 0; i < desc.geometries.size(); ++i)
+        {
+            const RayTracingGeometryTriangles& g = desc.geometries[i];
+            if (!g.opacityMicromaps.IsValid() && !g.opacityMicromapIndices.IsValid())
+            {
+                continue;
+            }
+            AIR_CHECK(mCaps.opacityMicromaps, "BLAS '{}': opacity micromaps need DeviceCaps::opacityMicromaps",
+                      desc.debugName);
+            const NullAccelStruct* array = mAccelStructs.Get(g.opacityMicromaps);
+            if (!array || !array->micromaps)
+            {
+                as.problems.push_back(std::format("geometry {} links no opacity micromap array", i));
+            }
+            // A 32-bit index per triangle.
+            const u64 triangles = (g.indexBuffer.IsValid() ? g.indexCount : g.vertexCount) / 3;
+            const BufferDesc* indices = GetBufferDesc(g.opacityMicromapIndices);
+            if (!indices || g.opacityMicromapIndexOffset % 4 != 0 ||
+                g.opacityMicromapIndexOffset + triangles * 4 > indices->size)
+            {
+                as.problems.push_back(std::format("geometry {}: {} does not hold {} micromap indices at offset {}", i,
+                                                  Describe(g.opacityMicromapIndices), triangles,
+                                                  g.opacityMicromapIndexOffset));
+            }
+            else if (!Any(indices->usage & BufferUsage::AccelStructBuildInput))
+            {
+                as.problems.push_back(std::format("geometry {}: {} lacks BufferUsage::AccelStructBuildInput", i,
+                                                  Describe(g.opacityMicromapIndices)));
+            }
+        }
         return mAccelStructs.Allocate(std::move(as));
+    }
+    AccelStructHandle CreateOpacityMicromapArray(const OpacityMicromapArrayDesc& desc) override
+    {
+        AIR_CHECK(mCaps.opacityMicromaps, "CreateOpacityMicromapArray needs DeviceCaps::opacityMicromaps");
+        const BufferDesc* data = GetBufferDesc(desc.data);
+        const BufferDesc* descs = GetBufferDesc(desc.descs);
+        AIR_CHECK(data && descs, "opacity micromap array '{}': invalid data or descriptions", desc.debugName);
+        NullAccelStruct as;
+        as.micromaps = true;
+        as.omm = desc;
+        as.blas.debugName = desc.debugName;
+        if (!Any(data->usage & BufferUsage::AccelStructBuildInput) ||
+            !Any(descs->usage & BufferUsage::AccelStructBuildInput))
+        {
+            as.problems.push_back("its data and descriptions need BufferUsage::AccelStructBuildInput");
+        }
+        if (desc.count == 0 || u64(desc.count) * sizeof(OpacityMicromapDesc) > descs->size)
+        {
+            as.problems.push_back(std::format("{} holds no {} descriptions", Describe(desc.descs), desc.count));
+        }
+        // The histogram counts every micromap once, at levels and formats that exist; their states fit the data.
+        u64 counted = 0;
+        u64 bytes = 0;
+        for (const OpacityMicromapUsage& u : desc.usage)
+        {
+            if (u.level > kOpacityMicromapMaxLevel ||
+                (u.format != OpacityMicromapFormat::TwoState && u.format != OpacityMicromapFormat::FourState))
+            {
+                as.problems.push_back(std::format("level {} format {} in its histogram", u.level, u32(u.format)));
+                continue;
+            }
+            counted += u.count;
+            const u64 bits = (u.format == OpacityMicromapFormat::TwoState ? 1ull : 2ull) << (2 * u.level);
+            bytes += u64(u.count) * std::max<u64>(1, bits / 8);
+        }
+        if (counted != desc.count)
+        {
+            as.problems.push_back(std::format("its histogram counts {} micromaps, not {}", counted, desc.count));
+        }
+        if (bytes > desc.dataBytes || desc.dataBytes > data->size)
+        {
+            as.problems.push_back(std::format("its micromaps take {} bytes; it has {} of {}'s {}", bytes,
+                                              desc.dataBytes, Describe(desc.data), data->size));
+        }
+        return mAccelStructs.Allocate(std::move(as));
+    }
+    // Marks an opacity micromap array built: its inputs (read like build inputs) and the problems it has.
+    std::vector<BufferHandle> BuildMicromaps(AccelStructHandle handle, std::vector<std::string>& problems)
+    {
+        NullAccelStruct* as = mAccelStructs.Get(handle);
+        AIR_CHECK(as && as->micromaps, "BuildOpacityMicromapArray: {} is not an opacity micromap array",
+                  Describe(handle));
+        std::atomic_ref<u32>(as->built).store(1);
+        problems.insert(problems.end(), as->problems.begin(), as->problems.end());
+        return {as->omm.data, as->omm.descs};
+    }
+    // The problems with a BLAS's opacity micromaps: arrays it links that were not built yet or were destroyed, and
+    // with `indices` (its build: its micromap index buffers, read like build inputs) those of its links.
+    void CheckMicromaps(AccelStructHandle blas, std::vector<std::string>& problems, std::vector<BufferHandle>* indices)
+    {
+        const NullAccelStruct* as = mAccelStructs.Get(blas);
+        if (!as || as->isTlas)
+        {
+            return;
+        }
+        if (indices)
+        {
+            problems.insert(problems.end(), as->problems.begin(), as->problems.end());
+        }
+        for (const RayTracingGeometryTriangles& g : as->blas.geometries)
+        {
+            NullAccelStruct* array = mAccelStructs.Get(g.opacityMicromaps);
+            if (!array || !array->micromaps)
+            {
+                continue;
+            }
+            if (array->destroyed || std::atomic_ref<u32>(array->built).load() == 0)
+            {
+                problems.push_back(std::format("BLAS '{}' links {}, which {}", as->blas.debugName,
+                                               Describe(g.opacityMicromaps),
+                                               array->destroyed ? "was destroyed" : "was never built"));
+            }
+            if (indices)
+            {
+                indices->push_back(g.opacityMicromapIndices);
+            }
+        }
+    }
+    // Whether a BLAS leaves some triangles to the shaders when no instance flag forces them: opacity micromaps or
+    // geometries that are not opaque.
+    bool LeavesOpacityToGeometry(AccelStructHandle blas)
+    {
+        const NullAccelStruct* as = mAccelStructs.Get(blas);
+        return !as || as->isTlas ||
+               std::ranges::any_of(as->blas.geometries, [](const RayTracingGeometryTriangles& g)
+                                   { return !g.opaque || g.opacityMicromaps.IsValid(); });
     }
     AccelStructHandle CreateTlas(const TlasDesc& desc) override
     {
         NullAccelStruct as;
         as.isTlas = true;
         as.tlas = desc;
+        return mAccelStructs.Allocate(std::move(as));
+    }
+    AccelStructHandle CreatePartitionedTlas(const PartitionedTlasDesc& desc) override
+    {
+        AIR_CHECK(mCaps.clusteredGeometry, "CreatePartitionedTlas needs DeviceCaps::clusteredGeometry");
+        AIR_CHECK(desc.maxInstances > 0 && desc.partitionCount + desc.maxGlobalInstances > 0,
+                  "partitioned TLAS '{}' needs instances and partitions", desc.debugName);
+        NullAccelStruct as;
+        as.isTlas = true;
+        as.partitioned = true;
+        as.ptlas = desc;
+        as.tlas = {.maxInstances = desc.maxInstances, .allowUpdate = true, .debugName = desc.debugName};
         return mAccelStructs.Allocate(std::move(as));
     }
     void DestroyAccelStruct(AccelStructHandle handle) override
@@ -702,7 +874,16 @@ public:
         AIR_CHECK(mCaps.clusteredGeometry, "GetClusterOperationSizes needs DeviceCaps::clusteredGeometry");
         ClusterOpSizes sizes;
         const bool implicit = l.mode == ClusterOpMode::ImplicitDestinations;
-        if (l.type == ClusterOpType::BuildClas)
+        if (l.type == ClusterOpType::BuildClusterTemplates) // topology alone: a few bytes per triangle
+        {
+            const u64 one = AlignUp(u64(l.maxTrianglesPerCluster) * 4 + 64, kClusterTemplateAlignment);
+            sizes.resultBytes = l.mode == ClusterOpMode::GetSizes ? 0
+                                : implicit
+                                    ? std::max<u64>(one, AlignUp(u64(l.maxTotalTriangles) * 4 + u64(l.maxArgs) * 64,
+                                                                 kClusterTemplateAlignment))
+                                    : one;
+        }
+        else if (l.type == ClusterOpType::BuildClas || l.type == ClusterOpType::InstantiateClusterTemplates)
         {
             const u64 one = AlignUp(u64(l.maxTrianglesPerCluster) * 64 + 256, kClasAlignment);
             sizes.resultBytes =
@@ -722,6 +903,33 @@ public:
         sizes.scratchBytes = AlignUp(4096 + u64(l.maxArgs) * 64, 256);
         return sizes;
     }
+    // A made-up buffer address (GetGpuAddress) back to the live buffer it lies in, and the offset there: invalid
+    // when it lies in none.
+    BufferHandle ResolveAddress(u64 address, u64& offset)
+    {
+        offset = address & ((1ull << 40) - 1);
+        const u64 index = address >> 40;
+        const BufferHandle handle =
+            index > 0 && index <= 0xFFFFFFFFull ? mBuffers.Find(u32(index - 1)) : BufferHandle{};
+        const NullBuffer* buffer = handle.IsValid() ? mBuffers.Get(handle) : nullptr;
+        return buffer && !buffer->destroyed && offset < buffer->desc.size ? handle : BufferHandle{};
+    }
+    void RegisterClusterTemplate(u64 address, const NullClusterTemplate& t)
+    {
+        std::lock_guard lock(mClusterTemplateMutex);
+        mClusterTemplates[address] = t;
+    }
+    std::optional<NullClusterTemplate> FindClusterTemplate(u64 address)
+    {
+        std::lock_guard lock(mClusterTemplateMutex);
+        const auto it = mClusterTemplates.find(address);
+        return it == mClusterTemplates.end() ? std::nullopt : std::optional(it->second);
+    }
+    void ForgetClusterTemplates(BufferHandle handle)
+    {
+        std::lock_guard lock(mClusterTemplateMutex);
+        std::erase_if(mClusterTemplates, [&](const auto& t) { return (t.first >> 40) == u64(handle.index) + 1; });
+    }
     // Made up, stable while the buffer lives: 1 TiB apart, so offsets never reach the next buffer's.
     u64 GetGpuAddress(BufferHandle handle) override
     {
@@ -737,6 +945,14 @@ public:
     {
         NullAccelStruct* as = mAccelStructs.Get(handle);
         AIR_CHECK(as, "GetAccelStructScratchSize: invalid handle");
+        if (as->micromaps)
+        {
+            return AlignUp(as->omm.dataBytes + u64(as->omm.count) * 64 + 256, 256);
+        }
+        if (as->partitioned)
+        {
+            return AlignUp(u64(as->ptlas.maxInstances) * 64 + u64(as->ptlas.partitionCount) * 256 + 256, 256);
+        }
         if (as->isTlas)
         {
             return AlignUp(u64(as->tlas.maxInstances) * 64 + 256, 256);
@@ -792,6 +1008,13 @@ public:
                   desc.height, desc.bufferCount);
         return std::make_unique<NullSwapchain>(*this, desc);
     }
+    std::unique_ptr<FileReader> CreateFileReader() override; // NullFileReader: checks requests, reads nothing
+    // A misused FileReader request, as a validation message.
+    void ReportFileRead(const std::string& message)
+    {
+        std::lock_guard lock(mSubmitMutex);
+        Report(QueueType::Copy, message);
+    }
     void* GetNativeObject(NativeObject) override { return nullptr; }
     void* GetNativeResource(TextureHandle) override { return nullptr; }
     void* GetNativeResource(BufferHandle) override { return nullptr; }
@@ -823,6 +1046,15 @@ public:
                 for (const Barrier& barrier : command.barriers)
                 {
                     ValidateBarrierLocked(queue, barrier, mFence[size_t(queue)] + 1);
+                }
+                if (command.atSubmit)
+                {
+                    std::vector<std::string> problems;
+                    command.atSubmit(problems);
+                    for (const std::string& problem : problems)
+                    {
+                        Report(queue, std::format("VALIDATION: ExecuteClusterOperations: {}", problem));
+                    }
                 }
                 for (const StateRequirement& requirement : command.requirements)
                 {
@@ -1024,12 +1256,22 @@ public:
         NullBuffer* b = mBuffers.Get(handle);
         return b ? std::format("buf '{}'", b->desc.debugName) : "buf <invalid>";
     }
+    bool IsPartitionedTlas(AccelStructHandle handle)
+    {
+        const NullAccelStruct* as = mAccelStructs.Get(handle);
+        AIR_CHECK(as, "invalid acceleration structure");
+        return as->partitioned;
+    }
     std::string Describe(AccelStructHandle handle)
     {
         NullAccelStruct* as = mAccelStructs.Get(handle);
         if (!as)
         {
             return "as <invalid>";
+        }
+        if (as->micromaps)
+        {
+            return std::format("opacity micromaps '{}'", as->blas.debugName);
         }
         return as->isTlas ? std::format("tlas '{}'", as->tlas.debugName) : std::format("blas '{}'", as->blas.debugName);
     }
@@ -1336,6 +1578,9 @@ private:
     mutable std::mutex mBindlessMutex;
     BindlessIndex mNextBindless = 0;
     std::vector<BindlessIndex> mFreeBindless;
+
+    std::mutex mClusterTemplateMutex; // a debug device's bookkeeping, not a hot path
+    std::unordered_map<u64, NullClusterTemplate> mClusterTemplates;
 };
 
 // --- NullCommandList out-of-line members (need NullDevice) -----------------------------------
@@ -1541,12 +1786,73 @@ void NullCommandList::SetPipeline(PipelineHandle pipeline)
 }
 void NullCommandList::BuildBlas(AccelStructHandle blas, BufferHandle scratch)
 {
-    Record(std::format("BuildBlas {} scratch {}", mDevice.Describe(blas), mDevice.Describe(scratch)));
+    // Its opacity micromaps: the arrays built before it, their index buffers readable.
+    std::vector<std::string> problems;
+    std::vector<BufferHandle> indices;
+    mDevice.CheckMicromaps(blas, problems, &indices);
+    std::vector<StateRequirement> reads;
+    for (BufferHandle buffer : indices)
+    {
+        reads.push_back({.access = Access::SRVCompute, .buffer = buffer});
+    }
+    Record(std::format("BuildBlas {} scratch {}", mDevice.Describe(blas), mDevice.Describe(scratch)), {},
+           std::move(reads));
+    for (const std::string& problem : problems)
+    {
+        const std::string message = std::format("VALIDATION: BuildBlas: {}", problem);
+        AIR_LOG(Error, "NullRHI", "{}", message);
+        Record(message);
+    }
+}
+void NullCommandList::BuildOpacityMicromapArray(AccelStructHandle array, BufferHandle scratch)
+{
+    AIR_CHECK(mDevice.GetCapabilities().opacityMicromaps,
+              "BuildOpacityMicromapArray needs DeviceCaps::opacityMicromaps");
+    AIR_CHECK(mQueue != QueueType::Copy, "BuildOpacityMicromapArray on the copy queue");
+    std::vector<std::string> problems;
+    const std::vector<BufferHandle> inputs = mDevice.BuildMicromaps(array, problems);
+    const BufferDesc* scratchDesc = mDevice.GetBufferDesc(scratch);
+    AIR_CHECK(scratchDesc, "BuildOpacityMicromapArray: invalid scratch buffer");
+    if (scratchDesc->size < mDevice.GetAccelStructScratchSize(array))
+    {
+        problems.push_back(std::format("scratch {} too small", mDevice.Describe(scratch)));
+    }
+    Record(std::format("BuildOpacityMicromapArray {} scratch {}", mDevice.Describe(array), mDevice.Describe(scratch)),
+           {},
+           {{.access = Access::SRVCompute, .buffer = inputs[0]},
+            {.access = Access::SRVCompute, .buffer = inputs[1]},
+            {.access = Access::UAVCompute, .buffer = scratch}});
+    for (const std::string& problem : problems)
+    {
+        const std::string message = std::format("VALIDATION: BuildOpacityMicromapArray: {}", problem);
+        AIR_LOG(Error, "NullRHI", "{}", message);
+        Record(message);
+    }
 }
 void NullCommandList::BuildTlas(AccelStructHandle tlas, std::span<const TlasInstance> instances, BufferHandle scratch)
 {
     Record(std::format("BuildTlas {} instances {} scratch {}", mDevice.Describe(tlas), instances.size(),
                        mDevice.Describe(scratch)));
+    ValidateRegularTlas("BuildTlas", tlas);
+    // Instances that force no opacity leave it to their BLAS (its opacity micromaps), which must have something there.
+    std::vector<std::string> problems;
+    for (size_t i = 0; i < instances.size(); ++i)
+    {
+        const TlasInstance& in = instances[i];
+        mDevice.CheckMicromaps(in.blas, problems, nullptr);
+        if (!in.opaque && !in.forceNonOpaque && !mDevice.LeavesOpacityToGeometry(in.blas))
+        {
+            problems.push_back(std::format("instance {} forces no opacity, but {} is opaque throughout: its cutouts "
+                                           "would be solid",
+                                           i, mDevice.Describe(in.blas)));
+        }
+    }
+    for (const std::string& problem : problems)
+    {
+        const std::string message = std::format("VALIDATION: BuildTlas: {}", problem);
+        AIR_LOG(Error, "NullRHI", "{}", message);
+        Record(message);
+    }
 }
 void NullCommandList::BuildTlasFromBuffer(AccelStructHandle tlas, BufferHandle instances, u64 offset, u32 count,
                                           BufferHandle scratch)
@@ -1560,6 +1866,303 @@ void NullCommandList::BuildTlasFromBuffer(AccelStructHandle tlas, BufferHandle i
                        mDevice.Describe(instances), offset, mDevice.Describe(scratch)),
            {},
            {{.access = Access::SRVCompute, .buffer = instances}, {.access = Access::UAVCompute, .buffer = scratch}});
+    ValidateRegularTlas("BuildTlasFromBuffer", tlas);
+}
+// A partitioned TLAS changes only by BuildPartitionedTlas: a build anew over it would leave its partitions behind.
+void NullCommandList::ValidateRegularTlas(const char* command, AccelStructHandle tlas)
+{
+    if (mDevice.IsPartitionedTlas(tlas))
+    {
+        const std::string message = std::format("VALIDATION: {} on {}, a partitioned TLAS (BuildPartitionedTlas)",
+                                                command, mDevice.Describe(tlas));
+        AIR_LOG(Error, "NullRHI", "{}", message);
+        Record(message);
+    }
+}
+
+void NullCommandList::BuildPartitionedTlas(AccelStructHandle tlas, BufferSpan ops, BufferSpan opCount,
+                                           BufferHandle scratch, bool initial)
+{
+    AIR_CHECK(mDevice.GetCapabilities().clusteredGeometry, "BuildPartitionedTlas needs DeviceCaps::clusteredGeometry");
+    AIR_CHECK(mQueue != QueueType::Copy, "BuildPartitionedTlas on the copy queue");
+    std::vector<std::string> problems;
+    const bool partitioned = mDevice.IsPartitionedTlas(tlas);
+    if (!partitioned)
+    {
+        problems.push_back(std::format("{} is not a partitioned TLAS", mDevice.Describe(tlas)));
+    }
+    // The operation entries (8-aligned, at least one) and their count (a u32), read like build inputs.
+    auto check = [&](const BufferSpan& span, u64 alignment, u64 bytes, const char* what)
+    {
+        const BufferDesc* desc = mDevice.GetBufferDesc(span.buffer);
+        AIR_CHECK(desc, "BuildPartitionedTlas: invalid {} buffer", what);
+        if (span.offset % alignment != 0 || span.offset + bytes > desc->size)
+        {
+            problems.push_back(std::format("the {} at {}+{} (alignment {}, {} bytes)", what,
+                                           mDevice.Describe(span.buffer), span.offset, alignment, bytes));
+        }
+        if (!Any(desc->usage & BufferUsage::ShaderResource))
+        {
+            problems.push_back(
+                std::format("the {} buffer {} lacks BufferUsage::ShaderResource", what, mDevice.Describe(span.buffer)));
+        }
+    };
+    check(ops, 8, kPtlasOpBytes, "operation");
+    check(opCount, 4, 4, "operation count");
+    const BufferDesc* scratchDesc = mDevice.GetBufferDesc(scratch);
+    AIR_CHECK(scratchDesc, "BuildPartitionedTlas: invalid scratch buffer");
+    if (partitioned && scratchDesc->size < mDevice.GetAccelStructScratchSize(tlas))
+    {
+        problems.push_back(std::format("scratch {} too small", mDevice.Describe(scratch)));
+    }
+    Record(std::format("BuildPartitionedTlas {} {} ops {}+{} scratch {}", mDevice.Describe(tlas),
+                       initial ? "initial" : "update", mDevice.Describe(ops.buffer), ops.offset,
+                       mDevice.Describe(scratch)),
+           {},
+           {{.access = Access::SRVCompute, .buffer = ops.buffer},
+            {.access = Access::SRVCompute, .buffer = opCount.buffer},
+            {.access = Access::UAVCompute, .buffer = scratch}});
+    for (const std::string& problem : problems)
+    {
+        const std::string message = std::format("VALIDATION: BuildPartitionedTlas: {}", problem);
+        AIR_LOG(Error, "NullRHI", "{}", message);
+        Record(message);
+    }
+}
+
+namespace
+{
+
+// A host-visible span's first `count` elements of `bytes` (strided by span.stride), or nullptr when the buffer has
+// no CPU contents (device-local: what the GPU wrote there is unknown here) or is too small.
+const u8* HostElements(NullDevice& device, const BufferSpan& span, u64 bytes, u64 count)
+{
+    const BufferDesc* desc = span.buffer.IsValid() ? device.GetBufferDesc(span.buffer) : nullptr;
+    const u8* base = desc ? static_cast<const u8*>(device.GetMappedPointer(span.buffer)) : nullptr;
+    const u64 stride = span.stride ? span.stride : bytes;
+    if (!base || count == 0 || span.offset + (count - 1) * stride + bytes > desc->size)
+    {
+        return nullptr;
+    }
+    return base + span.offset;
+}
+
+} // namespace
+
+// What the device can check of the template operations beyond the spans: when the arguments (and, for explicit
+// destinations, the addresses) are in host-visible memory, every argument's references are resolved to the buffers
+// they lie in, which must hold them and have the states the operation reads and writes them in. Templates count as
+// built, and instances must name one built before, in submission order (`atSubmit`).
+void NullCommandList::CheckClusterTemplates(const ClusterOperation& op, std::vector<std::string>& problems,
+                                            std::vector<StateRequirement>& requirements,
+                                            std::function<void(std::vector<std::string>&)>& atSubmit)
+{
+    const ClusterOpLimits& l = op.limits;
+    const bool build = l.type == ClusterOpType::BuildClusterTemplates;
+    const u32 argBytes = build ? kClusterTemplateArgsBytes : kInstantiateTemplateArgsBytes;
+    const u8* args = HostElements(mDevice, op.args, argBytes, l.maxArgs);
+    const bool explicitDestinations = l.mode == ClusterOpMode::ExplicitDestinations;
+    const u8* destinations = explicitDestinations ? HostElements(mDevice, op.addresses, 8, l.maxArgs) : nullptr;
+    if (!args || op.argCount.buffer.IsValid())
+    {
+        return; // written by the GPU, or a count only the GPU knows
+    }
+    const u64 resultBytes = mDevice.GetClusterOperationSizes(l).resultBytes;
+    auto require = [&](BufferHandle buffer, Access access)
+    {
+        const BufferDesc* desc = mDevice.GetBufferDesc(buffer);
+        if (desc && desc->memory == MemoryLocation::DeviceLocal &&
+            std::ranges::none_of(requirements, [&](const StateRequirement& r) { return r.buffer == buffer; }))
+        {
+            requirements.push_back({.access = access, .buffer = buffer});
+        }
+    };
+    // The buffer `bytes` from `address` lie in, which needs `usage`; invalid (and a problem) when there is none.
+    auto resolve = [&](u64 address, u64 bytes, BufferUsage usage, const char* what, u32 arg) -> BufferHandle
+    {
+        u64 offset = 0;
+        const BufferHandle buffer = mDevice.ResolveAddress(address, offset);
+        const BufferDesc* desc = buffer.IsValid() ? mDevice.GetBufferDesc(buffer) : nullptr;
+        if (!desc || offset + bytes > desc->size)
+        {
+            problems.push_back(
+                std::format("argument {}: its {} (0x{:x}, {} bytes) lies in no buffer", arg, what, address, bytes));
+            return {};
+        }
+        if (!Any(desc->usage & usage))
+        {
+            problems.push_back(
+                std::format("argument {}: its {} {} lacks the usage it needs", arg, what, mDevice.Describe(buffer)));
+        }
+        return buffer;
+    };
+    u64 triangles = 0;
+    u64 vertices = 0;
+    std::vector<std::pair<u64, NullClusterTemplate>> built;    // destination, template
+    std::vector<std::pair<u32, InstantiateTemplateArgs>> uses; // argument, its arguments
+    for (u32 i = 0; i < l.maxArgs && problems.size() < 16; ++i)
+    {
+        const u8* at = args + u64(i) * (op.args.stride ? op.args.stride : argBytes);
+        NullClusterTemplate t;
+        u64 destination = 0;
+        if (destinations)
+        {
+            std::memcpy(&destination, destinations + u64(i) * (op.addresses.stride ? op.addresses.stride : 8), 8);
+            const u32 alignment = build ? kClusterTemplateAlignment : kClasAlignment;
+            if (destination % alignment != 0)
+            {
+                problems.push_back(
+                    std::format("argument {}: destination 0x{:x} not aligned to {}", i, destination, alignment));
+            }
+            if (const BufferHandle b =
+                    resolve(destination, resultBytes, BufferUsage::AccelStructStorage, "destination", i);
+                b.IsValid())
+            {
+                require(b, Access::AccelStructWrite);
+            }
+        }
+        if (build)
+        {
+            ClusterTemplateArgs a;
+            std::memcpy(&a, at, sizeof(a));
+            t = {.triangles = a.triangleCount,
+                 .vertices = a.vertexCount,
+                 .highestIndex = 255,
+                 .geometryIndex = a.geometryIndexAndFlags & 0xFFFFFFu,
+                 .maxGeometryIndex = std::min(l.maxGeometryIndex, 0xFFFFFFu)};
+            const u64 indexStride = a.indexStride ? a.indexStride : 1;
+            if (a.indexStride > 1 || a.vertexBuffer != 0 || a.boundsLimit % 32 != 0)
+            {
+                problems.push_back(std::format("argument {}: uint8 indices (stride 1), no hint positions and a box "
+                                               "aligned to 32 expected",
+                                               i));
+            }
+            if (const BufferHandle b = resolve(a.indexBuffer, u64(a.triangleCount) * 3 * indexStride,
+                                               BufferUsage::ShaderResource, "index buffer", i);
+                b.IsValid())
+            {
+                require(b, Access::SRVCompute);
+                u64 offset = 0;
+                mDevice.ResolveAddress(a.indexBuffer, offset);
+                if (const u8* indices = HostElements(mDevice, {b, offset, 0}, u64(a.triangleCount) * 3, 1))
+                {
+                    bool used[256] = {};
+                    u32 distinct = 0;
+                    t.highestIndex = 0;
+                    for (u32 k = 0; k < u32(a.triangleCount) * 3; ++k)
+                    {
+                        distinct += used[indices[k]] ? 0u : 1u;
+                        used[indices[k]] = true;
+                        t.highestIndex = std::max<u32>(t.highestIndex, indices[k]);
+                    }
+                    if (distinct > a.vertexCount)
+                    {
+                        problems.push_back(std::format("argument {}: {} distinct vertex indices, {} declared", i,
+                                                       distinct, a.vertexCount));
+                    }
+                }
+            }
+            if (t.geometryIndex > l.maxGeometryIndex)
+            {
+                problems.push_back(std::format("argument {}: geometry index {} over the limit {}", i, t.geometryIndex,
+                                               l.maxGeometryIndex));
+            }
+            if (destination != 0)
+            {
+                built.emplace_back(destination, t);
+            }
+        }
+        else
+        {
+            // What does not depend on the template now, the rest at submit.
+            InstantiateTemplateArgs a;
+            std::memcpy(&a, at, sizeof(a));
+            if (const BufferHandle b = resolve(a.clusterTemplate, 1, BufferUsage::AccelStructStorage, "template", i);
+                b.IsValid())
+            {
+                require(b, Access::AccelStructRead);
+            }
+            const u64 stride = a.vertexStride ? a.vertexStride : 12;
+            if (stride < 12 || stride % 4 != 0 || a.vertexBuffer % 4 != 0)
+            {
+                problems.push_back(std::format("argument {}: vertices at 0x{:x}, stride {}: float3 positions need "
+                                               "4-byte alignment and at least 12 bytes",
+                                               i, a.vertexBuffer, stride));
+            }
+            if (const BufferHandle b = resolve(a.vertexBuffer, 12, BufferUsage::ShaderResource, "vertex buffer", i);
+                b.IsValid())
+            {
+                require(b, Access::SRVCompute);
+            }
+            uses.emplace_back(i, a);
+            continue;
+        }
+        if (t.triangles > l.maxTrianglesPerCluster || t.vertices > l.maxVerticesPerCluster)
+        {
+            problems.push_back(std::format("argument {}: {} triangles and {} vertices, the limits {} and {}", i,
+                                           t.triangles, t.vertices, l.maxTrianglesPerCluster, l.maxVerticesPerCluster));
+        }
+        triangles += t.triangles;
+        vertices += t.vertices;
+    }
+    if (triangles > l.maxTotalTriangles || vertices > l.maxTotalVertices)
+    {
+        problems.push_back(std::format("{} triangles and {} vertices in all, the limits {} and {}", triangles, vertices,
+                                       l.maxTotalTriangles, l.maxTotalVertices));
+    }
+    NullDevice& device = mDevice;
+    atSubmit = [&device, l, built = std::move(built), uses = std::move(uses)](std::vector<std::string>& found)
+    {
+        for (const auto& [destination, t] : built)
+        {
+            device.RegisterClusterTemplate(destination, t);
+        }
+        u64 total = 0;
+        u64 totalVertices = 0;
+        for (const auto& [i, a] : uses)
+        {
+            if (found.size() >= 16)
+            {
+                break;
+            }
+            const std::optional<NullClusterTemplate> t = device.FindClusterTemplate(a.clusterTemplate);
+            if (!t)
+            {
+                found.push_back(std::format("argument {}: no template was built at 0x{:x}", i, a.clusterTemplate));
+                continue;
+            }
+            // Within both this operation's limit and the one the template was built with.
+            const i64 geometry = i64(t->geometryIndex) + a.geometryIndexOffset;
+            const u32 highest = std::min({l.maxGeometryIndex, t->maxGeometryIndex, 0xFFFFFFu});
+            if (geometry < 0 || geometry > i64(highest))
+            {
+                found.push_back(std::format("argument {}: geometry index {} outside [0, {}]", i, geometry, highest));
+            }
+            const u64 stride = a.vertexStride ? a.vertexStride : 12;
+            const u64 bytes = u64(t->highestIndex) * stride + 12;
+            u64 offset = 0;
+            const BufferHandle b = device.ResolveAddress(a.vertexBuffer, offset);
+            const BufferDesc* desc = b.IsValid() ? device.GetBufferDesc(b) : nullptr;
+            if (desc && offset + bytes > desc->size)
+            {
+                found.push_back(std::format("argument {}: its vertex buffer (0x{:x}, {} bytes) lies in no buffer", i,
+                                            a.vertexBuffer, bytes));
+            }
+            if (t->triangles > l.maxTrianglesPerCluster || t->vertices > l.maxVerticesPerCluster)
+            {
+                found.push_back(std::format("argument {}: {} triangles and {} vertices, the limits {} and {}", i,
+                                            t->triangles, t->vertices, l.maxTrianglesPerCluster,
+                                            l.maxVerticesPerCluster));
+            }
+            total += t->triangles;
+            totalVertices += t->vertices;
+        }
+        if (total > l.maxTotalTriangles || totalVertices > l.maxTotalVertices)
+        {
+            found.push_back(std::format("{} triangles and {} vertices in all, the limits {} and {}", total,
+                                        totalVertices, l.maxTotalTriangles, l.maxTotalVertices));
+        }
+    };
 }
 
 void NullCommandList::ExecuteClusterOperations(std::span<const ClusterOperation> operations)
@@ -1572,7 +2175,12 @@ void NullCommandList::ExecuteClusterOperations(std::span<const ClusterOperation>
         const ClusterOpLimits& l = op.limits;
         const bool implicit = l.mode == ClusterOpMode::ImplicitDestinations;
         const bool sizesOnly = l.mode == ClusterOpMode::GetSizes;
-        const u32 argBytes = l.type == ClusterOpType::BuildClas ? kClusterBuildArgsBytes : kBlasFromClasArgsBytes;
+        const bool templates =
+            l.type == ClusterOpType::BuildClusterTemplates || l.type == ClusterOpType::InstantiateClusterTemplates;
+        const u32 argBytes = ClusterOpArgsBytes(l.type);
+        const u32 resultAlignment = l.type == ClusterOpType::BuildBlasFromClas       ? kClusterBlasAlignment
+                                    : l.type == ClusterOpType::BuildClusterTemplates ? kClusterTemplateAlignment
+                                                                                     : kClasAlignment;
         std::vector<StateRequirement> requirements;
         std::vector<std::string> problems;
         // Every span used must lie in a buffer with the usage its access needs.
@@ -1611,7 +2219,7 @@ void NullCommandList::ExecuteClusterOperations(std::span<const ClusterOperation>
         {
             const u64 bytes = mDevice.GetClusterOperationSizes(l).resultBytes;
             check(op.result, true, bytes, 1, Access::AccelStructWrite, BufferUsage::AccelStructStorage, "result");
-            if (op.result.offset % (l.type == ClusterOpType::BuildClas ? kClasAlignment : kClusterBlasAlignment) != 0)
+            if (op.result.offset % resultAlignment != 0)
             {
                 problems.push_back("a misaligned result buffer");
             }
@@ -1624,18 +2232,27 @@ void NullCommandList::ExecuteClusterOperations(std::span<const ClusterOperation>
         check(op.sizes, sizesOnly, 8, l.maxArgs, Access::UAVCompute, BufferUsage::UnorderedAccess, "size");
         check(op.scratch, true, mDevice.GetClusterOperationSizes(l).scratchBytes, 1, Access::UAVCompute,
               BufferUsage::UnorderedAccess, "scratch");
-        if (l.type == ClusterOpType::BuildClas &&
+        if (l.type != ClusterOpType::BuildBlasFromClas &&
             (l.maxTrianglesPerCluster > 256 || l.maxVerticesPerCluster > 256 || l.maxGeometryIndex > 0xFFFFFF))
         {
             problems.push_back("cluster limits over 256 triangles / 256 vertices / 24-bit geometry indices");
         }
-        Record(std::format("ClusterOperation {} {} args {}",
-                           l.type == ClusterOpType::BuildClas ? "BuildClas" : "BuildBlasFromClas",
+        if (l.opacityMicromaps && !mDevice.GetCapabilities().opacityMicromaps)
+        {
+            problems.push_back("opacity micromaps without DeviceCaps::opacityMicromaps");
+        }
+        std::function<void(std::vector<std::string>&)> atSubmit;
+        if (templates && !sizesOnly && problems.empty())
+        {
+            CheckClusterTemplates(op, problems, requirements, atSubmit);
+        }
+        Record(std::format("ClusterOperation {} {} args {}{}", ClusterOpName(l.type),
                            implicit    ? "implicit"
                            : sizesOnly ? "sizes"
                                        : "explicit",
-                           l.maxArgs),
+                           l.maxArgs, l.opacityMicromaps ? " micromaps" : ""),
                {}, std::move(requirements));
+        mCommands.back().atSubmit = std::move(atSubmit);
         for (const std::string& problem : problems)
         {
             const std::string message = std::format("VALIDATION: ExecuteClusterOperations: {}", problem);
@@ -1705,6 +2322,172 @@ void NullSwapchain::Resize(u32 width, u32 height)
     mDesc.width = width;
     mDesc.height = height;
     CreateBuffers();
+}
+
+// The Null backend's FileReader (RHIFileReads.h): it checks every request (its file range; its GDeflate data
+// decompressing to its size, where the codec is; its destination inside its buffer and clear of the reads queued and
+// in flight) and writes nothing. A Submit()'s reads complete once the device's frame has moved on.
+class NullFileReader final : public FileReader
+{
+public:
+    explicit NullFileReader(NullDevice& device) : mDevice(device) {}
+
+    u32 OpenFile(const std::filesystem::path& path, std::string* error) override
+    {
+        std::error_code ec;
+        const u64 size = std::filesystem::file_size(path, ec);
+        if (ec)
+        {
+            if (error)
+            {
+                *error = std::format("{}: {}", path.string(), ec.message());
+            }
+            return ~0u;
+        }
+        mFiles.push_back({path, size});
+        return u32(mFiles.size() - 1);
+    }
+
+    void Enqueue(std::span<const FileReadRequest> requests) override
+    {
+        for (const FileReadRequest& r : requests)
+        {
+            if (const std::string problem = Check(r); !problem.empty())
+            {
+                mDevice.ReportFileRead(std::format("VALIDATION: file read {}: {}", r.tag, problem));
+                Fail(r.tag, problem);
+                continue;
+            }
+            if (r.gdeflate && GDeflateAvailable() && !Decompresses(r))
+            {
+                AIR_LOG(Warning, "NullRHI", "file read {}: its GDeflate data does not decompress to {} bytes", r.tag,
+                        r.uncompressedSize);
+                Fail(r.tag, "damaged GDeflate data");
+            }
+            mRanges.push_back({r.destination, r.destinationOffset, r.destinationOffset + r.uncompressedSize, 0});
+        }
+    }
+
+    u64 Submit(bool /*afterGpuWork*/) override
+    {
+        bool queued = false;
+        for (Range& range : mRanges)
+        {
+            queued = queued || range.ticket == 0;
+        }
+        if (!queued)
+        {
+            return mSubmitted;
+        }
+        ++mSubmitted;
+        for (Range& range : mRanges)
+        {
+            range.ticket = range.ticket == 0 ? mSubmitted : range.ticket;
+        }
+        mFrames.push_back({mSubmitted, mDevice.GetFrameIndex()});
+        return mSubmitted;
+    }
+
+    u64 CompletedTicket() override
+    {
+        while (!mFrames.empty() && mFrames.front().second < mDevice.GetFrameIndex())
+        {
+            mCompleted = mFrames.front().first;
+            mFrames.erase(mFrames.begin());
+        }
+        std::erase_if(mRanges, [&](const Range& r) { return r.ticket != 0 && r.ticket <= mCompleted; });
+        return mCompleted;
+    }
+
+    std::optional<FileReadFailure> TakeFailure() override
+    {
+        std::optional<FileReadFailure> failure = std::move(mFailure);
+        mFailure.reset();
+        return failure;
+    }
+
+    u32 Capacity() const override { return 4096; } // as DirectStorage's
+    std::string Describe() const override { return "the Null backend's file reads (checked, nothing read)"; }
+    bool IsEmulated() const override { return true; }
+
+private:
+    struct File
+    {
+        std::filesystem::path path;
+        u64 size = 0;
+    };
+    struct Range // a destination queued (ticket 0) or in flight
+    {
+        BufferHandle buffer;
+        u64 begin = 0;
+        u64 end = 0;
+        u64 ticket = 0;
+    };
+
+    std::string Check(const FileReadRequest& r) const
+    {
+        if (r.file >= mFiles.size())
+        {
+            return std::format("file {} was never opened", r.file);
+        }
+        if (r.size == 0 || r.offset + r.size > mFiles[r.file].size)
+        {
+            return std::format("{} bytes at {} of {} ({} bytes)", r.size, r.offset, mFiles[r.file].path.string(),
+                               mFiles[r.file].size);
+        }
+        if (!r.gdeflate && r.uncompressedSize != r.size)
+        {
+            return std::format("{} bytes read as {} without compression", r.size, r.uncompressedSize);
+        }
+        const BufferDesc* desc = mDevice.GetBufferDesc(r.destination);
+        if (!desc || r.destinationOffset + r.uncompressedSize > desc->size)
+        {
+            return std::format("{} bytes at {} of {}", r.uncompressedSize, r.destinationOffset,
+                               mDevice.Describe(r.destination));
+        }
+        for (const Range& range : mRanges)
+        {
+            if (range.buffer == r.destination && range.begin < r.destinationOffset + r.uncompressedSize &&
+                r.destinationOffset < range.end)
+            {
+                return std::format("{} bytes at {} of {} overlap a read {}", r.uncompressedSize, r.destinationOffset,
+                                   mDevice.Describe(r.destination), range.ticket == 0 ? "queued" : "in flight");
+            }
+        }
+        return {};
+    }
+
+    bool Decompresses(const FileReadRequest& r) const
+    {
+        std::ifstream in(mFiles[r.file].path, std::ios::binary);
+        std::vector<u8> data(r.size);
+        in.seekg(std::streamoff(r.offset));
+        in.read(reinterpret_cast<char*>(data.data()), std::streamsize(data.size()));
+        std::vector<u8> out(r.uncompressedSize);
+        return in && GDeflateDecompress(data, out);
+    }
+
+    void Fail(u64 tag, const std::string& error)
+    {
+        if (!mFailure)
+        {
+            mFailure = FileReadFailure{tag, 0, error};
+        }
+        ++mFailure->failures;
+    }
+
+    NullDevice& mDevice;
+    std::vector<File> mFiles;
+    std::vector<Range> mRanges;
+    std::vector<std::pair<u64, u64>> mFrames; // (ticket, the device's frame at its Submit)
+    u64 mSubmitted = 0;
+    u64 mCompleted = 0;
+    std::optional<FileReadFailure> mFailure;
+};
+
+std::unique_ptr<FileReader> NullDevice::CreateFileReader()
+{
+    return std::make_unique<NullFileReader>(*this);
 }
 
 } // namespace

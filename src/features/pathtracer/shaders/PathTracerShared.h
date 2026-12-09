@@ -2,6 +2,7 @@
 #ifndef AIR_PATH_TRACER_SHARED_H
 #define AIR_PATH_TRACER_SHARED_H
 
+#include "GrassShared.h"
 #include "NrcShared.h"
 #include "VolumeMarchShared.h"
 #include "air/renderer/shader/CloudShared.h"
@@ -54,7 +55,13 @@ AIR_CONST uint kDebugGiSpecular = 17;
 AIR_CONST uint kDebugClusters = 18;
 AIR_CONST uint kDebugClusterLevels = 19;
 AIR_CONST uint kDebugTriangles = 20;
-AIR_CONST uint kDebugViewCount = 21;
+// The sun's virtual shadow maps at the first surface (pathtracer.virtualShadows): the level its footprint reads, its
+// page's edges, pages rendered this frame bright, missing ones magenta.
+AIR_CONST uint kDebugVirtualShadows = 21;
+// The alpha tests (Cutout.hlsli) the camera ray and a ray from its first hit towards the sun ask for, / debugScale,
+// raw: what opacity micromaps leave to the shaders (docs/architecture.md §8.31).
+AIR_CONST uint kDebugAlphaTests = 22;
+AIR_CONST uint kDebugViewCount = 23;
 
 AIR_CONST uint kFlagFurnace = 1u;      // every material white, emitters off: an energy-conserving image is uniform
 AIR_CONST uint kFlagReset = 2u;        // discard the accumulated samples
@@ -102,6 +109,10 @@ AIR_CONST uint kFlagTextureFilter = 262144u;
 // A feature after the denoiser draws the mirrors' reflections (slots::kMirrorSurfaces): the first surface of a mirror
 // material (MaterialData::mirror) keeps its diffuse base alone (BsdfMaterial::mirror).
 AIR_CONST uint kFlagMirrorElsewhere = 524288u;
+// With kFlagRaster: the scene's dynamics move instances (leaves, balls; SceneDesc::dynamics) the shadow maps leave out
+// (they stay cached while the leaves blow about): where the maps light the first surface, a shadow ray against those
+// alone (kInstanceMaskMovers) decides whether one of them hides the sun.
+AIR_CONST uint kFlagRasterMovers = 1048576u;
 AIR_CONST float kMissReflectionDistance = 1000.0f; // a reflected ray that leaves the scene, metres
 
 AIR_CONST uint kRasterMaxCascades = 4u;
@@ -191,6 +202,7 @@ struct FrameData
     float regularizationPad1;
     float regularizationPad2;
     RasterData raster; // with kFlagRaster
+    GrassData grass;   // the rasterized first surface's grass (GrassShared.h)
 };
 
 // Root constants of PathTracer.Trace: bindless indices only.
@@ -226,6 +238,10 @@ struct TraceConstants
     // none).
     uint rasterVisibility;
     uint rasterShadows;
+    // With kFlagRaster and virtual shadow maps instead of the cascades: the frame's VirtualShadowData
+    // (ByteAddressBuffer, kInvalidIndex: none) at byte virtualShadowOffset.
+    uint virtualShadows;
+    uint virtualShadowOffset;
 };
 
 struct ResolveConstants
@@ -243,7 +259,8 @@ struct ResolveConstants
 #ifdef __cplusplus
 static_assert(sizeof(CameraData) == 64);
 static_assert(sizeof(RasterData) == 288);
-static_assert(sizeof(FrameData) == 976);
+static_assert(sizeof(FrameData) == 976 + sizeof(GrassData));
+static_assert(sizeof(FrameData) <= 2048, "a structured buffer's stride is at most 2048 bytes");
 static_assert(sizeof(TraceConstants) <= 128, "push constants are limited to 128 bytes");
 static_assert(sizeof(ResolveConstants) <= 128, "push constants are limited to 128 bytes");
 } // namespace air::pt::gpu

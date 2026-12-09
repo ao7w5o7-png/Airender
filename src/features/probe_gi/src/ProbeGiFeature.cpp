@@ -505,6 +505,16 @@ public:
         const float aspect = float(mWidth) / float(mHeight);
         gpu::GiFrame frame{};
         frame.camera = ToGpu(context.camera, aspect);
+        // Last frame's camera and the last screen probes where they are now: the render origin may have moved (then the
+        // probes are placed again this frame, below).
+        const bool originMoved = !(scene.origin == mProbesOrigin);
+        frame.pastOffsetX = float(mProbesOrigin.x - scene.origin.x);
+        frame.pastOffsetZ = float(mProbesOrigin.z - scene.origin.z);
+        if (mPreviousCamera)
+        {
+            renderer::FollowOrigin(*mPreviousCamera, mPreviousOrigin, scene.origin);
+        }
+        mPreviousOrigin = scene.origin;
         frame.previousCamera = ToGpu(mPreviousCamera.value_or(context.camera), aspect);
         mPreviousCamera = context.camera;
         frame.sky = scene.sky;
@@ -702,7 +712,9 @@ public:
         }
         // schedule (when another feature adds the specular light, ssr: no lobes read the probes' rays): the probes
         // are placed and traced on their frames, the others gather from the last ones'.
-        const bool updateProbes = !externalSpecular || reset || !mProbeHistoryValid || mVoxels->ProbesNow();
+        const bool updateProbes =
+            !externalSpecular || reset || !mProbeHistoryValid || mVoxels->ProbesNow() || originMoved;
+        mProbesOrigin = updateProbes ? scene.origin : mProbesOrigin;
         const u32 probeCurrent = updateProbes ? mProbeCurrent : mProbeCurrent ^ 1u;
         mProbeCurrent ^= updateProbes ? 1u : 0u;
         const u32 placements = mProbePlacements; // where the placements' sequence is (ProbePlace.hlsl)
@@ -1411,6 +1423,8 @@ private:
     u32 mFastHistoryFrames = 0; // frames left in which still pixels keep the moving pixels' shorter history
     u32 mConvergingFrames = 0;  // frames left before a still pixel's history grows past 1 / kConvergingBlend
     std::optional<renderer::Camera> mPreviousCamera;
+    renderer::WorldPosition mPreviousOrigin; // the render origin of mPreviousCamera
+    renderer::WorldPosition mProbesOrigin;   // and of the last screen probes
     hlsl::float2 mPreviousJitter{};
     u32 mProbesX = 0;
     u32 mProbesY = 0;

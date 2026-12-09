@@ -10,16 +10,19 @@
 //                              the TLAS's) into its view, those behind last frame's depth pyramid deferred; the
 //                              shadow cut (kClusterShadowDrawList) into the cascades it touches
 //   PathTracer.RasterArgs      Compute: the views' mesh dispatches
-//   PathTracer.Visibility      Raster: the mesh instances (vertex pulling, culled on the CPU) and the clusters
-//                              (mesh shaders) into ids (RG32_UINT) and depth, with the rays' jitter
+//   PathTracer.Visibility      Raster: the mesh instances (meshlets culled as the clusters, RasterMeshlets.h; without
+//                              mesh shaders by vertex pulling, culled on the CPU) and the clusters (mesh shaders)
+//                              into ids (RG32_UINT) and depth, with the rays' jitter
 //   PathTracer.RasterHzb       Compute, a pass per mip: the depth's pyramid (rasterOcclusion; so are the next 3)
 //   PathTracer.RasterCullLate  Compute: the deferred clusters it does not hide into the late list
 //   PathTracer.RasterArgsLate  Compute: its mesh dispatch
 //   PathTracer.VisibilityLate  Raster: those clusters, into the same targets
 //   PathTracer.SunShadows      Raster: the instances and clusters, depth only, into one layer per cascade (only
 //                              when the maps change)
+// or, with RasterSettings::virtualShadows, the virtual shadow maps' passes instead (VirtualShadowMaps.h).
 
 #include "air/features/pathtracer/PathTracer.h"
+#include "air/features/pathtracer/RasterMeshlets.h"
 #include "air/rdg/RenderGraph.h"
 #include "air/renderer/RenderFeature.h"
 #include "air/renderer/Scene.h"
@@ -27,8 +30,10 @@
 
 #include "PathTracerShared.h"
 #include "RasterShared.h"
+#include "VirtualShadowMaps.h"
 
 #include <filesystem>
+#include <memory>
 #include <string_view>
 #include <vector>
 
@@ -52,6 +57,11 @@ public:
     {
         rdg::TextureRef visibility; // RG32_UINT: scene instance + 1 (0: nothing), HitInfo::primitive
         rdg::TextureRef shadowMaps; // D32_FLOAT array, a layer per cascade; invalid: the sun's shadows traced
+        VirtualShadowMaps::Output virtualShadows; // valid instead of shadowMaps with RasterSettings::virtualShadows
+        // The visibility buffer's depth and its view's world -> clip rows (with the jitter), for what is drawn into
+        // the visibility buffer afterwards (the grass, Grass.h).
+        rdg::TextureRef depth;
+        hlsl::float4 clip[4] = {};
     };
     // This frame's passes for the trace's camera (with its jitter, in pixels from the centre, and its size)
     // under the frame's sky (no sun: no shadow maps); fills `raster` (FrameData::raster).
@@ -64,12 +74,23 @@ public:
 private:
     struct InstanceInfo
     {
-        hlsl::float3 lo; // world box
+        hlsl::float3 lo; // world box, in the description's coordinates (mDescriptionToGpu moves it to the GPU's)
         hlsl::float3 hi;
         u32 indexCount = 0;
         bool cutout = false;
+        bool dynamic = false; // moved by the scene's dynamics on the GPU (SceneDesc::dynamics): its box is unknown here
+    };
+    // Instances of one mesh the dynamics move, next to each other: drawn at once (SV_InstanceID after `first`), in the
+    // camera's view only (they cast no shadow maps, which then stay cached while leaves blow about).
+    struct DynamicRun
+    {
+        u32 first = 0;
+        u32 count = 0;
+        u32 indexCount = 0;
     };
     void UpdateInstances(const renderer::SceneDesc& desc, u64 version);
+    // The mesh instances' meshlets (RasterMeshlets.h) on the GPU, made again with the instances.
+    void UpdateMeshlets(const renderer::SceneDesc& desc);
     // RasterArgs.hlsl over lists firstList .. + listCount - 1.
     static void AddArgs(rdg::RenderGraph& graph, std::string_view name, const gpu::RasterCullConstants& cull,
                         rhi::PipelineHandle pipeline, rdg::BufferRef counts, rdg::BufferRef args, u32 firstList,
@@ -78,6 +99,7 @@ private:
     void CullInstances(const gpu::RasterView& view, std::vector<u32>& out) const;
 
     rhi::Device& mDevice;
+    std::unique_ptr<VirtualShadowMaps> mVirtualShadows;
     renderer::LazyComputePipeline mCull;
     renderer::LazyComputePipeline mArgs;
     renderer::LazyComputePipeline mHzbBuild;
@@ -86,9 +108,35 @@ private:
     renderer::LazyGraphicsPipeline mShadowInstances;
     renderer::LazyGraphicsPipeline mShadowInstancesCutout;
     renderer::LazyGraphicsPipeline mShadowClusters;
+    // The clusters of cutout materials (kClusterCutout), drawn by a second dispatch over the same lists with the alpha
+    // test, where the scene has any (mClusterCutouts).
+    renderer::LazyGraphicsPipeline mVisibilityClustersCutout;
+    // The mesh instances' meshlets (RasterMeshlets.hlsl): opaque, and cutouts with the alpha test.
+    renderer::LazyGraphicsPipeline mVisibilityMeshlets;
+    renderer::LazyGraphicsPipeline mVisibilityMeshletsCutout;
+    renderer::LazyGraphicsPipeline mShadowClustersCutout;
+    bool mClusterCutouts = false;
     std::vector<InstanceInfo> mInstances;
+    std::vector<DynamicRun> mDynamicRuns;
+    // With mesh shaders (RasterSettings::meshlets) the mesh instances are drawn as meshlets, culled with the clusters
+    // on the GPU: the meshes' meshlets, their vertices and triangles, every instance's (scene instance, meshlet)
+    // entries and their count.
+    struct MeshletBuffers
+    {
+        rhi::BufferHandle meshlets;
+        rhi::BufferHandle vertices;
+        rhi::BufferHandle triangles;
+        rhi::BufferHandle entries;
+        rhi::BufferHandle count;
+        u32 entryCount = 0;
+        bool cutouts = false; // an instance of a cutout material
+    };
+    MeshletBuffers mMeshlets;
+    u64 mMeshletsBuilt = 0;           // the mInstancesBuilt they were made for
+    hlsl::float3 mDescriptionToGpu{}; // this frame's GpuScene::DescriptionToGpu (the render origin)
     u64 mInstancesVersion = ~0ull;
     const renderer::SceneDesc* mInstancesDesc = nullptr;
+    u64 mInstancesBuilt = 0; // how many times mInstances was made
     // The shadow maps persist: rendered again only when what they show changed (the camera's position, which
     // places the cascades and picks the clusters, the sun, the scene, the settings).
     rhi::TextureHandle mShadowMaps;
@@ -106,9 +154,11 @@ private:
     u32 mHzbMips = 0;
     bool mHzbValid = false;
     gpu::RasterView mHzbView{};
+    renderer::WorldPosition mHzbOrigin; // the render origin mHzbView's positions are relative to
 
 public:
     u32 GetShadowRenders() const { return mShadowRenders; } // times the shadow maps were rendered
+    VirtualShadowStats GetVirtualShadowStats() const { return mVirtualShadows->GetStats(); }
 };
 
 } // namespace air::pt

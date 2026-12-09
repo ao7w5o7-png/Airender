@@ -28,7 +28,8 @@ HitInfo TraceClosest(float3 origin, float3 direction, uint bounce)
     query.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, ray);
     while (query.Proceed())
     {
-        if (CandidateIsSolid(query.CandidateType(), query.CandidateInstanceID(), query.CandidatePrimitiveIndex(),
+        if (CandidateIsSolid(query.CandidateType(), query.CandidateInstanceID(),
+                             ClusterHitPrimitive(query.CandidatePrimitiveIndex(), query.CandidateGeometryIndex()),
                              query.CandidateTriangleBarycentrics()))
         {
             query.CommitNonOpaqueTriangleHit();

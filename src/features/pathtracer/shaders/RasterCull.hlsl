@@ -1,5 +1,6 @@
 // A cut's clusters (slots::kClusterDrawList for the camera, kClusterShadowDrawList for the sun's cascades)
-// culled into views' lists (PrimaryRaster), one thread per cluster, by the sphere of its group:
+// culled into views' lists (PrimaryRaster), one thread per cluster, by the sphere of its group (the mesh instances'
+// meshlets, RasterMeshlets.h, by their own, into the camera's lists of meshlets):
 //   kRasterCullFrustum  into every view firstView .. + viewCount - 1 whose frustum it touches;
 //   kRasterCullEarly    into the camera's if in its frustum and not behind last frame's depth pyramid (as last
 //                       frame's camera saw it), else deferred;
@@ -7,6 +8,7 @@
 //                       the late list: disoccluded clusters, which the early pass's guess missed.
 
 #include "air/renderer/shader/SceneShared.h"
+#include "air/renderer/shader/TerrainAccess.hlsli"
 #include "RasterShared.h"
 
 [[vk::push_constant]] ConstantBuffer<RasterCullConstants> g : register(b0);
@@ -75,14 +77,15 @@ bool Occluded(RasterView view, float3 centre, float radius)
     return nearest < farthest;
 }
 
-void Append(RWStructuredBuffer<uint> counts, uint list, uint first, uint2 entry)
+// Into a list of `capacity` entries from `first`: a cutout's from its end (kRasterCounts).
+void Append(RWStructuredBuffer<uint> counts, uint list, uint first, uint capacity, uint2 entry, bool cutout)
 {
     RWStructuredBuffer<uint2> culled = ResourceDescriptorHeap[g.culled];
     uint at;
-    InterlockedAdd(counts[list], 1u, at);
-    if (at < g.viewCapacity)
+    InterlockedAdd(counts[cutout ? kRasterCounts + list : list], 1u, at);
+    if (at < capacity)
     {
-        culled[first + at] = entry;
+        culled[cutout ? first + capacity - 1u - at : first + at] = entry;
     }
 }
 
@@ -108,22 +111,65 @@ void Main(uint3 id : SV_DispatchThreadID)
     StructuredBuffer<uint2> list = ResourceDescriptorHeap[g.list];
     uint2 entry = list[id.x];
     StructuredBuffer<InstanceData> instances = ResourceDescriptorHeap[g.instances];
-    StructuredBuffer<ClusterSlotData> slots = ResourceDescriptorHeap[g.slots];
-    StructuredBuffer<ClusterGroupData> groups = ResourceDescriptorHeap[g.groups];
     InstanceData instance = instances[entry.x];
-    ClusterGroupData group = groups[slots[entry.y].group];
-    float4 c = float4(group.center, 1.0f);
-    float3 centre = float3(dot(instance.objectToWorld0, c), dot(instance.objectToWorld1, c), dot(instance.objectToWorld2, c));
-    float3 column0 = float3(instance.objectToWorld0.x, instance.objectToWorld1.x, instance.objectToWorld2.x);
-    float3 column1 = float3(instance.objectToWorld0.y, instance.objectToWorld1.y, instance.objectToWorld2.y);
-    float3 column2 = float3(instance.objectToWorld0.z, instance.objectToWorld1.z, instance.objectToWorld2.z);
-    float radius = group.radius * sqrt(max(dot(column0, column0), max(dot(column1, column1), dot(column2, column2))));
+    float3 centre;
+    float radius;
+    bool meshlet = (instance.flags & (kInstanceClustered | kInstanceTerrain)) == 0u; // into lists of their own
+    bool cutout = meshlet && (entry.y & kRasterMeshletCutout) != 0u; // a terrain's never
+    if ((instance.flags & kInstanceTerrain) != 0u)
+    {
+        // The terrain's slot: its node's sphere (TerrainHeader::boundsOffset), moved by the instance's translation.
+        ByteAddressBuffer info = ResourceDescriptorHeap[NonUniformResourceIndex(instance.indexBuffer)];
+        float4 sphere = TerrainSlotSphere(info, entry.y);
+        centre = sphere.xyz + float3(instance.objectToWorld0.w, instance.objectToWorld1.w, instance.objectToWorld2.w);
+        radius = sphere.w;
+    }
+    else
+    {
+        // A cluster: its group's sphere. A mesh instance's meshlet (RasterMeshlet): its own; a hidden instance's (a
+        // dropped leaf before its first step, a ball not thrown) none.
+        float4 sphere;
+        if (!meshlet)
+        {
+            StructuredBuffer<ClusterSlotData> slots = ResourceDescriptorHeap[g.slots];
+            StructuredBuffer<ClusterGroupData> groups = ResourceDescriptorHeap[g.groups];
+            ClusterSlotData slot = slots[entry.y];
+            ClusterGroupData group = groups[slot.group];
+            sphere = float4(group.center, group.radius);
+            cutout = ClusterIsCutout(slot.counts);
+        }
+        else
+        {
+            if ((instance.flags & kInstanceHidden) != 0u)
+            {
+                return;
+            }
+            StructuredBuffer<RasterMeshlet> meshlets = ResourceDescriptorHeap[g.meshlets];
+            RasterMeshlet meshlet = meshlets[entry.y & ~kRasterMeshletCutout];
+            sphere = float4(meshlet.center, meshlet.radius);
+        }
+        float4 c = float4(sphere.xyz, 1.0f);
+        centre = float3(dot(instance.objectToWorld0, c), dot(instance.objectToWorld1, c),
+                        dot(instance.objectToWorld2, c));
+        float3 column0 = float3(instance.objectToWorld0.x, instance.objectToWorld1.x, instance.objectToWorld2.x);
+        float3 column1 = float3(instance.objectToWorld0.y, instance.objectToWorld1.y, instance.objectToWorld2.y);
+        float3 column2 = float3(instance.objectToWorld0.z, instance.objectToWorld1.z, instance.objectToWorld2.z);
+        radius = sphere.w * sqrt(max(dot(column0, column0), max(dot(column1, column1), dot(column2, column2))));
+    }
 
     if (g.mode == kRasterCullLate)
     {
         if (!Occluded(LoadView(0u), centre, radius))
         {
-            Append(counts, kRasterLateList, g.lateFirst, entry);
+            if (meshlet)
+            {
+                Append(counts, kRasterMeshletLateList, g.meshletFirst + g.meshletCapacity, g.meshletCapacity, entry,
+                       cutout);
+            }
+            else
+            {
+                Append(counts, kRasterLateList, g.lateFirst, g.viewCapacity, entry, cutout);
+            }
         }
         return;
     }
@@ -138,12 +184,19 @@ void Main(uint3 id : SV_DispatchThreadID)
             RWStructuredBuffer<uint2> deferred = ResourceDescriptorHeap[g.deferred];
             uint at;
             InterlockedAdd(counts[kRasterDeferredCount], 1u, at);
-            if (at < g.capacity)
+            if (at < g.viewCapacity + g.meshletCapacity)
             {
                 deferred[at] = entry;
             }
             continue;
         }
-        Append(counts, v, v * g.viewCapacity, entry);
+        if (meshlet) // the camera's only
+        {
+            Append(counts, kRasterMeshletList, g.meshletFirst, g.meshletCapacity, entry, cutout);
+        }
+        else
+        {
+            Append(counts, v, v * g.viewCapacity, g.viewCapacity, entry, cutout);
+        }
     }
 }

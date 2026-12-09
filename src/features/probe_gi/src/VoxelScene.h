@@ -82,8 +82,8 @@ public:
 
     bool Initialize(const std::filesystem::path& shaderDir);
 
-    // Moves the cascades with the camera, notices scene changes, and fills the cascades of `frame`
-    // (origins, bindless indices, which are built). Call before AddPasses, every frame.
+    // Moves the cascades with the camera (and with the render origin, GpuScene::origin), notices scene changes, and
+    // fills the cascades of `frame` (origins, bindless indices, which are built). Call before AddPasses, every frame.
     void BeginFrame(const renderer::GpuScene& scene, const renderer::Camera& camera, const VoxelSettings& settings,
                     bool furnace, gpu::GiFrame& frame);
     // What kSourceDepth observes: views of the scene (the camera's first), each with its guides and the light it
@@ -226,6 +226,7 @@ private:
     void DestroyResources();
     // Grows the pools and work buffers that overflowed, from counters read back a few frames late.
     void GrowFromReadback();
+    void FollowOrigin(const renderer::WorldPosition& origin);
     void UpdateSceneData(const renderer::GpuScene& scene);
     void AddRebuild(rdg::RenderGraph& graph, const renderer::GpuScene& scene, u32 index, u32 frameData,
                     u32 frameOffset);
@@ -275,8 +276,10 @@ private:
     std::vector<rdg::TextureRef> mGeometry;  // this frame's imports (kSourceDepth)
     std::vector<rdg::TextureRef> mOccupancy; // likewise
 
-    // The scene as last seen: instance boxes and triangle counts, the materials' GI textures.
+    // The scene as last seen: instance boxes and triangle counts (in the description's coordinates), the materials' GI
+    // textures, and the render origin the cascades' origins are relative to (GpuScene::origin).
     const renderer::SceneDesc* mDesc = nullptr;
+    renderer::WorldPosition mOrigin;
     u64 mGeometryKey = 0; // instances, meshes, materials, textures: what the voxels hold
     struct InstanceBox
     {

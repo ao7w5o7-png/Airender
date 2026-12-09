@@ -31,6 +31,24 @@ inline bool ContainsLine(const std::vector<std::string>& lines, std::string_view
                        [&](const std::string& l) { return l.find(needle) != std::string::npos; });
 }
 
+// The arguments ("buffer+offset") of the first indirect mesh dispatch after the pipeline's first SetPipeline in a
+// command stream (empty: none).
+inline std::string DispatchMeshAfter(const std::vector<std::string>& commands, std::string_view pipeline)
+{
+    const std::string set = "SetPipeline pipeline '" + std::string(pipeline) + "'";
+    bool found = false;
+    for (const std::string& line : commands)
+    {
+        found = found || line.find(set) != std::string::npos;
+        const size_t at = line.find("DispatchMeshIndirect ");
+        if (found && at != std::string::npos)
+        {
+            return line.substr(at + 21);
+        }
+    }
+    return {};
+}
+
 // A built-in scene the test names: it must exist.
 inline air::renderer::SceneDesc BuiltinScene(std::string_view name)
 {

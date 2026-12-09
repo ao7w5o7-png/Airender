@@ -1,6 +1,6 @@
 // The frame's clusters for raster views (slots::kClusterDrawList): the same as the TLAS's, as (scene
-// instance, slot) pairs. Mode 0 copies the traversal's picks; mode 1 adds the coarsest clusters of the
-// instances it did not traverse (their mesh's coarse BLAS holds those).
+// instance, slot) pairs. Mode 0 copies the traversal's picks; mode 1 adds the clusters of the instances it
+// did not traverse: their mesh's coarsest (its coarse BLAS holds those) or a shared level's (ClusterSeed's).
 
 #include "air/renderer/shader/ClusterShared.h"
 
@@ -38,14 +38,29 @@ void Main(uint3 id : SV_DispatchThreadID)
         return;
     }
     StructuredBuffer<uint> traversed = ResourceDescriptorHeap[g.traversedFlags];
-    if (traversed[id.x] != 0u)
+    StructuredBuffer<ClusterInstanceData> instances = ResourceDescriptorHeap[g.instances];
+    uint flag = traversed[id.x];
+    if (flag == kClusterTraversedTree || (instances[id.x].flags & kClusterInstanceHidden) != 0u)
     {
+        return; // picked (mode 0), or an empty or dropped slot of streamed instances
+    }
+    StructuredBuffer<ClusterGroupData> groups = ResourceDescriptorHeap[g.groups];
+    if (flag >= kClusterTraversedShared) // its groups are always resident
+    {
+        StructuredBuffer<ClusterSharedData> levels = ResourceDescriptorHeap[g.sharedLevels];
+        StructuredBuffer<uint2> sharedClusters = ResourceDescriptorHeap[g.sharedClusters];
+        ClusterSharedData level = levels[flag - kClusterTraversedShared];
+        uint first;
+        InterlockedAdd(count[0], level.clusterCount, first);
+        for (uint c = 0u; c < level.clusterCount; ++c)
+        {
+            uint2 cluster = sharedClusters[level.firstCluster + c]; // (scene group, cluster within it)
+            Append(list, first + c, uint2(g.firstInstance + id.x, groups[cluster.x].firstSlot + cluster.y));
+        }
         return;
     }
-    StructuredBuffer<ClusterInstanceData> instances = ResourceDescriptorHeap[g.instances];
     StructuredBuffer<uint2> meshCoarse = ResourceDescriptorHeap[g.meshCoarse];
     StructuredBuffer<uint> coarseGroups = ResourceDescriptorHeap[g.coarseGroups];
-    StructuredBuffer<ClusterGroupData> groups = ResourceDescriptorHeap[g.groups];
     uint2 range = meshCoarse[instances[id.x].mesh];
     for (uint k = 0u; k < range.y; ++k)
     {

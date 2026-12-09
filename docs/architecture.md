@@ -945,27 +945,25 @@ Files: `src/features/pathtracer/` (shaders in `shaders/`, tests in `tests/`). Re
   is instance i's first entry or `kInvalidIndex`; the integrator looks up a hit emitter's entry
   (for its MIS light pdf) as `instanceLights[instance] + primitive`. Making a material emissive in
   the editor rebuilds both in the next ring slot.
-- Built-in scenes (`MakeBuiltinScene`, `--scene NAME`, the editor's scene list), all procedural and
-  deterministic (fixed-seed PCG, no assets):
+- Built-in scenes (`MakeBuiltinScene`, `--scene NAME`), all procedural and deterministic (fixed-seed PCG, no
+  assets). The scene lists (`SceneNames`: the editor's, `aircli scenes`) offer `cornell_box` of them; the
+  others are test scenes (`IsTestScene`), the fixtures of tests and checks, loaded by name only:
 
   | Scene | Content | What it tests |
   |---|---|---|
   | `cornell_box` | the 2 m box, 3000 nit panel, tall box, gold sphere | default; GPU vs CPU reference |
   | `furnace` | spheres of roughness 0..1 in a uniform environment | energy conservation (`furnace=1`) |
   | `veach_mis` | 4 glossy plates, 4 spherical lights of equal power, r = 3 cm..90 cm | MIS: NEE and BSDF sampling each fail somewhere |
-  | `material_grid` | white / red / gold spheres, roughness 0..1, one area light | BSDF appearance |
-  | `sphere_field` | ~2400 instances of 2 meshes, 32 materials, physical sky and sun | TLAS scale, dynamic range, light imbalance |
   | `many_lights` | hall with 66 panels + 300 LEDs, radiance over 2 orders of magnitude | light selection (baseline for many-light sampling) |
-  | `door` | light reaches the camera's room only through a door left ajar | indirect-dominated transport |
-  | `terrain` | 2.1M triangle height field, lake, physical sky and sun | dense geometry, BLAS build and memory |
   | `sunset` | a plain, two spheres and five pillars under a sun 4 degrees high | the physical sky (§8.9), long shadows |
   | `cumulus` | a 4 km meadow, a farmstead and trees under fair-weather cumulus | volumetric clouds (§8.10): their light, shadows, cost |
   | `smoke` | smoke rising from a brazier in a walled yard, the low sun behind it | volumes (§8.12): scattering, NEE in a medium, its shadow |
   | `braziers` | three overlapping plumes over braziers at dusk, a lantern among them | several volumes and light groups near them (§8.13) |
   | `textured` | a courtyard corner of tiles, bricks and riveted metal plates in the afternoon sun | material textures and normal maps (§8.15), neural texture compression (§8.16) |
   | `coated` | the courtyard with clear coats: red car paint, blue lacquer, amber-lacquered tiles, coated plates | clear coats and their network (§8.17) |
-  | `car_paint` | candy red, gold pearl, midnight blue, silver and solid black paints on a stretched body and five spheres | metallic flakes under clear coats and the network's flake inputs (§8.17) |
   | `subsurface` | marble, jade, skin and wax balls and a thin jade slab against a low sun behind them | subsurface scattering: light carried beneath surfaces, through thin parts and from lit backs (§8.20) |
+  | `terrain`, `terrain_ridge`, `terrain_vista` | an 8 x 8 km procedural world, a mountain range eroded by rivers with plains and a wide valley around it, in the afternoon sun: seen from a slope across the valley, from a ridge east of it and from high above the plains | terrain from heightfields (§8.30): clusters made at run time, height pages streamed, the virtual texture |
+  | `terrain_patch`, `terrain_patch_mesh` | 512 x 512 m of that world, plain grey, as terrain and as a plain mesh of the same samples | the terrain's surface against a plain mesh (§8.30) |
 
   Daylight scenes use the physical sky (§8.9), whose sun has the real angular radius and
   luminance, so they use daylight exposure (EV100 14..15; 11.5 for the low sun of `sunset`).
@@ -976,9 +974,12 @@ Files: `src/features/pathtracer/` (shaders in `shaders/`, tests in `tests/`). Re
   |---|---|---|
   | `picapica` | SEED's PICA PICA assets: a toy factory of plastic machines, pallets, books and seven robots around the mini diorama, on a table in the afternoon sun (886k triangles, 592 instances) | real assets, many small parts and materials, decals (cutouts), emissive LEDs, a clear coat |
   | `sponza` | the Sponza atrium under the sky through its open roof (262k triangles, 25 texture sets) | textures and normal maps at scale, cutout foliage, indirect light in arcades |
-  | `helmets` | the flight, damaged and sci-fi helmets of the glTF sample assets on plinths (134k triangles) | physically based texture sets (metal, roughness, normal maps) |
-  | `zorah` | NVIDIA's Zorah: a palace courtyard with gardens and the mountains around it, under its demo's sun 45 degrees high (1.63 billion triangles, 18.9 billion instanced, 16,917 instances; geometry only) | clustered geometry (§8.22): levels of detail, streaming, cluster BLAS and TLAS builds every frame |
+  | `zorah` | NVIDIA's Zorah: a palace courtyard with gardens and the mountains around it, under its demo's sun 45 degrees high (1.63 billion triangles, 18.9 billion instanced, 16,917 instances; geometry only: materials made from their names after the demo's renders, still water in its ponds and fountains, hazy air) | clustered geometry (§8.22): levels of detail, streaming, cluster BLAS and TLAS builds whenever the cut changes |
   | `zorah_courtyard` | the same without the mountains (its authors' advice for measuring ray tracing) | the courtyard's own cost |
+- Scenes removed in December 2026: the built-in `material_grid`, `sphere_field`, `door`, `terrain` (a mesh: the
+  name is §8.30's now) and `car_paint`, the file scenes `helmets` and `harbor` (built in Blender by a script, §8.25). The measurements
+  taken on them in this document stay as the record of the decisions they informed; git history keeps the
+  scenes.
 
 ### 8.2 Integrator
 
@@ -1109,7 +1110,9 @@ split sum), `probe_gi.view=2` / `3`'s references. 18 - 20 show the clustered mes
 lit by a fixed light: 18 each cluster in a colour of its own, 19 the level of detail each comes from (its
 group's depth in the DAG, `ClusterSlotData::counts`: blue the original triangles through cyan, green and yellow
 to red eight levels coarser), 20 each triangle in a colour of its own (any mesh: the density on screen); other
-meshes are grey in 18 and 19. In real time a view of the surfaces (all but 0, 8 - 10 and 15 - 17) is rendered
+meshes are grey in 18 and 19. 21 shows the sun's virtual shadow pages (§8.32); 22 counts the alpha tests of the
+camera ray and of a ray from its first hit to the sun (divided by `debugScale`, raw: what opacity micromaps leave to
+the shaders, §8.31). In real time a view of the surfaces (all but 0, 8 - 10 and 15 - 17) is rendered
 without the frames' sub-pixel jitter: DLSS and TAA let such views pass, and jittered, their edges shook (the
 cluster and triangle views changed 8-14% of their pixels from frame to frame with the camera still, none
 since). The path splits what it found beyond the first vertex
@@ -1135,7 +1138,7 @@ were added:
 |---|---|---|---|
 | `Scene` | render (`FrameContext::renderWidth/Height`) | `FrameContext::sceneColor` | pathtracer, probe_gi, nrd |
 | `Upscale` | render -> output | `FrameContext::output`, sets `outputWritten` | dlss, taa |
-| `Post` | output (`FrameContext::width/height`) | `FrameContext::output` in place | tonemap, example |
+| `Post` | output (`FrameContext::width/height`) | `FrameContext::output` in place | exposure, tonemap, example |
 
 The render resolution is the output resolution times `FrameRunnerDesc::renderScale` (`aircli
 render --render-scale S`). At scale 1 `sceneColor` *is* the output texture and nothing extra runs.
@@ -1160,7 +1163,7 @@ a parameter switched off consumes none), and producers skip what nobody consumes
 | `kSurfaceTransmittance` | pathtracer (real-time volumes) | What the volumes leave of the surfaces' light (absent: 1) |
 | `kRealTime` | pathtracer | The frame holds its own jittered samples only (not accumulated) |
 | `kJitterX/Y`, `kHistoryReset` | pathtracer | Sub-pixel jitter; history is invalid this frame |
-| `kOutputIsDisplay` | pathtracer | Output is a display-referred debug view: do not tonemap or denoise |
+| `kOutputIsDisplay` | pathtracer, exposure (`view=2`) | Output is a display-referred debug view: do not tonemap or denoise |
 | `kExternalGi` | (consumed by probe_gi) | Another feature renders the indirect light: the path tracer stops after the first surface's direct light and leaves the sky to it (§8.21) |
 | `kEmission` | pathtracer (when consumed) | The first surface's emission, which a GI's reflected-light history must not count |
 | `kExposure`, `kFurnace` | pathtracer | Radiance -> `sceneColor` factor; the white furnace is on |
@@ -1182,7 +1185,10 @@ a parameter switched off consumes none), and producers skip what nobody consumes
   debuggers, IDEs) holding most of it, WDDM pages resources to system memory and every pass slows
   down by an order of magnitude. Check `vramUsageBytes` / `vramBudgetBytes` in the report and the
   per-process usage before trusting a profile.
-- **tonemap**: exposure is applied by the path tracer; tonemap maps HDR to display with `clamp`,
+- **exposure** (§8.27): eye adaptation (the exposure metered from the output and followed over time) and
+  local exposure (bright and dark regions moved towards middle grey), in place before tonemap.
+- **tonemap**: the camera's exposure is applied by the path tracer (exposure, before tonemap, exposes the
+  frame anew); tonemap maps HDR to display with `clamp`,
   `aces` or `neutral` (Khronos PBR Neutral), highlights NaN/Inf (magenta) and negative values
   (cyan), and optionally encodes sRGB.
 
@@ -1283,7 +1289,10 @@ with GI: receivers, neighbours, push constants), `ReSTIRDIInitial/Temporal/Spati
   for about 0.15 ms.
 - **Neighbour choice**: from geometry only (normal within 60 degrees, distance to the eye within
   10%), never from the samples, so heuristics change the noise but not the expected value. Pixels
-  without a hit keep empty reservoirs.
+  without a hit keep empty reservoirs. Draws past the image's edges are mirrored into it
+  (`NextNeighbour`): pixels near an edge otherwise lost up to half of their neighbours and were the
+  noisiest (with ReSTIR GI's disocclusion test below, Zorah's outer 60 pixels flickered 4.5% less under
+  DLSS).
 - **History**: primary hits and final reservoirs are double-buffered by frame parity (`ReSTIR` owns
   them; they exist only once ReSTIR has been used). A scene or setting change, or a frame without
   ReSTIR, starts without history; a camera move does not (the reprojection handles it).
@@ -1392,14 +1401,30 @@ vertex x2. Files: `shaders/ReSTIRGI.hlsli`, `ReSTIRGITemporal/Spatial.hlsl`, the
   measure (mean error, frame-to-frame change of the error) at 4 frames against 8: the balustrade 1.84 /
   4.00 -> 1.69 / 3.84 (every region lower), the stairs close up (2576 x 1486, DLSS Performance) 2.58 /
   4.35 -> 2.33 / 4.08, the stairs from afar 2.75 / 7.23 -> 2.70 / 7.19.
+- **Disocclusions, not facets** (`FindPreviousPixel`): the spatial pass takes `restirDisocclusion` (8)
+  neighbours where a pixel has no history. On geometry finer than a pixel (Zorah's carvings, foliage)
+  the jittered camera puts another facet into the reprojected pixel every frame, and in a still view a
+  seventh of Zorah's rough pixels failed `SimilarSurface` there on the normal. Counted as
+  disocclusions, they took 8 neighbours, scattered so that nearly every 8 x 4 wave of the spatial pass
+  waited for them: 6.1 of the frame's 23.9 ms at 2576 x 1683 (DLSS Performance). The temporal pass
+  also looks at the 8 pixels around the reprojected one: where one of them shows a similar surface,
+  the pixel starts over with a fresh sample, but with `restirSpatial` neighbours (`kGiSeenBefore` in
+  its reservoir). 1.3% of the rough pixels stay disoccluded, and the spatial pass takes 3.7 ms. The
+  frame takes 21.5 ms still and 20.9 ms moving, against 22.9 ms moving before. Reusing the history
+  found around the pixel instead was as fast, and the raw frames were as noisy, but the image
+  flickered more under DLSS Ray Reconstruction: the temporal standard deviation of 32 displayed
+  frames rose 4 - 11%. Another facet's sample kept for frames is correlated noise the denoiser holds.
+  With fresh samples it is 1.4% below the old one (1332 x 847, DLSS Quality, the editor's chain).
+  Accumulated (`restirGi=2`, 4096 frames, 480 x 300), Zorah's mean stays within 0.04% of plain
+  paths', and every block of an 8 x 6 grid within 0.5%.
 - **Passes**, sharing DI's receivers, neighbour choice and visibility handling (a reservoir only
   holds samples whose x2 its surface sees; MIS weights trace the other surfaces' visibility with
   `restirUnbiased`):
 
   | Pass | Inputs | What it does | Shadow rays |
   |---|---|---|---|
-  | `ReSTIRGI.Temporal` | initial reservoirs, last frame's hits and history | generalized balance heuristic with the reprojected pixel, last frame's confidence capped at `restirGiHistory` | 1 + 1 |
-  | `ReSTIRGI.Spatial` | temporal reservoirs | defensive pairwise MIS with neighbours; shades every candidate by its resampling weight; history | k + k |
+  | `ReSTIRGI.Temporal` | initial reservoirs, last frame's hits and history | generalized balance heuristic with the reprojected pixel, last frame's confidence capped at `restirGiHistory`; a similar surface only around that pixel: a fresh sample, no disocclusion | 1 + 1 |
+  | `ReSTIRGI.Spatial` | temporal reservoirs | defensive pairwise MIS with `restirSpatial` neighbours (`restirDisocclusion` at disocclusions); shades every candidate by its resampling weight; history | k + k |
 
 Validation (`--set pathtracer.debugView=9` isolates the indirect light):
 
@@ -2023,6 +2048,8 @@ into an image:
 | default (editor) | `pathtracer,nrd,taa,tonemap` | NRD the surfaces' reflected indirect light and the area lights' diffuse direct light, TAA the edges and the rest of the direct light; the volumes filter themselves (§8.13) |
 | DLSS | `pathtracer,dlss,tonemap` | Ray Reconstruction the whole frame (§8.5), also anti-aliasing and upscaling |
 
+The editor puts `exposure` (§8.27) between either chain and `tonemap`.
+
 A feature that consumes `kColorBeforeTransparency` denoises the whole frame: nrd and taa then stand
 aside, and the path tracer describes the volumes in the guides (§8.13).
 
@@ -2316,7 +2343,7 @@ part is evaluated (`Bsdf.hlsli`):
   A walk limited to 10 events (pbrt's default) lost 8% of a white coated base: light the interface
   traps by total internal reflection keeps much of its weight for several round trips, so the limit is
   64 and Russian roulette ends walks early.
-- **Car paint** (`Material::flakes`, `flakeRoughness`, `flakeColor`; scene `car_paint`): under the
+- **Car paint** (`Material::flakes`, `flakeRoughness`, `flakeColor`): under the
   coat, a share of what the light meets is metallic flakes, a metal of `flakeColor` whose flakes'
   normals spread like a GGX surface of `flakeRoughness`; the rest is the material's own base (its
   pigment). The walk's base is that mixture (`CoatBaseContext`: both lobes evaluated, either sampled
@@ -2347,8 +2374,10 @@ there too), each with its license:
 |---|---|---|
 | `picapica` | SEED (Electronic Arts), `SEED-EA/pica-pica-assets` at b433c2e (an archive, sha256 checked) | CC BY-NC 4.0 |
 | `sponza` | Crytek; `KhronosGroup/glTF-Sample-Assets` at 8f49239, `Models/Sponza` | the license that repository names for it |
-| `helmets` | the same repository: `FlightHelmet` (CC0), `DamagedHelmet` (CC BY 4.0, ctxwing), `SciFiHelmet` (CC0) | as listed |
 | `zorah`, `zorah_courtyard` | NVIDIA RTX Kit's Zorah sample, its geometry export v2 (`developer.download.nvidia.com/ProGraphics/nvpro-samples`, a 7.8 GB 7-Zip archive, sha256 checked; fetched only by name, unpacked with 7-Zip, then its clusters built: §8.22) | MIT (its `LICENSE`) |
+| `lilies` (Zorah's water lilies, fetched with `zorah` or by name) | six photos from Wikimedia Commons (`tools/blender/lilies/photos.json`: URLs, sha256, authors), made into `lilies.glb` by Blender (§8.22, §8.26); a `CREDITS.txt` beside it names them | each photo's own: CC0, public domain, CC BY 2.0 and CC BY 4.0 (attribution) |
+| `leaves` (fallen leaves, fetched with `zorah` or by name; any scene's dynamics use them, §8.28) | six photos from Wikimedia Commons (`tools/blender/leaves/photos.json`: URLs, sha256, authors), made into `leaves.glb` by Blender; a `CREDITS.txt` beside it names them | each photo's own: CC0, public domain, CC BY 2.0 and CC BY 4.0 (attribution) |
+| `vegetation` (the `forest` scene's trees, shrubs and turf, fetched by name; §8.31) | six photos from Wikimedia Commons (`tools/blender/trees/photos.json`: URLs, sha256, authors), made into `vegetation.glb` by Blender; a `CREDITS.txt` beside it names them | each photo's own: CC0, public domain, CC BY 2.0 and CC BY 4.0 (attribution) |
 
 A file scene without its assets fails to load with the command that fetches them. `aircli scenes`
 lists the file scenes too (loaded when their assets are there), `aircli render|reference --model
@@ -2367,8 +2396,8 @@ FILE[,X,Y,Z[,HEIGHT[,YAW]]]` adds any model file to any scene, and the editor's 
   roughness from green, metallic from blue), normal map, alpha mode (`MASK` and `BLEND` become cutouts
   at their cutoff, 0.5 for blend), a constant emission (`emissiveFactor`, strength; emissive textures
   are left out), a clear coat (`KHR_materials_clearcoat` above 0.5). `PackMaterialTextures` resamples a
-  material's textures to one size (the largest, at most `maxTextureSize`, 1024 by default, 2048 for
-  `helmets`): box filtered down, bilinear up; decoded in parallel, each file once.
+  material's textures to one size (the largest, at most `maxTextureSize`, 1024 by default): box filtered
+  down, bilinear up; decoded in parallel, each file once.
 - **Normal maps**: glTF's +y points up the image, towards decreasing v, while the renderer bends along
   increasing v (§8.15), so green flips (`normalGreenUp`); the same holds for FBX and OBJ after their v
   flip. Checked with the glTF sample `NormalTangentMirrorTest` (`--model`): the normal-mapped spheres,
@@ -3222,18 +3251,20 @@ A BLAS per mesh at full detail cannot hold a scene like `zorah` (1.63 billion un
 billion instanced, 16,917 instances): its clusters alone take 61 GB. Clustered meshes are built at
 many levels of detail offline, stream in by what the frames need, and are ray traced through DXR's
 clustered geometry: an acceleration structure per cluster of at most 128 triangles (a CLAS), built
-once when the cluster arrives, and per instance a cluster BLAS built every frame from the CLAS of the
-clusters its level of detail picks. Files: `renderer/ClusterGeometry.h` (builder, cache),
-`ClusterImport.cpp` (glTF), `src/renderer/src/ClusterScene.*` and `shaders/Cluster*.hlsl` (the frame's
-passes), `shader/ClusterShared.h`.
+once when the cluster arrives, and per instance a cluster BLAS built from the CLAS of the clusters its
+level of detail picks, kept from frame to frame and built again when the instance's picks change. Files: `renderer/ClusterGeometry.h` (builder, cache),
+`ClusterImport.cpp` (glTF), `ClusterMeshes.cpp` (a scene's meshes clustered), `src/renderer/src/ClusterScene.*` and
+`shaders/Cluster*.hlsl` (the frame's passes), `shader/ClusterShared.h`, `shader/ClusterAccess.hlsli` (reading a
+cluster's triangles in shaders).
 
 - **Device**: D3D12 with the preview Agility SDK (`AIR_D3D12_PREVIEW`, 1.722.0-preview), whose
   experimental `D3D12RaytracingPreview` feature the device enables beside the shader models
   (`DeviceDesc::clusteredGeometry`, on unless `--no-clustered-geometry`); `DeviceCaps::clusteredGeometry`
   is `ClustersAndPTLASSupported` (an RTX 5070 with driver 621.01 has it). The RHI's
   `ExecuteClusterOperations` runs the operations (`ClusterOpType`: build CLAS, measure their sizes,
-  BLAS from CLAS; implicit or explicit destinations) and `BuildTlasFromBuffer` builds a TLAS from
-  descriptors the GPU wrote; the Null backend validates both. Without the capability a clustered scene
+  BLAS from CLAS; implicit or explicit destinations), `BuildTlasFromBuffer` builds a TLAS from
+  descriptors the GPU wrote and `BuildPartitionedTlas` changes a partitioned TLAS by operations the GPU
+  wrote; the Null backend validates them all. Without the capability a clustered scene
   does not load (`aircli` exits with 2); Vulkan has no implementation.
 - **Ray queries** opt in: shaders below Shader Model 6.9 by a pipeline flag
   (`RAYQUERY_ALLOW_CLUSTERED_GEOMETRY_ON_PRE_SM69_SHADERS` on every compute pipeline and ray tracing
@@ -3250,8 +3281,9 @@ passes), `shader/ClusterShared.h`.
   A group's clusters are drawn where its simplified version is too coarse while the cluster is fine
   enough (the group it was simplified from is not too coarse, or not resident); errors grow with
   coarseness, so every cut is a closed surface (`Cluster_EveryLevelOfDetailOfAClosedMeshIsClosed`). A
-  cluster's 16-byte vertices (position, octahedral normal) and its triangles' 8-bit indices lie in its
-  group's block; a tree per part and level (8 wide) bounds the groups' errors for the traversal.
+  cluster's 16-byte vertices (position, octahedral normal), a textured part's texture coordinates after them
+  (below) and its triangles' 8-bit indices lie in its group's block; a tree per part and level (8 wide) bounds
+  the groups' errors for the traversal.
 - **Errors are measured** (`MeasureSimplificationErrors`, `kClusterBuilderVersion` 2): the builder's
   error of a simplified group is an estimate, and on Zorah it came out far below what simplification
   moved (a lantern floated off its chain, floors broke into shards, a portal melted). Each group's error
@@ -3260,7 +3292,11 @@ passes), `shader/ClusterShared.h`.
   counts at most its own size), the simplified triangles' centroids and longest edges' midpoints
   against the original ones, through a BVH over the triangles; then errors are made monotonic up the
   DAG again. It raised 99.3-99.5% of the groups of Zorah's largest meshes.
-  `Cluster_ErrorsBoundWhatTheLevelsOfDetailMove` checks the bound against a brute-force distance.
+  `Cluster_ErrorsBoundWhatTheLevelsOfDetailMove` checks the bound against a brute-force distance. A part may weigh
+  its measured errors (`ClusterMeshPart::errorWeight`, 1 by default): below 1 the cut takes it coarser at the same
+  pixel error, for a part whose look survives its geometry moving further (§8.31: the trees' bark, 0.5); a part's
+  groups are weighed alike, so the DAG stays monotonic and the trees take the weighed errors
+  (`Cluster_PartErrorWeightsScaleTheirCut`). Only `ClusterVegetation` sets it; imported models keep 1.
 - **Every level's own normals** (`LevelNormals`, `kClusterBuilderVersion` 3 and 4): a coarse level's vertices
   are a subset of the source's, and a vertex's source normal describes the fine surface around it (a
   bump's flank, the far side of a thin plate whose two sides simplification merged), so interpolated
@@ -3287,29 +3323,79 @@ passes), `shader/ClusterShared.h`.
   FILE --only M --levels M` reports a mesh's levels (triangles, vertices, errors, how far the normals
   lean); `Cluster_EveryLevelIsShadedByItsOwnFaces` checks ripples the coarse levels flatten, a cube's
   creased edges and a thin plate whose sides merge (where the source's normals turn up to 180 degrees).
+- **Texture coordinates** (`kClusterBuilderVersion` 5): a part whose material has textures keeps its texture
+  coordinates; the others pay nothing. `gpu::ClusterVertex` stays 16 bytes: a textured cluster (`kClusterUvs` in
+  its slot's counts) holds after its vertices a `gpu::ClusterUvRange` (16 bytes: its smallest coordinates and its
+  range / 65535) and a uint per vertex, u and v as 16-bit fractions of that range (`ClusterDecodeUv`): 4 bytes a
+  vertex, within range / 131070 of the source. Measured: on sponza, whose floor tiles its texture 42.7 times
+  across one cluster, at most 3.1e-4 (1.3 texels of a 4096-texel texture there); on the glTF sample helmets
+  (coordinates within 0 - 1) 7.6e-6 (0.03 texels). Half floats were 0.0138 on sponza (56 texels: their step near
+  40 is 1/32) and 1 - 2 texels on the helmets; one range per glTF primitive instead of per cluster gives the same
+  at the widest cluster and worse elsewhere. Sponza's clustered geometry (all levels) grows from 9.8 to 11.7 MB.
+  The simplifier takes the coordinates as two attributes, in metres along the surface (the part's mean metres
+  per texture unit) weighted by `kTextureWeight` (0.5: of 0 - 4, about the smallest cuts at fixed measured errors
+  on sponza and the flight helmet), and keeps their seams (protected: permissive simplification, clusterlod's
+  default, merges the sides of other seams). Strict seams (neither permissive nor sloppy simplification) gave the
+  same errors with a coarsest level three times as large: where simplification gets stuck its fallbacks move
+  textures, and a group's error is raised to the texture's measured displacement as to the surface's
+  (`MeasureTexture`): at a corner of the group's clusters (A), the simplified clusters (B) show the coordinates of
+  their nearest point, and the texel with them lies on A that far away, along A's triangle; likewise from B's
+  triangle centres and longest edges' midpoints to A. Coordinates within half a texel of a 4096-texel texture
+  count as the same; coordinates further apart than both triangles span are another chart's (what lies nearest
+  changed: the surface's deviation, a detail sunk into the wall behind it); a displacement is at most B's
+  triangle's size there. On sponza it raised 379 of 542 groups: a flat wall moves no surface when simplified, but
+  its texture's layout moves. The first level's median group error went from 1.9 to 13 cm, and the cut at 8 cm
+  from 38k to 175k triangles. Shaders read clustered triangles through `shader/ClusterAccess.hlsli`
+  (`ClusterTriangleVertices`, `ClusterTriangleUvs`): the path tracer's `LoadTriangle` (SceneAccess.hlsli), so a
+  clustered hit's textures, normal maps (the tangent frame from the triangle's coordinates) and footprint filter
+  (`textureFilter`) are the meshes' code, the raster's `LoadTriangle` (RasterAccess.hlsli) and the cutout test
+  (`Cutout.hlsli`). Clusters of cutout materials (`Material::IsCutout`; `kClusterCutout` in their slot's counts)
+  are built without `kClusterGeometryOpaque`, and their instances (`kClusterInstanceCutout`) enter the TLAS
+  without force-opaque: ray queries see those triangles as candidates, which `CandidateIsSolid` alpha-tests (the
+  slot from `ClusterHitPrimitive` of the candidate's primitive and geometry index); every other cluster stays
+  opaque. The raster draws them in a second dispatch of the same cut (§8.23). `aircli render --cluster-meshes
+  [--cluster-cache FILE]` makes any scene's mesh instances clustered meshes (`ClusterSceneMeshes`, SceneFiles.h:
+  one per mesh and material, built in parallel in memory or kept in the file, whose fingerprint is the meshes'
+  content), so the same textured meshes render clustered and not. The textured scene and sponza (`--lod-error
+  0.1`; 256 accumulated frames against the meshes' 8192-sample reference): rmse 0.00414 and 0.0219 (values clamped
+  at 4) against the meshes' own 0.00415 and 0.0217, of 8 x 8 blocks' means 0.00044 and 0.00243 against 0.00044
+  and 0.00244, the means within 0.03%. At the default cut sponza's blocks differ twice as much, in the shadows
+  that plants off screen (cut 4 times coarser) cast on a banner. Accumulated debug views 1 - 3 (normals, base
+  colour, roughness): rmse 0.0008 - 0.0028, means equal; the raster first surface against the traced one on
+  clustered sponza: 0.03% of the pixels differ (edges). `Cluster_TextureCoordinatesSurviveTheirQuantization`,
+  `Cluster_TextureSeamsAreKept`, `Cluster_ErrorsBoundTheTexturesDisplacement` (brute force on a stretched grid),
+  `Cluster_ImportKeepsTheCoordinatesOfTexturedParts`, `Cluster_SceneMeshesAreClusteredWithTheirTexturesHeadless`.
 - **Cache**: a model's clusters are written next to it (`<file>.clusters`, or
   `ClusterImportOptions::cache`): the groups' blocks, then the metadata; a fingerprint of the source
   files' sizes and times and `kClusterBuilderVersion` makes a stale cache rebuild. The build runs on
   every worker, largest meshes first with at most `buildTriangleBudget` source triangles in flight
   (100 million: memory stays bounded at about 230 bytes of commit per triangle in flight, the geometry's
   room reserved up front; `aircli clusters` reports the peak, `processMemory`), and writes meshes as they
-  finish. A mesh whose allocations fail while others are in flight (the machine's commit limit reached) is
-  built again alone at the end; any other failure fails the build. A cache in which a mesh with triangles
-  has no clusters is rebuilt: a task's exception used to leave its mesh empty in a cache that loaded as
-  complete (14 meshes ran out of memory beside the editor and other programs). Zorah (builder 4): 565 s
-  on 24 threads with 80 million in flight and nothing else running (peak commit 19.4 GB; builder 3 took
+  finish, into `<cache>.partial`, renamed when complete; on Windows that file is opened for this build alone, so a
+  second build of the same cache (another process meeting it stale) fails at once rather than writing into it
+  (sharing it, two builds would interleave their meshes into a file whose checks pass). A mesh whose allocations
+  fail while others are in flight (the machine's commit limit reached) is built again alone at the end; any other
+  failure fails the build. A cache in which a mesh with triangles has no clusters is rebuilt: a task's exception
+  used to leave its mesh empty in a cache that loaded as complete (14 meshes ran out of memory beside the editor and
+  other programs). Zorah (builder 4): 565 s on 24 threads with 80 million in flight and nothing else running (peak
+  commit 19.4 GB; builder 3 took
   1446 s beside other work), 60.0 GB of blocks in a 60.7 GB file (57.5 with the source's normals, 69.5
   with builder 3's split vertices), 29.0 million clusters in 1.80 million groups, DAG depth up to 18, the
-  coarsest level 259k triangles; the cache is mapped, not read: it opens in 0.4 s.
+  coarsest level 259k triangles; the cache is mapped, not read: it opens in 0.4 s. Builder 6 stores the groups
+  compressed (§8.33): Zorah's file is 45.8 GB (45.0 GB of blocks), built in 1953 s with `--budget 40` beside other
+  work (peak commit 12.2 GB).
 - **Import** (`ImportClusteredModel`): glTF with `EXT_meshopt_compression` (decoded by meshoptimizer),
   buffers mapped (Zorah's is 10 GB); normals the file lacks come from the faces (every level's own, above); materials by name
-  (`materialFor`) or from glTF's factors; a clustered instance per node (`skipNode` leaves some out).
+  (`materialFor`) or as `ImportModel` makes them (textures, normal maps, cutouts: `detail::AddGltfMaterials`,
+  shared with it); the texture coordinates of parts whose material has textures; a clustered instance per node
+  (`skipNode` leaves some out).
 - **Streaming** (each frame, before the features: `GpuScene::framePasses`): the traversal marks the
   groups it would have refined into; read back a few frames later, they are read from the mapped
   cache on Normal-priority tasks (as Background work, at its lower OS priority, other processes keeping
   every core busy starved them: 600 frames streamed in no more than the coarsest levels), coarse before
   fine and once their parents are loading or resident, copied
-  into the geometry pool, their CLAS sizes measured on the GPU and, once read back and their parents are
+  into the geometry pool (on D3D12 DirectStorage reads them straight into it instead, decompressed on the GPU:
+  §8.33), their CLAS sizes measured on the GPU and, once read back and their parents are
   resident (or built in the same frame), built at places the CPU allocated in the CLAS pool; a load whose
   parent went (no room, no longer needed) is dropped. The feedback names every level the camera needs, so
   a chain of levels streams in together, one round trip of feedback and CLAS sizes (about 7 frames) for
@@ -3319,8 +3405,12 @@ passes), `shader/ClusterShared.h`.
   loading group depends on; loads no feedback needed lately are dropped before their upload or CLAS build.
   Limits (`ClusterSettings`, `--cluster-memory G[,C]` in MiB): the pools from the process's video memory
   budget (`ClusterPoolBytes`: 45% of it split evenly between geometry and CLAS, 2 - 6 GiB in all: 2.5 GiB
-  each of a 12 GB GPU's 11.7 GB budget; a group's CLAS take 1.0-1.2 times its geometry), 2 million resident
-  clusters, 64 MiB uploaded and 4096 groups read per frame. Groups streaming in or out bump
+  each of a 12 GB GPU's 11.7 GB budget; a group's CLAS take 1.0-1.2 times its geometry), but no more than the
+  whole geometry takes with room to spare (1.6 times every group's bytes, CLAS by 64 bytes a triangle: the
+  vegetation's forms, 77 MiB of geometry and 66 of CLAS many thousand times instanced, took 4.9 GiB of pools,
+  and the terrain forest paged at a lower budget, every pass several times slower), 2 million resident
+  clusters, 64 MiB uploaded (DirectStorage's reads: what its queue holds) and 4096 groups read per frame. Groups
+  streaming in or out bump
   `GpuScene::geometryVersion`, which restarts accumulated images and shadow maps but not the reuse of
   earlier frames: as part of `GpuScene::version` it reset ReSTIR's reservoirs, DLSS's and NRD's history
   and the radiance caches in every frame a moving camera streamed, the image shimmering without any
@@ -3329,7 +3419,9 @@ passes), `shader/ClusterShared.h`.
   of GPU time a frame, 35 standing still.
 - **Memory-driven level of detail** (`NextClusterLodScale`): the traversal marks every group too coarse
   for the camera, resident or not, so each feedback holds all its cut needs (every group's parents
-  included); their bytes against the pools are `neededFill`. Above 0.9 of a pool, `lodPixels` and
+  included); their bytes against the pools, or the clusters it picked against the selection (`maxSelected`, 2^21:
+  picks beyond it are dropped in the order the traversal's threads come, which bared the terrain forest's oaks of
+  their deeper leaf groups under a 20 degree field of view), are `neededFill`. Above 0.9 of a pool, `lodPixels` and
   `shadowLodPixels` grow by `lodScale` (at most 1.1 times a frame: steps of 25% made a camera closing in
   on dense ornaments jump from level to level) to what would fill 0.8, the bytes
   going as 1 / scale^2 (a surface's triangles as 1 / error^2); below 0.65 they come back by at most 2% a
@@ -3344,9 +3436,37 @@ passes), `shader/ClusterShared.h`.
   which the coarse levels' normals made: see above) and a moving camera evicted and reloaded groups every
   frame (popping). The report's `clusters` and the editor's Scene panel show the scale; the panel's sliders
   set `lodPixels` and `shadowLodPixels` (`aireditor --lod-error` as aircli's).
+- **A moving camera's requests** (`ClusterSettings::motionLod`, the fourth value of `--lod-error`, 0.125; 0 turns
+  it off): while the camera moves, the traversal leaves out of its requests the detail its motion carries across
+  the view too fast to be seen (`ClusterMotionHides` in `shader/ClusterLod.hlsli`): a group is not marked needed
+  when its error is below `motionLod` times how far a frame's motion moves its sphere across the view, in metres at
+  the sphere (the translation times the least sine of the angles between the heading and the sphere's directions,
+  plus the rotation times the sphere's nearest distance). The error streaming works to is then a share of each
+  point's motion on screen, for translation and rotation alike. Only the requests change: what is resident is drawn
+  at the set error, the memory-driven scale keeps its rule above, and the cut refines only as requested groups
+  arrive. The allowance never grows for a sphere that holds another (a wider, nearer sphere has a smaller least sine
+  and distance) and a coarser group's error is at least its children's, so a requested group's parents are
+  requested too (`Cluster_MovingCameraLeavesDetailItCannotSeeUnrequested`, 40,000 random pairs among other cases);
+  the detail grid's groups (§8.28) are requested regardless. The scene takes the fastest translation and rotation
+  of the last 4 frames, so uneven frame times do not toggle requests, and nothing once the camera stands still: a
+  stop requests its detail at once (`Cluster_MovingCameraRequestsByItsMotionHeadless`). The report's
+  `frames[i].clusters.motionError` (a frame's translation times the share, metres) and `motionPixels` (the
+  rotation's share in pixels of the render height). Measured on Zorah with DirectStorage (the setup of §8.33: 60
+  frames of motion after a settled start), share 0 against 0.125: moving 5 cm and turning 0.5 degrees a frame
+  (`motionPixels` 1.0), 3419 against 670 groups read during the move (112 against 25 MB), frames 65.7 against 65.2
+  ms, streaming settled 8 against 9 frames after the stop (571 against 3087 groups read then); 0.25 m and 3 degrees
+  (6.0 pixels), 21,088 against 491 groups (669 against 14 MB), frames 72.1 against 67.9 ms (517 against 373 BLAS
+  builds a frame), settled 8 against 12 frames after the stop: the 10,497 groups the last view needs come at once,
+  read back 3 frames after the stop, started 4096 a frame (`readsPerFrame`, and as many sized: `kMaxSizingPerFrame`
+  clusters) and built 5 frames after their start; 1 m and 3 degrees, 34,213 against 820 groups (1.44 GB against
+  39 MB), frames 64.5 against 60.6 ms, settled 8 against 9 frames after. Without the share that move left 95
+  million triangles resident (CLAS 2.58 GB, near its pool's 2.5 GiB) of which the last view needed a tenth
+  (`neededFill` 0.10), so the next move evicts as it streams; with it 45 million. Loads took 4 frames from start
+  to build throughout, and the scale stayed 1. A share of 0.25 hid as much as 0.125 on the 0.25 m move (407
+  against 491 groups) and settled alike.
 - **Level of detail** (`ClusterSeed` / `ClusterTraverse.hlsl`, the test in `shader/ClusterLod.hlsli`): a
   cluster is fine enough when its error, projected at its distance, is below `lodPixels` (`--lod-error
-  PIXELS[,SHADOW_PIXELS[,OFFSCREEN_SCALE]]`, the editor's Scene panel; 1 pixel of the render height:
+  PIXELS[,SHADOW_PIXELS[,OFFSCREEN_SCALE[,MOTION]]]`, the editor's Scene panel; 1 pixel of the render height:
   `ClusterErrorAngles`, below) in the view's cone (around the frustum's
   corners, 0.2 radians wider), `offscreenLodScale` (4) times that wholly outside it: rays leave the view
   (reflections, shadows, indirect light), but what is seen first takes the memory. A sphere holding
@@ -3373,23 +3493,122 @@ passes), `shader/ClusterShared.h`.
   leaves (the errors are measured maxima, made monotonic by taking the larger, never summed). The shadow
   maps' cut stays in pixels of the output height (`shadowLodPixels`: their resolution does not follow the
   render's, and their bias is the sum of both cuts' errors) and never finer than the camera's.
+  Where the dynamics' leaves rest (§8.28) the cut is also no coarser than `detailError` metres of world error
+  (5 cm, `--detail-error`) whatever the camera sees: the cells of a detail grid round them
+  (`ClusterTraversalConstants::detailGrid`, a pyramid of bits the leaves set on the GPU as they move); behind the
+  camera a cut 33 cm coarse let leaves through the gaps between its meshes to a valley 80 m below. Instances cut out
+  all over (`kClusterInstanceFoliage`: grass, fronds, hedges, which hardly simplify and hold no leaf up) are left out
+  of it, as are the shadow maps' cuts (`Cluster_LevelOfDetailIsFineWhereBodiesRest`).
   An instance whose finer groups are all
-  fine enough takes its mesh's coarse BLAS (built once from the coarsest clusters); the others traverse
+  fine enough takes its mesh's coarse BLAS (built once from the coarsest clusters), one for which a shared level
+  is fine enough that level's (below); the others traverse
   their trees, a wavefront step per level (`DispatchIndirect`), into per-instance ranges of the picked
-  list, a cluster BLAS each (`ClusterScan`, `ClusterFill`), then the TLAS's descriptors
-  (`ClusterInstances.hlsl`) and the TLAS. The TLAS changes every frame: passes on the compute queue
-  that trace it wait for its build (`slots::kSceneTlasBuilt`). What the cluster operations and the TLAS
+  list; the instances whose picks changed get a cluster BLAS again (`ClusterHash`, `ClusterScan`,
+  `ClusterFill`: below), then the TLAS's descriptors
+  (`ClusterInstances.hlsl`) and the TLAS. The TLAS changes in any frame: passes on the compute queue
+  that trace it wait for its build (`slots::kSceneTlasBuilt`).
+- **A cut that cannot have changed is not built again**: the cut follows from the traversal's view
+  constants (but their frame number), the group and slot tables (changed only by a frame's records:
+  groups made resident or evicted) and the instances (fixed). A frame where none of them changed
+  since the last build keeps that build's cluster BLAS and TLAS (`ClusterStats::builtThisFrame`,
+  `frames[i].clusters.built` in aircli's report). The traversal still runs: its feedback drives the
+  streaming, and the raster views draw its cut. A still camera of Zorah settled at 2576 x 1683 (DLSS
+  Performance) saves the BLAS builds' 1.54 ms and the TLAS's 0.26 ms a frame: 19.7 ms instead of
+  21.5. The image is bit for bit the one of a build every frame (`--cluster-validate` builds every
+  frame). After a move, the builds go on for the 7 frames streaming takes to catch up. What the cluster operations and the TLAS
   build read by address (the BLAS arguments, the TLAS instances, the CLAS sizes) lives in persistent
   buffers, not transients: aliased placements share addresses, and the debug layer can then neither
   tell which resource an address means (a warning per call) nor check its state.
+- **An instance's BLAS stays until its picks change**: every traversed instance has a block of one buffer
+  (`Clusters.BlasPool`, `ClusterSettings::blasBytes`, 0: the arena's size; `renderer/ClusterBlasPool.h`)
+  holding its cluster BLAS, for a quarter more clusters than it picks, rounded to four sizes per power of
+  two (16, 20, 24, 28, 32, 40, ...) and sized by the device (explicit destinations' bound for that many
+  CLAS). After the traversal `ClusterHash` sums a 64-bit hash of every pick's slot per instance (a thread
+  per pick, the lanes of one instance adding at once: `WaveMatch`). The slot says which cluster: a slot
+  holds another group's cluster only frames after its group was evicted (a load takes its slots as it
+  uploads and turns resident once its CLAS sizes came back), and in the frame of the eviction every
+  instance that picked it picks otherwise or is not traversed (its block's last build is forgotten). `ClusterScan` compares an
+  instance's count and hash and its block's generation with what the block was last built from
+  (`ClusterBlasBuilt`): it keeps the BLAS, builds it again in its block (explicit destinations) or, while
+  no block holds the count, in the frame's arena (implicit destinations; one `ExecuteClusterOperations`
+  of both). The blocks follow the counts read back a few frames late: one grows when its count outgrew
+  it, shrinks after 60 frames at under half of what it needs, goes after 240 frames untraversed; a full
+  pool frees the blocks of the instances idle longest, and freed bytes wait for the frames in flight that
+  still trace them (frames in flight + 1). A block's record (address, capacity, generation) reaches the
+  GPU with the frame's table records. Building in place rewrites a BLAS that the last frames traced:
+  their work precedes this frame's builds on every queue, and the passes that trace this frame's TLAS
+  before them (the dynamics', §8.28) read the pool, so the graph orders them first. Hashing inside the
+  traversal slowed its steps by a third (few threads, each looping over a group's clusters); after it,
+  the hash takes 0.03 ms. Zorah at 1600 x 900 (`pathtracer,dlss,tonemap`, 1 spp; the camera moving
+  3 cm and 0.2 degrees a frame; `--profile`, the median of the last 150 of 240 frames): 6922 instances
+  traversed, 565k clusters picked; a frame builds 163 instances' BLAS again (40 in the arena, 94k
+  clusters) and keeps 7320, and the builds take 0.22 ms instead of 1.39 (the frame 17.7 ms instead of
+  18.8; the scan 0.005 ms). The pool's 111 MB hold 48 MB of blocks. `--cluster-validate` also checks
+  every kept BLAS (its generation, clusters still resident and the same) and every block's build against
+  the block (the device's measured size after the explicit build: `GetSizes`); 330 frames of a turning
+  camera passed (`Cluster_BlasBlocksFollowTheCounts` steps the blocks on the CPU).
+- **A partitioned TLAS instead** (`ClusterSettings::partitionedTlas`, `aircli render --partitioned-tlas`;
+  off): DXR's PTLAS (`rhi::PartitionedTlasDesc`, `Device::CreatePartitionedTlas`,
+  `CommandList::BuildPartitionedTlas`) persists from build to build and applies operations the GPU wrote,
+  in place, building again only the partitions they touch and the top level over them. The scene splits
+  its instances at the median of their centres into partitions of at most 256 (`renderer/TlasPartitions.h`;
+  thrown balls, which move anywhere, in the global partition). `ClusterTlasOps` writes a frame's
+  operations, a thread per instance: a regular instance whose TLAS instance changed (a leaf the dynamics
+  moved) is written again; a clustered one is written in the first build only, with explicit bounds (its
+  mesh's box: every level keeps the source's vertices), so that an update changes its BLAS without
+  building the partition again, and gives one to an instance written without (null until its mesh's
+  coarse BLAS exists). It is updated whenever its BLAS changed: another one, or the same built again in
+  its block. DXR asks for that update also where the address and the bounds stay; without it the GPU
+  hung (TDR) some 50 frames into a moving camera. A world's cells take a partition each (§8.29). The
+  images are the same (first hits identical; 2 pixels of 518k differed after 64 accumulated frames) and
+  the TLAS builds faster, but tracing it is slower.
+  Zorah as above, 46,789 instances in 256 partitions: with the camera moving, a frame writes 8 instances
+  and updates 166, and the TLAS takes 0.21 ms instead of 0.33, but tracing 14.27 ms instead of 13.57 (the
+  frame 18.6 ms instead of 18.1; with a still camera 14.54 instead of 13.86); with 300k more leaves
+  (`--leaves 51,2.3,5,40,300000`, 346k instances) 0.37 ms instead of 1.30, tracing 16.72 instead of 14.99
+  (the frame 21.6 instead of 20.6). Neither smaller nor larger partitions (32 - 8192 instances: 0.3 - 1.6
+  ms slower to trace), the largest instances in the global partition (1.5 ms slower), partitions split by
+  the surface area heuristic (2.4 ms) nor bounds the driver takes from the BLAS closed the gap, and one
+  partition of everything traced 2.4 ms slower. So it stays off: it pays only where building the TLAS
+  costs more than the slower tracing (`Cluster_PartitionedTlasChangesInPlaceHeadless`,
+  `Cluster_PartitionsHoldEveryInstance`).
+- **Shared levels of detail** (`ClusterSettings::sharedLevels`, `sharedTriangles`, `sharedTrianglesPerInstance`;
+  `aircli render --shared-levels N[,TRIANGLES[,PER_INSTANCE]]`: 4, 8192, 1024; 0 turns them off): levels between a
+  mesh's coarse BLAS and its traversal, built once and shared by its instances as the coarse BLAS is. A level is the
+  cut of the mesh's DAG at one object-space error: the clusters whose own error (their `refined` group's, 0 for the
+  original triangles) is at most that error and their group's above it, closed like every cut since errors grow up
+  the DAG. `renderer::ChooseSharedLevels` takes them coarse to fine, each the coarsest cut with at least twice the
+  triangles of the one before (the coarsest groups' the first), for every mesh of two instances or more, none over
+  `sharedTriangles` nor `sharedTrianglesPerInstance` times its instances (what a mesh of few instances keeps resident
+  should not outweigh the BLAS it saves). `ClusterSeed` gives an instance the coarsest level whose error is fine
+  enough within its mesh's fine bounds, which hold every finer group's: fine enough for each of the level's
+  clusters, so never coarser than the traversal's cut. The others traverse as before. The scan's verdict is
+  `kClusterBlasShared | level` (both high bits, as `kClusterBlasCoarse`), the TLAS takes the level's BLAS
+  (`ClusterBlasAddress`) and the raster views' draw list its clusters (mode 1, the level's (group, cluster) pairs).
+  The levels' groups stay resident, with every group that must be resident with them (their parents, up to the
+  coarsest; fewer levels where that would take more than an eighth of a pool); they stream in after the coarsest
+  groups, and once all of them are resident one implicit build makes every level's BLAS (`Clusters.SharedBlas`),
+  before which no instance takes one. Zorah: 2597 levels of 764 meshes (27k clusters; 63 MiB of groups always
+  resident). At 1600 x 900 as above, a still camera traverses 2529 instances instead of 8316 (5787 take a level),
+  the BLAS pool holds 35 MB instead of 46 and the traversal takes 0.216 ms instead of 0.224; the camera moving as
+  above or flying in from afar (0.3 m a frame) builds 138 instances' BLAS a frame instead of 164, or 94 instead of
+  164, but as many clusters: the cuts that change most are near and large, so the builds take about as long
+  (0.297 ms instead of 0.301 flying in), and the frames are 0.3 - 0.7% faster (11.27 ms instead of 11.32). The
+  pools, sized once, hold 30 - 40 MB more geometry and 40 - 55 MB more CLAS. It pays where instances are many
+  and far, whose traversal and BLAS then scale with the instances near the camera
+  (`Cluster_SharedLevelsAreClosedCuts`, `Cluster_SharedLevelsAreBuiltOnceHeadless`).
 - **Tools**: `aircli clusters FILE [--cache PATH] [--budget MILLIONS] [--meshes] [--only M,...] [--levels M,...]
   [--check N]` builds or opens a cache and reports it (`--check`: N groups spread over it, their indices
   in range and vertices inside their mesh's bounds; `--only` builds some meshes in memory; `--levels`: per
-  level of those meshes, triangles, vertices, errors and the normals' lean from their faces); `aircli render
+  level of those meshes, triangles, vertices, errors and the normals' lean from their faces;
+  `texturedClusters`, and from a build `uvError` and `textureErrorsRaised`); `aircli render
   --stream-frames N` (600) renders until streaming settles before the measured frames (the report's
   `clusterStreaming`) and reports `clusters` (resident groups and triangles, the pools, picked clusters,
   overflows), and every measured frame's streaming in `frames[i].clusters` (with `--camera-motion`: how
-  far a moving camera's cut lags and how soon it settles); `--cluster-validate` reads every BLAS's
+  far a moving camera's cut lags and how soon it settles; `blasRebuilt`, `blasArena`, `blasKept`,
+  `blasClusters`: the instances' BLAS built again and kept; `sharedInstances`: those that took a shared level, and
+  the summary's `sharedLevels`, `sharedGeometryBytes`, `sharedReady`; with `--partitioned-tlas`, `tlasWrites` and
+  `tlasUpdates`, and the summary's `tlasPartitions` and `tlasGlobalInstances`); `--cluster-validate` reads every BLAS's
   arguments back and checks them against the resident clusters (slow). `aircli triangle-sizes IMAGE.pfm`
   measures how dense a cut looks: a `debugView=20` image gives each triangle a hash colour times its
   shading, so its regions of one chromaticity (`ChromaticityRegions`) are the visible triangles; it reports
@@ -3423,9 +3642,66 @@ passes), `shader/ClusterShared.h`.
   842), the default view settles in 17 frames at scale 1 (29.9 million triangles, geometry 0.64 GB, CLAS
   0.72 GB, 639k clusters picked); a still frame with the raster first surface takes 32.1 ms (the trace
   12.8, ReSTIR GI 11.0, visibility 2.7, DLSS 3.0, BLAS builds 1.6).
-- **Limits**: no texture coordinates (Zorah's public export has positions only: its materials are made
-  from their names, its ornamental metal gilded like the gold beside it; the textured export was not
-  downloadable); the CPU reference (`aircli reference`)
+- **Limits**: Zorah's public export has no texture coordinates (positions only): its materials are made
+  from their names, coloured after the demo's published renders and asset sheets: limestone, grey-white and
+  green marble, gilded ornament beside bronze grilles, slate and patinated copper roofs, snow on the mountains,
+  leather dragon kites, silk ribbons; the textured export was not downloadable). Its decals (dirt blended
+  through textures) and its cards of animated reflections are left out: untextured, they were dark slabs over
+  the stone and stray quads. The default view's exposure (EV100 12.5) is that of its shaded arcade; views of
+  sunlit stone alone take a stop less exposure (13.5), under air hazy enough (aerosol depth 0.25) to pale the sky
+  and fade the mountains; at 0.4 the haze veiled the courtyard itself (its shade's darkest pixels at 35 of 255). Its water came two ways: the fountains' as meshes of a water material, made still
+  water (a smooth dielectric over a dark base); the ponds' (three reflection ponds, the sunken pond round
+  the central fountain) as boxes of a placeholder material whose tops are the surface, where the floating
+  bowls rest. `MakeZorahScene` replaces each box by its top face, an ordinary quad of that water marked as
+  a mirror (`Material::mirror`): the mirror feature reads ordinary meshes only, so the clustered fountain
+  water is no mirror and keeps the path tracer's reflection. The demo's ponds hold water lilies, which the export
+  leaves out: `AddLilyPads` (SceneFiles.h, LilyPads.cpp) lays pads on each pond. It keeps clear of what crosses
+  the water's level by its bounds (the paving laid over the boxes' margins, the floating bowls), gathers the pads
+  in patches along the open water's edges (one per 16 m2 of it, 8 - 19 pads 0.24 - 0.6 m wide) with a few alone,
+  and leaves the middle open for the reflections: 234 pads on the long pool and the side ponds. The sunken pond
+  round the fountain has none: its curved walls' boxes cover all but 8% of its surface, and a pond less than a
+  third open is left bare. Three in ten of the pads not under a flower turn their rims up, here and there or all
+  round, showing their red-purple underside; flowers stand by about one pad in five and buds by one in ten, on open
+  water: 53 flowers and 20 buds. What the lilies look like comes two ways, laid out alike (the same seed lays the
+  same pads, flowers and buds in the same places):
+  - **Templates made from photos** (the default when built): `tools/blender/lilies` makes them in Blender from six
+    photos of water lilies (Wikimedia Commons, free licences, §8.18); `fetch-scenes lilies` (and `fetch-scenes
+    zorah`, which fetches it too) downloads the photos, checks their sha256 and runs Blender headless (28 s) into
+    `<assets>/lilies/lilies.glb` with the .blend beside it, and builds again when the scripts change (their hash in
+    `.complete`). `lilyphoto.py` (numpy) cuts each pad out of its photo: a leaf score (green, or red for a red
+    pad), cuts along lines that keep neighbours out, holes filled and stray parts opened away; the cleft from the
+    deepest notch (or given), the pad turned so that its cleft lies along +x; other leaves lying across it cloned
+    over; glints filled from around; the light flattened and the median texel's luminance set (wax-green 0.05 -
+    0.08 linear, as measured leaves are); a height from the veins' band-pass for the normal map; roughness. Five
+    pads (green, scarred, mottled, ruffled and red) with their outlines at 720 angles, the red pad's photo again as
+    every pad's underside (veins raised beneath). Petals are straightened out of a white and a pink flower's
+    photos (across, from base to tip; a band inside a petal where petals overlap), sepals likewise.
+    `build_lilies.py` builds the meshes on those outlines (160 spokes, 14 rings; a gently waved rim, a swell, an
+    underside 7 mm below and a rim between), two flat variants of the common pads and a curled one of each
+    (`LilyPadCurled_*`), flowers of rounded, cupped petals in four whorls round 64 stamens and a stigma (white and
+    pink, open and half open) and two buds (an egg of four sepals; opening, the petals' tip between them), and
+    exports them as glTF at unit size (a pad's radius 1, a flower's height 1). `LoadLilyModels` imports the file;
+    `AddLilyPads` adopts its meshes, materials and textures once (the first pond) and adds every pad, flower and
+    bud as an instance of a template, turned, scaled and lowered to the water: 653 instances of 41 meshes, 2.5
+    million triangles instanced, ten materials with textures up to 1024 x 1024. The pads' wax keeps roughness 0.28
+    (0.9 - 1.1 of it, rougher where a leaf decays), as the pads below found (at 0.35 - 0.8 leaves seen towards the
+    sun at a grazing angle turned paper white; 0.34 brightened such a view by 3%); far pads pale at grazing angles
+    by the sky's reflection, as wax does. No measurable cost: the default view 9.38 ms against 9.31 with the pads
+    below, a close view of the pool 6.17 against 6.51.
+  - **Made here** (the fallback when `lilies.glb` is not built: the log says so and how to build it): twelve
+    variants, each an outline (the cleft, the lobes' tips, a wavy rim, older leaves' bites) shared by its mesh and
+    its tile of a procedural atlas (2048 x 2048, 4 x 4 tiles of 512 texels, made once per scene in 0.2 s): radial
+    veins forking twice with loops along the rim (lighter, and grooves in the normal map), a reddish margin, mottled
+    and speckled cultivars, leaf spots, older leaves yellowing and drying from the rim, drops. A pad's mesh (72 x 9
+    rings) swells gently; the underside has its own tile, an underside mesh 1.5 mm below. Flowers (four green
+    sepals, four whorls of 8, 8, 7 and 6 petals, cream or blushing pink, stamens round the stigma's disc). One mesh
+    per pond and one material for all (wax 0.15 - 0.28): 437k triangles at no measurable cost (the default view 9.31
+    ms, maximized 19.78, against 9.38 and 19.82 with flat discs, which read as cut-outs).
+
+  `SceneFiles_LilyPadsFloatOnOpenWater` keeps a pond's lilies on its open water, clear of what crosses its level,
+  the same for the same seed, and the atlas and material shared by the next pond; `SceneFiles_LilyPadsFromTemplates`
+  lays templates (made in memory) where the procedural pads would lie, adopts their meshes, materials and textures
+  once and keeps flowers on the water. The CPU reference (`aircli reference`)
   and probe_gi's triangle voxels leave clustered instances out (its depth source sees them, §8.21);
   clustered meshes do not emit light. A prefix scan
   over the instances in one thread group gave offsets that changed from run to run (not understood):
@@ -3433,7 +3709,7 @@ passes), `shader/ClusterShared.h`.
 - **Validation**: `Cluster_*` (the DAG and its trees; a closed mesh's cuts closed at thresholds across
   its groups' errors, every directed edge matched by its reverse once, and the check failing on a hole;
   the measured errors against brute force; the cache read back; the normal encoding and every level's
-  normals close to its faces; the range
+  normals close to its faces; the texture coordinates' quantization, seams and displacement; the range
   allocator; a scene's instances; streaming and the TLAS on the Null backend, and the raster passes of
   §8.23; the level of detail's view cone on the CPU and the memory-driven scale's steps); on the GPU
   `--cluster-validate`, and after a change to streaming or the level of detail a maximized-editor size
@@ -3447,13 +3723,14 @@ visibility buffer rasterized each frame instead of tracing them, and lights thos
 through cascaded shadow maps. Everything else (the sun's light itself, other lights, every later bounce,
 ReSTIR, the denoisers' guides) stays the path tracer's: a frame differs from a traced one only by its
 sun shadows at the first surface. Files: `src/features/pathtracer/src/PrimaryRaster.*`,
-`shaders/Raster*.hlsl`, `RasterShadows.hlsli`, `RasterShared.h`; the RHI's raster passes (§3.1).
+`shaders/Raster*.hlsl`, `RasterShadows.hlsli`, `RasterShared.h`; the RHI's raster passes (§3.1). The sun's
+maps are virtual shadow maps by default (§8.32); `virtualShadows=0` takes the cascades described here.
 
 | Pass | What it does |
 |---|---|
-| `PathTracer.RasterCull` | Compute, clustered scenes: the camera's cut (`slots::kClusterDrawList`, the TLAS's) into its view, those behind last frame's depth pyramid deferred; the shadow cut into the cascades it touches |
+| `PathTracer.RasterCull` | Compute, clustered scenes: the camera's cut (`slots::kClusterDrawList`, the TLAS's) into its view, those behind last frame's depth pyramid deferred; the shadow cut into the cascades it touches; the mesh instances' meshlets into the camera's lists of their own |
 | `PathTracer.RasterArgs` | the lists' mesh dispatches (rows of 32768 groups) |
-| `PathTracer.Visibility` | RG32_UINT (scene instance + 1, `HitInfo::primitive`) and depth: mesh instances by vertex pulling, clusters by mesh shaders |
+| `PathTracer.Visibility` | RG32_UINT (scene instance + 1, `HitInfo::primitive`) and depth: mesh instances as meshlets (or by vertex pulling), clusters by mesh shaders |
 | `PathTracer.RasterHzb` | a pass per mip: the depth's pyramid, each texel the farthest of the 2 x 2 below |
 | `PathTracer.RasterCullLate`, `RasterArgsLate`, `VisibilityLate` | the deferred clusters the pyramid does not hide, drawn into the same targets |
 | `PathTracer.SunShadows` | depth only, a layer per cascade, when the maps changed |
@@ -3462,16 +3739,40 @@ sun shadows at the first surface. Files: `src/features/pathtracer/src/PrimaryRas
   layout (`RasterInstance.hlsl`: `SV_VertexID` walks the index buffer; cutouts discarded with
   `SV_Barycentrics`). Clustered instances draw the same cut as their BLAS, a mesh shader group per
   cluster (`RasterClusters.hlsl`: 128 threads, the positions and 8-bit indices from the geometry pool, the
-  hit's `ClusterHitPrimitive` per primitive), so raster and rays see the same geometry. The camera has
+  hit's `ClusterHitPrimitive` per primitive), so raster and rays see the same geometry; in a scene with clusters
+  of cutout materials (§8.22) a second dispatch of the cut draws those, whose pixel shader alpha-tests them
+  (`RasterClusterIdsCutout.hlsl`; the shadow maps' `RasterClusterCutout.hlsl`), the first the others. The camera has
   reversed infinite depth and the trace's jitter in its projection: a pixel centre samples the ray the
   kernel would trace. The kernel (`kFlagRaster`) rebuilds the hit from the ids (`RasterHit`: the ray
   against that triangle, barycentrics clamped) and traces where the buffer is empty.
+- **Meshlets** (`rasterMeshlets`, on; where mesh shaders run): the mesh instances are culled on the GPU like the
+  clusters and drawn by a mesh shader of their own (`RasterMeshlets.hlsl`). Each mesh drawn is cut once, on the CPU,
+  into meshlets (`RasterMeshlets.h`): runs of at most 128 of its triangles in their order, using at most 256
+  vertices, each with a sphere around its vertices; a meshlet's triangle t is its mesh's `firstTriangle + t`, so the
+  ids stay the rays'. Every instance lists its mesh's meshlets (scene instance, meshlet; a flag marks an instance of a
+  cutout material), and `RasterCull` takes them with the camera's clusters: the frustum, the depth pyramid's two
+  passes, into a list (and a late list) of their own, hidden instances (leaves before their first step, balls not
+  thrown) left out. A thread group loads and transforms each of a meshlet's vertices once, where the vertex shader
+  walking the index buffer (`rasterMeshlets=0`, culled by world boxes on the CPU) loads every corner and draws every
+  instance the CPU's boxes keep. The cascades still draw the instances the CPU culls. Zorah's 30 573 mesh instances
+  (some 30 000 leaves of 530 - 840 triangles, 22.7 million triangles in all) took 8.3 ms of the visibility pass at
+  1280 x 720 drawn whole; as meshlets 2.7 ms, the frame 27.5 -> 21.9 ms (moving 27.2 -> 22.1 ms). The triangle ids
+  of `sponza` differ from vertex pulling's in 3 of 921 600 pixels, with 3000 fallen leaves and two balls in 13 (depth
+  ties); the opaque meshlets and clusters draw before the cutouts of either.
 - **Occlusion culling** (`rasterOcclusion`, on): two passes. The early pass draws the clusters in
   front of last frame's depth pyramid as last frame's camera saw it and defers the others; the
   pyramid of the early depth then tests the deferred ones, and the late pass draws those it does not
   hide. A cluster's bound is its group's sphere (which holds every cluster of the group, dilated borders
   included); the rectangle of its box is read at the mip whose texels cover it with 2 x 2 at most;
-  boxes reaching behind the camera or off the last frame's screen are drawn early. Only this frame's
+  boxes reaching behind the camera or off the last frame's screen are drawn early. After the render origin
+  moved (§8.29) the early pass reads the pyramid through last frame's view moved with it (its clip rows' and
+  planes' offsets by the move), so the frame that moves it culls as well as the others (`terrain_forest` flown
+  across a move of 1024 m: that frame's early and late passes took 7.6 ms without, every box then off last frame's
+  screen and drawn early, and 5.5 ms with it, as the frames around). A list's entries of cutout
+  materials fill its room from its end, counted apart (`kRasterCounts`): the opaque draw and the alpha-tested
+  one each launch only their own thread groups, where each launched every group of the list and those of the other
+  kind output nothing: `terrain_forest`'s 674 000 clusters, mostly leaves, took 9.1 ms of the visibility pass at
+  1280 x 720, now 6.1 ms (`forest` 6.5 -> 4.3 ms). Only this frame's
   depth can hide a cluster, so the image does not change: Zorah's first-hit normals came out identical
   with the camera moving and turning (still: the same 6-7 of 2 million pixels that differ between any
   two runs, depth ties).
@@ -3529,7 +3830,7 @@ sun shadows at the first surface. Files: `src/features/pathtracer/src/PrimaryRas
   (0.01% with the sun's shadows traced), the median 16 x 16 block within 0.07%.
 - **Limits**: D3D12 (the raster shaders are DXIL only; mesh shaders for clusters); without the
   pipelines the first surface is traced. Shadow maps for the sun only; triangle lights keep their
-  traced shadow rays. Clusters have no cutouts (no texture coordinates). Small shadows far away are
+  traced shadow rays. Small shadows far away are
   lost: the bias that covers the casters' coarser cut (5 pixels of view distance: half a metre at 150 m)
   is deeper than the reliefs there, so in Zorah's courtyard (the palace 100 m and more away) the maps
   let 10% more of the sun's direct light through than traced shadow rays (`debugView=8`, 2576 x 1683);
@@ -3641,32 +3942,1165 @@ the two: no server and no protocol (an MCP server would let an agent drive an op
   runs `aireditor --scene` on the export; **Live Link** exports again 0.8 s after the last change. Every
   export is written beside the file and renamed over it, and the editor loads a scene file again when its
   write time changes (checked twice a second; the view follows the file's camera until it is moved there).
-- **Without Blender's window**: `python3 tools/air.py blender-export X.blend X.glb` (`tools/blender/export.py`);
-  scripts that build scenes run with `--factory-startup` and enable the add-on themselves. `air.py` finds
-  Blender through `AIR_BLENDER`, the PATH or its installer's registry entry.
-- **harbor** (`python3 tools/air.py fetch-scenes harbor`, or `blender-scene harbor` to build it again;
-  `tools/blender/scenes/harbor.py`): a Mediterranean town on the terraced slope of a bay at the end of the
-  day, generated with fixed seeds, its textures too (`harbor_textures.py`: tileable noise, cells and
-  patterns in numpy, colour, normal and roughness; cards of leaves with alpha). 564 houses whose
-  windows and doors are openings through the walls with their reveals, filled by instanced inserts
-  (`harbor_detail.py`: frames and glazing bars, louvred shutters folded, ajar or closed, sills, panelled
-  doors with steps, pots; 11,147 instances of 53 kinds, some windows lit), string courses, cornices, quoins,
-  drainpipes, gable roofs of stepped tile courses with ridge caps and chimneys or terraces with parapets,
-  tanks and aerials, balconies with iron railings, pots of flowers; a church with its tower and dome, a fort
-  and a lighthouse on the headlands, a quay with 179 lamps, piers, a breakwater and 80 boats; trees of
-  branches carrying cut-out leaf cards (cypresses, umbrella pines, olives, shrubs; some 23,000 with the
-  rocks); a 3.6 km terrain of 2.4 million triangles rising to mountains, the sea, a sun 7.5 degrees high and
-  cumulus: 2.7 million triangles in 100 meshes, 45 million placed by 35,900 instances, 57 materials on 16
-  generated texture sets. Beside `harbor.glb` in `.deps/scenes/harbor` is `harbor.blend` to edit it with its
-  cameras (Harbour, Promenade, Overview, ChurchView). Building takes 5 - 6 minutes (the exporter's Python
-  spends half of it on the objects); the .glb is 160 MB, the .blend 50 MB. RTX 5070, 1920 x 1080: 1024
-  samples a pixel accumulate in 96 s (`pathtracer,tonemap` with `regularize=2`, as the add-on renders;
-  loading included); in real time (`pathtracer,dlss,tonemap`, 1 sample at render scale 0.667) a frame takes
-  22.3 ms of GPU (`Trace` 7.1; the leaf cards' any-hit tests and the windows took it from 15.7) and 1.8 GB
-  of video memory. Seen from a few hundred metres up, a hairline of the sky model's ground stays at the
-  horizon beyond the 200 km sea.
+- **Without Blender's window**: `python3 tools/air.py blender-export X.blend X.glb` (`tools/blender/export.py`,
+  run with `--factory-startup`; it enables the add-on itself). `air.py` finds Blender through `AIR_BLENDER`,
+  the PATH or its installer's registry entry.
+- **Assets built in Blender**: `fetch-scenes` also runs scripts that build an asset in Blender rather than
+  download it: `tools/blender/lilies/build_lilies.py` makes Zorah's water lilies from photos (§8.22) and
+  `tools/blender/leaves/build_leaves.py` the dynamics' fallen leaves (§8.28), with no add-on and no window
+  (`--background --factory-startup`; meshes from numpy arrays, images from pixels, the exporter's options filtered
+  to those its version knows), into a glTF the renderer imports like any other. Scripts they share
+  (`leaves` uses the lilies' `lilyphoto.py`) are part of the asset's hash, so either change builds it again.
 - **Validation**: `SceneFiles_ModelScene` (a file as the add-on writes it: camera, sun, settings, lights,
   material extras, an image in a buffer), `Editor_ReloadsAChangedModelFile`.
+
+### 8.27 Exposure: eye adaptation and local exposure
+
+`src/features/exposure`, in the Post stage before `tonemap` (`--features pathtracer,dlss,exposure,tonemap`; the
+editor's chain has it). The path tracer exposes its radiance with the camera's EV100 (`slots::kExposure`), one
+exposure for every view of a scene, and one view can hold more light than one exposure shows: Zorah's first view
+looks from a shaded arcade (315 nits) through an arch at sunlit stone (8000 nits) and snow (10000), 8 stops; at
+the arcade's EV100 the stone is white, at the stone's the arcade black. exposure measures the output in nits
+again (dividing by `kExposure`) and exposes it anew, in place:
+
+- **Metering** (`ExposureMeasure`, `ExposureAdapt`): a histogram of the pixels' log2 luminance from -12 to 20
+  (an eighth of a stop a bin). Pixels without light (the bottom of the range) and pixels more than 12 stops
+  darker than the metering's upper end are left out: the void around `cornell_box`, which DLSS leaves at 6e-4
+  nits instead of 0, held 44% of the pixels and pulled the exposure 6.5 stops up. The geometric mean L of the
+  pixels between `meterLow` (0.1) and `meterHigh` (0.9) of the rest is exposed to middle grey: EV100 =
+  log2(L / (1.2 x 0.18)), clamped to `minEv100` / `maxEv100` (-6 / 20), less `compensation` stops (0.5:
+  tonemap's ACES curve shows middle grey, 0.18, at 0.11; half a stop more shows the metered luminance at 0.17).
+- **Highlight protection** (`highlightStops`, 1): the brighter half of the pixels (ranked between 0.5 and 0.98,
+  the sun's disc and glints left out) is metered too, and its geometric mean B may lie at most `highlightStops`
+  above L: the EV100 is at least log2(B / (1.2 x 0.18)) - `highlightStops`. A view from shade at sunlit stone
+  was exposed for its shade: Zorah's first view metered 10.0, and its sunlit floors beyond the arch, the glass
+  roof and the sky, pressed down by the local exposure, read as a grey-white veil over the upper half of the
+  image. Its brighter half lies 1.7 stops above L (the view turned left towards the sunlit walls, 2.0), a view
+  of sunlit stone alone or of shade alone about 0.9 (the palace, the dome, a shaded bay): those keep their
+  metering, and the arcade is exposed 0.7 stops darker. 8 switches it off.
+- **Adaptation**: the adapted EV100 stays on the GPU (`ExposureState`, written by one group) and moves towards
+  the metered one by 1 - exp(-rate dt): `lightAdaptation` 3 per second when the scene brightens,
+  `darkAdaptation` 1 when it darkens; dt is the time between frames (at most 0.25 s) or `timeStep`. Until the
+  camera first moves after a start or a reset of the history (`kHistoryReset`; and for the first 8 frames,
+  while a denoiser or an accumulation settles) the exposure takes the metered value at once: a still view's
+  exposure does not depend on how fast its frames came, so renders of a still camera are deterministic, and a
+  setting changed in the editor shows at once. A moving camera's frames follow the frame times unless
+  `timeStep` is set.
+- **Local exposure** (`ExposureBlurXY`, `ExposureBlurZ`, `ExposureApply`; the bilateral grid of Chen, Paris and
+  Durand 2007): Measure also writes a grid of the frame's log luminance, square cells of a 32nd of the image's
+  height and slices of half a stop, per slice the fraction of the cell's pixels in it and their mean log
+  luminance. A 5 x 5 binomial filter across the image (a standard deviation of one cell) and a Gaussian of
+  `edgeStops` (1) along luminance smooth it; sampled at a pixel's place and its own luminance (trilinear), it
+  gives the smoothed luminance of the pixel's region, the base (Durand and Dorsey 2002). Pixels some stops apart
+  across an edge belong to different regions, so no halo crosses the edge (the arch against the sky, a shadow's
+  edge on sunlit paving). The base's distance from middle grey at the adapted exposure is scaled by
+  `highlightContrast` (0.6) above it and `shadowContrast` (0.85) below, the pixel's distance from its base by
+  `detailStrength` (1). 0.4 pressed the sunlit parts of a shaded view to grey: the brightest 5% of Zorah's arcade
+  showed at 160 of 255 where the demo's frame shows them at 239 (now 223).
+- **Views and status**: `exposure.view=1` shows the bases, `2` the local change in display colours (blue
+  where it darkens, red where it brightens, fully at 4 stops; the output is then marked display-referred). The
+  status: `ev100` (adapted), `targetEv100` (metered), `luminance` (the metered mean, nits), read back from the
+  GPU the frames in flight plus 2 frames late (a report of fewer frames has none), and `cameraEv100`,
+  `adapting` (moving towards the metered value over time) and `applied`.
+- **Stands aside** in display-referred debug views (`kOutputIsDisplay`) and in the white furnace (its 0.18
+  must show as rendered); with `autoExposure=0` and `local=0` it adds no pass, and with `autoExposure=0` alone
+  the camera's exposure stays and only the local exposure applies.
+- **Measured** (1280 x 720, `pathtracer,dlss,exposure,tonemap`, still cameras; without the highlight
+  protection in parentheses where it differs, the camera's EV100 in brackets): Zorah's first view 10.7 (10.0),
+  its palace 13.7, courtyard 13.9 and north pond 13.6 (13.1) [12.5]; sponza 9.9 (9.7) [11], picapica 14.6 (14.5)
+  [14], sunset 11.5 (11.3) [11.5], cornell_box 5.7 [8; the same accumulated, 5.7]. Zorah's arcade is now bright
+  and the stone beyond its arch, white at the camera's exposure, keeps its detail, as do the sunlit views that
+  were washed out at 12.5. Walking out of the arcade into the courtyard (0.25 m a frame for 80 frames,
+  `timeStep` 1/30 s), the exposure followed from 10.7 to 12.8 and settled within a second after the walk; the
+  frames' mean display value stayed within 0.36 - 0.39. Cost at 2560 x 1440: 0.13 ms (Measure 0.068, Apply 0.038,
+  the grid's filters 0.009, Adapt 0.010; tonemap 0.033), RTX 5070.
+- **Limits**: the producers of the frame still expose it with the camera's EV100 (a far wrong EV100 costs
+  only half floats' precision, some 30 stops wide); regions smaller than a few cells are compressed with their
+  surroundings; `highlightContrast` much below 0.6 flattens sunlit views towards grey; the local exposure
+  follows each frame without a history of its own (it is as steady as the denoised frame it reads).
+- **Validation**: `Exposure_RunsBeforeTonemap`, `Exposure_LeavesOutWhatIsSwitchedOff`,
+  `Exposure_HighlightProtectionKeepsThePasses`, `Exposure_StandsAsideForDisplayViewsAndTheFurnace`,
+  `Exposure_ViewsAtAnyOutputSize` (Null backend); on the
+  GPU the status's `targetEv100` of the views above, the bases (`view=1`) following edges, and halos looked for
+  at sunlit edges.
+
+### 8.28 Dynamics: wind, fallen leaves and what pushes them
+
+Dry leaves that lie on a scene's ground, blown about by the wind and kicked aside by feet and thrown balls. They are
+instances of the scene (a mesh, a material, a transform): a simulation on the GPU moves their transforms every frame,
+tracing the scene for what holds them up, and the scene's TLAS is built again in every frame they may have moved.
+Files: `renderer/Dynamics.h` (the description, scene building), `renderer/Wind.h`, `shader/DynamicsShared.h`,
+`shader/DynamicsStep.hlsli` (the steps, C++ and HLSL alike), `shader/WindField.hlsli`, `src/renderer/src/Dynamics.cpp`,
+`DynamicScene.*` (the frame's passes), `shaders/DynamicsBodies.hlsl`, `DynamicsLeaves.hlsl`;
+`tools/blender/leaves` (the leaves' templates).
+
+- **Description** (`SceneDesc::dynamics`, `ValidateDynamics`): the wind; instances `[firstLeaf, firstLeaf + leafCount)`
+  are leaves, the last instances of the scene but for the balls: meshes lying in the x-z plane round their middle,
+  upper side +y, placed by a rotation, a uniform scale and a translation. A leaf lies where it is until stirred; one in
+  `dropped` falls in the first frame onto the first surface below it within its `reach` (none within: lost, hidden).
+  `leafDensity` (0.08 kg per square metre of one side) gives each leaf's mass from its area. Instances
+  `[firstBall, firstBall + ballCount)` (at most 8) are balls to throw (`Scene::Throw`), out of sight until thrown;
+  `walker` puts two feet under the camera.
+- **The wind** (`Wind`, `WindField.hlsli`): a mean speed at 2 m above the ground whose share falls logarithmically
+  towards the ground (never below a floor among the leaves), gusts (travelling waves of the speed, `gustiness`,
+  25 m long) and eddies (Fourier modes whose velocities are perpendicular to their wave vectors: the flow is free of
+  divergence, `turbulence`, 4 m to 0.4 m). The modes' phases drift with the mean wind and churn as it goes; the CPU
+  accumulates that motion in double precision (`WindClock`), so the patterns move with the air and a change of the
+  wind never makes them jump. The same code runs on the CPU (the tests) and the GPU.
+- **A leaf** (`DynamicsStep.hlsli`): a thin rigid plate of its mesh's shape (`LeafShapeOf`: half its extents along x
+  and z, how far its rim rises above its middle, one side's area: a mesh of two layers counts once). In the air
+  (quasi-steady): a normal force growing with the angle of attack at a centre of pressure that moves from a quarter
+  chord upstream at grazing incidence to the middle face-on (a falling leaf turns broadside, flutters and glides
+  from side to side: 1.0 - 1.4 s from 1.5 m, up to 0.5 m aside), skin friction, its curl's form drag, its spin's drag
+  and the eddies' flutter. Near the ground the air over a raised rim lifts it and turns it over. On the ground it rests
+  on its middle and four points of its rim at its own height (1.5 - 7.5 mm, so that leaves lying over each other do
+  not cut through each other: leaves do not collide with each other), settles flat on whichever side is down, bridges
+  a gap narrower than itself (paving's joints, a grate), tips off a ledge, and slides against Coulomb friction: it
+  stirs once the air's drag beats friction, a curled leaf in a lighter wind than a flat one (in the editor's terms,
+  from about 4 m/s at 2 m they slide, from about 7 m/s they fly). A leaf lying still for 0.5 s sleeps: no step and no
+  ray until the air at it or a collider near it could move it again. Lying still is resting on the ground slower than
+  4 cm/s; where nothing stirs it (the test that wakes a sleeper), also touching the ground slower than 0.5 m/s or not
+  moving at all, and there a jolt or hop below 1 m/s neither counts nor ends it: on a grate's bars a leaf bridged an
+  opening in one step and fell into it in the next, and two wedged in a drain jolted on the spot, so that in still
+  air Zorah never stopped moving (every frame built the TLAS again and restarted an accumulation). A slope steeper
+  than its friction soon slides it faster than that. A leaf in the air for 3 s with no ground within 30 m below it has
+  fallen through a gap or off the scene's edge into nothing: lost (Zorah's bounds reach 1.7 km down, past its
+  mountains: leaves fell towards them for some twenty minutes).
+- **Colliders** (`DynamicsBodies.hlsl`, one group): beach balls (the thrown radius, 0.45 kg, bounce 0.55, rolling
+  resistance; asleep after 1 s at rest) and the walker's feet, spheres of 4.5 cm that step a stride of 1.4 m on the
+  ground under the camera when it is within 2.5 m of it (lifted 8 cm, 11 cm either side of the hips; a camera that
+  jumps more than 2 m starts a new walk), or along `--walker-path` whatever the camera does. A collider pushes the
+  leaves it meets off and along, tumbling them, and the air it pushes aside (the flow round a moving sphere and its
+  wake) stirs the leaves near it.
+- **A frame** (`DynamicScene::AddFramePasses`, before the features): `Dynamics.Bodies`, then `Dynamics.Leaves` (a
+  thread per leaf: dropped leaves put down, sleepers woken, the awake stepped, the moved ones' `InstanceData` and TLAS
+  instances written), then the TLAS from the instances as moved (`Dynamics.BuildTlas`, or the clustered scene's
+  `Clusters.BuildTlas`, which builds it every frame), and `Dynamics.Readback` (the counts and the balls, read
+  back the frames in flight plus one later: `DynamicsStats`). The steps trace the TLAS the frame before built, with
+  `kRayMaskStatic`: leaves and balls carry masks of their own, and foliage (`Material::IsFoliage`: cut-outs, and
+  materials marked `foliage`, loose blades and cards) has its own too, which the leaves settle through. A frame
+  simulates the time `Scene::SetTimeStep` gives (aircli `--sim-step`, 1/60 s; the editor's wall time between frames),
+  at most 50 ms of it, in steps of at most 1/240 s (up to 8). A frame changes nothing when nothing was awake at the
+  last readback and nothing could stir it (no wind, no feet, no throw): no steps, no TLAS build, and an accumulating
+  render goes on accumulating. A wind too weak to lift the leaves still steps them, to wake those it can.
+- **What moves, rendered**: a leaf's or ball's `InstanceData` has `kInstanceMoving` and keeps the frame before's
+  transform (`previousToWorld`) for motion vectors; a ball not thrown and a dropped leaf before it lands are hidden
+  (`kInstanceHidden`, TLAS mask 0). `GpuScene::motionVersion` is bumped in frames things may have moved: an
+  accumulated image starts again, the temporal reuse of the denoisers, ReSTIR and the radiance caches follows the
+  motion vectors. A rasterized first surface (§8.23) draws the movers per run of one mesh (`ScatterLeaves` and
+  `PlaceLeaves` sort them by mesh), instanced; its shadow maps, cached while nothing static changes, leave them out
+  and the sun's visibility from the maps is multiplied by a ray traced against the movers alone
+  (`kInstanceMaskMovers`, `kFlagRasterMovers`), its direction across the sun's disc, so that a leaf's shadow is as
+  sharp as a leaf near the ground casts.
+- **Clustered scenes**: a clustered scene's ground is there once its coarsest groups are (nothing steps before),
+  and the dropped leaves are put down once the view's streaming has settled (or after 240 frames), from a TLAS built
+  since. Out of the camera's sight the cut is 4 times coarser (`offscreenLodScale`): a cut 33 cm coarse behind the
+  camera let leaves through the gaps between its meshes to a valley 80 m below. The cut therefore keeps the geometry
+  under the leaves no coarser than `ClusterSettings::detailError` (5 cm, aircli `--detail-error`, 0: off) wherever
+  the camera looks: the detail grid (`BuildDetailGrid`; a pyramid of bits, cells of 25 cm round the leaves over their
+  box grown by 24 m across and 6 m up and down) holds the cells the traversal keeps fine; the leaves set the cells
+  they reach on the GPU, and a new version of the grid (at most every 16 frames) builds the cut again. Foliage
+  instances (`kClusterInstanceFoliage`) are left out of it, and shadow maps' cuts never use it.
+- **Leaves from photos** (`tools/blender/leaves`, `python3 tools/air.py fetch-scenes leaves`, fetched with `zorah`;
+  §8.18, §8.25): six photos from Wikimedia Commons (`photos.json`: URLs, sha256, authors; CC0, public domain, CC BY)
+  of maple, beech, linden, sycamore, an ovate dry leaf and ginkgo. `leafphoto.py` (numpy, beside the lilies'
+  `lilyphoto.py`) cuts each leaf out of its photo (the background's statistics from the border of a box round it, the
+  distance from them in spreads, cuts along lines that keep neighbours and the stalk's far end out, a closing, the
+  part connected to a point inside, its holes filled), frames it from its blade's base to its tip, removes glints,
+  flattens the light, browns it as it dries further for its older looks (`age`: from the rim, mottled), sets its
+  median luminance, and derives a relief normal map from its veins (band-passes) and roughness; a coin for the scale
+  and its shadow are cloned over. `build_leaves.py` (Blender, headless, 39 s) makes each leaf's mesh: its outline
+  (marching squares, simplified, subdivided) and points inside on a hexagonal grid, triangulated by a constrained
+  Delaunay triangulation, curled (cupped, folded along the midrib, bowed, twisted, the rim rolled, crinkled; the
+  stalk lifted), and an underside 0.25 mm below it of its own texture (the right half of a 1024 x 512 atlas: paler,
+  its veins stronger). Ten looks (maple red and russet, beech gold and brown, linden and sycamore yellow and brown,
+  ovate tan, ginkgo yellow) in two shapes each: 20 templates of 500 - 916 triangles, 10 materials, `leaves.glb` (8 MB)
+  and a `CREDITS.txt`. `LoadLeafTemplates` takes its meshes named `DryLeaf_*`, each moved to its area's middle with
+  its middle vertex at height 0, and their materials once per scene (textures at most 1024); without the file,
+  `MakeLeafKinds` makes leaves here (an oak's, a maple's, a beech's and a linden's outline in four colourings: 16
+  kinds on an atlas of 4 x 4 tiles of 256 texels with veins, blotches and browned rims), as the log says.
+- **Leaves in a scene**: `ScatterLeaves` drops leaves over ellipses (denser towards the middle), of kinds chosen at
+  random, turned and scaled 0.8 - 1.25 at random, a third upside down. `LeafPosesOf` finds the leaves of a mesh of
+  many (a model's strewn leaves): pieces of triangles joined by their corners (corners within 0.5 mm welded), each
+  piece's middle and the major axis of its area's second moments over the ground, its length and width along and
+  across it; pieces shorter than 1.5 cm and the second of two lying on top of each other (a leaf's sides modelled
+  apart) left out. `PlaceLeaves` puts a leaf at each pose: a kind about as wide for its length (within 20%, at
+  random, else the closest), scaled to its length (0.4 - 2.5 times), along its axis, dropped from 5 cm above onto
+  ground within its reach.
+- **Zorah** (`AddZorahLeaves`): its 142 patches of modelled dry leaves (`DryLeaves` materials, 33.5 square metres)
+  become 8741 leaves dropped over their footprints (260 per square metre, at most 20000; a reach of 1 m: a patch's
+  edge past a ledge drops none to the valley), and its strewn leaves, 87 meshes of `MI_Leaves` alone on floors and
+  steps (88 instances, 8 million triangles; read as triangles at the import, `ClusterImportOptions::readMeshesOf`,
+  `ImportedClusters::meshTriangles`), 21175 leaves where they lay (at most 24000; 406 of them are lost, most of them
+  buried under stairs in the model). Both take the clustered instances' place. Leaves modelled into one mesh with twigs
+  (`MI_SmallWoodenBranches_A`), planter grass or wood sorrel stay as they are: 173 million instanced triangles of
+  leaves, far more than could be stepped one by one. Its materials named for plants are loose (`foliage`), so
+  that leaves settle in among them; its planters' stone is not ("Plant_", not "Plant": loose, their rims let the
+  leaves that lay on them fall through to nothing). The air of its courtyards: 4 m/s at 35 degrees.
+- **Tools**: `aircli render` takes `--wind SPEED[,HEADING[,GUSTINESS[,TURBULENCE]]]`, `--leaves
+  X,Y,Z,RADIUS,COUNT[,SEED]` (dropped onto what lies below a disc; repeated), `--walker`, `--walker-path
+  X0,Y0,Z0,X1,Y1,Z1[,SPEED[,FRAME]]`, `--balls N` and `--throw X,Y,Z,VX,VY,VZ[,RADIUS[,FRAME]]`, `--sim-step SECONDS`,
+  `--leaf-dump FILE.csv` (every leaf's position, velocity and state after the last frame: asleep, in contact, lost)
+  and `--detail-error METRES`. The report's `dynamics` (leaves, awake, airborne, moved, the fastest, simulated
+  seconds, the balls, the wind) and every frame's `frames[i].dynamics`. The editor's Scene panel, "Wind and leaves":
+  the wind's speed, direction, gustiness and turbulence, feet under the camera, a ball thrown from the camera along
+  its view (also B in the viewport), leaves dropped ahead of the camera (the scene loaded again with them) and
+  cleared, and the counts. `aircli reference` leaves the dynamics out: it renders the description.
+- **Measured** (RTX 5070, Zorah, 1600 x 900, `pathtracer,dlss,tonemap`, `spp=1`, its wind; medians of the last 40
+  of 200 frames): its first view 17.73 ms a frame with the strewn leaves simulated (29916 leaves, 7148 of them
+  stirring) against 17.49 with them as clustered meshes (8741 leaves, 1691 stirring): the trace 13.55 against 13.49
+  ms, the TLAS 0.33 against 0.27, the leaves' step 0.35 against 0.22; a view of the strewn steps 18.57 against
+  18.36 ms. In still air (`--wind 0`) every leaf sleeps by frame 210 (3.5 s), after which no frame steps or builds
+  anything; 483 of the 29916 are lost, nearly all where they were put (406 strewn leaves, most of them buried under
+  stairs in the model).
+- **Limits**: leaves do not meet other leaves (they rest at their own heights instead) nor stack into piles; the
+  ground is found by rays from a leaf's middle and two points either side of it, not by its outline: a leaf that comes
+  down turned along a grate's slot slips through it (half of those dropped on bars 17 mm apart), and one wedged
+  between two steep faces rocks from one to the other (it sleeps where nothing stirs it); the thrown balls and the
+  walker's feet are the only colliders; the wind does not see the walls (it blows through them, and in a closed court
+  as in the open); without ray tracing nothing moves.
+- **Validation**: `Dynamics_LeafFallsGlidingAndSettlesFlat`, `Dynamics_DroppedLeavesComeToRestOnWhatTheyMeet`,
+  `Dynamics_WindStirsLeavesOnlyAboveTheirThreshold`, `Dynamics_FootKicksLeavesAsideAndLeavesTheRest`,
+  `Dynamics_BallBouncesRollsAndStops`, `Dynamics_DroppedLeavesLandOnlyWithinTheirReach`,
+  `Dynamics_LeavesSettleOnAGrateInStillAir`, `Dynamics_LeavesComeToRestInAGrooveInStillAir`,
+  `Dynamics_LeafFallingIntoTheVoidIsLost` (the steps on the CPU, against scenes of planes and boxes),
+  `Wind_IsDivergenceFreeAndBlowsAtItsSpeed`, `Dynamics_DetailGridMarksAroundBodies`,
+  `Cluster_LevelOfDetailIsFineWhereBodiesRest`, `Dynamics_LeafOfTwoLayersHasTheAreaOfOne`,
+  `Dynamics_LeafPosesOfAMeshOfLeaves`, `Dynamics_PlacedLeavesTakeTheirPoses`, `SceneFiles_LeafTemplates`,
+  `Dynamics_PassesRecordOnTheNullDevice`, `Editor_ThrowsBallsAndDropsLeaves`; on the GPU, `--leaf-dump` (how many
+  are lost, and where), the counts settling in calm air, and a moving camera's frames for trails.
+
+### 8.29 World cells, render origin and HLOD
+
+A world larger than what is loaded at once: its clustered instances are split into the cells of a quadtree's levels,
+made (generated or read) on background tasks when the camera comes near a cell and dropped once it is far, so that
+what a frame holds, and what its CPU and GPU work cost, follow what is near the camera rather than the world's size.
+The GPU sees everything relative to a render origin near the camera, so that a world tens of kilometres across keeps
+the precision of one near its zero. Files: `renderer/World.h` (the description, the prop world),
+`src/renderer/src/World.cpp`, `WorldStreamer.*` (the cells around the camera), `WorldHlod.cpp` (the cells' HLODs),
+`ClusterSceneStreaming.cpp` (the instance slots and the origin's moves), `PropWorld.cpp`, `shader/WorldShared.h`,
+`shaders/ClusterInstanceUpdate.hlsl`; the render origin in `Scene.h` (`SceneDesc::origin`, `GpuScene::origin`,
+`Scene::FollowCamera`, `FollowOrigin`), the dynamics' share of it in `shaders/DynamicsShift.hlsl`.
+
+- **Description** (`SceneDesc::world`, `WorldDesc`, `ValidateWorld`): level 0's cells are `cellSize` metres a side,
+  level l's 2^l times that; a level loads its cells within `loadDistance` of the camera (horizontally, to the cell's
+  square) and drops them past `hysteresis` times that; `maxInstancesPerCell` per level; the extent in level 0's
+  cells; per clustered mesh the material base of its instances; `instanceCapacity` (0: the bound, every cell within
+  reach of a point at its level's most); `instancesPerFrame`. A `WorldCellSource` makes a cell's instances, their
+  transforms relative to the cell's corner: const and thread-safe (cells are made several at once on any thread) and
+  deterministic (a cell is made again when it comes back). Positions in the world are doubles (`WorldPosition`): a
+  cell's corner is added to its instances' translations in double precision and rounded once
+  (`PlaceWorldInstance`).
+- **Streaming** (`WorldStreamer`, a `SceneFramePasses` before the clustered meshes' passes, on the frame thread): cells
+  whose task finished are ready; once the camera moved a 32nd of the shortest load distance, cells past their unload
+  distance give their slots back and the cells within the load distance that are not in start being made (coarse levels
+  first, nearest first, at most 16 tasks at once, of `Normal` priority like the clustered meshes' reads: `Background`
+  work starves while other processes keep every core busy, and a cell takes some 0.4 ms); ready cells' instances take
+  slots, nearest cells first, at most `instancesPerFrame` a frame. A cell dropped while its task runs goes when the task
+  completes, and comes back without being made again if the camera returns first. The plan enumerates the cells within
+  reach of the camera (`WorldCellsNear`), never the world's: the work follows the load distances.
+- **Slots** (ClusterScene): `ClusterStreaming::capacity` slots follow the fixed clustered instances in every table
+  indexed by clustered instance (the instance table, the BLAS records and blocks, the pick hashes and verdicts, the TLAS
+  instances at `firstTlas + slot`, the scene's `InstanceData` and light offsets), all sized at load. An empty slot is
+  inactive (`kClusterInstanceInactive`: the traversal gives it no cut, its TLAS instance has mask 0 and no BLAS, its
+  `InstanceData` is hidden). A frame writes only the slots that changed hands: a 272-byte `ClusterInstanceRecord` each
+  in the frame's upload memory, which `Clusters.UpdateInstances` writes into the instance table and the scene's
+  `InstanceData` (and a partitioned TLAS's bounds and partitions, below); the slot's BLAS block is freed (a new
+  generation keeps the GPU from keeping the old BLAS) and the feedback counts read back from frames before the change
+  are ignored. A slot given back waits `ClusterScene::kSlotQuarantine` (32) frames before another instance takes it:
+  ReSTIR DI / GI keep lights and hits by (instance, primitive) across frames, and another mesh's triangle under the same
+  index would take over their history. Last frame's hits are a frame old; a GI sample may live on for as long as it
+  keeps winning (at `restirGiHistory` 20 about a fifth of them outlive 32 frames), so the temporal pass drops a sample
+  whose instance is hidden, in the first frame of its slot's wait. Free slots are taken lowest first. A mesh's instances
+  share one material base (its clusters' slots carry it), the fixed instances' where both use a mesh; a streamed mesh
+  counts as many instances as there are slots for shared levels of detail. A frame whose slots changed bumps
+  `GpuScene::geometryVersion` (accumulation restarts, the histories stay) and builds the TLAS.
+- **Render origin** (`GpuScene::origin`): the world position of the GPU's zero, a point of the world's grid of
+  `Scene::kOriginStep` (1024 m) horizontally, at the world's zero height. `SceneDesc::origin` says where the description
+  lies in the world (aircli `--world-offset`); CPU positions are the description's, in double precision where they add
+  up (`WorldPosition`). `Scene::FollowCamera`, called before every frame's `Update` with the camera it renders (aircli,
+  the editor), puts the origin on the grid point nearest the camera on its first call and whenever the camera is
+  farther than the reach (1024 m, `SetOriginReach`) from it, and moves the camera back by as much: its place in the
+  world stays (a whole number of kilometres comes off its float). A move re-expresses from double precision what the
+  GPU holds in world space, building no BLAS: the regular instances' `InstanceData` and TLAS instances (copied into
+  the scene's buffers by the next frame's graph), the fixed clustered instances' transforms and every loaded cell's
+  (placed again from its corner: `WorldStreamer` keeps what its source made while the cell is in), all through the next
+  frame's `Clusters.UpdateInstances` records, the emitters' light list, tree and groups (written by the next `Update`,
+  which bumps no version), and the scene's bounds. Features that keep positions from frame to frame move them by the
+  old origin less the new one, as `FollowOrigin` does a kept camera: the path tracer's last camera (motion vectors,
+  ReSTIR's reprojection), probe GI's last camera and screen probes (`GiFrame::pastOffsetX` / `Z`; a frame whose origin
+  moved places the probes again) and its voxel cascades (their integer origins move by the step in voxels where it is
+  a whole number of the cascade's 128 voxels, stored toroidally: 1024 m and 5 cm voxels keep all six cascades; another
+  starts again), ssr's, taa's and exposure's last cameras, NRD's last world-to-view matrix. ReSTIR's reservoirs
+  (instance, primitive, barycentrics) and the radiance caches' hash grids (over the bounds, which move with the
+  origin) hold no positions of their own. What lies in the world stays there: the clouds (the origin is part of their
+  offsets; their reprojection's wind step leaves it out), the texel grids of the sun's auxiliary view and of the
+  shadow cascades (snapped in world coordinates, in double precision), and the culling boxes features compute from
+  the description (`GpuScene::DescriptionToGpu`: probe GI's triangle voxelization, the rasterized first surface's
+  instances). Nothing resets: a move bumps `geometryVersion` only (an accumulated image restarts, as when cells
+  stream in). Only a scene with a world moves its origin.
+- **Dynamics and volumes across a move**: the bodies the GPU moves (§8.28) move with the origin, with no reset. In the
+  frame after a move `Dynamics.Shift` moves every leaf's and ball's state, their `InstanceData` (the transform and the
+  one before: their motion vectors stay their own motion) and TLAS instances, the colliders, the walker and the
+  detail grid's corner by the step (the CPU writes the other regular instances only: `ClusterScene::MoveOrigin` takes
+  their ranges), whether or not the bodies step that frame; throws and the walker's eyes waiting on the CPU move with
+  them (`DynamicScene::MoveOrigin`). That frame's steps trace the TLAS built before the move, from where the bodies
+  were in its coordinates (`DynamicsFrame::traceShift`: hits' distances and normals do not depend on the origin), so
+  a leaf lying on the ground stays on it. The volumes' tables are written again with their places
+  (`Scene::UploadVolumeTables`: `VolumeData::origin`, the march's bounds and occlusion grid, the brick levels'
+  corners; grids and bricks are relative to those), and the real-time volumes' moment shadow maps move their origins
+  (what they hold stays: everything they show moved as much). The balls read back (a few frames late,
+  `DynamicsStats`) are moved into the coordinates of now. aircli's `--throw` and `--walker-path`, the report's balls
+  and `--leaf-dump` are in the description's coordinates.
+- **HLOD** (`WorldLevel::hlodError`, `AddWorldHlods`, `WorldDesc::hlods`): for every cell of a level with an HLOD
+  error E, its instances' cuts at E (`ClusterSharedLevel`'s rule, at E over each instance's scale) merged by material
+  into one mesh in the cell's coordinates (welded where positions are the same) and clustered into a DAG of its own
+  (`BuildClusteredMesh`), whose errors are then raised by E: every cut of the HLOD bounds its distance from the
+  instances, its own simplification's and theirs. Only coarse levels are merged, so that instancing's sharing stays
+  where it pays: an instance's finer levels, and level 0's small props, which have no HLOD. The streamer shows a cell's
+  HLOD in its instances' place (one slot in the cell's partition; the instances keep theirs, out of the TLAS and
+  hidden: `kClusterInstanceDropped`) where every instance would pick a cut at least as coarse as E: where the nearest
+  point of the box around their finer groups (`ClusteredMesh::fine` placed, `WorldHlod::boundsMin` / `Max`) is at
+  least E · 1.15 over the view's error angle (`ClusterScene::ViewErrorAngle`: the pixel error, the field of view, the
+  LOD scale), back under 1.0 times that; meanwhile also while a cell's instances are not all in. The switch thus stays
+  within the pixel error. The HLODs are made at load (the cells in parallel: 0.8 s for the 4 km prop world's 64, 3.4
+  million triangles from 18 thousand instances) and appended to the scene's clustered meshes, each counted as one
+  instance for shared levels of detail and the draw capacity, and cached in a file of their own (`AIRHLOD`, keyed by
+  the format, `kClusterBuilderVersion` and the cluster structs' sizes, the cells' instances, the meshes they use and
+  the errors; `SceneAssetsDirectory()/prop_world_hlod`, 104 MB, read in 0.1 s).
+- **Small instances** (`WorldDesc::dropPixels`, 1 by default, 0: off): an instance whose bounding sphere (its mesh's
+  box's, scaled) is narrower at the image's centre than a threshold of its own between dropPixels and twice that (a
+  hash spreads one size's instances over a range of distances, rather than a ring of them vanishing at once) leaves
+  the TLAS (`kClusterInstanceDropped`) and comes back a quarter larger; a cell whose instances are all larger than
+  any threshold, or all smaller, is decided at once (from its spheres' extremes).
+- **Partitioned TLAS** (`--partitioned-tlas`, `ClusterSettings::partitionedTlas`, §8.22; off): after the partitions of
+  the regular and fixed instances, one for every cell the world may hold at once (`WorldDesc::CellCapacity`: per level,
+  the cells within reach of its unload distance from a point; 116 in the 4 km prop world), each as large as the
+  largest `maxInstancesPerCell`. A cell takes one with its first instance (`ClusterScene::AddPartition`; none free: it
+  waits like a full pool) and gives it back when it is dropped; it is taken again 2 frames later
+  (`kPartitionQuarantine`), after the build that moved its instances out. A slot's record carries its bounds over every
+  level of detail (the explicit bounds, `ClusterInstanceBounds`) and its partition; `Clusters.UpdateInstances` writes
+  them and marks its TLAS instance, which `Clusters.TlasOps` writes again: into its cell's partition as it comes in
+  or back, into the global partition with a null BLAS as it goes or is dropped (small, or in an HLOD's place; disabled:
+  it takes no update). A disabled instance keeps a place in the top level by its bounds, so the empty slots are never
+  written and a hidden one lies at a point 10,000 km below the world, out of every ray's way (the 32k empty slots
+  written where they lay made tracing 3 - 15 times slower; the dropped ones' points in their cells' partitions
+  stretched those down to them, over the rays near the camera: a far view 10% slower a frame, now 1.3%). A cell's
+  partition is built again only when its instances come, go or are dropped and when the render origin moves (every
+  instance written again with its bounds moved); in between, cluster BLAS built again only update their instances.
+  What moves (thrown balls, leaves) stays in the load's partitions or the global one, never in a cell's.
+- **The prop world** (`MakePropWorld`, the test scene `prop_world`): 30 procedural clustered meshes (five houses with
+  plinths, shutters, half-timbering, tiled or slate roofs and chimneys, a barn, a paved square, a well, a colonnade, two
+  ruined walls, a ring of standing stones, a round keep, a bell tower, a windmill, two crags, three boulders, crates,
+  barrels, fences, hay bales, carts, log piles, a wayside cross, two broadleaf trees and a conifer), every part a closed
+  solid of one of 29 palette materials, on a meadow of 8 x 8 textured tiles over the extent and 16 km beyond (a
+  procedural seamless texture with a normal map, repeating every 24 m). Level 0 (256 m cells, 500 m) holds the small
+  things, level 1 (512 m, 1.6 km) a site per cell (a village of 7 - 12 houses round a square, ruins or a stone circle)
+  with boulder fields and woods where slow noises are high, level 2 (1 km, 5 km) the landmarks (towers, windmills,
+  crags). A cell computes the sites and landmarks it depends on from their hashes, so it is made alone; a site's small
+  things go to the level-0 cells they stand in. 4 x 4 km by default, `--world-size KM` makes it larger; the camera
+  starts in the village by the centre. Level 1's cells can have HLODs at 0.8 m (`--world-hlod on`,
+  `PropWorldOptions::hlod`; shown from some 900 m at 1080 lines: the villages', woods' and boulder fields' coarse
+  levels, where most instances are; level 0's small props keep their own sharing; none past 8 km). They are off by
+  default, as here they do not pay (HLOD and small instances, measured, below): they halve the instances traced (3116
+  against 6532 in the far view, 4549 against 7938 on a flight) but cost 0.2 ms a frame (7.94 against 7.72 ms, 7.80
+  against 7.56 ms) and nine times the resident cluster geometry (CLAS 23.6 against 2.6 MB), where the TLAS's build took
+  0.17 ms either way. The small instances leave the TLAS by default (`dropPixels` 1): 4% of the far view's instances, at
+  no measurable cost (7.74 against 7.72 ms), changing 0.02% of the pixels.
+- **aircli**: `--world-size KM`, `--world-fixed` (the cells within reach of the camera as fixed clustered instances: the
+  same world without streaming, nor HLODs and drops: compare it with `--world-hlod off --world-drop 0`), the report's
+  `world` and every frame's `frames[i].world` (cells loaded, pending and being made, instances and slots, this frame's
+  added and removed instances and started and dropped cells, totals,
+  `poolFull`, `cpuMs`: the streaming's work on the frame thread, `originMoved`); `--world-offset X,Y,Z`,
+  `--origin-reach METRES` (0: the origin at the world's zero, to see what a float keeps there), the report's
+  `renderOrigin` (where it ended, how often it moved); `finalCamera` is in the description's coordinates.
+  `--world-hlod on|off` (off by default), `--world-drop PIXELS` (the prop world's `dropPixels`, 1); the report's
+  `world.hlod` (`meshes`, the `instances` they merge, `baseTriangles` of the cuts merged and `triangles` over all their
+  levels, `geometryBytes`, `built` or read, `seconds`) and every frame's `hlods`, `instancesHidden` (in an HLOD's
+  place), `instancesDropped` (small), `instancesTraced` (the rest, the HLODs among them).
+- **Measured** (RTX 5070, `prop_world`, `pathtracer,tonemap` at 960 x 540, `spp=1`, the camera moving 1.5 m a frame
+  for 600 frames from the first): the streaming's CPU time a frame, mean / 99th percentile / most, 0.007 / 0.05 / 0.42
+  ms at 2 km, 0.021 / 0.17 / 0.48 ms at 8 km, 0.027 / 0.22 / 0.52 ms at 32 km, 0.028 / 0.21 / 0.68 ms at 128 km
+  (16 thousand instances loaded at most, 18.5 thousand taken in and 2.5 thousand dropped over the run); the frame's CPU
+  time, mean, 1.90 / 1.96 / 1.94 / 1.98 ms. The streamed world's image against `--world-fixed`'s (1280 x 720, 96 frames
+  accumulated): PSNR 58.3 dB, the means equal to 5 digits.
+- **Render origin, measured** (RTX 5070, `prop_world` at 1280 x 720): 96 frames accumulated with the world 50 km out
+  (`--world-offset 50000,0,50000`: the origin at 50176, 50176, the GPU sees the village 176 m off from where it sees
+  it at home) against at home, PSNR 49.2 dB (the ray offsets, `OffsetRayOrigin`, differ by 1.8 mm in the paving's
+  2 - 3.5 cm gaps; with the former 1e-4 of the coordinates the 176 m alone gave 25.7 dB); with the origin at the
+  world's zero (`--origin-reach 0`) 22.3 dB, the contact shadows washed out. A camera moving 1 m a frame past the
+  reach (600 m: the origin moves at frame 56) against the same path with the origin pinned (`--origin-reach 1e9`),
+  frame by frame: the same until the move, then 54 - 60 dB (`pathtracer,dlss,tonemap`, render scale 0.667), 62 - 68
+  dB (`pathtracer,nrd,taa,tonemap`; 85 dB between them before) and 62 - 66 dB (`pathtracer,probe_gi,ssr,taa,tonemap`;
+  66 dB before); every frame's change from the last within 0.1 dB of the pinned run's, the move's frame too (a reset
+  would dip there).
+- **Dynamics across a move, measured** (RTX 5070, `prop_world` at 1280 x 720, real time, `spp=1`): 600 leaves in a 9 m/s
+  wind with the walker's feet among them, a thrown ball and a plume, the camera creeping 2 cm a frame across 512 m with
+  a reach of 100 m (the origin moves from 0 to 1024 m at frame 101), against the same run with the origin pinned: the
+  move's frame 62.1 dB with no pixel off by more than 16/255 (`pathtracer,dlss,tonemap`, render scale 0.667; the same in
+  every pixel before), 67.3 dB with 9 (`pathtracer,nrd,taa,tonemap`; 71 dB before, its runs differ that much), the next
+  five frames 56.5 - 59.1 and 60.1 - 64.9 dB with at most 17 pixels that far off, and every frame's change from the last
+  within 0.06 dB of the pinned run's: no jump and no trail. The runs drift apart slowly after it (50.4 and 51.4 dB by
+  frame 139): aircli's moving camera adds its steps in floats, which round differently on either side of the move (1.1
+  mm apart by then), and the walker's feet follow it. The leaves' states a frame after the move are the pinned run's to
+  0.06 mm (0.4 mm at most); the turbulent wind and the feet then amplify that (38 frames later 1.6 cm median, 9.7 cm
+  mean, none lost), where leaves at rest (no wind, no walker) stay within 0.03 mm. The ball keeps its path to 0.03 mm.
+- **Partitioned TLAS, measured** (RTX 5070, `prop_world`, `pathtracer,tonemap` at 1920 x 1080, `spp=1`, `--profile
+  --no-validation`, the mean of 300 frames after 150, two runs each): the camera moving 1 m a frame (cells in and
+  out, 16 thousand instances), the frame 7.39 / 7.40 ms against 7.30 / 7.30 with the TLAS built anew: tracing (the
+  path tracer's trace and ReSTIR GI passes) 1.3 - 1.5% slower, the TLAS's work 0.19 ms either way (`Clusters.TlasOps`
+  and the build against `Clusters.Instances` and the build); a still camera 8.90 ms both (the TLAS kept). The first
+  hits (`debugView=1`, no warm-up) of a still camera's frame 200 and of a camera moving past an origin move, frames 50
+  - 119, are the same in every pixel; 600 frames at 1.5 m a frame with an origin move (reach 300 m: it writes every
+  instance again, 14.8 thousand) ran under the D3D12 debug layer without an error. At 16 thousand instances building
+  the TLAS anew costs no more than changing it in place, so worlds keep the TLAS built anew by default, as Zorah does
+  (§8.22); the partitions pay where the instances are many more (Zorah with 346k: 0.37 ms against 1.30).
+- **HLOD and small instances, measured** (RTX 5070, `prop_world` at 1920 x 1080, `pathtracer,tonemap`, real time,
+  `spp=1`, the mean of the frames after 30): a still far view (from -1500, 50, -1500 across the world) traces 6532
+  instances without either, 3314 with the HLODs (13 in the place of 3231 instances), 6266 with the small ones out (266)
+  and 3116 with both; the frame takes 7.72 / 7.93 / 7.74 / 7.94 ms. With the HLODs the trace and ReSTIR GI passes are 2%
+  slower (7.74 against 7.58 ms: an HLOD's cut is finer than its instances' far cuts would be), the cluster passes take
+  0.06 ms more (`Clusters.Seed`, `Traverse`), and they hold 1.13 million resident triangles against 126 thousand (CLAS
+  23.6 against 2.6 MB, geometry 17.7 against 2.0 MB): merged objects simplify no further than a closed solid each, where
+  an instance's far cut is its mesh's coarsest levels, shared by all its instances. A flight 40 m up at 4 m a frame for
+  450 frames (from -1800, 40, -1800) traces 4549 instances on average against 7938 (6468 against 12254 at most), with 41
+  switches; the frame 7.80 against 7.56 ms on average (8.95 against 8.79 at most), the TLAS's build 0.174 against 0.177
+  ms. The switch's image error, in first-hit albedo (`debugView=2`) accumulated over 256 frames: the far view with HLODs
+  against without, 54.9 dB, 0.17% of the pixels off by more than 2/255 and 0.009% by more than 16/255 (the most a switch
+  can show); the small instances out, 61.6 dB and 0.02%; both, 54.3 dB. The flight ends with 20 HLODs and 335 instances
+  out where a still camera there has 24 and 201 (the hysteresis); its image held for 450 frames against the still
+  camera's, 58.7 dB (60.2 dB without HLODs and drops: the accumulations' noise), 0.40% of the pixels over 2/255 either
+  way. Single frames of the moving camera against still ones at the same places: 48.4 dB with both, 48.6 dB without (the
+  jitter's floor).
+- **Limits**: clustered instances only (the meadow, lights and volumes are the scene's own); the slots are sized at load
+  (a cell that finds no room waits, `poolFull`); a cell past its level's most is cut, with a warning; the CPU reference
+  renders no clustered meshes; a partitioned TLAS has as many cells' partitions as `CellCapacity` (a cell that finds
+  none free waits like a full pool). A probe GI cascade whose voxels do not divide the step into whole multiples of 128
+  starts again where the origin moves. The HLODs are made for the whole world at load and kept in memory with its
+  geometry (97 MB for the 4 km prop world, which goes without them past 8 km): a larger world would make them with its
+  cells. An HLOD holds the triangles of its instances' cuts, where the instances' far cuts share their meshes' coarse
+  levels: in the prop world it halves the TLAS but costs memory and some 0.2 ms (measured above), so it makes none
+  unless asked.
+- **Validation**: `World_CellsNearAPointAndThePoolsBound`, `World_ValidateNamesTheProblem`,
+  `World_PropWorldIsTheSameEveryTime`, `World_StreamsAroundTheCameraHeadless` (cells in and out with the camera, a
+  still camera changing nothing, the hysteresis), `World_SlotsGivenBackWaitBeforeReuseHeadless` (the quarantine),
+  `World_RenderOriginFollowsTheCameraHeadless` (the grid, the camera's place kept, no cell in or out at a move, reach
+  0, a scene without a world), `World_RenderOriginKeepsTheHistoriesHeadless` (probe GI's cascades kept, or started
+  again where the step is no whole number of their voxels), `World_CellsTakePartitionsHeadless` (a partitioned TLAS:
+  the cells' partitions, cells in and out twice, a move of the origin, a still camera keeping the TLAS),
+  `World_HlodsMergeTheCellsCoarseLevels` (a world of spheres: each HLOD the six spheres' cuts, its raised errors and
+  bounds, the cache read back the same and built again for other instances), `World_HlodsTakeTheirCellsPlaceHeadless`
+  (HLODs in and out with the camera, in both TLAS kinds), `World_SmallInstancesLeaveTheTlasHeadless`,
+  `World_RenderOriginMovesBodiesAndVolumesHeadless` (`Dynamics.Shift` in the frame after a move only, the volumes'
+  tables moved, the balls read back keeping their places); on the GPU, the streamed image against `--world-fixed`'s,
+  the world 50 km out against at home, a moving camera's frames against the pinned origin's (with leaves, a ball and
+  a plume too), the partitioned TLAS's first hits against the TLAS built anew, the HLODs' images against the
+  instances', a flight's against a still camera's.
+
+### 8.30 Terrain
+
+Ground made from heightfields: a square grid of heights drawn and traced as clusters made at run time (DXR cluster
+templates, `RHIDevice.h`'s `ExecuteClusterOperations`) rather than meshes built offline. Files: `renderer/Terrain.h`
+(the heightfield, its quadtree, the cut, the CPU queries, the procedural world and its layers), `TerrainSettings.h`,
+`shader/TerrainShared.h` (layouts), `shader/TerrainAccess.hlsli` (a hit's triangle), `shader/TerrainSample.hlsli` (the
+virtual texture), `TerrainErosion.h` (the erosion, public for its tests), `src/renderer/src/Terrain.cpp`,
+`TerrainGenerate.cpp`, `TerrainErosion.cpp`, `TerrainLayers.cpp`, `PortableMath.h`, `TerrainScene.*` (the frame's
+passes), `TerrainScenes.cpp`, `shaders/TerrainVertices.hlsl`, `TerrainBake.hlsl`; tests `tests/TerrainTests.cpp`.
+
+- **Heightfield** (`Terrain`, `SceneDesc::terrain` with its `terrainMaterial`): `(8 << levels) + 1` samples a side,
+  `uint16` heights (`heightBase + value * heightStep`, 1/32 m by default) every `spacing` metres from
+  `(originX, originZ)`, and up to five material layers (`TerrainLayer`). A scene holds one terrain, beside its
+  instances (with or without clustered meshes); it is the scene's last instance (`kInstanceTerrain`, after a world's
+  slots, §8.29; its vertices in the description's coordinates, its transform a translation to the render origin), in
+  the TLAS with every other.
+- **Quadtree and errors**: a node of level l (0 the finest) covers 8 x 8 quads of 2^l samples: one cluster of 81
+  vertices and 128 triangles. Its error is the largest vertical distance between the full-resolution heights it covers
+  and its triangles (whichever of its templates it takes), raised to its children's: errors never fall up the tree
+  (`Terrain_NodeErrorsAreMonotoneAndBoundTheSurface`). Its bounds: the height range of its samples and the sphere around
+  them.
+- **The cut** (`TerrainCut::Select`, on the frame thread, 0.2 - 0.6 ms for 3000 - 3700 nodes): the coarsest nodes whose
+  error the camera cannot see, the clustered meshes' test (`ClusterFineEnough`, `ClusterErrorAngles` with
+  `ClusterSettings::lodPixels`, `--lod-error`) and their memory-driven scale (`NextClusterLodScale`; the report's
+  `lodScale`), split only where their pages are resident and the frame's budget (`newNodesPerFrame`, counting only nodes
+  new to the cut: a node the last cut split needs no slot, `TerrainCut::WasSplit`) has room, then restricted: nodes are
+  split until no two neighbours differ by more than a level. One scale for the terrain and the clustered meshes: the
+  terrain cuts at `ClusterStats::lodScale` (the clusters' scale of the frame before, its passes coming first) and
+  reports the share of its fuller pool its cut needed (`ClusterScene::ReportLodFill`; `neededFill`: slots, or the pages
+  where the pool cannot hold them all; 1 when either ran out); `UpdateLodScale` takes the coarser of the two sides'
+  steps from the same scale and hold, so the scale grows when either side fills and comes down only as far as both have
+  room, both settling together. Without clustered meshes the terrain keeps a scale of its own the same way. A node's
+  sides next to a coarser neighbour take every second
+  vertex (the neighbour's): one of 16 templates per node, by the set of such sides (`TerrainTemplateTriangles`, 128 - 4
+  per stitched side triangles). Every edge of the cut is then made of the same vertices on both sides, made from the
+  same samples by the same arithmetic: the surface is closed without skirts, bit for bit
+  (`Terrain_CutsAreRestrictedAndWatertight` checks every pair of neighbouring clusters of random cuts, across levels).
+- **Height pages** (`Terrain::FillPage`): 128 x 128 quads of a mip (every 2^m-th sample, copied, never filtered: a
+  vertex two levels share reads the same value from either page) with a sample of apron on each side (131 rows of 132
+  `uint16`, 34 KiB), streamed by need into a pool (`pagePoolBytes`, 256 MiB: 7710 pages, never more than the terrain
+  has: the whole 8 x 8 km world is 5465 pages, 181 MiB) through the frame's upload memory, `pagesPerFrame` at most, the
+  least recently used evicted. A node is only split when its children's page is in.
+- **Clusters** (`TerrainScene`): the 16 templates are built once (`BuildClusterTemplates`); a node entering the cut
+  gets a slot (`maxNodes`, 32768) and its vertices are made on the GPU from its page (`Terrain.Vertices`: positions
+  and the samples' smooth normals, central differences 2^l samples apart, 16 bytes each), then its CLAS is
+  instantiated from its template (`Terrain.Clas`, `InstantiateClusterTemplates`, the geometry index its slot); a node
+  whose neighbours changed level takes another slot, made again from another template (`restitched`). The slots nodes
+  leave rest, their vertices and words kept, before another node takes them (`resting`): 64 frames while the pool has
+  room, else until those resting longer are taken, and into the next frame unless the pool cannot hold both the cut
+  and the nodes leaving it (a cut that fits is never refused for them). ReSTIR rebuilds earlier frames' hits and its
+  samples' secondary vertices from slot and triangle (`LoadSurface`): a slot taken in the frame it was freed, or a
+  template changed in place (it numbers the triangles otherwise), turned them into another node's triangles, anywhere
+  in the world, under a moving camera. One cluster BLAS of the whole cut is built again in every frame the cut changes
+  (`Terrain.Blas`, for a fast build: 0.131 ms + 0.0026 ms per 1000 clusters on a 5070, fitted over walking and flying
+  cameras with 3000 - 15200 clusters; a fixed cost of the build dominates), then the TLAS (DynamicScene's or the
+  clustered meshes' build when the scene has them, else `Terrain.BuildTlas`). `Terrain.Ready`, the last of its passes,
+  writes the TLAS's token (`slots::kSceneTlasBuilt`) in every frame that wrote the terrain: the compute queue's tracers
+  (the volumes' shadows and probes, §8.13) wait only for that token and read the terrain's buffers untracked, and in
+  frames that baked or wrote the header without a TLAS build they overlapped `Terrain.Bake` and `Terrain.Ready`. A
+  hit's primitive index is
+  `slot << kClusterTriangleBits | triangle`: `TerrainAccess.hlsli` finds its three vertices through the slot's word
+  (level, template) and the template's indices in the info buffer, for the path tracer, ReSTIR, shadows, reflections
+  and the dynamics alike.
+- **Materials** (`TerrainBake.hlsl`, `TerrainSample.hlsli`): a runtime virtual texture, a clipmap of `vtLevels` (13)
+  levels of `vtResolution`^2 (1024^2) texels round the camera, level k's texel `vtTexel * 2^k` (1/256 m: level 0
+  covers 4 m, a texel 4 mm, sharp at a step; level 12 the whole world), two RGBA8 arrays (albedo and roughness; the
+  normal's x and z, occlusion): 104 MiB. Each level's window moves in steps of 64 texels; the texels it uncovers (8 x 8
+  tiles, a thread group each, `bakeTilesPerFrame` at most; a level moves only once all its new tiles fit, the coarse
+  levels first) are baked from the layers (grass, soil, rock, scree, snow; tiled textures with normal maps, made
+  procedurally, `TerrainLayers.cpp`) blended by slope, height, hollows and noise (snow on all but the steepest faces
+  above the snow line, rock on the steep slopes below it, scree among alpine grass and below cliffs; rock projected
+  three ways on cliffs; no painted splat map: the noise plays its part), the blend sharpened by the layers' heights (a
+  layer within 0.12 of the best score shows; the scree's stones count most, so that grass grows between them, never
+  over them), varied over hundreds of metres (drier and lusher grass, the rock's tone and faint beds), with the normal
+  of the full-resolution heightfield (interpolated from its samples) under the layers'. A planar layer is read at two
+  scales (the second 2.7 times larger and turned), and where the second's surface stands higher (raised in patches) it
+  shows, colour, height and normal together: one stone over another, not two images mixed.
+  The scree (`MakeScree`) is a heap of angular stones, compared with photographs of scree fields: about 17000 convex
+  blocks a tile (outlines of 5 - 8 edges around stretched ellipses, sides of 50 - 70 degrees, tops of 1 - 3 tilted
+  facets; platy to blocky) in seven octaves of sizes from 45 cm across to 3 cm (the bake's second scale adds blocks of
+  a metre and more), each octave covering about half the ground, the larger ones gathered in places and missing in
+  others; most lie on the grit, partly sunk, a few rest on stones already there, and the highest surface shows (so the
+  stones' order does not matter, and the tile is made in parallel). Each stone has its tone, each face its own, a few
+  fresh fractures, worn edges, dirt and shade where it meets what it lies on, lichen on some; the folds between stones
+  are smoothed over 3 x 3 texels (their normals stepped along the texels).
+  Shading reads it once, at the level the hit's footprint asks for (the ray cone of `kSurfaceDetail`), blended with
+  the next, falling back to the finest level whose window holds the point; deeper path vertices read level 7 or
+  coarser (half a metre a texel, always resident). Without layers (`TerrainLook::plainOnly`, the validation scenes) the
+  terrain is its plain material with the vertices' normals.
+- **Rasterized first surface** (§8.23): the cut is published on the blackboard (`slots::kTerrainDrawList`, count,
+  capacity, the info buffer and the vertex pool); `PathTracer.RasterCull` culls it like the clustered meshes' cut
+  (each slot's sphere in the info buffer, both passes of the occlusion culling, the sun's cascades) into the same
+  lists, and `RasterClusters.hlsl` draws a terrain entry from its vertices and template. The virtual shadow maps
+  (§8.32) draw the same cut into their pages: `PathTracer.VirtualShadowCull` culls each slot's sphere against the
+  pages to render (`kVsmItemTerrain`), `VirtualShadowDraw` draws it from its vertices and template. In frames that
+  compare the cut, a slot new to it (its word and sphere hashed as a cluster's group: a slot names no node for long)
+  makes the rendered pages under it dirty by how far its surface may lie from what it replaced: its error plus that
+  of the last cut's node it lies in, else its parent's (children merged into it, another template), a half float in
+  the slot word's upper bits (`TerrainSlotChange`). A kept page may hold an earlier cut, so the lookup's bias adds both
+  cuts' errors (`slots::kTerrainShadowError`, twice the view's error angle), as it adds the clusters' shadow cut's.
+- **Motion vectors, debug views**: the vertices do not move (a move of the render origin moves the camera's history
+  with everything else, §8.29), so the camera's motion is the whole of it; debug views 1 (normals), 2 (base colour),
+  18 (clusters), 19 (levels: blue the full resolution) and 20 (triangles) show the terrain.
+- **Render origin** (§8.29): the terrain keeps everything in the description's coordinates (vertices, spheres, the
+  cut, height pages, the virtual texture's windows, the CPU queries) and moves its instance alone. A move writes its
+  InstanceData and TLAS instance (the translation minus the origin, exact on the 1024 m grid) with the regular
+  instances', through whoever builds the TLAS, which builds it again; no vertex, CLAS, BLAS, page or texel is made
+  again, and the cut and the bake see the camera where it was (the origin plus the camera, in double: a move is no
+  motion to the level-of-detail hold either). Shaders reading the terrain's data in its own coordinates take the
+  instance's translation off (`TerrainLocal`: the virtual texture's lookup) or add it (the slots' spheres in the
+  raster's and the shadow pages' culling); hits, raster and shadow pages go through the instance's transform like
+  every other instance's.
+- **CPU queries** (`Terrain`, thread-safe, for placing things on the ground): `HeightAt(x, z)` (on the finest level's
+  triangles), `NormalAt(x, z)` (smooth, interpolated between the samples'), `Drop(p, lift)` (p moved onto the ground,
+  `lift` above it), `Contains`, `MinHeight` / `MaxHeight`.
+- **The procedural world** (`MakeProceduralTerrain`, the scenes `terrain`, `terrain_ridge`, `terrain_vista`,
+  `terrain_boulders`): 8 x 8 km at 1 m (67 million samples), the same everywhere, made in about 2 s (24 threads): a
+  mountain range with plains and a wide valley around it, lower towards the world's border; 26 - 1120 m, snow from
+  880 m. Layered noise makes the large shapes (warped ridged octaves for the ranges), then an erosion shapes them as rivers and
+  slopes shape real ranges (`TerrainErosion.cpp`): on a grid of 32 m over the whole world, 80 steps of an uplift (where
+  the noise made mountains) against the stream power law (a river lowers its bed by K A^m S, A the area it drains, m
+  0.3: Braun and Willett's implicit solution along the flow, every step's depressions filled and the grid ordered by a
+  priority flood from the border), hillslopes no steeper than a talus angle (30 - 38 degrees as the ground's hardness
+  varies, up to 60% steeper higher up: rock faces) and creeping. Valleys branch up into every slope with spurs and
+  gullies between them (a noise alone made either smooth lumps or needles: slopes add up over its octaves). The
+  erosion's change is interpolated (a cubic B-spline: no overshoot, a valley's V stays one) into the second of three
+  passes of rising resolution (16, 4, 1 samples) that add the finer octaves (weaker on the rivers' floors), each
+  interpolating the last. Every value depends only on its place in the world (the eroded grid is the whole world's,
+  made once), so a window of it (`windowX`, `windowZ`, `windowQuads`) has the same heights. The sky's viewer stands at
+  the camera's height above sea level (`Sky::altitude`), so that the air in front of the distant slopes below the
+  horizon is right.
+  Every platform makes the same bits (built-in scenes must give the same images, `Scene.h`): the world and its layers
+  use float arithmetic, `sqrt`, `floor` and their own powers, logarithms, sines and cosines (`PortableMath.h`: series
+  in double made of + - * / and exact scaling, where the C library's `pow`, `log`, `sin` and `cos` may round
+  differently between compilers), never a library's, and no multiply-adds the compiler fuses (`-ffp-contract=off` on
+  GCC and Clang; MSVC fuses only with `/fp:contract`); the boulders draw one random number a call (a call's arguments
+  are evaluated in an order each compiler picks). The erosion's priority flood keys a point by its height's exact
+  order and its index (a total order: any heap pops the same sequence, and every point after each lower neighbour, so
+  after its receiver; heights rounded to the key's 4 mm tied a filled flat's 1 mm steps, and points drained into
+  receivers already counted: a third of a flat's drained area was lost); its parallel parts (receivers, the
+  hillslopes' change, the table of drained counts' powers) gather per point, the same for any number of threads. The
+  erosion takes 0.35 s (the flood, sequential, 0.25 s of it). `terrain_boulders` strews 1135 clustered boulders (eight
+  shapes of 82000 triangles: flattened ellipsoids cut by planes and roughened, `AddBoulders`) over a hollow of the
+  world: a scene for the shared memory scale.
+- **Report** (`aircli render --report`): every frame's and the last frame's `terrain`: nodes and per level, made,
+  restitched and left this frame, slots resting, visited and forced nodes, whether the BLAS was built, resident pages
+  and the pool's capacity, pages uploaded, wanted and evicted, the pools' bytes (pages, vertices, CLAS, BLAS, virtual
+  texture), baked and pending tiles, `lodScale`, `slotFill`, `neededFill` (what the scale follows), triangles and the
+  CPU's milliseconds. Streaming warm-up (`--stream-frames`) and `clusterStreaming.settled` wait for the terrain too.
+  `--terrain-memory NODES[,PAGES_MIB]` sets its slots and page pool (small ones to watch the shared scale at work).
+- **Validation**: `terrain_patch` (512 x 512 m of the world as terrain) against `terrain_patch_mesh` (the same samples
+  as a plain mesh, `MakeTerrainMesh`, triangulated as the finest level): GPU images of both, noise-free (`debugView=1`
+  normals, `5` depth: equal but for silhouettes' samples) and lit; the mesh against `aircli reference` (the CPU path
+  tracer does not draw terrains: `aircli reference` refuses a scene with one). Tests:
+  `Terrain_TemplatesTileTheNodeAndStitch`, `Terrain_NodeErrorsAreMonotoneAndBoundTheSurface`,
+  `Terrain_CutsAreRestrictedAndWatertight`, `Terrain_CutsKeepToWhatRefineAllows`,
+  `Terrain_ProceduralWindowsMatchTheWorld`, `Terrain_QueriesFollowTheSurface`, `Terrain_NormalsSurviveTheirEncoding`,
+  `Terrain_TemplatesBuildAndInstantiateOnNull` (the Null device emulates templates and their instantiation, validating
+  every argument at submission), `Terrain_ScenePassesOnNull`, `Terrain_VirtualTextureBakesOnNull`,
+  `Terrain_RasterDrawsTheCutOnNull`, `Terrain_CutCompletesUnderItsFrameBudget`,
+  `Terrain_SharesTheMemoryScaleWithClusteredMeshes`, `Terrain_SlotsRestBeforeAnotherNodeTakesThem`,
+  `Terrain_RenderOriginMovesOnlyItsInstanceOnNull` (with each TLAS builder: a move uploads the instance and builds the
+  TLAS, nothing else; Terrain.Ready writes the token), `Terrain_VirtualShadowsDrawTheTerrainOnNull` (the cut drawn into
+  the pages, its new slots compared, a still camera idle again after a change and after an origin move); the erosion's
+  `Terrain_FloodLeavesNoPits` (every point after each lower neighbour, raised only by the lift, the border kept),
+  `Terrain_FlatsDrainToTheBorder` (flats ordered and drained whole) and `Terrain_ErosionKeepsItsBoundsAndSlopes`
+  (bounds, the border, the drained areas adding up, slopes within the talus limit, the same bits on 1 and 4 threads),
+  and `Terrain_ProceduralWorldIsTheSameEverywhere`: hashes of a small world's heights (which sample the eroded grid)
+  and the layers' textures, so that any change shows (check it, then take the new hash).
+- **Measured** (RTX 5070, 1280 x 720, Release; `vramBudgetBytes` 11.7 GB: nothing else held video memory): the terrain's
+  passes while the camera moves, one path a pixel (`aircli render --backend d3d12 --scene terrain --features
+  pathtracer,tonemap --frames 240 --set pathtracer.accumulate=0 --set pathtracer.spp=1 --profile --camera-motion
+  0,0,0.1,0.15`, walking; `--scene terrain_vista --camera-motion 0,0,4,0.2`, flying 650 m up at 4 m a frame): 0.12 ms a
+  frame walking (p95 0.19), 0.31 ms flying (p95 0.37): the bake 0.17 ms (17700 tiles a frame), the BLAS 0.13 ms in every
+  frame the cut changed, the CLAS instantiation 0.017 ms, vertices 0.003 ms, pages 0.003 ms; making the ground (pages,
+  vertices, CLAS, bake) 0.19 ms; the TLAS build 0.03 ms. 3000 - 3700 nodes (380000 - 470000 triangles) at a pixel of
+  error. Memory: height pages 181 MiB for the whole world (pool 256 MiB), the virtual texture 104 MiB, CLAS pool 196
+  MiB, vertices 40.5 MiB, BLAS 1.4 MiB. One scale (`terrain_boulders`, 120 frames, `--lod-error 0.25 --shared-levels 0`,
+  every boulder traversed): with `--cluster-memory 3` the clusters' fill (0.82) settles it at 1.28 and the terrain
+  follows (its own fill 0.44); with `--terrain-memory 4096` the terrain's (0.88) at 4.6 and the clusters follow; with
+  both and a camera moving 120 frames, then still, at 5.05, settled; the terrain cut at the clusters' scale of the frame
+  before in every frame. `terrain_patch` at full resolution (`--lod-error 0.001`: 4096 nodes of level 0, the
+  mesh's 524288 triangles) against `terrain_patch_mesh`: normals differ (by over 0.05) at 484 of 921600 pixels and depth
+  at 1663, all but 91 on silhouettes; lit (640 x 360, 256 paths a pixel) the terrain against the mesh 70.7 dB, both
+  against `aircli reference` of the mesh 49.9 dB (its noise), means within 0.02%. The rasterized first surface against
+  the traced one (`terrain_vista`, `debugView=1`, one path a pixel, 16 frames): 959 pixels differ, at silhouettes. A
+  camera moving 3 m a frame and turning (`--camera-motion 0,-1,3,0.2,0.05`, depth frames): no sky through the ground in
+  31 frames; a camera's last frame after flying 96 frames against a still camera's at its `finalCamera` (noise-free
+  normals, the same jitter): the same cut, 138 of 921600 pixels differ (19 walking).
+  The render origin (`terrain_vista` flying 4 m a frame at 960 x 540, `--origin-reach 600`: the origin stepped before
+  frames 31 and 139) against the same flight with `--origin-reach 0`: in every frame the same nodes made, BLAS builds,
+  baked tiles and pages; depth (`debugView=5`) over 1% apart in at most 2 of 518400 pixels around the move, traced and
+  rasterized, no sky through the ground; the shadow pages shifted, rendered none in the move's frame and started
+  nothing again. Shadow pages (`terrain --sun 8,125`, the range's long shadows, 1280 x 720, `debugView=8`, 64
+  accumulated frames) against traced shadows (`rasterShadows=0`): rmse 0.0013 (57.7 dB), the mean 0.1% brighter, all
+  of it along the edge of the shadow a distant ridge casts, where the cascades stretched over the view
+  (`shadowDistance=3000`; they reach 150 m, and rays do the rest) differ alike (56.8 dB, 0.14%: the filter's); after a
+  walk of 90 frames 57.6 dB. A still camera's frames are idle after the first; walking, 0.9 pages a frame are drawn
+  (18 at most), idle again 4 frames after the cut's last change. The shared scale under the motion rule (§8.22;
+  `terrain_boulders` walking 100 frames, then still): with `--cluster-memory 1` it held at 1.48 while walking and came
+  down to 1 once the camera had stood still; with `--terrain-memory 2048` it grew to 9.85, 10% a frame, and held; never
+  finer while moving, the terrain at the clusters' scale of the frame before in every frame, the pages idle once it
+  settled.
+- **Limits**: no geomorphing (a node's change moves the surface by its error, at most `lodPixels`); the BLAS is built
+  whole whenever the cut changes, and splitting it would not pay: a frame's change touches regions holding 4 - 7% of the
+  cut's clusters at 512 m a region (1% at 128 m; walking and flying, 3000 - 15200 clusters), but most of a build's cost
+  is fixed (0.131 ms, whatever the count), which a build of the changed regions' BLASes would still pay: it would save
+  at most the clusters' part, 0.008 ms at 3100 clusters and 0.04 ms at 15200, for hundreds of TLAS instances; one
+  terrain per scene, its heights fixed after loading; D3D12 with DXR clustered
+  geometry only (elsewhere a scene with a terrain is refused, like clustered meshes); the CPU reference does not draw
+  it; the layers are procedural, and a DEM could come through `Terrain`'s constructor but none is fetched.
+
+### 8.31 Vegetation: trees from photos, placement by rules, raster grass, opacity micromaps, leaf aggregation
+
+Trees and shrubs are assets made from photos; where they stand is a pure function of a cell, a seed, biome rules and
+the ground, so nothing about them is stored; grass is made every frame around the camera in the rasterized first
+surface and never enters the TLAS. The trees are clustered meshes (levels of detail by leaf aggregation, opacity
+micromaps on their cut out clusters) and stream with a world's cells (§8.29) over a terrain (§8.30): `terrain_forest`.
+
+- **Species assets** (`python3 tools/air.py fetch-scenes vegetation`, into `.deps/scenes/vegetation`, never
+  committed; `tools/blender/trees`): six photos from Wikimedia Commons (CC0, public domain, CC BY; `photos.json`
+  records each one's URL, sha256, author and licence, `CREDITS.txt` lies next to the output) made into
+  `vegetation.glb` in Blender (`build_trees.py`, a minute). Leaves are cut out of the photos (`treephoto.py`: the
+  background's statistics, cuts between touching leaves, a clipped half mirrored), their other side derived (an
+  upper side from an underside photo and back), recoloured into looks and packed into atlases with alpha (oak 2048 x
+  1024, four leaves; hazel 2048 x 512, two); bark and turf are cropped, evened out and made to repeat (Efros-Freeman
+  seams, the second one ending where it starts: a free end broke the sideways repeat in the tile's top eighth), with
+  normal and roughness maps from their relief. Branches grow by space colonization (Runions et al.
+  2007, `treegrow.py`) into crown envelopes of a main ellipsoid and lobes (`species.py`), their radii by the pipe
+  model, tubes along rotation-minimizing frames; each root grows along its heading until the crown's points pull it
+  (a hazel's stems from one stool: when the first pull stopped all the others, Hazel_A grew 2 of its 16 stems, 0.14
+  m in radius); leaves are flat cards fit to each leaf's blade, in clusters at twig
+  tips and on spurs, drooping with their length, their normals leaning with their fold. Three oaks (`Oak_A` 154k bark
+  + 299k leaf triangles, `Oak_B` 98k + 188k, `Oak_C` 47k + 101k) and two hazels (`Hazel_A` 20k + 32k, `Hazel_B` 9k
+  + 18k), a meadow material (`Ground_Meadow`, a quad as wide as its texture spans). Leaf materials are glTF MASK
+  (cutout, foliage) with `airender` extras: `undersideOffset` (a back face reads the atlas this much further along u:
+  the underside beside the upper side, cut out alike; `Material::undersideOffset`) and `translucency`.
+- **Translucency** (`Material::translucency`, `MaterialData::translucency`): a thin leaf or blade lets the sun's
+  light through from behind, diffusely. The sun's next event estimation takes it (Integrator.hlsli: a sun direction
+  behind the surface is shadow-tested from the back side; its MIS weight is 1, the BSDF never samples transmission);
+  the sky's light through leaves is left out, and the CPU reference does the same. What goes through is bounded by
+  what the surface does not reflect (`LeafTransmittance`, Bsdf.hlsli): per channel min(rho t, (1 - E_s(mu)) (1 -
+  rho)) (1 - metallic), rho the base colour, t the translucency, E_s the specular lobe's directional albedo at the
+  cosine mu. The diffuse lobe reflects at most (1 - E_s) rho, so reflection and transmission together stay within 1;
+  before, rho t came on top of a full reflection, rho (1 + t), over 1 for bright leaves. A leaf's dark green (rho
+  about 0.12) keeps all of rho t, a white furnace lets nothing through (`Bsdf_LeafScattersNoMoreThanItReceives`).
+- **Placement** (`renderer/Vegetation.h`): `PlaceCell(cell, seed, rules, ground)` returns the plants whose foot lies
+  in the cell (default 256 m), ordered by species and key, and depends on nothing else: a world streamed in cells
+  (any cell, in any order, on any thread) and a scene made at once place the same plants, and every platform the
+  same bits: positions are doubles, the transcendental functions PortableMath's (`PortableLog`, `PortableExp2`,
+  `PortableSinCos`: the C library's differ between platforms in the last bits), and every random draw a statement of
+  its own (the order in which a call's arguments or an operator's operands are evaluated is the compiler's to choose);
+  `Vegetation_PlacementIsTheSameEverywhere` holds the hashes of a placement on level ground, on a terrain and of its
+  instances' rotations. Per species
+  (`SpeciesRule`, larger species first): candidates scattered over a world-aligned grid of squares (a Poisson count per
+  square from its density, position, form, yaw, scale and priority from a hash of the seed, species and square); kept
+  where the density map allows (patches of `cover` of the land, `patchSize` across, faded in by `patchiness`, times
+  the optional `BiomeRules::density` function: clearings, roads, a terrain's masks), the ground's slope
+  (`maxSlope`) and altitude; thinned to `spacing` by Matern's second hard-core process (a candidate stays unless one of
+  higher priority lies within reach) and kept `clearance` from earlier species' plants. Candidates beyond the cell's
+  border within the reach of every later rule take part, so neighbouring cells keep their distances across borders.
+  The ground is a `GroundQuery` (height and upward normal under x, z): `PlaneGround`, `MeshGround` (rays straight
+  down through a grid of a scene's triangles, the highest hit; the instances it uses chosen by a predicate), or
+  `TerrainGround` (a terrain's `HeightAt` and `NormalAt` where it `Contains` the point, §8.30).
+  `LoadVegetation` adds the asset's forms to a scene as meshes and materials, `AddPlants` instances of them.
+- **The `forest` test scene** (by name; left out of the scene lists): a meadow on rolling ground 640 m wide (a steep
+  knoll, a level plain beyond to the horizon) under a physical sky, oaks in groves (10 m apart, below 22 degrees of
+  slope) and hazels in patches 4 m off the oaks (some 5400 plants, 0.97 M triangles of forms); a clearing round the
+  camera. Close view: the scene's camera; wide view: `--camera 60,25,90,-20,8,-40,50`. Its trees are clustered
+  meshes (Clustered trees, below); `forest_mesh` is the same forest of plain mesh instances. Without the assets: the
+  meadow alone (and a warning).
+- **Raster grass** (`pathtracer.grass`, on with `pathtracer.raster=1` where a material's `Material::grass` is above 0;
+  `Grass.h`): blades made every frame by mesh shaders into the visibility buffer after PrimaryRaster's passes, over
+  0.5 m patches within `grassRadius` (45 m) of the camera. A ground map (512 x 512 texels of 0.2 m around the camera,
+  addressed by world texel modulo its size so it scrolls without copies) holds per texel the height, normal, albedo
+  and grass density of the first surface below that is not steep, from rays straight down; only the texels the
+  camera moved over are traced again, all of them when the scene changes. `PathTracer.GrassCull` turns each patch
+  in the frustum (its box with room for its blades' height and lean: blades rooted below the view lean into it) into
+  mesh shader groups of its level of detail (blades of 4, 3, 2 and 1 segments by distance;
+  `grassDensity` blades per m^2 within `grassFullDistance`, beyond fewer by the square of the distance and wider by
+  its 1.5th power, faded out before the radius); `PathTracer.GrassBlades` makes a group's blades in groupshared memory
+  and draws them with ids (x: a bit above every instance, the patch's x and level; y: its z, the blade, the triangle).
+  A blade is a quadratic curve from its root (position, height, width, facing, lean, colour from a hash of patch and
+  blade) bent by the wind half way up (`WindField.hlsli`, the scene's wind on its time step, `GpuScene::timeStep`;
+  the frame before's phases for motion vectors) and by the trample map; its normals lean out towards its edges, its
+  colour takes the hue of the ground's albedo under it (the turf photo) at a leaf's lightness, varied per blade,
+  darker towards the root, some with drying tips or dry, a lighter midrib, and it lets `grassTranslucency` of the sun
+  through. The trace kernel and the ReSTIR passes make a hit blade's triangle again from its ids with the same code
+  (`GrassBlade.hlsli`, `GrassSurface.hlsli`: `LoadSurface` and `RasterHit` branch on the bit), so all agree on every
+  vertex. Rays never see blades: the ground's material under them is their proxy, in the same colours.
+- **Trampling**: a trample map (256 x 256 texels of 0.125 m around the camera) rises again over some 15 s and is
+  pressed by the dynamics' colliders (`slots::kDynamicsColliders`, §8.28: balls as deep as they come into the blades;
+  the walker's feet stand for its legs, which part the whole sward 0.14 m around them), away from them and along
+  their motion; pressed blades lie flatter. The colliders are there in frames the dynamics step.
+- **Ground map**: a texel's ray straight down takes the first top of something that is not steep, past undersides
+  (by the vertex normals) and steep sides, and past a top without grass more than a metre above the next top (a
+  branch, a roof: grass grows under trees), but not into a solid (a closed mesh's top entered and not left: none
+  inside a boulder). Across a step of more than 0.3 m between texels the blades take the texel they stand in, not a
+  blend (no blades standing in the air at a table's edge). A hit's triangle is decoded by the code every shader
+  shares (`HitTriangle` in GrassMaps.hlsl: a clustered mesh's by `ClusterLoadTriangle`, the terrain's by
+  `TerrainTemplateTriangle`, §8.30); on a terrain the grass grows where its own texture shows grass, not its soil,
+  rock, scree or snow.
+- **The render origin** (§8.29): the ground and trample maps are addressed by world texel modulo their size and
+  their windows kept in whole texels relative to the render origin; when it moves (steps of 1024 m: 5120 and 8192
+  texels, multiples of their sizes) the windows move by as many texels, so the storage keeps its world texels and
+  nothing is traced again or lost (pressed grass stays pressed). The wind is placed by the scene's origin (the same
+  offset as the dynamics'), so the blades' sway does not jump either.
+- **Wind**: the blades follow the scene's wind through a low pass: each wave of the field is weakened by how fast it
+  changes at a point, as a spring of 1.2 Hz responds (`BladeWind` in Grass.cpp): unfiltered, the smallest eddies
+  shook the blades at 7 Hz and more, a new pose every frame, which DLSS smeared. Moving blades under DLSS at
+  `spp=1` stay softer than still ones.
+- **Opacity micromaps** (DXR 1.2; `renderer/OpacityMicromaps.h`, `rhi::OpacityMicromapArrayDesc`; on where
+  `DeviceCaps::opacityMicromaps`, `aircli --no-opacity-micromaps` turns them off): per triangle of a mesh whose
+  instances all cut out alike (one texture set, cutoff and `uvScale`; plain textures, not neural ones), the opacity of
+  its 4^level micro-triangles in four states, baked on the CPU at load from the alpha the test reads (mip 0, bilinear,
+  repeating): opaque where every texel the filter can blend there (0.05 texel wider) reaches the cutoff, transparent
+  where none does, unknown between. A micro-triangle spans some 2 texels (level 8 at most, every level lowered until
+  the states fit 128 MiB); a triangle in one state throughout takes a special index, and identical micromaps are
+  stored once (the forest's 638k leaf triangles are copies of its atlases' cards: 10 micromaps, 0.2 MiB; sponza's 35k
+  cutout triangles: 3781, 2.4 MiB). `Scene::Upload` builds the array before the BLAS, whose cutout geometries link it
+  (OMM triangles, not opaque); their instances force no opacity (a forced non-opaque instance would make the opaque
+  micro-triangles candidates again), other cutouts stay forced non-opaque, the rest forced opaque. Traversal commits
+  the opaque micro-triangles and skips the transparent ones without a candidate; only the unknown ones (4% of the
+  forest's) reach `AlphaCutsOut`, whose answer decides as before. Queries that force non-opacity to take every
+  triangle (`FirstOpaqueHit` of the volume shadow maps, debug view 6) skip transparent micro-triangles too: cutouts
+  shade the volume shadow maps in their shape, not as quads. Debug view 22 counts the alpha tests of the camera ray
+  and its sun shadow ray: per pixel 0.91 on the forest, 0.04 with micromaps (wide view 1.11 and 0.05, sponza 0.078 and
+  0.016); the trace pass took 7.8 and 4.8 ms at 1280 x 720 (`pathtracer,dlss,tonemap`, `raster=1`, `spp=1`; with
+  traced camera rays 6.6 and 4.0 ms), sponza's 4.4 and 4.0 ms; the forest's acceleration structures 9 MiB more. The
+  images agree but for ties: of the wide view's 921600 base colour pixels (4 frames) 34 changed, 30 of them at the
+  same distance (the other BLAS takes the other triangle where a ray meets a shared edge or crossing leaves). Clustered
+  meshes take them too (Clustered trees, below).
+- **Leaf aggregation** (`ClusterMeshPart::leafCards`, `renderer/src/ClusterLeafCards.h`; per glTF mesh by
+  `airender.leafCards` in its extras, which `build_trees.py` writes on the plants' meshes): a clustered mesh so marked
+  has the levels of detail of its cut out (MASK) primitives made by aggregating their cards, not by simplifying them. A
+  simplifier drops whole cards or welds them into shards and counts a vanished leaf's error as its size: on the oaks its
+  levels kept 57, 31, 17, 9 ... 1% of the leaf area at errors that stayed near 0.1 m, so a distant crown went bare.
+  Pieces (triangles joined by shared positions, half a cluster at most, else the part is built as any other) are
+  ordered along a k-d tree of their centres; clusters are runs of them, groups runs of 16 clusters. Within a group,
+  halving the cards along their longest extent pairs them; of a pair the larger card stays, scaled by
+  sqrt((A1 + A2) / A1) about its centre and moved to the pair's area-weighted centre, so a level holds about half the
+  cards and all of their area (the canopy keeps its coverage; an aggregate keeps its card's normals and texture
+  coordinates, `Cluster_LeafCardsKeepTheirTextureCoordinates`). A pair over twice the median error of its group's
+  pairs stays apart. An aggregate's error is its distance from the part's own cards it stands for, both ways (their
+  vertices from it; its vertices and the middles of its triangles and edges from the nearest of them), so a cut at
+  an error moves no card further; a group's error is never below its clusters'. The levels go through clodBuild's
+  callbacks: the builder writes, measures and trees them as any other part's. Unmarked meshes are built as before, so
+  existing caches stay valid (marking a file changes its stamp, and so its cache's fingerprint). On the forest's asset
+  (its export as a .gltf beside its buffer, which the cluster import needs; `aircli clusters`, whose
+  `levels[].partAreas` holds each part's area per level): the oaks' leaves halve level by level at 100% of their
+  area, Oak_A's 453k triangles (299k of leaves) down to 104 in 12 levels, group errors (median) 0.10, 0.17, 0.24,
+  0.35, 0.50, 0.71 m, the whole asset's 0.97 M triangles in 1.5 s.
+- **Clustered trees** (`ClusterVegetation`, `renderer/Vegetation.h`): each form (three oaks, two hazels) is a
+  clustered mesh made in memory from the asset's meshes (`LoadVegetation` reads the .glb, so the glTF cluster import
+  and its external buffers are not involved), its parts bark and leaves, the leaves aggregated by their cards (Leaf
+  aggregation, above), and cached in `vegetation_clusters/vegetation.clusters` under the scene assets (the forms
+  built in parallel when the cache does not hold them, 1.5 s). The forms' materials follow the first form's
+  (`VegetationLibrary::clusterMaterialBase`, every plant's material base); distant instances share levels of a
+  mesh built once (§8.22: 17 shared levels of the five forms, 362 clusters). Cut out clusters are non-opaque in their
+  CLAS, so the alpha test runs on them as on meshes; the rasterized first surface and the virtual shadow maps cut
+  them out in their pixel shaders by the texture coordinates and material the mesh shader passes them: reading the
+  geometry pool in a pixel shader raced with DirectStorage's writes of groups streaming into it (validation errors),
+  so only compute and mesh shaders read it. At 1280 x 720 (`pathtracer,dlss,tonemap`, `spp=1`, RTX 5070; every part
+  at its measured errors) with `raster=1` the close view took 24.9 ms a frame instead of the meshes' 41.7 (the
+  visibility pass 7.9 ms instead of 28.6, the trace pass 8.1 instead of 6.2), the wide view 26.2 instead of 51.0
+  (visibility 10.0 instead of 39.0); with traced camera rays 16.6 instead of 12.0 (the trace 7.3 instead of 5.2: a
+  cluster BLAS of foliage traces slower than the meshes' BLAS). The whole forest is resident (69 MiB of geometry, 59
+  of CLAS, in pools of 1.6 times every group's bytes, §8.22); the process takes 2.8 GiB of video memory, the meshes'
+  1.2 - 1.6.
+- **Opacity micromaps on clusters** (`SceneDesc::clusterMicromaps`, `ClusterOpacityMicromapSet`): baked on the CPU
+  at load from every level's cut out clusters (`ClusterGeometry::GroupGeometry`), their texture coordinates decoded
+  as the GPU decodes them (`ClusterDecodeUv`). A triangle's key is its corners on a grid of 1/16 texel and the bake
+  widens each micro-triangle's box by 1/16 texel, so the one micromap of a key holds for every triangle with it.
+  `BuildClas` arguments link them (an array, a 32-bit index per triangle) and the CLAS and cluster BLAS operations
+  allow them (`ClusterOpLimits::opacityMicromaps`, D3D12 `ALLOW_OMM`); without `DeviceCaps::opacityMicromaps`
+  (or with `--no-opacity-micromaps`) none are made. The forest: 1353712 cut out triangles of all levels, 20
+  micromaps in 0.3 MiB (49% of the micro-triangles opaque, 47% transparent, 5% left to the alpha test), baked in
+  0.3 s. Alpha tests per pixel (debug view 22) fell from 1.19 to 0.042 (the meshes': 0.89 and 0.036), the trace pass
+  from 10.4 to 7.3 ms with traced camera rays and from 12.6 to 8.1 with `raster=1`; in the terrain forest's wood
+  (`raster=1`, 1280 x 720) the frame from 44.0 to 36.7 ms, its trace pass from 18.1 to 12.5, its alpha tests from
+  1.98 to 0.075 per pixel. Of the wide view's 921600 base colour pixels (4 frames) 9 changed.
+- **A forest on the terrain** (`terrain_forest`, `terrain_forest_edge`, `terrain_forest_vista`; by name, left out of
+  the scene lists): the terrain's world (§8.30) with oaks in woods over its valleys and lower slopes and hazels in
+  their understorey and along their edges (`TerrainForestRules`: oak stands in patches of 420 m over 62% of the land,
+  below 24 degrees of slope, thinning out over the 140 m below the tree line's approach; hazels in patches of 90 m,
+  3.5 m off the oaks). The plants are a world of cells (§8.29) whose `WorldCellSource` is a `VegetationCellSource`
+  on a `TerrainGround`: level 0's cells (256 m) hold the hazels, loaded within 600 m, level 1's (512 m) the oaks,
+  within 2.4 km (at most 1024 plants a cell, 98304 in all). A cell's plants are placed when it is made, on a worker,
+  as clustered instances relative to its corner (the difference taken in doubles), so the frame thread's work does not
+  grow with the world: the world's 0.05 - 0.10 ms a frame (at most 0.45) while cells stream. Views: in the oak wood on
+  the valley's floor (`terrain_forest`: 116 cells, 43201 plants), on the meadow where the wood begins, the wood
+  filling the valley below (`_edge`: 34551), and from high on the range over forested valleys and ridges (`_vista`:
+  23587). Without the assets: the terrain alone. The render origin follows the camera in steps of 1024 m: a flight
+  over the canopy, 1.2 km along the valley at 6 m a frame (`--origin-reach 600`, `--cluster-validate`), moved it once
+  on the way, made 172 cells and dropped 34 (the world's work on the frame thread 0.12 ms a frame, at most 0.35),
+  without validation errors, and its last frame, 40 frames after it stopped, matched a still camera's at its
+  `finalCamera` (means 0.3% apart, 16 x 16 blocks 0.26 of 255 on average, none 12 apart); the grass's ground and
+  trample maps keep their world texels across the moves (The render origin, above).
+- **Performance** (1920 x 1080 under DLSS Quality: 1280 x 720 rendered; `pathtracer,dlss,tonemap`, `raster=1`,
+  `spp=1`, `--profile`; RTX 5070; 100 frames to warm the clocks, then the mean and 95th percentile of 150 frames'
+  GPU time, ms; a walk goes 0.1 m and turns 0.1 degree a frame, the flight goes 3 m; first surfaces: the visibility
+  pass with the clusters' cull, the late pass and the depth pyramid; full detail: every part at its measured errors).
+  No frame took twice the mean in any run, the frame thread worked 1.0 - 2.6 ms a frame, the world's part of it
+  0.05 - 0.10 (at most 0.45), and the video memory's pressure stayed at 0.28 - 0.39.
+
+  | View | Frame (p95) | First surfaces | Grass | Trace | ReSTIR GI | DLSS | Full detail: frame, first surfaces |
+  |---|---|---|---|---|---|---|---|
+  | `terrain_forest`, still | 34.1 (34.9) | 9.8 | 0.14 | 12.1 | 9.4 | 2.3 | 36.8, 12.5 |
+  | walking | 36.8 (38.8) | 9.4 | 0.47 | 12.5 | 9.6 | 2.3 | 39.1, 11.8 |
+  | flying over the canopy | 34.1 (40.1) | 10.5 | 0.55 | 8.6 | 6.4 | 2.3 | |
+  | through a 20 degree lens | 36.1 (37.0) | 10.6 | 0.07 | 13.3 | 9.4 | 2.3 | 36.9, 10.9 |
+  | `terrain_forest_edge` | 25.2 (25.7) | 9.6 | 0.15 | 7.1 | 5.8 | 2.3 | 28.9, 12.9 |
+  | `terrain_forest_vista` | 13.7 (14.2) | 2.4 | 0.03 | 4.1 | 4.7 | 2.3 | 14.1, 2.6 |
+  | `forest`, still | 23.5 (24.0) | 6.9 | 0.16 | 8.0 | 5.9 | 2.3 | 25.0, 8.4 |
+  | walking | 25.3 (26.5) | 6.7 | 0.29 | 8.5 | 6.2 | 2.3 | |
+  | `terrain_forest` at 2576 x 1683, scale 0.5 | 39.9 (40.6) | 11.2 | 0.14 | 14.3 | 11.0 | 3.0 | |
+  | walking | 42.3 (44.4) | 10.5 | 0.48 | 14.6 | 11.3 | 3.0 | |
+  | the terrain alone, the wood's camera | 9.7 (10.0) | 0.07 | | 3.1 | 4.1 | 2.3 | |
+  | aimed at | 16.7 | 4 | 1 | | | | |
+
+  The flight's virtual shadow maps took 4.1 ms (their pages rendered again as it passes). The first surfaces are the
+  cut's triangles: in the wood 674k clusters at a pixel's error, the visibility pass bound by the mesh shaders' work
+  on them. The bark's errors are weighed 0.5 (`ClusterMeshPart::errorWeight`, §8.22): its silhouettes look the same
+  at two pixels as at one (against full detail the images' means are within 0.12%, 0.6% through the 20 degree lens,
+  their local contrast, a 5 x 5 high pass, within 0.2%, their 16 x 16 blocks 0.25 of 255 apart on average at most; a
+  walk's frames change from one to the next as much as at full detail), and the first surfaces took up to 3.3 ms
+  less (2.6 in the wood). The leaves keep their errors: weighed 0.7, 0.5 and 0.35, the wood's visibility pass took
+  6.7, 5.0 and 3.7 ms instead of 9.1, but the distant canopies' local contrast rose 8, 19 and 31% at the wood's edge
+  (aggregated cards keep a canopy's area and colour, not its texture at the pixel's scale: fewer, larger cards
+  average less, and the canopy sparkled), while the wood's own changed 1%. Tried and dropped: culling the triangles
+  that cover no pixel's centre in the mesh shader (`SV_CullPrimitive`; the image did not change) made the pass
+  slower, 9.1 to 18.8 ms, 16.7 with the test off (the vertices' clip positions in groupshared memory and a barrier:
+  fewer groups at once); a mesh shader for the opaque clusters without texture coordinates gained nothing. The frame
+  is the lighting's: the trace pass and ReSTIR GI through the canopies take 21.5 of the wood's 34.1 ms (on the
+  terrain alone 7.2), so with its first surfaces at the 4 ms aimed at, the wood's frame would still take 28.
+- **Validation**: `Vegetation_PlacementIsAPureFunctionOfItsInputs`, `Vegetation_SpacingAndClearanceHoldAcrossCells`,
+  `Vegetation_DensitySlopeAndAltitudeRules`, `Vegetation_MeshGroundFindsTheHighestTriangle`,
+  `Vegetation_TerrainGroundIsTheTerrains`, `Vegetation_PlacementIsTheSameEverywhere`,
+  `Vegetation_CellSourceSplitsThePlacementByLevel` (a cell source's levels hold what one placement over the same land
+  holds, made again alike), `Vegetation_ForestSceneRenders` (`forest` clustered, `forest_mesh` not),
+  `Vegetation_TerrainForestStreamsHeadless` (cells stream in as the camera walks, the render origin moves with the
+  camera kept, the grass stays), `Vegetation_RasterGrassHeadless` (the grass's passes on the Null device, its
+  arguments read as indirect arguments and by the mesh shaders), `Bsdf_LeafScattersNoMoreThanItReceives`,
+  `OpacityMicromap_*` (micro-triangles tile their triangle in the API's order, the bake is conservative against
+  bilinear alpha everywhere, special indices and shared micromaps, which meshes get them, the Null device's
+  checks of arrays, links and instance flags, the scene building them before its BLAS; on clusters: every level's cut
+  out clusters linked, a card's copies sharing few micromaps, each triangle's states holding for the coordinates its
+  own cluster decodes, the CLAS and cluster BLAS operations allowing them), `Cluster_LeafCard*` (every
+  cut keeps the cards' area, each level about half the cards, a cut lies within its error of the cards both ways, a
+  closed part beside them keeps closed cuts, a part of no cards is built as unmarked, the glTF mark),
+  `Cluster_PartErrorWeightsScaleTheirCut` (a part's weight scales its groups' errors and its trees', nothing else);
+  on the GPU, close-ups of blades and leaves against their photos, `--profile` for the grass's passes,
+  `--no-opacity-micromaps` against the default with debug views 2 (noise-free) and 22.
+- **Not yet**: the sky's light through leaves, grass in the sun's shadow maps (blades shade each other only through
+  their darker roots), trees swaying near the camera, leaves recycled around the camera, the ground beyond 150 m from
+  a terrain's virtual texture, trees beyond 2.4 km (an HLOD of the forest's cells, §8.29), and tracing clustered
+  foliage as fast as its meshes (the forest's trace pass 7.3 ms against 5.2 with traced camera rays), the frame
+  aimed at in the terrain forest (Performance, above: the lighting through the canopies), and the leaves' first
+  surfaces at fewer triangles with the look of full detail.
+
+### 8.32 Virtual shadow maps
+
+`pathtracer.virtualShadows` (on; with `pathtracer.raster`, §8.23) gives the rasterized first surface the
+sun's shadows from virtual shadow maps instead of the cascades: a clipmap of 16 levels around the camera, each
+16384 x 16384 virtual texels in pages of 128 x 128, of which only the pages the visible surfaces read are
+rendered, into a pool of physical pages, and kept from frame to frame until what they show changes. The filter,
+the traced sharp edges and the bias for the clusters' coarser shadow cut are the cascades' (§8.23); what changes
+is where the depth comes from. Files: `src/features/pathtracer/src/VirtualShadowMaps.*` (the passes and the
+cache), `shaders/VirtualShadowCache.hlsli` (the page logic: marking, invalidation, eviction, allocation, the render
+list, culling and what the lookup may read; compiled as HLSL by the passes and as C++ by the model, as
+`DynamicsStep.hlsli` is, §8.28), `VirtualShadowModel.cpp` and `include/air/features/pathtracer/VirtualShadows.h`
+(the model: the passes' steps in their order over the same state words on the CPU, for tests; the report's
+counts), `shaders/VirtualShadow*.hlsl` (the passes, thin over that code), `VirtualShadowPages.hlsli` (page
+arithmetic and where a lookup reads, shared with the CPU), `VirtualShadowSample.hlsli` (the lookup),
+`VirtualShadowShared.h`.
+
+| Pass | What it does |
+|---|---|
+| `PathTracer.VirtualShadowReset` | when the cache starts again: the page table, the pool's free list, the cluster bits and spheres |
+| `PathTracer.VirtualShadowShift` | frames the render origin moved (§8.29): where the camera was when each page was rendered follows the GPU's positions |
+| `PathTracer.VirtualShadowMark` | a thread per pixel of the visibility depth: the pages its lookup reads, from its footprint's level to the blocker search's, set in a bit array (a wave sets a page once) |
+| `PathTracer.VirtualShadowBounds` | frames that compare the shadow cut: its clusters' own spheres, where a slot holds a cluster not measured yet |
+| `PathTracer.VirtualShadowChanges` | frames that compare the shadow cut: its new clusters, and the terrain cut's new slots (§8.30), make the rendered pages under them dirty (one wider than 4096 pages of a level walks the pool's pages for it) |
+| `PathTracer.VirtualShadowCasting` | frames where streamed instances began or stopped casting (§8.29): the rendered pages under their boxes dirty in every level |
+| `PathTracer.VirtualShadowUpdate` | a thread per table entry: pages scrolled out of their window released, needed ones stamped with the frame, missing or dirty ones requested; the pool's ages counted |
+| `PathTracer.VirtualShadowEvict` | when the requests outnumber the free pages: the least recently used pages not needed this frame freed |
+| `PathTracer.VirtualShadowAllocate` | requests get physical pages, coarser levels first |
+| `PathTracer.VirtualShadowArgs` | the frame's render list (missing pages first, then dirty ones, up to the budget) and the culling's dispatch |
+| `PathTracer.VirtualShadowCull` | a thread per caster (a cluster of the shadow cut, a slot of the terrain's cut, 64 triangles of a mesh instance): (caster, page) pairs for the listed pages its sphere or box covers, found through 8 x 8 blocks of pages (one wider than 4096 pages of a level walks the render list for it) |
+| `PathTracer.VirtualShadowDrawArgs`, `VirtualShadowClear`, `VirtualShadowRender` | the pairs' mesh dispatches; the listed tiles cleared; depth drawn by mesh shaders, a group per pair (cutout chunks and clusters with their alpha test, a cluster's texture coordinates read from the geometry pool as the raster's cutout clusters read them, `ClusterAccess.hlsli`, §8.22) |
+| `PathTracer.VirtualShadowFinish` | the listed pages marked rendered, the budget adapted |
+| `PathTracer.VirtualShadowReadback` | the counters, read a few frames late (the report's `virtualShadows`) |
+
+- **Layout**: light space keeps its axes while the sun stands still, its depth running along the sun over the
+  scene's extent. Level L has texels of 2^L / 512 m (2 mm at level 0, 64 m at 15) and a window of 128 x 128 pages
+  centred on the camera and snapped to pages; its table is addressed modulo the window (a page keeps its entry while
+  the window scrolls; an entry remembers its absolute page). Physical pages are tiles of 130 x 130 texels in one
+  D32 atlas (a ring of their neighbours' texels: the filter's bilinear taps never cross a tile), 64 to a row;
+  `virtualShadowPages` (2048) of them, of which a frame renders `virtualShadowBudget` (384, see Measured) at most
+  (a frame whose pairs overflow their list drops its renders and halves the budget, which then doubles back; the
+  opaque pairs fill the list from its start, the cutout ones from its end, so that either may take most of it).
+  Everything runs on the GPU from the visibility buffer; the CPU uploads the frame's light space and windows.
+- **Marking**: a pixel's level is the coarsest whose texels are no larger than its footprint (`virtualShadowLodBias`
+  moves it); it marks the pages within the filter's reach (16 texels and 3 more) at that level and every coarser
+  one to the blocker search's. The lookup reads what was marked: a page left for a later frame (the budget, a full
+  pool; a dirty one too) is replaced by the next coarser level, and where no level has its pages the sun's rays decide.
+- **Cache**: a page is rendered when it is needed and missing, and again when dirty; the oldest pages not needed
+  are evicted when the pool runs short. Another sun direction, scene version, depth range or pool, or a frame
+  without the cache, starts it again. Mesh instances change only with the scene's version; the dynamics' leaves and
+  balls are not drawn (their shadows are traced, as with the cascades, §8.28). Clustered geometry (§8.22): in
+  frames where the shadow cut may differ (the camera moved or turned, `geometryVersion`, the cut's error scale)
+  each of its clusters sets two bits (hashes of instance, slot and group) in a bit array of 16 bits per cluster of
+  the list's room; a cluster whose bits were not both set in the last compared frame's array is new. Its own sphere
+  (measured from its vertices once per slot by `VirtualShadowBounds` and kept, 16 bytes per slot; its group's sphere
+  is several times wider and dirtied 2.7 times the pages), grown by its group's error (what it replaced lies within
+  it), makes the rendered pages under it dirty in the levels whose texels are at most that error over
+  `virtualShadowCutTolerance` (6 texels): where the change shows. Removed clusters need no test: the new ones
+  cover what they covered within that error. A page drawn from an earlier cut keeps its bias right: the cut's error
+  and the camera's position when it was drawn are stored with it. What a streamed instance (§8.29) stops casting
+  leaves no new cluster behind: the scene lists the instances given a slot or giving it back, dropped or shown again
+  (a cell's instances coming and going, an HLOD taking their place or leaving it) with their boxes over every level of
+  detail (`slots::kClusterCasterChanges`); `VirtualShadowCasting` makes the rendered pages under each box dirty in
+  every level, and the cut is compared in that frame (what began casting brings new clusters).
+- **Render origin** (§8.29): the GPU's positions are relative to it, and it moves in steps of 1024 m, no whole number
+  of pages in most levels. So the levels' grids are placed in the world's light space (the camera's light space
+  coordinates plus the origin's, in double), the depths measured from the world's zero over the scene's box in the
+  world (the box comes relative to the origin in floats, rounded again at each move: the range is kept while the box
+  stays within it), and the mesh instances' chunks (boxes in the description's coordinates) uploaded again with the
+  offset to the origin (`GpuScene::DescriptionToGpu`): a move leaves every page valid. Only where the camera was when
+  a page was rendered is relative to the origin, and `VirtualShadowShift` moves it with the GPU's positions.
+  `prop_world` (`--world-offset -246,0,0 --origin-reach 600`, strafing 0.7 m a frame at 1280 x 720, the origin
+  stepping 1024 m in frame 83) rendered in every frame exactly the pages the same path rendered with the origin at the
+  world's zero (`--origin-reach 0`: 9, 18, 42, 20 in the move's frames), and started nothing again; its direct light
+  (`debugView=8`) differed from that run's by rmse 0.0003 in the move frame (0.05% of the pixels) and up to 0.003
+  later, as much as with the cascades (0.0005; 0.003), and changed from the frame before as much (rmse 0.050 both).
+- **Idle frames**: a frame whose camera, image size, casters (`geometryVersion`) and settings are those of a frame
+  whose counters showed nothing rendered, deferred, dirtied or missing adds no passes (`virtualShadows.idle`); a
+  frame whose streamed instances began or stopped casting, or whose render origin moved, is never idle. Only
+  the camera's jitter moves the depth meanwhile, by less than a pixel, which the marks' margin covers. The dynamics'
+  movers (`motionVersion`, Zorah's leaves in the wind) keep frames idle: they are no casters, so no page they could
+  change is kept, and a receiver they uncover reads the pages its neighbours marked (the marks reach 19 texels,
+  9.5 - 19 pixels' footprints at its level and twice that at the next), else a coarser level's or the sun's rays:
+  never a wrong page, at most a coarser one. On `zorah_courtyard` (wind 4 m/s, a still camera) 117 of 120 frames
+  were idle, `debugView=21` showed no page missing after 295 idle frames, and their last frame's direct light
+  differed from the same frame with fresh marks in 6 pixels (rmse 4.8e-5), less than two runs of one command.
+- **Lookup** (`VirtualShadowSample.hlsli`): the cascades' PCSS, each step at the level that suits it: the blocker
+  search at the level whose texels make its disc at most 16 texels wide, the filter at the finest level from the
+  footprint's whose texels make the penumbra at most 16 texels wide and whose pages are rendered. Taps compare the
+  texels with the receiver's plane where they lie (from its geometric normal, the slope clamped at 8): searched at
+  a coarser level than it is filtered, the surface itself read as blockers towards the sun, and at a low sun the
+  filter's farther taps striped the ground near the camera (`sunset`: up to 1.7% darker over the bottom 90 rows).
+  The bias is a texel and a half plus the larger of the page's cut error and the receivers' (§8.23). A block's four
+  table entries are loaded before any is tested, and each page's render position and cut error come in one load
+  (`VirtualShadowPhysical::rendered`): tested in turn, each load waited on the test before it, and on Zorah's still
+  frames the trace pass took 0.41 - 0.48 ms more than with the cascades, now 0.11 - 0.26 (medians of 100 frames, two
+  runs). The image moved in 0.12% of the pixels, single noisy ones of either sign: the cascades' image moved
+  alike between the two binaries (the driver's code for the rest of the kernel; the DXIL computes the same).
+- **Debug and report**: `debugView=21` colours a first hit by its footprint's level (blue the finest, through green
+  to red 8 levels coarser), darkens page borders, brightens pages rendered this frame and shows missing ones in
+  magenta. The status's `virtualShadows` (each frame in aircli's report): needed, cached, rendered, deferred,
+  allocated, evicted, released, overflow, invalidated, changedClusters, pairs, pairOverflow, wide, budget,
+  poolUsed, idle, memoryBytes.
+- **Measured** (RTX 5070, 1920 x 1080, `pathtracer,tonemap`, real time, 1 spp; the shadow passes' GPU time a frame,
+  milliseconds, the mean of the last 50 - 55 of 80 frames after streaming settled, the largest in brackets; walking
+  `--camera-motion 0.02,0,0.05,0.15,0,60,20`, 1.6 m/s turning 4.5 degrees a second at 30 frames a second; flying
+  `0,0.01,0.6,0.6,0,60,20`, 18 m/s turning 18 degrees a second):
+
+  | | still | walking | flying |
+  |---|---|---|---|
+  | `zorah_courtyard`, cascades | 0 | 6.60 (7.06) | 5.63 (6.86) |
+  | `zorah_courtyard`, pages (tolerance 6, budget 384) | 0 (0) | 1.42 (2.52) | 4.57 (7.82) |
+  | the same, budget 256 / 1024 | | 1.42 / 1.40 | 3.77 (5.57) / 4.65 (9.32) |
+  | the same, tolerance 1 / 4 / 8 (budget 1024) | | 4.26 / 2.14 / 0.93 | 8.48 / 6.15 / 3.52 |
+  | `sunset`, cascades / pages | 0 / 0 | 0.08 / 0.11 | 0.07 / 0.13 |
+  | `textured` (`--sun 35,40`), cascades / pages | 0 / 0 | 0.03 / 0.16 | 0.02 / 0.07 |
+
+  Zorah needs 600 - 700 pages: still, every frame after the first three is idle, its leaves blowing (the same with
+  the render origin and the clusters' texture coordinates in, §8.29, §8.22: walking 1.42 and 1.43 ms, 2.50 and 2.52 at
+  most, in two runs); walking, 78 a frame are drawn again (32 000 pairs), flying 303 (133 000; the pool full),
+  against 415 (2.35 million pairs, 39.5 ms) with the groups' spheres for bounds. The budget bounds the flight's peaks: 384 is reached in 3 of its last 55
+  frames (up to 145 pages left for the next ones), 1024 in none (529 at most), 256 in 52 (137 pages a frame left).
+  Against tolerance 1 with the whole pool for a budget (direct light, the flight's last 8 frames) 384 differs in
+  0.19% of the pixels on average and 1.0% at most, 1024 in 0.06 and 0.19%, 256 in 0.77 and 1.4% (as far as the
+  cascades); the last frame in 0.20, 0.20 and 1.4%, walking in 0.11% at all three. 384 keeps 1024's mean and last
+  image and lowers the peak by 1.5 ms; 256 lowers it by 3.8 but gives the pages' sharpness up while flying. A start
+  renders its 600 - 700 pages over two frames, coarser levels first. The lookup costs more than the cascades': the
+  trace pass took 0.11 - 0.26 ms more on Zorah's still frames and 0.20 - 0.21 on `sunset`, 0.07 - 0.10 less on
+  `textured` (medians), so the frame's GPU time came out 0.07 - 0.19 ms longer still, 5.0 shorter walking and 0.7
+  shorter flying (`sunset` 0.20 - 0.23 longer, `textured` 0.05 - 0.17 shorter). The small scenes have few
+  casters: the marking (0.1 ms at this size) costs more there than drawing the cascades again. What a tolerance keeps
+  (a moving camera's last frame against the same run at tolerance 1, direct light): pixels differing 0.03% at 4,
+  walking and flying alike, 0.11 / 0.20% at 6 and 0.20 / 0.35% at 8, where the cascades differ from the pages in 1.3 -
+  1.5%. Memory: 216 MiB with clustered meshes (the atlas 132, the pairs 32, the clusters' spheres 32, the state and
+  the cluster bits 20), 167 MiB without, against the cascades' 64. Images: the accumulated direct light
+  (`debugView=8`, 64 frames of 4 spp, a still camera) against traced shadows (`rasterShadows=0`), rmse and psnr:
+  `sunset` cascades 0.00098 (60.2 dB), pages 0.00045 (66.9 dB); `textured` 0.00095 (60.5 dB), pages 0.00069 (63.3 dB);
+  `zorah_courtyard` 0.0956 (20.4 dB), pages 0.0912 (20.8 dB) (both let through the light the bias for the shadow cut
+  admits, §8.23 Limits); `sponza --cluster-meshes` (its vines and plants cutout clusters, alpha tested in the pages)
+  cascades 0.0519 (25.7 dB), pages 0.0466 (26.6 dB). The pages are sharper near the camera (2 - 4 mm texels where
+  the first cascade has 9 mm) and keep far shadows' shapes. They are the default: closer to traced shadows in every scene measured, and where shadows
+  cost (a large scene, a moving camera) a fifth to four fifths of the cascades; the cascades stay for small scenes and
+  little memory (`virtualShadows=0`).
+- **Limits**: D3D12 (mesh shaders), as the cascades; 2.6 - 3.4 times their memory. The casters are the cascades'
+  shadow cut (4 pixels of the output height): pages are sharper than its geometry near the camera, and a fast camera
+  changes the cut everywhere, so a flight draws half of its pages again every frame (its peaks 7.8 ms with the
+  budget, 9.3 without, above the cascades' 6.9). Pages kept by the tolerance are up to that many texels off the
+  current cut; idle frames miss pages only the jitter's other phases need (the next coarser level stands in). The
+  lookup reads up to two blocks of 2 x 2 pages per pixel and costs up to 0.26 ms more than the cascades' at
+  1920 x 1080. The budget is a count of pages, measured at 1920 x 1080: a larger image needs more pages a frame
+  while the camera moves, and leaves more of them for the next frames.
+- **Validation**: `VirtualShadow_*`: the passes' page logic run by the model on the CPU (a still camera renders no
+  pages after its first frame and its lookup reads only rendered pages, a moving one renders only the new ones,
+  changed casters dirty pages only where the change shows, a change or a caster wider than 4096 pages of a level
+  reaches every page under it, the clusters' bits find the cut's new clusters, another sun starts again, the budget
+  leaves pages for later frames, overflowing pairs halve it and every page is rendered later, the least recently
+  used are evicted, a full pool never evicts the frame's own pages, a move of the render origin keeps every page and
+  shifts where it was rendered from) and the passes on the Null backend (meshes, cutouts, clusters, idle frames, a
+  still camera staying idle while movers move; `World_VirtualShadowsFollowTheOriginAndTheCellsHeadless`: in a world
+  the origin's move keeps the cache, the cells' instances coming and going make their pages dirty, and a still
+  camera's frames come back to idle after both); on the GPU, `virtualShadows=0|1`
+  against `rasterShadows=0` (accumulated `debugView=8`), and a moving camera's last frame against a still camera's
+  at its `finalCamera`.
+
+### 8.33 Cluster data on disk: compression and DirectStorage
+
+Clustered geometry streams from its cache file (§8.22). Up to builder 5 the groups' blocks lay in it as built
+(Zorah: 60.0 GB), the file was mapped, and tasks copied every group read into the frame's upload memory for a Copy
+pass into the geometry pool. Builder 6 stores every group compressed with GDeflate, and on D3D12 DirectStorage reads
+groups straight from the file into the geometry pool and decompresses them on the GPU; without its reads (the Null
+backend, Vulkan, `--no-direct-storage`) the mapped file stays, with the tasks decompressing (its codec on the
+processor). Without the runtime (Linux, missing DLLs) there is no codec: see Format.
+Files: `rhi/RHIFileReads.h` (the reader and the codec), `src/rhi/src/d3d12/D3D12FileReads.cpp` (DirectStorage),
+`src/rhi/src/null/NullDevice.cpp` (`NullFileReader`), `ClusterGeometry.cpp` (`StoreClusterGroups`, `GroupGeometry`),
+`ClusterScene.cpp` (`ReadIntoPool`).
+
+- **Runtime**: DirectStorage 1.4.0, the NuGet package `Microsoft.Direct3D.DirectStorage` that
+  `cmake/AirThirdParty.cmake` downloads like the others (headers MIT; `dstorage.dll` and `dstoragecore.dll`
+  redistributable under the DirectStorage SDK license, noted there), as `air_directstorage` (`AIR_WITH_DIRECTSTORAGE`).
+  The two DLLs are copied next to the D3D12 executables and loaded at run time from the executable's directory
+  (`LoadLibraryExW`; no import library), so a build without them runs, its caches uncompressed; the runtime's
+  telemetry is off (`DStorageSetConfiguration1`).
+- **Format** (`kClusterBuilderVersion` 6): `ClusterGroup::storedBytes` and `compressed` in the metadata, the blocks
+  in DirectStorage's GDeflate (`DSTORAGE_COMPRESSION_DEFAULT`: the best ratio saved 0.1% more on sponza, the fastest
+  lost 2%), compressed on the build's tasks as each mesh finishes (`StoreClusterGroups`). Every group, even one that
+  grows: DirectStorage copies uncompressed requests on a queue of its own and decompresses on another, and the two
+  writing one pool raced (the debug layer reported writes into `Clusters.GeometryPool` from both). Sponza's clustered
+  geometry takes 7.15 MB of 11.70 (0.61); Zorah's 45.00 GB of 59.98 (0.75; float positions and octahedral normals
+  hardly compress, the 8-bit indices do), its cache 45.8 GB instead of 60.7. A build without the codec stores groups
+  as they are (`compressed` 0) and reads either; a compressed cache without it fails to load and is built again,
+  uncompressed, in its place: the whole build (Zorah's half hour), after which it stays uncompressed for every build
+  that shares it, and the build fails at its end if another process has the file open. A group that does not decompress (a damaged file) reads as zeros and is logged.
+- **Reads** (`rhi::FileReader`, `Device::CreateFileReader`: DirectStorage on D3D12, none elsewhere): `OpenFile`,
+  `Enqueue` (a file range, GDeflate or not, the destination buffer and offset, a tag), `Submit(afterGpuWork)` (a
+  ticket), `CompletedTicket`, `TakeFailure`, `Capacity` (requests in flight at most). One queue of the device's
+  capacity (8192; the reader takes 8128 so that signals never wait), 128 MiB of staging, GDeflate decompressed by
+  the driver's metacommand where `GetCompressionSupport` says so (an RTX 5070 with driver 621.01 does), else by
+  DirectStorage's shader, else on the CPU. `afterGpuWork`: the writes wait for the graphics and compute queues' work
+  submitted before; a copy queue of the reader's own waits for their fences and signals one the requests wait for
+  (`EnqueueRequests` with a fence), so reading and decompressing go ahead and no queue of the device waits. Failures
+  come from DirectStorage's error event (`RetrieveErrorRecord`): the scene drops its reader and the tasks read what
+  was in flight again.
+- **In the scene** (`ClusterScene::ReadIntoPool`): with a reader, a requested group (Reading) takes its place in the
+  pool and its slots as an upload would, within the reader's capacity (not the uploads' bytes per frame: Zorah's cold
+  start settled in 0.98 - 1.06 s instead of 1.15 - 1.21 s), and its stored block is read into that place
+  (Arriving); once its ticket completes (looked at when the frame begins and again before reading: a read that
+  takes most of a frame arrives a frame earlier) it is sized like an uploaded group. No upload memory, Copy pass or
+  CPU copy. Memory an eviction freed may still be traced: frame E's dynamics trace frame E - 1's TLAS before its
+  uploads, which may hold the evicted groups. So reads go out at once unless a group was evicted lately: in frame E
+  itself they wait for the next frame to begin and then for the work submitted then (`afterGpuWork`), within the
+  frames in flight after E for the work submitted so far.
+- **Fallback**: the mapped file, the groups read and decompressed (`GroupGeometry`) on Normal-priority tasks into
+  the frame's upload memory, the Copy pass (`--no-direct-storage`, `ClusterSettings::fileReads`). The Null device's
+  reader (`fileReads = On`, for tests) checks every request (an open file, ranges within the file and the buffer,
+  no writes overlapping in flight, data that decompresses to its size), writes nothing and completes a frame later.
+- **Measured** on Zorah (RTX 5070; an NVMe drive without BypassIO, which a file system minifilter does not support,
+  so reads take the regular I/O stack; 1920 x 1080, `pathtracer,tonemap`, `accumulate=0`, `spp=1`, `--lod-error
+  1,4,4,0`; 200 frames from a cold start at the default view, then 60 frames moving 0.25 m and turning 3 degrees
+  each, then 140 still: `aircli render --scene zorah --stream-frames 0 --frames 400 --camera-motion
+  0,0,0.25,3,0,60,200`). Until streaming settled after the cold start: builder 4 (mapped, uncompressed) 1.07 s
+  from a cold file and 0.98 s from the file cache; builder 6 with tasks (GDeflate on the CPU) 1.87 and 1.01 - 1.11
+  s; DirectStorage 0.98 - 1.06 s (3 runs; unbuffered: always from the disk), in more frames (31 - 38 against 17 -
+  23) because they are shorter: the frame thread took 17 - 19 ms a frame against 32 - 38 with tasks and 34 - 51
+  with builder 4 (no copies into upload memory). The streaming's own CPU time: DirectStorage about 1 ms a frame in
+  the cold start and 0.2 during the move (44 - 60 ms over a run); the tasks 350 - 710 ms a frame summed over the
+  workers in the cold start and 120 during the move (15 - 33 s over a run, mostly decompression). DirectStorage
+  read the 7033 coarsest groups (61 MB) in 119 ms and batches of 4000 - 7000 groups (66 - 164 MB) in 56 - 106 ms,
+  1.0 - 1.6 GB/s. From a load's start (the feedback read back, 3 frames after the traversal marked the group) to
+  its CLAS build: 150 ms (4 frames) during the move on every path, the feedback's and CLAS sizes' round trips
+  rather than the reads, and streaming settled 8 frames after the move stopped on every path (builder 4: 7 - 8);
+  in the cold start, where loads queue behind each other, 320 ms on average with DirectStorage and 300 (warm file)
+  to 585 ms (cold) with tasks. The groups streamed compress less than the file's average: 1.46 GB read for 1.80
+  GB of geometry (0.81). Our GPU passes took the same time on both paths (profiled frames of the move: 34.7, 42.1
+  and 41.4 ms against 35.4, 41.4 and 41.1), yet the move's frames took 71.5 ms (median) with DirectStorage
+  against 61 - 68 with tasks and 67 with builder 4: the frames waited longer for the GPU, probably for
+  DirectStorage's decompression between them (some 350 small requests a frame); not attributed further.
+- **Report** (`aircli render`): `clusters.reads` (`fileReader`, `mappedFile`, `memory`), `loads`,
+  `meanLatencyMs`, `meanLatencyFrames`, `maxLatencyMs` (from the frame a load began to its CLAS build), `readBytes`,
+  `streamedBytes`, `streamCpuMs`; per frame `readBytes`, `uploadedBytes`, `streamCpuMs`, `latencyMs`,
+  `latencyFrames`, `streaming`.
+- **Validation**: `Cluster_CacheReadsBackWhatWasWritten` (every group compressed with the codec, read back),
+  `Cluster_FileReadsStreamIntoThePoolHeadless` (the Null reader: no uploads, the latency, a damaged group dropping the
+  reader for the tasks). On the GPU, clustered sponza read by DirectStorage and by the tasks: 256 accumulated frames
+  against a reference of 16384 samples per pixel, rmse 0.01644 and 0.01643, the means equal; debug views 1 and 2
+  within 0.0008.
 
 ---
 
@@ -3689,9 +5123,9 @@ Debug (debug views, furnace, NEE), Profiler (GPU pass timeline with one lane per
 frame/GPU/CPU/samples-per-second history; pause with P or Pause and step frame by frame; Export
 HTML writes the profile report of §9.2), Profiler (HTML) (that report, live, inside the editor),
 Memory (VRAM budget, process memory, allocator pools and heaps, a filterable resource table) and Log.
-Command line (default features `pathtracer,nrd,taa,tonemap`, real time where nrd runs):
+Command line (default features `pathtracer,nrd,taa,exposure,tonemap`, real time where nrd runs):
 `aireditor [--scene NAME] [--features pathtracer,example,tonemap] [--no-vsync] [--dlss]
-[--dlss-mode auto|quality|...] [--focus WINDOW] [--lod-error PIXELS[,SHADOW[,OFFSCREEN]]]
+[--dlss-mode auto|quality|...] [--focus WINDOW] [--lod-error PIXELS[,SHADOW[,OFFSCREEN[,MOTION]]]]
 [--camera EX,EY,EZ,TX,TY,TZ[,FOV]]` (`--lod-error` for clustered meshes, §8.22; `--camera` the view the scene
 opens with, as aircli's, e.g. a report's `finalCamera`); DLSS's mode is Auto unless set: by the viewport's height as
 NVIDIA recommends, Quality up to 1080 lines, Balanced up to 1440, Performance above (a maximized editor on a

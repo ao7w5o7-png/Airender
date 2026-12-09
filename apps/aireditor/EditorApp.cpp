@@ -4,6 +4,7 @@
 
 #include "air/core/Log.h"
 #include "air/renderer/Diagnostics.h"
+#include "air/renderer/Dynamics.h"
 #include "air/renderer/ProfileReport.h"
 #include "air/renderer/SceneFiles.h"
 #include "air/renderer/Transfer.h"
@@ -115,13 +116,42 @@ bool EditorApp::LoadScene(const std::string& name)
         AIR_LOG(Error, "Editor", "{}", problem);
         return false;
     }
-    if (!desc->clusterInstances.empty() && !mDevice.GetCapabilities().clusteredGeometry)
+    if ((!desc->clusterInstances.empty() || desc->world || desc->terrain) &&
+        !mDevice.GetCapabilities().clusteredGeometry)
     {
         AIR_LOG(Error, "Editor",
-                "scene '{}' has clustered meshes: they need DXR clustered geometry (D3D12 with the "
-                "preview Agility SDK and a driver that supports it; docs/architecture.md §8.22)",
+                "scene '{}' has clustered meshes or a terrain: they need DXR clustered geometry (D3D12 with the "
+                "preview Agility SDK and a driver that supports it; docs/architecture.md §8.22, §8.30)",
                 name);
         return false;
+    }
+    // The dynamics: the leaves dropped here (on this scene, loaded again), then balls to throw after them (the leaves
+    // must stay the last instances; their small textures are left out of neural compression); the wind and the walker
+    // as they were set.
+    const bool sameScene = mScene && name == mSceneName;
+    std::vector<LeafDrop> drops = sameScene ? mLeafDrops : std::vector<LeafDrop>{};
+    renderer::Dynamics& dynamics = desc->dynamics;
+    if (sameScene)
+    {
+        dynamics.wind = mScene->Desc().dynamics.wind;
+        dynamics.walker = mScene->Desc().dynamics.walker;
+    }
+    if (!drops.empty())
+    {
+        if (dynamics.ballCount > 0 ||
+            (dynamics.leafCount > 0 && u64(dynamics.firstLeaf) + dynamics.leafCount != desc->instances.size()))
+        {
+            AIR_LOG(Warning, "Editor", "scene '{}': its leaves are not its last instances, so none are dropped", name);
+            drops.clear();
+        }
+        else
+        {
+            const renderer::LeafKinds kinds = renderer::AddLeafKinds(*desc);
+            for (const LeafDrop& drop : drops)
+            {
+                renderer::ScatterLeaves(*desc, kinds, drop.centre, drop.radius, drop.count, drop.seed);
+            }
+        }
     }
     mNeuralReport.clear();
     mNeuralError.clear();
@@ -129,11 +159,13 @@ bool EditorApp::LoadScene(const std::string& name)
     {
         AIR_LOG(Warning, "Editor", "neural textures: {} (the plain textures instead)", mNeuralError);
     }
+    renderer::AddBalls(*desc, gpu::kMaxBalls);
     mDevice.WaitIdle(); // the GPU may still read the old scene
     mScene.reset();
     mScene = std::make_unique<renderer::Scene>(mDevice, std::move(*desc), mOptions.clusters);
     mScene->SetAsyncRebuilds(mOptions.asyncSceneRebuilds);
     mSceneName = name;
+    mLeafDrops = std::move(drops);
     mDevice.SetCrashContext("scene", name); // named in a GPU crash dump
     mCamera = mScene->Desc().camera;
     mSceneFileTime = fileTime;
@@ -146,6 +178,58 @@ bool EditorApp::LoadScene(const std::string& name)
             mScene->GetTriangleCount(), mScene->Desc().instances.size(), mScene->Desc().clusterInstances.size(),
             mScene->Desc().materials.size());
     return true;
+}
+
+bool EditorApp::ReloadScene()
+{
+    renderer::Camera camera = mCamera;
+    camera.position = ToDescription(camera.position); // the new scene's origin starts at the description's zero
+    if (!LoadScene(mSceneName))
+    {
+        return false;
+    }
+    mCamera = camera;
+    return true;
+}
+
+bool EditorApp::ThrowBall()
+{
+    // From just below the eyes and ahead of them, overhand: along the view and a little up.
+    const renderer::float3 forward = mCamera.Forward();
+    const renderer::float3 position = mCamera.position + forward * 0.4f - renderer::float3(0.0f, 0.15f, 0.0f);
+    const renderer::float3 velocity = forward * 9.0f + renderer::float3(0.0f, 1.5f, 0.0f);
+    return mScene && mScene->Throw(position, velocity, 0.11f);
+}
+
+bool EditorApp::DropLeaves(u32 count, float radius)
+{
+    if (!mScene || count == 0 || !(radius > 0.0f))
+    {
+        return false;
+    }
+    // Around the point beyond the disc's edge ahead of the camera, from its height onto what lies below.
+    renderer::float3 ahead = mCamera.Forward();
+    ahead.y = 0.0f;
+    const float length = hlsl::length(ahead);
+    ahead = length > 1e-3f ? ahead / length : renderer::float3(0.0f, 0.0f, -1.0f);
+    LeafDrop drop;
+    drop.centre = ToDescription(mCamera.position + ahead * (radius + 1.0f));
+    drop.radius = radius;
+    drop.count = count;
+    drop.seed = u32(mLeafDrops.size()) * 7919u + 17u;
+    mLeafDrops.push_back(drop);
+    if (!ReloadScene())
+    {
+        mLeafDrops.pop_back();
+        return false;
+    }
+    return !mLeafDrops.empty();
+}
+
+bool EditorApp::ClearLeaves()
+{
+    mLeafDrops.clear();
+    return ReloadScene();
 }
 
 void EditorApp::SetClusterLodError(float pixels, float shadowPixels)
@@ -415,6 +499,10 @@ void EditorApp::RenderFrame(const std::function<void(renderer::FrameContext&)>& 
         mLastFrameTime ? std::chrono::duration<double, std::milli>(now - *mLastFrameTime).count() : 0.0;
     mLastFrameTime = now;
 
+    // The dynamics advance by the wall time between frames (Scene::SetTimeStep holds them to 50 ms of it: a stall
+    // does not fling the leaves about).
+    mScene->SetTimeStep(float(wallMs * 0.001));
+    mScene->FollowCamera(mCamera); // the render origin follows it (docs/architecture.md §8.29)
     mScene->Update();
     // The clouds' clock follows the frames' wall time (times the time-lapse), not a fixed 60 a second.
     if (mScene->Desc().clouds.enabled && wallMs > 0.0)
@@ -552,10 +640,11 @@ bool EditorApp::SaveScreenshot(const std::filesystem::path& path)
     const bool displayEncoded = !mActiveFeatures.empty() && mActiveFeatures.back() == "tonemap";
     const bool ok = WritePpm(ppm, *image, !displayEncoded) && WritePfm(pfm, *image);
     // The camera in `aircli render --camera` syntax: the view can be rendered again.
-    const renderer::float3 target = mCamera.position + mCamera.Forward();
+    const renderer::float3 eye = ToDescription(mCamera.position);
+    const renderer::float3 target = eye + mCamera.Forward();
     AIR_LOG(Info, "Editor", "{} {} and {} (--camera {:.4f},{:.4f},{:.4f},{:.4f},{:.4f},{:.4f},{:.1f})",
-            ok ? "saved" : "could not save", ppm.string(), pfm.string(), mCamera.position.x, mCamera.position.y,
-            mCamera.position.z, target.x, target.y, target.z, mCamera.verticalFov * 180.0f / 3.14159265f);
+            ok ? "saved" : "could not save", ppm.string(), pfm.string(), eye.x, eye.y, eye.z, target.x, target.y,
+            target.z, mCamera.verticalFov * 180.0f / 3.14159265f);
     return ok;
 }
 
@@ -1033,6 +1122,10 @@ void EditorApp::UpdateCamera(float deltaSeconds)
         }
         const float speed = mMoveSpeed * (io.KeyShift ? 4.0f : 1.0f) * deltaSeconds;
         camera.position += move * speed;
+        if (ImGui::IsKeyPressed(ImGuiKey_B, false))
+        {
+            ThrowBall();
+        }
     }
     mCamera = camera; // the path tracer restarts accumulation when the camera changes
 }
@@ -1128,11 +1221,14 @@ void EditorApp::BuildScenePanel()
     }
     ImGui::SliderFloat("EV100", &mCamera.ev100, -6.0f, 20.0f, "%.2f");
     ImGui::SetItemTooltip("Exposure value at ISO 100. Exposure scale = 1 / (1.2 * 2^EV100).\n"
-                          "Sunny day ~15, overcast ~12, office ~7, living room ~5.");
+                          "Sunny day ~15, overcast ~12, office ~7, living room ~5.\n"
+                          "With exposure.autoExposure on, the exposure feature meters the frame instead\n"
+                          "(exposure.compensation shifts it; its status shows the EV100 it chose).");
     ImGui::DragFloat("Move speed", &mMoveSpeed, 0.05f, 0.01f, 1000.0f, "%.2f m/s", ImGuiSliderFlags_Logarithmic);
     if (ImGui::Button("Reset camera"))
     {
         mCamera = mScene->Desc().camera;
+        mCamera.position = FromDescription(mCamera.position);
     }
 
     ImGui::SeparatorText("Sky");
@@ -1241,6 +1337,8 @@ void EditorApp::BuildScenePanel()
         mCloudsEdit = clouds;
     }
 
+    BuildDynamicsSection();
+
     ImGui::SeparatorText("Volumes");
     std::vector<renderer::Volume> volumes = mVolumesEdit.value_or(mScene->Desc().volumes);
     bool applyVolume = false;
@@ -1335,7 +1433,7 @@ void EditorApp::BuildScenePanel()
     {
         // A plume of smoke 2 m tall, a few metres in front of the camera.
         renderer::Volume added{.enabled = true, .size = 2.0f};
-        added.position = mCamera.position + mCamera.Forward() * 4.0f;
+        added.position = ToDescription(mCamera.position + mCamera.Forward() * 4.0f);
         added.position.y -= 1.0f;
         volumes.push_back(added);
         applyVolume = true;
@@ -1443,6 +1541,70 @@ void EditorApp::BuildScenePanel()
         ImGui::TreePop();
     }
     ImGui::End();
+}
+
+void EditorApp::BuildDynamicsSection()
+{
+    ImGui::SeparatorText("Wind and leaves");
+    const renderer::Dynamics& dynamics = mScene->Desc().dynamics;
+    renderer::Wind wind = dynamics.wind;
+    bool windChanged = ImGui::SliderFloat("Wind speed", &wind.speed, 0.0f, 20.0f, "%.1f m/s");
+    ImGui::SetItemTooltip("The mean wind 2 m above the ground (0: still air; docs/architecture.md, section 8.28).\n"
+                          "Near the ground it blows slower, in gusts and eddies: dry leaves start to slide in\n"
+                          "it from about 4 m/s and fly about from about 7 m/s.");
+    windChanged |= ImGui::SliderFloat("Wind direction", &wind.heading, -180.0f, 180.0f, "%.0f deg");
+    ImGui::SetItemTooltip("Where it blows to, in degrees from +x towards +z.");
+    windChanged |= ImGui::SliderFloat("Gustiness", &wind.gustiness, 0.0f, 1.5f, "%.2f");
+    ImGui::SetItemTooltip("The gusts' spread of the speed, relative to the mean.");
+    windChanged |= ImGui::SliderFloat("Turbulence", &wind.turbulence, 0.0f, 1.0f, "%.2f");
+    ImGui::SetItemTooltip("The eddies' speeds, relative to the gusting mean: they swirl the leaves about.");
+    if (windChanged)
+    {
+        mScene->SetWind(wind);
+    }
+    bool walker = dynamics.walker;
+    if (ImGui::Checkbox("Feet under the camera", &walker))
+    {
+        mScene->SetWalker(walker);
+    }
+    ImGui::SetItemTooltip("A walker's feet step on the ground under the camera (within 2.5 m of it) as the camera\n"
+                          "moves, and kick the leaves they meet aside.");
+    if (dynamics.ballCount > 0)
+    {
+        ImGui::SameLine();
+        if (ImGui::Button("Throw a ball"))
+        {
+            ThrowBall();
+        }
+        ImGui::SetItemTooltip("From the camera along its view (B in the viewport): it bounces and rolls through the\n"
+                              "leaves, and pushes them and the air about.");
+    }
+    ImGui::SliderInt("Leaves to drop", &mDropCount, 50, 5000, "%d", ImGuiSliderFlags_Logarithmic);
+    ImGui::SliderFloat("Drop radius", &mDropRadius, 0.5f, 10.0f, "%.1f m", ImGuiSliderFlags_Logarithmic);
+    if (ImGui::Button("Drop leaves ahead"))
+    {
+        DropLeaves(u32(mDropCount), mDropRadius);
+    }
+    ImGui::SetItemTooltip("Loads the scene again with that many dry leaves dropped onto what lies below a disc\n"
+                          "ahead of the camera, kept until another scene loads.");
+    if (!mLeafDrops.empty())
+    {
+        ImGui::SameLine();
+        if (ImGui::Button("Clear leaves"))
+        {
+            ClearLeaves();
+        }
+    }
+    const renderer::DynamicsStats stats = mScene->GetDynamicsStats();
+    if (dynamics.leafCount > 0 && stats.simulated)
+    {
+        ImGui::Text("%u leaves: %u stirring, %u in the air (fastest %.1f m/s)", stats.leaves, stats.awakeLeaves,
+                    stats.airborneLeaves, double(stats.fastestLeaf));
+    }
+    else if (dynamics.Any() && !stats.simulated)
+    {
+        ImGui::TextDisabled("The dynamics need ray tracing: everything stays where it lies.");
+    }
 }
 
 void EditorApp::BuildRenderPanel()
@@ -1681,7 +1843,14 @@ void EditorApp::BuildDebugPanel()
             {"Cluster LOD level", 19,
              "The level of detail each clustered triangle comes from: blue the original triangles, through cyan,\n"
              "green and yellow to red 8 levels coarser (other meshes grey)."},
-            {"Triangles", 20, "Each triangle in a colour of its own: how dense the geometry is on screen."}};
+            {"Triangles", 20, "Each triangle in a colour of its own: how dense the geometry is on screen."},
+            {"Virtual shadow pages", 21,
+             "With a rasterized first surface, the sun's virtual shadow maps: the level each pixel reads (blue the\n"
+             "finest, through green to red 8 levels coarser), page borders dark, pages rendered this frame bright,\n"
+             "missing ones magenta."},
+            {"Alpha tests", 22,
+             "The alpha tests of the camera ray and of a ray from its first hit to the sun / debug scale: what the\n"
+             "opacity micromaps leave to the shaders (aircli --no-opacity-micromaps turns them off to compare)."}};
         u32* view = nullptr;
         float* scale = nullptr;
         bool* furnace = nullptr;

@@ -3,6 +3,7 @@
 
 #include "air/renderer/SceneFiles.h"
 
+#include "GltfMaterials.h"
 #include "ParallelFor.h"
 #include "SceneBuilders.h"
 
@@ -549,6 +550,9 @@ void ApplyMaterialExtras(Material& m, const json::Value& air)
     m.flakes = std::clamp(ReadFloat(air, "flakes", m.flakes), 0.0f, 1.0f);
     m.flakeRoughness = std::clamp(ReadFloat(air, "flakeRoughness", m.flakeRoughness), 0.0f, 1.0f);
     m.flakeColor = hlsl::saturate(ReadFloat3(air, "flakeColor", m.flakeColor));
+    m.undersideOffset = ReadFloat(air, "undersideOffset", m.undersideOffset);
+    m.translucency = ReadFloat(air, "translucency", m.translucency);
+    m.grass = ReadFloat(air, "grass", m.grass);
     // Light beneath the surface is the renderer's only for a dielectric without a coat (Blender's Principled
     // BSDF mixes them): a metal keeps its metal, else the subsurface light wins over the coat.
     if (std::max({m.subsurfaceRadius.x, m.subsurfaceRadius.y, m.subsurfaceRadius.z}) > 0.0f)
@@ -578,40 +582,20 @@ void NodeToWorld(const cgltf_node& node, float scale, float out[3][4])
     }
 }
 
-std::optional<ImportedModel> ImportGltf(SceneDesc& scene, const std::filesystem::path& file,
-                                        const ImportOptions& options, std::string* error)
+// The materials of a glTF file as its imports read them (ImportGltf, and ImportClusteredModel through
+// detail::AddGltfMaterials), one per material of the file; the images in its buffers (a .glb's) go into `embedded`.
+std::vector<PendingMaterial> GltfMaterials(const cgltf_data& data, const std::filesystem::path& file,
+                                           const ImportOptions& options, EmbeddedImages& embedded)
 {
     const std::string path = file.string();
-    cgltf_options opts = {};
-    cgltf_data* raw = nullptr;
-    cgltf_result result = cgltf_parse_file(&opts, path.c_str(), &raw);
-    std::unique_ptr<cgltf_data, void (*)(cgltf_data*)> data(raw, cgltf_free);
-    if (result == cgltf_result_success)
-    {
-        result = cgltf_load_buffers(&opts, data.get(), path.c_str());
-    }
-    if (result == cgltf_result_success)
-    {
-        result = cgltf_validate(data.get());
-    }
-    if (result != cgltf_result_success)
-    {
-        if (error)
-        {
-            *error = std::format("{}: cannot read it as glTF (cgltf error {})", path, int(result));
-        }
-        return std::nullopt;
-    }
-    const float scale = options.metresPerUnit > 0.0f ? options.metresPerUnit : 1.0f;
     const std::filesystem::path folder = file.parent_path();
-    EmbeddedImages embedded;
     auto imageFile = [&](const cgltf_texture_view& view) -> std::filesystem::path
     {
         const cgltf_image* image = view.texture ? view.texture->image : nullptr;
         if (image && image->buffer_view && cgltf_buffer_view_data(image->buffer_view))
         {
             // In the file's buffers (a .glb): named by the file and the image's index.
-            std::filesystem::path name = std::format("{}#image{}", path, cgltf_image_index(data.get(), image));
+            std::filesystem::path name = std::format("{}#image{}", path, cgltf_image_index(&data, image));
             embedded.emplace(name, std::span(cgltf_buffer_view_data(image->buffer_view), image->buffer_view->size));
             return name;
         }
@@ -626,10 +610,9 @@ std::optional<ImportedModel> ImportGltf(SceneDesc& scene, const std::filesystem:
     };
 
     std::vector<PendingMaterial> pending;
-    std::vector<bool> skipped;
-    for (size_t i = 0; i < data->materials_count; ++i)
+    for (size_t i = 0; i < data.materials_count; ++i)
     {
-        const cgltf_material& m = data->materials[i];
+        const cgltf_material& m = data.materials[i];
         PendingMaterial p;
         p.material.name = m.name ? m.name : std::format("Material{}", i);
         p.normalGreenUp = true; // glTF: +y up in the image, towards decreasing v
@@ -639,6 +622,7 @@ std::optional<ImportedModel> ImportGltf(SceneDesc& scene, const std::filesystem:
             const std::string name = p.material.name;
             p.material = *override;
             p.material.name = name;
+            p.material.foliage = p.material.foliage || m.alpha_mode == cgltf_alpha_mode_mask;
         }
         else
         {
@@ -658,6 +642,7 @@ std::optional<ImportedModel> ImportGltf(SceneDesc& scene, const std::filesystem:
             {
                 p.material.alphaCutoff = m.alpha_mode == cgltf_alpha_mode_mask ? m.alpha_cutoff : 0.5f;
             }
+            p.material.foliage = m.alpha_mode == cgltf_alpha_mode_mask;
             // Constant emission only: an emissive texture (lights painted on a surface) is left out.
             const float3 emissive(m.emissive_factor[0], m.emissive_factor[1], m.emissive_factor[2]);
             if (!m.emissive_texture.texture && Luminance(emissive) > 0.0f)
@@ -684,8 +669,42 @@ std::optional<ImportedModel> ImportGltf(SceneDesc& scene, const std::filesystem:
             }
             ApplyMaterialExtras(p.material, AirenderExtras(m.extras));
         }
-        skipped.push_back(options.skipMaterial && options.skipMaterial(p.material.name));
         pending.push_back(std::move(p));
+    }
+    return pending;
+}
+
+std::optional<ImportedModel> ImportGltf(SceneDesc& scene, const std::filesystem::path& file,
+                                        const ImportOptions& options, std::string* error)
+{
+    const std::string path = file.string();
+    cgltf_options opts = {};
+    cgltf_data* raw = nullptr;
+    cgltf_result result = cgltf_parse_file(&opts, path.c_str(), &raw);
+    std::unique_ptr<cgltf_data, void (*)(cgltf_data*)> data(raw, cgltf_free);
+    if (result == cgltf_result_success)
+    {
+        result = cgltf_load_buffers(&opts, data.get(), path.c_str());
+    }
+    if (result == cgltf_result_success)
+    {
+        result = cgltf_validate(data.get());
+    }
+    if (result != cgltf_result_success)
+    {
+        if (error)
+        {
+            *error = std::format("{}: cannot read it as glTF (cgltf error {})", path, int(result));
+        }
+        return std::nullopt;
+    }
+    const float scale = options.metresPerUnit > 0.0f ? options.metresPerUnit : 1.0f;
+    EmbeddedImages embedded;
+    std::vector<PendingMaterial> pending = GltfMaterials(*data, file, options, embedded);
+    std::vector<bool> skipped;
+    for (const PendingMaterial& p : pending)
+    {
+        skipped.push_back(options.skipMaterial && options.skipMaterial(p.material.name));
     }
     PendingMaterial fallback; // for primitives without a material, added only when one has none
     fallback.material.name = "Default";
@@ -773,6 +792,8 @@ std::optional<ImportedModel> ImportGltf(SceneDesc& scene, const std::filesystem:
         {
             ComputeNormals(out);
         }
+        out.leafCards = prim.material && prim.material->alpha_mode == cgltf_alpha_mode_mask &&
+                        detail::GltfLeafCards(*data, data->meshes[mi]);
         const std::pair<u32, size_t> made(u32(meshes.size()), material);
         meshes.push_back(std::move(out));
         primitives.emplace(key, made);
@@ -1020,6 +1041,40 @@ std::optional<TextureImage> DecodeTextureImage(std::span<const unsigned char> by
 #endif
 
 } // namespace
+
+#if AIR_WITH_MODEL_FILES
+
+bool detail::GltfLeafCards(const cgltf_data& data, const cgltf_mesh& mesh)
+{
+    // cgltf keeps a mesh's extras only as their place in the JSON (it reads their targetNames itself).
+    const cgltf_extras& e = mesh.extras;
+    if (!data.json || e.end_offset <= e.start_offset || e.end_offset > data.json_size)
+    {
+        return false;
+    }
+    const std::string_view text(data.json + e.start_offset, e.end_offset - e.start_offset);
+    if (text.find("\"leafCards\"") == std::string_view::npos)
+    {
+        return false;
+    }
+    const std::optional<json::Value> extras = json::Parse(text);
+    const json::Value* air = extras ? extras->Find("airender") : nullptr;
+    const json::Value* cards = air ? air->Find("leafCards") : nullptr;
+    return cards && (cards->AsBool() || cards->AsNumber() != 0.0); // true, or 1 (as a custom property may be)
+}
+std::optional<std::vector<u32>> detail::AddGltfMaterials(SceneDesc& scene, const cgltf_data& data,
+                                                         const std::filesystem::path& file,
+                                                         const ImportOptions& options, std::string* error)
+{
+    EmbeddedImages embedded;
+    std::vector<PendingMaterial> pending = GltfMaterials(data, file, options, embedded);
+    PendingMaterial fallback; // for primitives without a material
+    fallback.material.name = "Default";
+    pending.push_back(fallback);
+    return AddMaterials(scene, pending, options.maxTextureSize, error, embedded);
+}
+
+#endif
 
 std::optional<TextureImage> LoadTextureImage(const std::filesystem::path& file, std::string* error)
 {

@@ -29,6 +29,7 @@ float4 AerialTransmittanceSample(SkyData sky, float3 uvw)
     return float4(1.0f, 1.0f, 1.0f, 1.0f);
 }
 
+#include "air/renderer/shader/ClusterAccess.hlsli"
 #include "air/renderer/shader/SkyLookup.hlsli"
 
 static const float kInvPi = 0.318309886f;
@@ -87,25 +88,38 @@ float4 ColourTexture(MaterialData m, float2 uv)
     return colour.SampleLevel(gLinearWrap, uv, 0.0f);
 }
 
-// A cutout's hole (as the path tracer's Cutout.hlsli): the colour texture's alpha below the material's cutoff.
+// A cutout's hole (as the path tracer's Cutout.hlsli): the colour texture's alpha below the material's cutoff. A
+// clustered mesh's cutout clusters are non-opaque too: `primitive` is then ClusterHitPrimitive's, its slot's
+// corners, texture coordinates and material read from the geometry pool (ClusterAccess.hlsli).
 bool CutsOut(uint instanceIndex, uint primitive, float2 b)
 {
     InstanceData instance = LoadInstance(instanceIndex);
+    uint material = instance.materialIndex;
+    float2 uv[3];
     if ((instance.flags & kInstanceClustered) != 0u)
     {
-        return false;
+        StructuredBuffer<ClusterSlotData> slots = ResourceDescriptorHeap[NonUniformResourceIndex(instance.vertexBuffer)];
+        ByteAddressBuffer pool = ResourceDescriptorHeap[NonUniformResourceIndex(instance.indexBuffer)];
+        ClusterSlotData s = slots[primitive >> kClusterTriangleBits];
+        ClusterTriangleUvs(pool, s, ClusterTriangleVertices(pool, s, primitive & 0xFFu), uv);
+        material = s.material;
     }
-    MaterialData m = LoadMaterial(instance.materialIndex);
+    else
+    {
+        Vertex v0 = LoadCorner(instance, primitive, 0u);
+        Vertex v1 = LoadCorner(instance, primitive, 1u);
+        Vertex v2 = LoadCorner(instance, primitive, 2u);
+        uv[0] = float2(v0.u, v0.v);
+        uv[1] = float2(v1.u, v1.v);
+        uv[2] = float2(v2.u, v2.v);
+    }
+    MaterialData m = LoadMaterial(material);
     if (!(m.alphaCutoff > 0.0f) || m.textureSet == kInvalidIndex)
     {
         return false;
     }
-    Vertex v0 = LoadCorner(instance, primitive, 0u);
-    Vertex v1 = LoadCorner(instance, primitive, 1u);
-    Vertex v2 = LoadCorner(instance, primitive, 2u);
     float b0 = 1.0f - b.x - b.y;
-    float2 uv = (float2(v0.u, v0.v) * b0 + float2(v1.u, v1.v) * b.x + float2(v2.u, v2.v) * b.y) * m.uvScale;
-    return ColourTexture(m, uv).w < m.alphaCutoff;
+    return ColourTexture(m, (uv[0] * b0 + uv[1] * b.x + uv[2] * b.y) * m.uvScale).w < m.alphaCutoff;
 }
 
 Hit Trace(float3 origin, float3 direction, float tMax)
@@ -121,7 +135,9 @@ Hit Trace(float3 origin, float3 direction, float tMax)
     while (query.Proceed())
     {
         if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
-            !CutsOut(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics()))
+            !CutsOut(query.CandidateInstanceID(),
+                     ClusterHitPrimitive(query.CandidatePrimitiveIndex(), query.CandidateGeometryIndex()),
+                     query.CandidateTriangleBarycentrics()))
         {
             query.CommitNonOpaqueTriangleHit();
         }

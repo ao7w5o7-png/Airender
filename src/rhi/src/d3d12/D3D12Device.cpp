@@ -385,10 +385,11 @@ bool D3D12Device::Initialize()
 
     AIR_LOG(Info, "D3D12",
             "device '{}' ({} MiB VRAM, SM {}.{}, ray tracing tier {}.{}, SER {}, linear algebra {}, clustered "
-            "geometry {}, GPU upload heap {}, tight alignment {})",
+            "geometry {}, opacity micromaps {}, GPU upload heap {}, tight alignment {})",
             mCaps.adapterName, mCaps.dedicatedVideoMemory >> 20, mCaps.shaderModel >> 4, mCaps.shaderModel & 0xF,
             mCaps.rayTracingTier / 10, mCaps.rayTracingTier % 10, mCaps.shaderExecutionReordering ? "yes" : "no",
-            mCaps.linearAlgebra ? "yes" : "no", mCaps.clusteredGeometry ? "yes" : "no", mGpuUploadHeap ? "yes" : "no",
+            mCaps.linearAlgebra ? "yes" : "no", mCaps.clusteredGeometry ? "yes" : "no",
+            mCaps.opacityMicromaps ? "yes" : "no", mGpuUploadHeap ? "yes" : "no",
             mTightAlignment ? "yes" : "no (small buffers packed)");
     if (!mCaps.crashDumps)
     {
@@ -763,6 +764,8 @@ void D3D12Device::QueryCapabilities()
         mRaytracing2.Reset();
     }
 #endif
+    // Opacity micromaps came with ray tracing tier 1.2 (DXR 1.2).
+    mCaps.opacityMicromaps = mDesc.opacityMicromaps && mCaps.rayTracingTier >= u32(D3D12_RAYTRACING_TIER_1_2);
     D3D12_FEATURE_DATA_D3D12_OPTIONS7 options7 = {};
     if (SUCCEEDED(CheckFeature(D3D12_FEATURE_D3D12_OPTIONS7, &options7, sizeof(options7))))
     {

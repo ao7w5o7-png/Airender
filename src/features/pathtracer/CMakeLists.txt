@@ -2,15 +2,19 @@ air_add_feature(NAME pathtracer
     SOURCES
         src/Bsdf.cpp
         src/CloudMarcher.cpp
+        src/Grass.cpp
         src/PathTracer.cpp
         src/NeuralCoat.cpp
         src/PathTracerFeature.cpp
         src/PrimaryRaster.cpp
         src/RadianceCache.cpp
+        src/RasterMeshlets.cpp
         src/ReferenceRenderer.cpp
         src/ReferenceScene.cpp
         src/ReSTIR.cpp
         src/SubsurfaceFit.cpp
+        src/VirtualShadowMaps.cpp
+        src/VirtualShadowModel.cpp
         src/VolumeMarcher.cpp
         src/VolumeMarchReference.cpp
         src/VolumeShadowLayout.cpp
@@ -20,7 +24,9 @@ air_add_feature(NAME pathtracer
         tests/IntegratorTests.cpp
         tests/LightTreeTests.cpp
         tests/PathTracerTests.cpp
+        tests/RasterMeshletTests.cpp
         tests/SubsurfaceTests.cpp
+        tests/VirtualShadowTests.cpp
         tests/VolumeMarchTests.cpp
     # LibNTC's inference shaders, for neural texture sets decoded on sample (SceneAccess.hlsli).
     SHADER_INCLUDE_DIRS

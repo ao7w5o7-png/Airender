@@ -1,6 +1,7 @@
-// Writes the frame's changes to the group and slot tables (groups that became resident or were evicted,
-// the slots of the clusters streamed in): records of a table index, an element index and the 32 bytes of
-// the element, which ClusterGroupData and ClusterSlotData both are.
+// Writes the frame's changes to the group, slot and BLAS record tables (groups that became resident or were
+// evicted, the slots of the clusters streamed in, the instances whose BLAS block moved): records of a table index,
+// an element index and 32 bytes, the element (ClusterGroupData and ClusterSlotData are 32 bytes, ClusterBlasRecord
+// the first 16).
 
 #include "air/renderer/shader/ClusterShared.h"
 
@@ -30,6 +31,16 @@ void Main(uint3 id : SV_DispatchThreadID)
         e.clusterCount = b.z;
         e.pad0 = b.w;
         groups[index] = e;
+    }
+    else if (table == 2u)
+    {
+        RWStructuredBuffer<ClusterBlasRecord> blasRecords = ResourceDescriptorHeap[g.blasRecords];
+        ClusterBlasRecord e;
+        e.addressLow = a.x;
+        e.addressHigh = a.y;
+        e.capacity = a.z;
+        e.generation = a.w;
+        blasRecords[index] = e;
     }
     else
     {

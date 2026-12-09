@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstring>
 #include <format>
 #include <memory>
@@ -83,7 +84,12 @@ AccelStructHandle D3D12Device::CreateBlas(const BlasDesc& desc)
             geometry.Triangles.IndexFormat = DXGI_FORMAT_R32_UINT;
         }
         as.geometries.push_back(geometry);
+        if (g.opacityMicromaps.IsValid())
+        {
+            AddOpacityMicromaps(as, g, desc.debugName);
+        }
     }
+    LinkOpacityMicromaps(as, as.geometries);
 
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs = {};
     inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
@@ -231,6 +237,13 @@ void D3D12CommandList::BuildBlas(AccelStructHandle handle, BufferHandle scratchH
     build.Inputs.NumDescs = UINT(as->geometries.size());
     build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
     build.Inputs.pGeometryDescs = as->geometries.data();
+    std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> linked; // geometries with opacity micromaps point at `as`
+    if (!as->ommTriangles.empty())
+    {
+        linked = as->geometries;
+        D3D12Device::LinkOpacityMicromaps(*as, linked);
+        build.Inputs.pGeometryDescs = linked.data();
+    }
     mList->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
 
     // Builds are always followed by a UAV barrier: the result feeds TLAS builds / traces and the
@@ -267,9 +280,10 @@ void D3D12CommandList::BuildTlas(AccelStructHandle handle, std::span<const TlasI
         desc.InstanceID = in.instanceId & 0xFFFFFF;
         desc.InstanceMask = in.mask & 0xFF;
         desc.InstanceContributionToHitGroupIndex = in.hitGroupOffset & 0xFFFFFF;
-        desc.Flags =
-            D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE |
-            (in.opaque ? D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_OPAQUE : D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE);
+        desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE |
+                     (in.opaque           ? D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_OPAQUE
+                      : in.forceNonOpaque ? D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE
+                                          : D3D12_RAYTRACING_INSTANCE_FLAG_NONE);
         desc.AccelerationStructure = blas->address;
         descs[i] = desc;
     }
@@ -315,6 +329,12 @@ void D3D12CommandList::BuildTlasFromBuffer(AccelStructHandle handle, BufferHandl
     build.Inputs.NumDescs = count;
     build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
     build.Inputs.InstanceDescs = instances->address + offset;
+    // Rays traced through the TLAS earlier in the list (a scene's dynamics step through the one an earlier frame
+    // built) finish before the build overwrites it.
+    D3D12_RESOURCE_BARRIER before = {};
+    before.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    before.UAV.pResource = as->resource.Get();
+    mList->ResourceBarrier(1, &before);
     mList->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
     D3D12_RESOURCE_BARRIER barriers[2] = {};
     barriers[0].Type = barriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -335,7 +355,56 @@ namespace
 
 static_assert(sizeof(D3D12_RTAS_OPERATION_BUILD_CLAS_FROM_TRIANGLES_ARGS) == kClusterBuildArgsBytes);
 static_assert(sizeof(D3D12_RTAS_OPERATION_BUILD_BLAS_FROM_CLAS_ARGS) == kBlasFromClasArgsBytes);
+static_assert(sizeof(D3D12_RTAS_OPERATION_BUILD_CLUSTER_TEMPLATES_FROM_TRIANGLES_ARGS) == kClusterTemplateArgsBytes);
+static_assert(sizeof(D3D12_RTAS_OPERATION_INSTANTIATE_CLUSTER_TEMPLATES_ARGS) == kInstantiateTemplateArgsBytes);
 static_assert(D3D12_RAYTRACING_CLAS_BYTE_ALIGNMENT == kClasAlignment);
+static_assert(D3D12_RAYTRACING_CLUSTER_TEMPLATE_BYTE_ALIGNMENT == kClusterTemplateAlignment);
+static_assert(offsetof(ClusterTemplateArgs, triangleCount) ==
+                  offsetof(D3D12_RTAS_OPERATION_BUILD_CLAS_FROM_TRIANGLES_ARGS, TriangleCount) &&
+              offsetof(ClusterTemplateArgs, geometryIndexAndFlags) ==
+                  offsetof(D3D12_RTAS_OPERATION_BUILD_CLAS_FROM_TRIANGLES_ARGS, BaseGeometryIndexAndFlags) &&
+              offsetof(ClusterTemplateArgs, indexStride) ==
+                  offsetof(D3D12_RTAS_OPERATION_BUILD_CLAS_FROM_TRIANGLES_ARGS, IndexBufferStride) &&
+              offsetof(ClusterTemplateArgs, indexBuffer) ==
+                  offsetof(D3D12_RTAS_OPERATION_BUILD_CLAS_FROM_TRIANGLES_ARGS, IndexBuffer) &&
+              offsetof(ClusterTemplateArgs, boundsLimit) ==
+                  offsetof(D3D12_RTAS_OPERATION_BUILD_CLUSTER_TEMPLATES_FROM_TRIANGLES_ARGS,
+                           InstantiationBoundingBoxLimit));
+static_assert(offsetof(InstantiateTemplateArgs, clusterTemplate) ==
+                  offsetof(D3D12_RTAS_OPERATION_INSTANTIATE_CLUSTER_TEMPLATES_ARGS, ClusterTemplate) &&
+              offsetof(InstantiateTemplateArgs, vertexBuffer) ==
+                  offsetof(D3D12_RTAS_OPERATION_INSTANTIATE_CLUSTER_TEMPLATES_ARGS, VertexBuffer));
+// The partitioned TLAS's operations as the GPU writes them (PartitionedTlasDesc).
+static_assert(sizeof(D3D12_RTAS_PARTITIONED_TLAS_OPERATION) == kPtlasOpBytes);
+static_assert(offsetof(D3D12_RTAS_PARTITIONED_TLAS_OPERATION, ArgCount) == 4 &&
+              offsetof(D3D12_RTAS_PARTITIONED_TLAS_OPERATION, ArgData) == 8);
+static_assert(sizeof(D3D12_RTAS_PARTITIONED_TLAS_OPERATION_WRITE_INSTANCE_ARGS) == kPtlasWriteInstanceBytes);
+static_assert(offsetof(D3D12_RTAS_PARTITIONED_TLAS_OPERATION_WRITE_INSTANCE_ARGS, InstanceID) == 48 &&
+              offsetof(D3D12_RTAS_PARTITIONED_TLAS_OPERATION_WRITE_INSTANCE_ARGS, InstanceFlags) == 60 &&
+              offsetof(D3D12_RTAS_PARTITIONED_TLAS_OPERATION_WRITE_INSTANCE_ARGS, AccelerationStructure) == 64 &&
+              offsetof(D3D12_RTAS_PARTITIONED_TLAS_OPERATION_WRITE_INSTANCE_ARGS, PartitionIndex) == 76 &&
+              offsetof(D3D12_RTAS_PARTITIONED_TLAS_OPERATION_WRITE_INSTANCE_ARGS, ExplicitAABB) == 80);
+static_assert(sizeof(D3D12_RTAS_PARTITIONED_TLAS_OPERATION_UPDATE_INSTANCE_ARGS) == kPtlasUpdateInstanceBytes);
+static_assert(offsetof(D3D12_RTAS_PARTITIONED_TLAS_OPERATION_UPDATE_INSTANCE_ARGS, AccelerationStructure) == 8);
+static_assert(D3D12_RTAS_PARTITIONED_TLAS_OPERATION_TYPE_WRITE_INSTANCE == kPtlasOpWriteInstance &&
+              D3D12_RTAS_PARTITIONED_TLAS_OPERATION_TYPE_UPDATE_INSTANCE == kPtlasOpUpdateInstance);
+static_assert(D3D12_RTAS_PARTITIONED_TLAS_PARTITION_INDEX_GLOBAL_PARTITION == kPtlasGlobalPartition &&
+              D3D12_RTAS_PARTITIONED_TLAS_INSTANCE_FLAG_ENABLE_EXPLICIT_AABB == kPtlasInstanceFlagExplicitBounds &&
+              D3D12_RTAS_PARTITIONED_TLAS_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE == kTlasInstanceFlagCullDisable &&
+              D3D12_RTAS_PARTITIONED_TLAS_INSTANCE_FLAG_FORCE_OPAQUE == kTlasInstanceFlagForceOpaque &&
+              D3D12_RTAS_PARTITIONED_TLAS_INSTANCE_FLAG_FORCE_NON_OPAQUE == kTlasInstanceFlagForceNonOpaque);
+
+D3D12_RTAS_PARTITIONED_TLAS_INPUTS_DESC PartitionedInputs(const PartitionedTlasDesc& desc)
+{
+    D3D12_RTAS_PARTITIONED_TLAS_INPUTS_DESC inputs = {};
+    inputs.Flags =
+        desc.fastTrace ? D3D12_RTAS_PARTITIONED_TLAS_FLAG_FAST_TRACE : D3D12_RTAS_PARTITIONED_TLAS_FLAG_FAST_BUILD;
+    inputs.InstanceCount = desc.maxInstances;
+    inputs.MaxInstancePerPartitionCount = desc.maxInstancesPerPartition;
+    inputs.PartitionCount = desc.partitionCount;
+    inputs.MaxInstanceInGlobalPartitionCount = desc.maxGlobalInstances;
+    return inputs;
+}
 
 D3D12_RTAS_OPERATION_MODE ToD3D12(ClusterOpMode mode)
 {
@@ -348,17 +417,37 @@ D3D12_RTAS_OPERATION_MODE ToD3D12(ClusterOpMode mode)
     return D3D12_RTAS_OPERATION_MODE_IMPLICIT_DESTINATIONS;
 }
 
+// The limits of a BuildClas, BuildClusterTemplates or InstantiateClusterTemplates operation.
+D3D12_RTAS_CLUSTER_LIMITS ClusterLimits(const ClusterOpLimits& l)
+{
+    D3D12_RTAS_CLUSTER_LIMITS limits = {};
+    limits.MaxArgCount = l.maxArgs;
+    limits.MaxGeometryIndexValue = l.maxGeometryIndex;
+    limits.MaxUniqueGeometryIndexAndFlagsCountPerCluster = 1;
+    limits.MaxTriangleCountPerCluster = l.maxTrianglesPerCluster;
+    limits.MaxUniqueVertexIndexCountPerCluster = l.maxVerticesPerCluster;
+    limits.MaxTotalTriangleCount = l.maxTotalTriangles;
+    limits.MaxSumOfUniqueVertexIndexCounts = l.maxTotalVertices;
+    return limits;
+}
+
 // The CPU-side descriptions of an operation, kept together so their pointers stay valid.
 struct OperationInputs
 {
     D3D12_RTAS_CLUSTER_TRIANGLES_INPUTS_DESC triangles = {};
     D3D12_RTAS_CLAS_INPUTS_DESC clas = {};
+    D3D12_RTAS_CLUSTER_TEMPLATE_TRIANGLES_INPUTS_DESC templates = {};
+    D3D12_RTAS_INSTANTIATE_CLUSTER_TEMPLATE_INPUTS_DESC instantiate = {};
     D3D12_RTAS_OPERATION_INPUTS inputs = {};
 
     explicit OperationInputs(const ClusterOpLimits& l)
     {
-        const D3D12_RTAS_OPERATION_FLAGS flags =
+        D3D12_RTAS_OPERATION_FLAGS flags =
             l.fastTrace ? D3D12_RTAS_OPERATION_FLAG_FAST_TRACE : D3D12_RTAS_OPERATION_FLAG_FAST_OPERATION;
+        if (l.opacityMicromaps)
+        {
+            flags |= D3D12_RTAS_OPERATION_FLAG_ALLOW_OMM;
+        }
         if (l.type == ClusterOpType::BuildClas)
         {
             triangles.ClusterLimits.MaxArgCount = l.maxArgs;
@@ -373,12 +462,15 @@ struct OperationInputs
             triangles.VertexFormat = D3D12_VERTEX_FORMAT_FLOAT32_3;
             triangles.IndexFormat = D3D12_INDEX_FORMAT_UINT8;
             triangles.GeometryIndexAndFlagsIndexFormat = D3D12_INDEX_FORMAT_NONE;
-            triangles.OpacityMicromapIndexFormat = D3D12_INDEX_FORMAT_NONE;
+            triangles.OpacityMicromapIndexFormat =
+                l.opacityMicromaps ? D3D12_INDEX_FORMAT_UINT32 : D3D12_INDEX_FORMAT_NONE;
+            triangles.ClusterLimits.MaxOpacityMicromapIndicesPerCluster =
+                l.opacityMicromaps ? l.maxTrianglesPerCluster : 0;
             triangles.MinPositionTruncateBitCount = l.minPositionTruncateBits;
             inputs.Type = D3D12_RTAS_OPERATION_TYPE_BUILD_CLAS_FROM_TRIANGLES;
             inputs.pClusterTrianglesDesc = &triangles;
         }
-        else
+        else if (l.type == ClusterOpType::BuildBlasFromClas)
         {
             clas.Flags = flags;
             clas.MaxArgCount = l.maxArgs;
@@ -387,6 +479,28 @@ struct OperationInputs
             clas.MaxClasCountPerArg = l.maxClasPerBlas;
             inputs.Type = D3D12_RTAS_OPERATION_TYPE_BUILD_BLAS_FROM_CLAS;
             inputs.pClasDesc = &clas;
+        }
+        else if (l.type == ClusterOpType::BuildClusterTemplates)
+        {
+            templates.ClusterLimits = ClusterLimits(l);
+            templates.Flags = flags;
+            templates.Mode = ToD3D12(l.mode);
+            templates.VertexHintFormat = D3D12_VERTEX_FORMAT_FLOAT32_3;
+            templates.VertexInstantiationFormat = D3D12_VERTEX_FORMAT_FLOAT32_3;
+            templates.IndexFormat = D3D12_INDEX_FORMAT_UINT8;
+            templates.GeometryIndexAndFlagsIndexFormat = D3D12_INDEX_FORMAT_NONE;
+            templates.OpacityMicromapIndexFormat = D3D12_INDEX_FORMAT_NONE;
+            inputs.Type = D3D12_RTAS_OPERATION_TYPE_BUILD_CLUSTER_TEMPLATES_FROM_TRIANGLES;
+            inputs.pClusterTemplateTrianglesDesc = &templates;
+        }
+        else
+        {
+            instantiate.ClusterLimits = ClusterLimits(l);
+            instantiate.Flags = flags;
+            instantiate.Mode = ToD3D12(l.mode);
+            instantiate.VertexSourceFormat = D3D12_VERTEX_FORMAT_FLOAT32_3;
+            inputs.Type = D3D12_RTAS_OPERATION_TYPE_INSTANTIATE_CLUSTER_TEMPLATES;
+            inputs.pInstantiateClusterTemplateDesc = &instantiate;
         }
     }
     OperationInputs(const OperationInputs&) = delete;
@@ -426,6 +540,80 @@ u64 D3D12Device::GetGpuAddress(AccelStructHandle handle)
     return as->address;
 }
 
+AccelStructHandle D3D12Device::CreatePartitionedTlas(const PartitionedTlasDesc& desc)
+{
+    AIR_CHECK(mCaps.clusteredGeometry, "CreatePartitionedTlas needs DeviceCaps::clusteredGeometry");
+    AIR_CHECK(desc.maxInstances > 0 && desc.partitionCount + desc.maxGlobalInstances > 0,
+              "partitioned TLAS '{}' needs instances and partitions", desc.debugName);
+#if AIR_D3D12_CLUSTERS
+    D3D12AccelStruct as;
+    as.isTlas = true;
+    as.partitioned = true;
+    as.ptlas = desc;
+    as.tlas = {.maxInstances = desc.maxInstances, .allowUpdate = true, .debugName = desc.debugName};
+    const D3D12_RTAS_PARTITIONED_TLAS_INPUTS_DESC partitioned = PartitionedInputs(desc);
+    D3D12_RTAS_OPERATION_INPUTS inputs = {};
+    inputs.Type = D3D12_RTAS_OPERATION_TYPE_PARTITIONED_TLAS;
+    inputs.pPartitionedTLASInputsDesc = &partitioned;
+    D3D12_RTAS_OPERATION_PREBUILD_INFO info = {};
+    mRaytracing2->GetRTASOperationPrebuildInfo(&inputs, &info);
+    as.scratchSize = AlignUp(std::max<u64>(info.ScratchDataSizeInBytes, 256), 256);
+    if (!CreateAccelStructStorage(as, info.ResultDataMaxSizeInBytes, desc.debugName))
+    {
+        return {};
+    }
+    return mAccelStructs.Allocate(std::move(as));
+#else
+    return {};
+#endif
+}
+
+void D3D12CommandList::BuildPartitionedTlas(AccelStructHandle handle, BufferSpan ops, BufferSpan opCount,
+                                            BufferHandle scratchHandle, bool initial)
+{
+#if AIR_D3D12_CLUSTERS
+    AIR_CHECK(mNative->raytracing2, "BuildPartitionedTlas needs DeviceCaps::clusteredGeometry");
+    D3D12AccelStruct* as = mDevice.AccelStruct(handle);
+    D3D12Buffer* scratch = mDevice.Buffer(scratchHandle);
+    D3D12Buffer* opBuffer = mDevice.Buffer(ops.buffer);
+    D3D12Buffer* countBuffer = mDevice.Buffer(opCount.buffer);
+    AIR_CHECK(as && as->partitioned, "BuildPartitionedTlas: not a partitioned TLAS");
+    AIR_CHECK(scratch && scratch->desc.size >= as->scratchSize, "BuildPartitionedTlas '{}': scratch buffer too small",
+              as->ptlas.debugName);
+    AIR_CHECK(opBuffer && ops.offset % 8 == 0 && ops.offset + kPtlasOpBytes <= opBuffer->desc.size,
+              "BuildPartitionedTlas '{}': invalid operation buffer", as->ptlas.debugName);
+    AIR_CHECK(countBuffer && opCount.offset % 4 == 0 && opCount.offset + 4 <= countBuffer->desc.size,
+              "BuildPartitionedTlas '{}': invalid operation count", as->ptlas.debugName);
+    const D3D12_RTAS_PARTITIONED_TLAS_INPUTS_DESC partitioned = PartitionedInputs(as->ptlas);
+    D3D12_RTAS_PARTITIONED_TLAS_OPERATION_DATA data = {};
+    data.SourceAccelerationStructureData = initial ? 0 : as->address; // in place
+    data.DestAccelerationStructureData = as->address;
+    data.ScratchAccelerationStructureData = scratch->address;
+    data.IndirectPartitionedTlasOpCount = countBuffer->address + opCount.offset;
+    data.IndirectPartitionedTlasOps = opBuffer->address + ops.offset;
+    D3D12_RTAS_OPERATION_DESC desc = {};
+    desc.Inputs.Type = D3D12_RTAS_OPERATION_TYPE_PARTITIONED_TLAS;
+    desc.Inputs.pPartitionedTLASInputsDesc = &partitioned;
+    desc.pPartitionedTlasOperationData = &data;
+    // Rays traced through it earlier in the list (a scene's dynamics step through the one an earlier frame built)
+    // finish before the build changes it.
+    D3D12_RESOURCE_BARRIER before = {};
+    before.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    before.UAV.pResource = as->resource.Get();
+    mList->ResourceBarrier(1, &before);
+    mNative->raytracing2->ExecuteIndirectRTASOperations(1, &desc, D3D12_EXECUTE_INDIRECT_RTAS_OPERATIONS_FLAG_NONE);
+    D3D12_RESOURCE_BARRIER barriers[2] = {};
+    barriers[0].Type = barriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    barriers[0].UAV.pResource = as->resource.Get();
+    barriers[1].UAV.pResource = scratch->resource.Get();
+    mList->ResourceBarrier(2, barriers);
+    Capture("BuildPartitionedTlas '{}' {}", as->ptlas.debugName, initial ? "initial" : "update");
+#else
+    (void)handle, (void)ops, (void)opCount, (void)scratchHandle, (void)initial;
+    AIR_CHECK(false, "BuildPartitionedTlas: built without the preview Agility SDK's clustered geometry");
+#endif
+}
+
 void D3D12CommandList::ExecuteClusterOperations(std::span<const ClusterOperation> operations)
 {
 #if AIR_D3D12_CLUSTERS
@@ -454,9 +642,13 @@ void D3D12CommandList::ExecuteClusterOperations(std::span<const ClusterOperation
         D3D12_RTAS_BATCHED_OPERATION_DATA& d = data[i];
         d.BatchResultData = implicit ? address(op.result, true, "result") : 0;
         d.BatchScratchData = address(op.scratch, true, "scratch");
-        d.ResultAddressArray = {sizesOnly ? 0 : address(op.addresses, true, "address"), op.addresses.stride};
-        d.ResultSizeArray = {address(op.sizes, sizesOnly, "size"), op.sizes.stride};
-        d.IndirectArgumentArray = {address(op.args, true, "argument"), op.args.stride};
+        // A stride of 0 is the elements' natural size (BufferSpan, as the Null device takes it): D3D12 defines none.
+        const auto stride = [](const BufferSpan& span, u32 natural)
+        { return UINT64(span.stride ? span.stride : natural); };
+        d.ResultAddressArray = {sizesOnly ? 0 : address(op.addresses, true, "address"), stride(op.addresses, 8)};
+        d.ResultSizeArray = {address(op.sizes, sizesOnly, "size"), stride(op.sizes, 8)};
+        d.IndirectArgumentArray = {address(op.args, true, "argument"),
+                                   stride(op.args, ClusterOpArgsBytes(op.limits.type))};
         d.IndirectArgumentArraySize = address(op.argCount, false, "argument count");
         descs[i].Inputs = inputs.back()->inputs;
         descs[i].pBatchedOperationData = &d;
@@ -489,8 +681,7 @@ void D3D12CommandList::ExecuteClusterOperations(std::span<const ClusterOperation
     {
         for (const ClusterOperation& op : operations)
         {
-            Capture("ClusterOperation {} {} args {}",
-                    op.limits.type == ClusterOpType::BuildClas ? "BuildClas" : "BuildBlasFromClas",
+            Capture("ClusterOperation {} {} args {}", ClusterOpName(op.limits.type),
                     op.limits.mode == ClusterOpMode::ImplicitDestinations   ? "implicit"
                     : op.limits.mode == ClusterOpMode::ExplicitDestinations ? "explicit"
                                                                             : "sizes",
@@ -527,6 +718,11 @@ PipelineHandle D3D12Device::CreateComputePipeline(const ComputePipelineDesc& des
         pso.Flags |= D3D12_PIPELINE_STATE_FLAG_RAYQUERY_ALLOW_CLUSTERED_GEOMETRY_ON_PRE_SM69_SHADERS;
     }
 #endif
+    // Likewise opacity micromaps (DXR 1.2).
+    if (mCaps.opacityMicromaps)
+    {
+        pso.Flags |= D3D12_PIPELINE_STATE_FLAG_RAYQUERY_ALLOW_OPACITY_MICROMAPS_ON_PRE_SM69_SHADERS;
+    }
     D3D12Pipeline pipeline;
     pipeline.name = desc.debugName;
     const HRESULT hr = mDevice->CreateComputePipelineState(&pso, IID_PPV_ARGS(&pipeline.pso));
@@ -725,19 +921,28 @@ PipelineHandle D3D12Device::CreateRayTracingPipeline(const RayTracingPipelineDes
     subobjects.push_back({D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE, &globalRoot});
 
     D3D12_RAYTRACING_PIPELINE_CONFIG pipelineConfig = {desc.maxRecursionDepth};
+    // Traces (TraceRay) and the ray queries of shaders before Shader Model 6.9 may meet clustered BLAS and opacity
+    // micromaps where the device has them.
+    D3D12_RAYTRACING_PIPELINE_CONFIG1 pipelineConfig1 = {desc.maxRecursionDepth, D3D12_RAYTRACING_PIPELINE_FLAG_NONE};
+    D3D12_STATE_OBJECT_CONFIG stateConfig = {D3D12_STATE_OBJECT_FLAG_NONE};
 #if AIR_D3D12_CLUSTERS
-    // Traces (TraceRay) and the ray queries of shaders before Shader Model 6.9 may meet clustered BLAS.
-    D3D12_RAYTRACING_PIPELINE_CONFIG1 pipelineConfig1 = {desc.maxRecursionDepth,
-                                                         D3D12_RAYTRACING_PIPELINE_FLAG_ALLOW_CLUSTERED_GEOMETRY};
-    D3D12_STATE_OBJECT_CONFIG stateConfig = {
-        D3D12_STATE_OBJECT_FLAG_RAYQUERY_ALLOW_CLUSTERED_GEOMETRY_ON_PRE_SM69_SHADERS};
     if (mCaps.clusteredGeometry)
+    {
+        pipelineConfig1.Flags |= D3D12_RAYTRACING_PIPELINE_FLAG_ALLOW_CLUSTERED_GEOMETRY;
+        stateConfig.Flags |= D3D12_STATE_OBJECT_FLAG_RAYQUERY_ALLOW_CLUSTERED_GEOMETRY_ON_PRE_SM69_SHADERS;
+    }
+#endif
+    if (mCaps.opacityMicromaps)
+    {
+        pipelineConfig1.Flags |= D3D12_RAYTRACING_PIPELINE_FLAG_ALLOW_OPACITY_MICROMAPS;
+        stateConfig.Flags |= D3D12_STATE_OBJECT_FLAG_RAYQUERY_ALLOW_OPACITY_MICROMAPS_ON_PRE_SM69_SHADERS;
+    }
+    if (pipelineConfig1.Flags != D3D12_RAYTRACING_PIPELINE_FLAG_NONE)
     {
         subobjects.push_back({D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG1, &pipelineConfig1});
         subobjects.push_back({D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG, &stateConfig});
     }
     else
-#endif
     {
         subobjects.push_back({D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &pipelineConfig});
     }

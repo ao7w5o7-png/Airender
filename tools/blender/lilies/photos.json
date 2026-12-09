@@ -1,0 +1,81 @@
+{
+  "about": [
+    "The photos the water lilies' templates are made from (build_lilies.py, lilyphoto.py; docs/architecture.md",
+    "section 8.22). `python3 tools/air.py fetch-scenes lilies` downloads them into .deps/scenes/lilies/photos and",
+    "checks their sha256; they and what is made of them are never committed. Points are pixels of a photo, x right",
+    "and y down. Pads: a point inside, a radius that bounds the pad, and what lilyphoto.make_pad takes besides (cuts",
+    "keep neighbours out, clones paint over what lies across a leaf); `variants` flat shapes of it (the common",
+    "pads take more, so they come up more often), each with a curled one. Petals and sepals: lilyphoto.make_petal."
+  ],
+  "photos": {
+    "lilypads": {
+      "url": "https://upload.wikimedia.org/wikipedia/commons/8/81/20260817_LilyPad.jpg",
+      "sha256": "0798d33e9178fc4042e92e552629530fffca582791bbb05d17952d37806dc0d4",
+      "page": "https://commons.wikimedia.org/wiki/File:20260817_LilyPad.jpg",
+      "author": "NotPavlychenko",
+      "license": "CC0 1.0"
+    },
+    "alba_pads": {
+      "url": "https://upload.wikimedia.org/wikipedia/commons/c/c1/20170911Nymphaea_alba2.jpg",
+      "sha256": "a2f85dcf7b8bccc577d8000f518ee4dc09134f0db2bd13b4ad4922249163e844",
+      "page": "https://commons.wikimedia.org/wiki/File:20170911Nymphaea_alba2.jpg",
+      "author": "AnRo0002",
+      "license": "CC0 1.0"
+    },
+    "odorata_pads": {
+      "url": "https://upload.wikimedia.org/wikipedia/commons/9/94/White_water_lily_or_fragrant_water_lily_flower_nymphaea_odorata_blossom_with_leaves_floating_on_water.jpg",
+      "sha256": "f70f06f0d971a3c652c8e9c9d9f00f4569dbc241412c087e1c05d4b950941700",
+      "page": "https://commons.wikimedia.org/wiki/File:White_water_lily_or_fragrant_water_lily_flower_nymphaea_odorata_blossom_with_leaves_floating_on_water.jpg",
+      "author": "Thomas G. Barnes, U.S. Fish and Wildlife Service",
+      "license": "Public domain"
+    },
+    "odorata_red": {
+      "url": "https://upload.wikimedia.org/wikipedia/commons/1/15/Nymphaea_odorata_261165964.jpg",
+      "sha256": "270d2a7b0d4d8fa4725e8c63c1fc147a04b86cf33135ef7f95387d6c3971857c",
+      "page": "https://commons.wikimedia.org/wiki/File:Nymphaea_odorata_261165964.jpg",
+      "author": "Alex Abair",
+      "license": "CC BY 4.0"
+    },
+    "alba_flower": {
+      "url": "https://upload.wikimedia.org/wikipedia/commons/0/06/Nymphaea_alba%2C_Alhambra%2C_Granada%2C_Spain.jpg",
+      "sha256": "d982cdb315d164a7e0146b2c3922102b21a0403efd581b029db1c4d250c4bf35",
+      "page": "https://commons.wikimedia.org/wiki/File:Nymphaea_alba,_Alhambra,_Granada,_Spain.jpg",
+      "author": "Jebulon",
+      "license": "CC0 1.0"
+    },
+    "pink_flower": {
+      "url": "https://upload.wikimedia.org/wikipedia/commons/c/ca/Pink_Water_Lily_%284983465374%29.jpg",
+      "sha256": "77a901decd5c5e255f5c007f86ae89b7bcf1d5f94df148b6eae1d11400c35d32",
+      "page": "https://commons.wikimedia.org/wiki/File:Pink_Water_Lily_(4983465374).jpg",
+      "author": "Tony Hisgett",
+      "license": "CC BY 2.0"
+    }
+  },
+  "pads": {
+    "green": {"photo": "lilypads", "centre": [975, 550], "radius": 500, "luminance": 0.08, "variants": 2},
+    "scarred": {"photo": "lilypads", "centre": [470, 1150], "radius": 520, "luminance": 0.08, "variants": 2},
+    "mottled": {"photo": "odorata_pads", "centre": [1790, 820], "radius": 540, "cuts": [[2350, 1092, 1250, 1092]],
+                "luminance": 0.08, "saturation": 0.7, "bump": 1.5},
+    "ruffled": {"photo": "alba_pads", "centre": [1230, 1650], "radius": 560,
+                "cuts": [[600, 1244, 1800, 1244], [640, 1480, 1010, 1220]], "apex": [1235, 1560],
+                "toward": [1240, 1240], "clone": [[[1180, 1248, 1240, 1552], 40, [-48, 0]]], "luminance": 0.06,
+                "variants": 2},
+    "red": {"photo": "odorata_red", "centre": [1000, 760], "radius": 780, "kind": "red", "threshold": 0.0,
+            "cuts": [[1000, 45, 1500, 125], [750, 1536, 200, 1350], [1400, 1500, 500, 1500]],
+            "clone": [[[645, 562, 900, 630, 1100, 715, 1285, 790], 40, [-15, 44]]], "luminance": 0.05, "decay": 0.0}
+  },
+  "underside": {"photo": "odorata_red", "centre": [1000, 760], "radius": 780, "kind": "red", "threshold": 0.0,
+                "cuts": [[1000, 45, 1500, 125], [750, 1536, 200, 1350], [1400, 1500, 500, 1500]],
+                "clone": [[[645, 562, 900, 630, 1100, 715, 1285, 790], 40, [-15, 44]]], "luminance": 0.045,
+                "raised": true, "gloss": 0.45, "decay": 0.0},
+  "petal": {"photo": "alba_flower", "base": [2395, 1850], "tip": [2722, 2390], "width": 320, "from": 0.15,
+            "to": 0.97, "luminance": 0.55},
+  "pinkPetal": {"photo": "pink_flower", "base": [662, 915], "tip": [652, 1075], "width": 90, "patch": true,
+                "to": 0.88, "luminance": 0.5, "keep": 0.6},
+  "sepal": {"photo": "alba_flower", "base": [915, 1420], "tip": [820, 1120], "width": 80, "patch": true,
+            "luminance": 0.06, "keep": 0.6, "gloss": 0.4},
+  "colours": {
+    "about": "sRGB, measured: the median of the stamens of `alba_flower`",
+    "stamens": [1.0, 0.788, 0.024]
+  }
+}

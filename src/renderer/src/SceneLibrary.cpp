@@ -4,6 +4,8 @@
 
 #include "air/renderer/ClusterGeometry.h"
 #include "air/renderer/NeuralTextures.h"
+#include "air/renderer/Terrain.h"
+#include "air/renderer/World.h"
 
 #include "SceneBuilders.h"
 
@@ -73,6 +75,8 @@ gpu::MaterialData Material::ToGpu() const
     out.subsurfaceAnisotropy = subsurfaceAnisotropy;
     out.mirror = mirror && !coat && out.subsurfaceRadius == float3(0.0f) ? 1u : 0u;
     out.alphaCutoff = textures == kNoTextures ? 0.0f : alphaCutoff;
+    out.undersideOffset = textures == kNoTextures ? 0.0f : undersideOffset;
+    out.translucency = std::clamp(translucency, 0.0f, 1.0f);
     return out;
 }
 
@@ -195,16 +199,6 @@ Instance& AddInstance(SceneDesc& scene, std::string name, u32 mesh, u32 material
     instance.material = material;
     scene.instances.push_back(instance);
     return scene.instances.back();
-}
-
-void SetBasis(Instance& instance, float3 x, float3 y, float3 z, float3 translation)
-{
-    const float rows[3][4] = {
-        {x.x, y.x, z.x, translation.x},
-        {x.y, y.y, z.y, translation.y},
-        {x.z, y.z, z.z, translation.z},
-    };
-    std::copy(&rows[0][0], &rows[0][0] + 12, &instance.transform[0][0]);
 }
 
 void LookAt(Camera& camera, float3 eye, float3 target)
@@ -340,25 +334,34 @@ struct BuiltinScene
 {
     const char* name;
     SceneDesc (*make)();
+    bool test; // a test scene: made by name, left out of the scene lists
 };
 
 constexpr BuiltinScene kBuiltinScenes[] = {
-    {"cornell_box", MakeCornellBox},
-    {"furnace", MakeFurnaceScene},
-    {"veach_mis", detail::MakeVeachMis},
-    {"material_grid", detail::MakeMaterialGrid},
-    {"sphere_field", detail::MakeSphereField},
-    {"many_lights", detail::MakeManyLights},
-    {"door", detail::MakeDoor},
-    {"terrain", detail::MakeTerrain},
-    {"sunset", detail::MakeSunset},
-    {"cumulus", detail::MakeCumulus},
-    {"smoke", detail::MakeSmoke},
-    {"braziers", detail::MakeBraziers},
-    {"textured", detail::MakeTextured},
-    {"coated", detail::MakeCoated},
-    {"car_paint", detail::MakeCarPaint},
-    {"subsurface", detail::MakeSubsurface},
+    {"cornell_box", MakeCornellBox, false},
+    // The test scenes (Scene.h).
+    {"furnace", MakeFurnaceScene, true},
+    {"veach_mis", detail::MakeVeachMis, true},
+    {"many_lights", detail::MakeManyLights, true},
+    {"sunset", detail::MakeSunset, true},
+    {"cumulus", detail::MakeCumulus, true},
+    {"smoke", detail::MakeSmoke, true},
+    {"braziers", detail::MakeBraziers, true},
+    {"textured", detail::MakeTextured, true},
+    {"coated", detail::MakeCoated, true},
+    {"subsurface", detail::MakeSubsurface, true},
+    {"prop_world", [] { return MakePropWorld(); }, true},
+    {"terrain", detail::MakeTerrain, true},
+    {"terrain_ridge", detail::MakeTerrainRidge, true},
+    {"terrain_vista", detail::MakeTerrainVista, true},
+    {"terrain_boulders", detail::MakeTerrainBoulders, true},
+    {"terrain_patch", detail::MakeTerrainPatch, true},
+    {"terrain_patch_mesh", detail::MakeTerrainPatchMesh, true},
+    {"forest", detail::MakeForest, true},
+    {"forest_mesh", detail::MakeForestMesh, true},
+    {"terrain_forest", detail::MakeTerrainForest, true},
+    {"terrain_forest_edge", detail::MakeTerrainForestEdge, true},
+    {"terrain_forest_vista", detail::MakeTerrainForestVista, true},
 };
 
 } // namespace
@@ -371,6 +374,18 @@ std::vector<std::string> BuiltinSceneNames()
         names.emplace_back(scene.name);
     }
     return names;
+}
+
+bool IsTestScene(std::string_view name)
+{
+    for (const BuiltinScene& scene : kBuiltinScenes)
+    {
+        if (name == scene.name)
+        {
+            return scene.test;
+        }
+    }
+    return false;
 }
 
 std::optional<SceneDesc> MakeBuiltinScene(std::string_view name)
@@ -387,6 +402,19 @@ std::optional<SceneDesc> MakeBuiltinScene(std::string_view name)
 
 namespace
 {
+
+// The box around the terrain's samples.
+void TerrainBounds(const SceneDesc& desc, float3& lo, float3& hi)
+{
+    if (!desc.terrain)
+    {
+        return;
+    }
+    const Terrain& t = *desc.terrain;
+    const Terrain::Desc& d = t.GetDesc();
+    lo = hlsl::min(lo, float3(d.originX, t.MinHeight(), d.originZ));
+    hi = hlsl::max(hi, float3(d.originX + t.Size(), t.MaxHeight(), d.originZ + t.Size()));
+}
 
 // The box around clustered instances (their meshes' boxes, transformed).
 void ClusterBounds(const SceneDesc& desc, float3& lo, float3& hi)
@@ -420,12 +448,24 @@ void ClusterBounds(const SceneDesc& desc, float3& lo, float3& hi)
 
 } // namespace
 
+namespace
+{
+
+// The balls to throw (Dynamics.h) are out of sight until thrown: where the description puts them does not count.
+bool HiddenUntilThrown(const SceneDesc& desc, size_t instance)
+{
+    return instance >= desc.dynamics.firstBall && instance - desc.dynamics.firstBall < desc.dynamics.ballCount;
+}
+
+} // namespace
+
 float HighestPoint(const SceneDesc& desc)
 {
     float highest = -1e30f;
-    for (const Instance& instance : desc.instances)
+    for (size_t i = 0; i < desc.instances.size(); ++i)
     {
-        if (instance.mesh >= desc.meshes.size())
+        const Instance& instance = desc.instances[i];
+        if (instance.mesh >= desc.meshes.size() || HiddenUntilThrown(desc, i))
         {
             continue;
         }
@@ -437,6 +477,7 @@ float HighestPoint(const SceneDesc& desc)
     float3 lo(1e30f);
     float3 hi(-1e30f);
     ClusterBounds(desc, lo, hi);
+    TerrainBounds(desc, lo, hi);
     return std::max(highest, hi.y);
 }
 
@@ -444,9 +485,10 @@ void SceneBounds(const SceneDesc& desc, float3& lo, float3& hi)
 {
     lo = float3(1e30f);
     hi = float3(-1e30f);
-    for (const Instance& instance : desc.instances)
+    for (size_t i = 0; i < desc.instances.size(); ++i)
     {
-        if (instance.mesh >= desc.meshes.size())
+        const Instance& instance = desc.instances[i];
+        if (instance.mesh >= desc.meshes.size() || HiddenUntilThrown(desc, i))
         {
             continue;
         }
@@ -458,7 +500,92 @@ void SceneBounds(const SceneDesc& desc, float3& lo, float3& hi)
         }
     }
     ClusterBounds(desc, lo, hi);
+    TerrainBounds(desc, lo, hi);
 }
+
+namespace
+{
+
+// A transform without shear whose axes have one length: what the dynamics write back for a leaf or a ball.
+bool Uniform(const float m[3][4])
+{
+    const float3 x(m[0][0], m[1][0], m[2][0]);
+    const float3 y(m[0][1], m[1][1], m[2][1]);
+    const float3 z(m[0][2], m[1][2], m[2][2]);
+    const float lx = hlsl::dot(x, x);
+    const float ly = hlsl::dot(y, y);
+    const float lz = hlsl::dot(z, z);
+    const float largest = std::max({lx, ly, lz});
+    const float tolerance = 0.04f * largest;
+    return largest > 0.0f && std::abs(lx - ly) <= tolerance && std::abs(lx - lz) <= tolerance &&
+           std::abs(hlsl::dot(x, y)) <= tolerance && std::abs(hlsl::dot(x, z)) <= tolerance &&
+           std::abs(hlsl::dot(y, z)) <= tolerance && hlsl::dot(hlsl::cross(x, y), z) > 0.0f;
+}
+
+std::string ValidateDynamics(const SceneDesc& desc)
+{
+    const Dynamics& d = desc.dynamics;
+    const auto inside = [&](u32 first, u32 count) { return u64(first) + count <= desc.instances.size(); };
+    if (!inside(d.firstLeaf, d.leafCount) || !inside(d.firstBall, d.ballCount))
+    {
+        return "dynamics: the leaves and balls must be instances of the scene";
+    }
+    if (d.leafCount > 0 && d.ballCount > 0 && d.firstLeaf < d.firstBall + d.ballCount &&
+        d.firstBall < d.firstLeaf + d.leafCount)
+    {
+        return "dynamics: the leaves' and the balls' instances overlap";
+    }
+    if (d.ballCount > gpu::kMaxBalls)
+    {
+        return std::format("dynamics: {} balls, at most {}", d.ballCount, gpu::kMaxBalls);
+    }
+    for (size_t i = 0; i < d.dropped.size(); ++i)
+    {
+        if (d.dropped[i] >= d.leafCount || (i > 0 && d.dropped[i] <= d.dropped[i - 1]))
+        {
+            return "dynamics: the dropped leaves must be leaf indices, sorted, each once";
+        }
+    }
+    if (d.reach.size() > d.dropped.size() || !std::ranges::all_of(d.reach, [](float r) { return r > 0.0f; }))
+    {
+        return "dynamics: a dropped leaf's reach must be > 0 (one per dropped leaf at most)";
+    }
+    if (!(d.leafDensity > 0.0f) || !(d.ballMass > 0.0f))
+    {
+        return "dynamics: the leaves' density and the balls' mass must be > 0";
+    }
+    const Wind& w = d.wind;
+    if (!(w.speed >= 0.0f && w.speed <= 60.0f) || !std::isfinite(w.heading) ||
+        !(w.gustiness >= 0.0f && w.gustiness <= 2.0f) || !(w.turbulence >= 0.0f && w.turbulence <= 2.0f) ||
+        !(w.gustSize > 0.0f) || !(w.eddySize > 0.0f))
+    {
+        return "wind: needs a speed of 0 to 60 m/s, gustiness and turbulence in [0, 2], gust and eddy sizes > 0";
+    }
+    std::vector<u8> checked(desc.meshes.size(), 0);
+    for (u32 i = 0; i < d.leafCount + d.ballCount; ++i)
+    {
+        const bool leaf = i < d.leafCount;
+        const Instance& instance = desc.instances[leaf ? d.firstLeaf + i : d.firstBall + (i - d.leafCount)];
+        if (!Uniform(instance.transform))
+        {
+            return std::format("dynamics: '{}' must be placed by a rotation, a uniform scale and a translation",
+                               instance.name);
+        }
+        if (leaf && !checked[instance.mesh])
+        {
+            checked[instance.mesh] = 1;
+            const gpu::LeafShape shape = LeafShapeOf(desc.meshes[instance.mesh]);
+            if (!(shape.halfLength > 0.0f && shape.halfWidth > 0.0f && shape.area > 0.0f))
+            {
+                return std::format("dynamics: leaf mesh '{}' must lie in the x-z plane around its middle",
+                                   desc.meshes[instance.mesh].name);
+            }
+        }
+    }
+    return {};
+}
+
+} // namespace
 
 std::string Validate(const SceneDesc& desc)
 {
@@ -550,9 +677,13 @@ std::string Validate(const SceneDesc& desc)
             }
         }
     }
-    if (desc.instances.empty() && desc.clusterInstances.empty())
+    if (desc.instances.empty() && desc.clusterInstances.empty() && !desc.terrain)
     {
         return "scene has no instances";
+    }
+    if (desc.terrain && desc.terrainMaterial >= desc.materials.size())
+    {
+        return "the terrain references a missing material";
     }
     if (desc.volumes.size() > gpu::kMaxVolumes)
     {
@@ -569,6 +700,10 @@ std::string Validate(const SceneDesc& desc)
                                "and a maxResolution of 8 to 2048 voxels (the 3D texture limit)",
                                i);
         }
+    }
+    if (const std::string problem = ValidateDynamics(desc); !problem.empty())
+    {
+        return problem;
     }
     const Clouds& clouds = desc.clouds;
     if (clouds.enabled)

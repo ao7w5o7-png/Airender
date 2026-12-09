@@ -26,16 +26,6 @@ u32 EmissiveInstances(const renderer::SceneDesc& desc)
     return count;
 }
 
-u64 Triangles(const renderer::SceneDesc& desc)
-{
-    u64 count = 0;
-    for (const renderer::Instance& instance : desc.instances)
-    {
-        count += desc.meshes[instance.mesh].indices.size() / 3;
-    }
-    return count;
-}
-
 } // namespace
 
 TEST(Scene_BuiltinScenesValidateAndRender)
@@ -70,12 +60,9 @@ TEST(Scene_BuiltinScenesValidateAndRender)
 TEST(Scene_TestScenesContainWhatTheyTest)
 {
     EXPECT(EmissiveInstances(*renderer::MakeBuiltinScene("veach_mis")) == 5); // 4 lights + the fill
-    const renderer::SceneDesc field = *renderer::MakeBuiltinScene("sphere_field");
-    EXPECT(field.instances.size() > 2000 && field.materials.size() >= 32 && EmissiveInstances(field) > 10);
-    EXPECT(EmissiveInstances(*renderer::MakeBuiltinScene("many_lights")) >= 360);
-    EXPECT(Triangles(*renderer::MakeBuiltinScene("terrain")) > 2'000'000);
-    EXPECT(EmissiveInstances(*renderer::MakeBuiltinScene("door")) == 1);
-    for (const char* name : {"sphere_field", "terrain", "sunset", "cumulus"})
+    const renderer::SceneDesc hall = *renderer::MakeBuiltinScene("many_lights");
+    EXPECT(EmissiveInstances(hall) >= 360);
+    for (const char* name : {"sunset", "cumulus"})
     {
         const renderer::Sky sky = renderer::MakeBuiltinScene(name)->sky;
         EXPECT(sky.physical && sky.sunElevation > 0.0f); // daylight from the physical sky
@@ -83,12 +70,17 @@ TEST(Scene_TestScenesContainWhatTheyTest)
     EXPECT(renderer::MakeBuiltinScene("cumulus")->clouds.enabled);
     const renderer::SceneDesc braziers = *renderer::MakeBuiltinScene("braziers");
     EXPECT(braziers.volumes.size() == 3 && EmissiveInstances(braziers) == 4); // 3 embers and the lantern
-    // Generated with a fixed seed: building twice gives the same scene.
-    const renderer::SceneDesc again = *renderer::MakeBuiltinScene("sphere_field");
-    EXPECT(again.instances.size() == field.instances.size());
+    // Generated with a fixed seed: building twice gives the same scene (the last LED's random place).
+    const renderer::SceneDesc again = *renderer::MakeBuiltinScene("many_lights");
+    EXPECT(again.instances.size() == hall.instances.size());
     const auto& a = again.instances.back().transform;
-    const auto& b = field.instances.back().transform;
+    const auto& b = hall.instances.back().transform;
     EXPECT(std::equal(&a[0][0], &a[0][0] + 12, &b[0][0]));
+    // Only cornell_box of the built-in scenes is listed: the others are test scenes, made by name.
+    for (const std::string& name : renderer::BuiltinSceneNames())
+    {
+        EXPECT(renderer::IsTestScene(name) == (name != "cornell_box"));
+    }
 }
 
 // Only emissive instances are in the light list, and FirstLightIndices() indexes it consistently;

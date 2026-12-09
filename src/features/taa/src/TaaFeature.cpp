@@ -156,6 +156,8 @@ public:
         c.fastBlend = mFastBlend;
         c.clip = mClip;
         c.frame = mFrame++;
+        // (Where it is now: the render origin may have moved, docs/architecture.md §8.29.)
+        renderer::FollowOrigin(mPreviousCamera, mPreviousOrigin, context.scene.origin);
         mCameraMoved = history && !(context.camera == mPreviousCamera);
         c.cameraMoved = mCameraMoved ? 1.0f : 0.0f;
         mPreviousCamera = context.camera;
@@ -251,6 +253,7 @@ private:
     u32 mCurrent = 0;
     u32 mFrame = 0;
     renderer::Camera mPreviousCamera;
+    renderer::WorldPosition mPreviousOrigin;
     bool mValid = false;
     bool mFiltered = false;
     bool mCameraMoved = false;

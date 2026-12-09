@@ -10,19 +10,17 @@
 //              machines, pallets, books and robots around the mini diorama, in the afternoon sun
 //   sponza     the Sponza atrium (Crytek; Khronos glTF sample assets, under the license that names):
 //              textures, normal maps and cutout foliage under the sky through the open roof
-//   helmets    the flight (CC0), damaged (CC BY 4.0) and sci-fi (CC0) helmets of the glTF sample
-//              assets: physically based texture sets side by side
 //   zorah      the geometry export of NVIDIA's RTX Kit Zorah sample (MIT): a palace courtyard of 1.6
 //              billion triangles as clustered meshes (ImportClusteredModel, docs/architecture.md §8.22);
 //              zorah_courtyard leaves its mountains out
-//   harbor     a town on the terraced slope of a bay at the end of the day, built in Blender by
-//              tools/blender/scenes/harbor.py: the file is the whole scene (MakeModelScene, §8.25)
 
 #include "air/core/Json.h"
 #include "air/renderer/Scene.h"
 
+#include <array>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -101,6 +99,10 @@ struct ClusterImportOptions
     u64 buildTriangleBudget = 100'000'000;
     // For measuring the builder: cluster only these meshes, in memory (the others stay empty, no cache).
     std::vector<u32> onlyMeshes;
+    // Meshes of these materials alone (by their names in the file) are read as triangles too
+    // (ImportedClusters::meshTriangles): what a scene makes something else of (Zorah's fallen leaves, which become
+    // leaves the dynamics move).
+    std::function<bool(std::string_view name)> readMeshesOf;
 };
 
 struct ImportedClusters
@@ -110,11 +112,41 @@ struct ImportedClusters
     float3 boundsMin{};
     float3 boundsMax{};
     bool built = false; // the cache was (re)built rather than loaded
+    // The meshes ClusterImportOptions::readMeshesOf picked (by ClusterInstance::mesh): their triangles, in the
+    // mesh's space.
+    struct Triangles
+    {
+        std::vector<float3> positions;
+        std::vector<u32> indices;
+    };
+    std::map<u32, Triangles> meshTriangles;
 };
 
 // Sets scene.clusterGeometry (a scene has one clustered model) and appends its instances and materials.
 std::optional<ImportedClusters> ImportClusteredModel(SceneDesc& scene, const std::filesystem::path& file,
                                                      const ClusterImportOptions& options, std::string* error);
+
+// Clustering a scene's mesh instances (docs/architecture.md §8.22): each (mesh, material) pair of the instances taken
+// becomes a clustered mesh of one part with the mesh's normals and, for a textured material, its texture coordinates
+// (models of any format ImportModel reads, with their textures, normal maps and cutouts). The instances move from
+// SceneDesc::instances to clusterInstances (the dynamics' indices follow), meshes no instance uses any more are
+// dropped, and scene.clusterGeometry is set: a scene without clustered meshes only.
+struct ClusterMeshOptions
+{
+    // Which of SceneDesc::instances to cluster. Null: all but the dynamics' (leaves, balls) and those of emissive or
+    // mirror materials, which clustered meshes do not have.
+    std::function<bool(u32 instance)> pick;
+    // A cache file of the clusters (LoadClusterCache; its fingerprint the meshes' contents). Empty: built in memory.
+    std::filesystem::path cache;
+};
+struct ClusteredMeshes
+{
+    u32 instances = 0;  // clustered
+    u32 meshes = 0;     // clustered meshes made
+    bool built = false; // the clusters were built rather than loaded from the cache
+};
+std::optional<ClusteredMeshes> ClusterSceneMeshes(SceneDesc& scene, const ClusterMeshOptions& options,
+                                                  std::string* error);
 
 // Packs a material's textures into a MaterialTextures (Scene.h's layout): base colour (sRGB, alpha in
 // the colour texture's alpha), tangent-space normal (x, y as stored for increasing u and v, so a glTF
@@ -134,12 +166,31 @@ std::optional<TextureImage> LoadTextureImage(const std::filesystem::path& file, 
 // moves them so that their footprint's centre is at `at` and their lowest point on it.
 void PlaceModel(SceneDesc& scene, const ImportedModel& model, float scale, float yawDegrees, float3 at);
 
+// Lily pads floating on a pond (LilyPads.cpp; docs/architecture.md §8.22, Zorah): `water` is its surface, a
+// horizontal quad (corners in order). What crosses the water's level there, by its bounds (walls, paving laid over
+// the quad's margins, floating bowls), is kept clear; the floor holding the pond (bounds over a quarter of it) is
+// not. The pads gather in patches along the open water's edges, a few lie alone near them and the middle stays open
+// for the reflections; water lilies' flowers and buds stand among them. With `models` (LoadLilyModels) they are
+// instances of its templates, whose meshes, materials and textures the scene's first pond adds; without, one mesh
+// per pond made here, in one material whose textures (an atlas of twelve kinds of pads, their underside, petals,
+// sepals and stamens) the first pond adds. The same seed lays the same pads in the same places either way. Returns
+// how many pads it laid: none on less than 6 m2 of open water, or where less than a third of the surface is open
+// (bounds that cover a basin hide its water).
+u32 AddLilyPads(SceneDesc& scene, const std::array<float3, 4>& water, u64 seed, const SceneDesc* models = nullptr);
+
+// The water lilies' templates, made in Blender from photos (tools/blender/lilies; `python3 tools/air.py fetch-scenes
+// lilies` builds <assets>/lilies/lilies.glb): a scene of the file alone, its meshes named by what they are
+// (LilyPad_*, LilyPadCurled_*, WaterLily_White*, WaterLily_Pink*, LilyBud_*; each primitive a mesh "<name>.<i>") at
+// unit size round the origin. nullopt with `error` when the file is not built, cannot be read or lacks a kind.
+std::optional<SceneDesc> LoadLilyModels(std::string* error = nullptr);
+
 std::vector<std::string> FileSceneNames();
 // A file scene; nullopt with `error` saying what is missing and how to fetch it.
 std::optional<SceneDesc> MakeFileScene(std::string_view name, std::string* error);
 
-// Every scene by name: the built-in ones (Scene.h) and the file scenes. MakeScene also takes the path of a
-// model file (MakeModelScene).
+// The scene list (the editor's, aircli scenes): the built-in scenes but the test scenes (Scene.h), then the
+// file scenes. MakeScene makes any scene by name, the test scenes too, and also takes the path of a model
+// file (MakeModelScene).
 std::vector<std::string> SceneNames();
 std::optional<SceneDesc> MakeScene(std::string_view name, std::string* error = nullptr);
 

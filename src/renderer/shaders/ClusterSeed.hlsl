@@ -1,6 +1,8 @@
 // The level of detail of every clustered instance, step one: an instance whose finer groups are all fine
-// enough for the camera takes its mesh's coarse BLAS (the coarsest groups, shared by its instances);
-// the others start a traversal of their mesh's trees at the roots.
+// enough for the camera takes its mesh's coarse BLAS (the coarsest groups, shared by its instances), one for
+// which a shared level is fine enough the coarsest such level's BLAS (shared too, once built); the others
+// start a traversal of their mesh's trees at the roots. A level's cut lies within the mesh's fine bounds, so
+// its error fine enough there is fine enough for each of its clusters: no coarser than the traversal's cut.
 
 #include "ClusterCommon.hlsli"
 
@@ -21,14 +23,33 @@ void Main(uint3 id : SV_DispatchThreadID)
     RWStructuredBuffer<uint> traversed = ResourceDescriptorHeap[g.traversedFlags];
 
     ClusterInstanceData instance = instances[id.x];
+    if ((instance.flags & kClusterInstanceHidden) != 0u) // an empty or dropped slot of streamed instances: no cut
+    {
+        traversed[id.x] = kClusterTraversedCoarse;
+        return;
+    }
     ClusterMeshData mesh = meshes[instance.mesh];
     bool coarse = mesh.fineError <= 0.0f ||
                   ClusterFineEnough(g.view, instance, mesh.fineCenter, mesh.fineRadius, mesh.fineError);
-    traversed[id.x] = coarse ? 0u : 1u;
     if (coarse)
     {
+        traversed[id.x] = kClusterTraversedCoarse;
         return;
     }
+    if (g.sharedLevels != 0u)
+    {
+        StructuredBuffer<ClusterSharedData> levels = ResourceDescriptorHeap[g.sharedLevels];
+        for (uint k = 0u; k < mesh.sharedCount; ++k)
+        {
+            float error = levels[mesh.firstShared + k].error;
+            if (ClusterFineEnough(g.view, instance, mesh.fineCenter, mesh.fineRadius, error))
+            {
+                traversed[id.x] = kClusterTraversedShared + mesh.firstShared + k;
+                return;
+            }
+        }
+    }
+    traversed[id.x] = kClusterTraversedTree;
     InterlockedAdd(state[0].groupsX, 1u); // ClusterFeedback::traversed
     for (uint r = 0u; r < mesh.rootCount; ++r)
     {

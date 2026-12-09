@@ -25,7 +25,8 @@ HitInfo TraceClosest(float3 origin, float3 direction, uint bounce)
     query.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, ray);
     while (query.Proceed())
     {
-        if (CandidateIsSolid(query.CandidateType(), query.CandidateInstanceID(), query.CandidatePrimitiveIndex(),
+        if (CandidateIsSolid(query.CandidateType(), query.CandidateInstanceID(),
+                             ClusterHitPrimitive(query.CandidatePrimitiveIndex(), query.CandidateGeometryIndex()),
                              query.CandidateTriangleBarycentrics()))
         {
             query.CommitNonOpaqueTriangleHit();
@@ -40,6 +41,7 @@ HitInfo TraceClosest(float3 origin, float3 direction, uint bounce)
     return hit;
 }
 
+#define AIR_PT_GRASS 1 // the primary hits may be grass blades (GrassShared.h)
 #include "Integrator.hlsli"
 
 AIR_CONST float kNormalThreshold = 0.5f;   // cosine between the normals of surfaces that share samples
@@ -106,6 +108,14 @@ bool SimilarSurface(PrimaryHit a, PrimaryHit b, float expectedDistance)
     return b.instance != kInvalidIndex &&
            dot(DecodeNormal(a.normalAndRoughness), DecodeNormal(b.normalAndRoughness)) >= kNormalThreshold &&
            abs(b.distance - expectedDistance) <= kDistanceThreshold * expectedDistance;
+}
+
+// Whether a pixel's first surface is at least minRoughness rough (minMetalRoughness when it is metal, in
+// between by its metallic factor).
+bool RoughAtLeast(PrimaryHit h, float minRoughness, float minMetalRoughness)
+{
+    return DecodeRoughness(h.normalAndRoughness) >=
+           lerp(minRoughness, minMetalRoughness, saturate(f16tof32(h.metallic)));
 }
 
 // --- Receivers and light samples -----------------------------------------------------------------
@@ -178,8 +188,8 @@ Receiver LoadReceiver(PrimaryHit h, float3 eye, IntegratorParams params)
     return r;
 }
 
-// Draws the next spatial neighbour of `pixel`: uniform in the disc of spatialRadius, accepted when
-// inside the image, similar to the centre and at least minRoughness rough (minMetalRoughness when it is
+// Draws the next spatial neighbour of `pixel`: uniform in the disc of spatialRadius (mirrored into the
+// image), accepted when similar to the centre and at least minRoughness rough (minMetalRoughness when it is
 // metal, in between by its metallic factor). Replaying the same `draw` state gives the same neighbours.
 bool NextNeighbour(inout uint draw, uint2 pixel, PrimaryHit center, FrameData f, float minRoughness,
                    float minMetalRoughness, out uint neighbour)
@@ -187,16 +197,18 @@ bool NextNeighbour(inout uint draw, uint2 pixel, PrimaryHit center, FrameData f,
     float radius = g.spatialRadius * sqrt(Rand(draw));
     float angle = kTwoPi * Rand(draw);
     int2 q = int2(pixel) + int2(round(radius * float2(cos(angle), sin(angle))));
+    // Mirrored into the image at its edges, where draws outside left pixels with fewer neighbours, the noisiest.
+    int2 last = int2(f.width, f.height) - 1;
+    q = select(q < 0, -q, select(q > last, 2 * last - q, q));
     neighbour = 0u;
-    if (any(q < 0) || q.x >= int(f.width) || q.y >= int(f.height) || all(q == int2(pixel)))
+    if (any(q < 0) || any(q > last) || all(q == int2(pixel)))
     {
         return false;
     }
     neighbour = uint(q.y) * f.width + uint(q.x);
     PrimaryHit candidate = LoadPrimaryHit(g.primaryHits, neighbour);
     return SimilarSurface(center, candidate, center.distance) &&
-           DecodeRoughness(candidate.normalAndRoughness) >=
-               lerp(minRoughness, minMetalRoughness, saturate(f16tof32(candidate.metallic)));
+           RoughAtLeast(candidate, minRoughness, minMetalRoughness);
 }
 
 #endif

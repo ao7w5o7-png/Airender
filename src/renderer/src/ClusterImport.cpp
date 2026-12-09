@@ -1,19 +1,25 @@
 // Clustered glTF import (SceneFiles.h, ImportClusteredModel): the file's JSON through cgltf, its buffers
 // mapped into memory, its meshopt-compressed views decoded mesh by mesh, every mesh clustered
 // (ClusterGeometry.h) on the workers within a budget of triangles in flight, the results written to the
-// cache file as they finish.
+// cache file as they finish. The parts of textured materials keep their texture coordinates.
 
 #include "air/renderer/ClusterGeometry.h"
 #include "air/renderer/SceneFiles.h"
 
 #include "air/core/Assert.h"
+#include "air/core/Json.h"
 #include "air/core/Log.h"
+
+#include "GltfMaterials.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <format>
 #include <memory>
+#include <optional>
+#include <string_view>
 #include <thread>
 
 #if AIR_WITH_MODEL_FILES
@@ -171,6 +177,38 @@ bool ReadPositions(const cgltf_accessor* accessor, std::vector<float3>& out, std
     return true;
 }
 
+// TEXCOORD_0 (float, or normalized 8 / 16 bits): coordinates the builder can quantize, a broken file's NaN or
+// infinity as 0.
+bool ReadTexcoords(const cgltf_accessor* accessor, std::vector<hlsl::float2>& out, std::string* error)
+{
+    std::vector<u8> storage;
+    const std::span<const u8> bytes = ViewBytes(accessor->buffer_view, storage, error);
+    if (bytes.empty() || accessor->type != cgltf_type_vec2)
+    {
+        if (error->empty())
+        {
+            *error = "texture coordinates without data";
+        }
+        return false;
+    }
+    const size_t component = cgltf_component_size(accessor->component_type);
+    const size_t stride = accessor->stride ? accessor->stride : component * 2;
+    if (accessor->offset + (accessor->count - 1) * stride + component * 2 > bytes.size())
+    {
+        *error = "texture coordinates out of their buffer view";
+        return false;
+    }
+    out.resize(accessor->count);
+    for (size_t i = 0; i < accessor->count; ++i)
+    {
+        const u8* p = bytes.data() + accessor->offset + i * stride;
+        const float u = ComponentToFloat(p, accessor->component_type, accessor->normalized);
+        const float v = ComponentToFloat(p + component, accessor->component_type, accessor->normalized);
+        out[i] = hlsl::float2(std::isfinite(u) ? u : 0.0f, std::isfinite(v) ? v : 0.0f);
+    }
+    return true;
+}
+
 bool ReadIndices(const cgltf_accessor* accessor, size_t vertexCount, std::vector<u32>& out, std::string* error)
 {
     std::vector<u8> storage;
@@ -226,23 +264,33 @@ struct MeshJob
     bool alone = false;       // nothing else was in flight
 };
 
-void BuildMeshJob(const cgltf_data& data, MeshJob& job)
+// `textured`: per material of the file (one more for primitives without one), 1 for one that samples textures, whose
+// parts keep their texture coordinates.
+void BuildMeshJob(const cgltf_data& data, std::span<const u8> textured, MeshJob& job)
 {
     const cgltf_mesh& mesh = data.meshes[job.mesh];
     std::vector<std::vector<float3>> positions(mesh.primitives_count);
+    std::vector<std::vector<hlsl::float2>> uvs(mesh.primitives_count);
     std::vector<std::vector<u32>> indices(mesh.primitives_count);
     std::vector<ClusterMeshPart> parts;
+    const bool leafCards = detail::GltfLeafCards(data, mesh);
     for (size_t p = 0; p < mesh.primitives_count; ++p)
     {
         const cgltf_primitive& prim = mesh.primitives[p];
         ClusterMeshPart part;
         part.material = prim.material ? u32(prim.material - data.materials) : u32(data.materials_count);
+        part.leafCards = leafCards && prim.material && prim.material->alpha_mode == cgltf_alpha_mode_mask;
         const cgltf_accessor* position = nullptr;
+        const cgltf_accessor* texcoord = nullptr;
         for (size_t a = 0; a < prim.attributes_count; ++a)
         {
             if (prim.attributes[a].type == cgltf_attribute_type_position)
             {
                 position = prim.attributes[a].data;
+            }
+            else if (prim.attributes[a].type == cgltf_attribute_type_texcoord && prim.attributes[a].index == 0)
+            {
+                texcoord = prim.attributes[a].data;
             }
         }
         if (prim.type == cgltf_primitive_type_triangles && position && position->count > 0)
@@ -270,6 +318,16 @@ void BuildMeshJob(const cgltf_data& data, MeshJob& job)
             }
             part.positions = positions[p];
             part.indices = indices[p];
+            if (texcoord && texcoord->count == position->count && part.material < textured.size() &&
+                textured[part.material] != 0)
+            {
+                if (!ReadTexcoords(texcoord, uvs[p], &job.error))
+                {
+                    job.error = std::format("mesh {} primitive {}: {}", job.mesh, p, job.error);
+                    return;
+                }
+                part.uvs = uvs[p];
+            }
         }
         parts.push_back(part); // empty parts keep the part numbering of the primitives
     }
@@ -278,11 +336,12 @@ void BuildMeshJob(const cgltf_data& data, MeshJob& job)
 
 // BuildMeshJob, its failures in the job: out of memory (other meshes in flight hold it) to try again, anything
 // else an error. A task's exception would only be logged, its mesh left empty in the cache.
-void RunMeshJob(const cgltf_data& data, MeshJob& job)
+void RunMeshJob(const cgltf_data& data, std::span<const u8> textured, MeshJob& job)
 {
     try
     {
-        BuildMeshJob(data, job);
+        BuildMeshJob(data, textured, job);
+        StoreClusterGroups(job.result, job.geometry); // compressed on the build's tasks, not the writer's thread
     }
     catch (const std::bad_alloc&)
     {
@@ -299,8 +358,8 @@ void RunMeshJob(const cgltf_data& data, MeshJob& job)
 }
 
 // Clusters every mesh into the cache file at `cachePath`.
-bool BuildCache(const cgltf_data& data, const std::filesystem::path& cachePath, u64 fingerprint, u64 budget,
-                std::string* error)
+bool BuildCache(const cgltf_data& data, std::span<const u8> textured, const std::filesystem::path& cachePath,
+                u64 fingerprint, u64 budget, std::string* error)
 {
     const u32 meshCount = u32(data.meshes_count);
     std::vector<MeshJob> jobs(meshCount);
@@ -340,6 +399,8 @@ bool BuildCache(const cgltf_data& data, const std::filesystem::path& cachePath, 
     u64 doneTriangles = 0;
     u64 groupCount = 0;
     u64 errorsRaised = 0;
+    u64 textureErrorsRaised = 0;
+    float uvError = 0.0f;
     std::vector<u32> retries; // meshes that ran out of memory beside others: built again alone, at the end
     std::string failure;
     auto lastReport = start;
@@ -365,8 +426,9 @@ bool BuildCache(const cgltf_data& data, const std::filesystem::path& cachePath, 
             job->alone = inFlight == 0;
             inFlight += job->triangles;
             ++running;
-            handles[job->mesh] =
-                tasks.Launch("Clusters.BuildMesh", [&data, job] { RunMeshJob(data, *job); }, {}, TaskPriority::Normal);
+            handles[job->mesh] = tasks.Launch(
+                "Clusters.BuildMesh", [&data, textured, job] { RunMeshJob(data, textured, *job); }, {},
+                TaskPriority::Normal);
         }
         // Collect what finished (in any order) and write it.
         bool progressed = false;
@@ -399,6 +461,8 @@ bool BuildCache(const cgltf_data& data, const std::filesystem::path& cachePath, 
                 }
                 groupCount += job.result.groups.size();
                 errorsRaised += job.result.errorsRaised;
+                textureErrorsRaised += job.result.textureErrorsRaised;
+                uvError = std::max(uvError, job.result.uvError);
                 if (failure.empty() && !writer.Add(job.mesh, std::move(job.result), job.geometry))
                 {
                     failure = std::format("{}: cannot write it", cachePath.string());
@@ -435,9 +499,9 @@ bool BuildCache(const cgltf_data& data, const std::filesystem::path& cachePath, 
     }
     AIR_LOG(Info, "Clusters",
             "clustered {} meshes in {:.0f} s; the measured deviation raised the errors of {} of {} groups above the "
-            "simplifier's estimate",
+            "simplifier's estimate ({} by the texture's displacement); texture coordinates within {:.3g}",
             meshCount, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(), errorsRaised,
-            groupCount);
+            groupCount, textureErrorsRaised, uvError);
     return true;
 }
 
@@ -446,12 +510,17 @@ bool BuildCache(const cgltf_data& data, const std::filesystem::path& cachePath, 
 std::optional<ImportedClusters> ImportClusteredModel(SceneDesc& scene, const std::filesystem::path& file,
                                                      const ClusterImportOptions& options, std::string* error)
 {
+    // A failure leaves the scene as it was (the materials and textures added taken away again).
+    const size_t materialCount = scene.materials.size();
+    const size_t textureSetCount = scene.textureSets.size();
     auto fail = [&](const std::string& problem) -> std::optional<ImportedClusters>
     {
         if (error)
         {
             *error = problem;
         }
+        scene.materials.erase(scene.materials.begin() + std::ptrdiff_t(materialCount), scene.materials.end());
+        scene.textureSets.erase(scene.textureSets.begin() + std::ptrdiff_t(textureSetCount), scene.textureSets.end());
         return std::nullopt;
     };
     if (scene.clusterGeometry)
@@ -497,6 +566,43 @@ std::optional<ImportedClusters> ImportClusteredModel(SceneDesc& scene, const std
         fingerprint = FileStamp(fingerprint, bin);
     }
 
+    // Materials: the file's (one more for primitives without one), as the callback makes them by name or as
+    // ImportModel reads them (textures and all; a clustered mesh emits no light, docs/architecture.md §8.22). Made
+    // before the clusters: the parts of textured materials keep their texture coordinates (gpu::kClusterUvs).
+    const u32 materialBase = u32(scene.materials.size());
+    if (options.materialFor)
+    {
+        for (size_t i = 0; i <= data->materials_count; ++i)
+        {
+            const std::string name = i < data->materials_count && data->materials[i].name
+                                         ? data->materials[i].name
+                                         : std::format("Material{}", i);
+            Material m = options.materialFor(name);
+            m.foliage =
+                m.foliage || (i < data->materials_count && data->materials[i].alpha_mode == cgltf_alpha_mode_mask);
+            m.name = name;
+            scene.materials.push_back(std::move(m));
+        }
+    }
+    else
+    {
+        std::string problem;
+        if (!detail::AddGltfMaterials(scene, *data, file, {}, &problem))
+        {
+            return fail(problem);
+        }
+        for (size_t i = materialBase; i < scene.materials.size(); ++i)
+        {
+            scene.materials[i].emissionNits = 0.0f;
+        }
+    }
+    std::vector<u8> textured(data->materials_count + 1);
+    for (size_t i = 0; i < textured.size(); ++i)
+    {
+        textured[i] = scene.materials[materialBase + i].textures != kNoTextures ? 1 : 0;
+        fingerprint = Mix(fingerprint, textured[i]); // which parts the clusters give texture coordinates
+    }
+
     std::filesystem::path cachePath = options.cache;
     if (cachePath.empty())
     {
@@ -520,7 +626,7 @@ std::optional<ImportedClusters> ImportClusteredModel(SceneDesc& scene, const std
             MeshJob job;
             job.mesh = m;
             const auto start = std::chrono::steady_clock::now();
-            RunMeshJob(*data, job);
+            RunMeshJob(*data, textured, job);
             if (job.outOfMemory)
             {
                 return fail(std::format("mesh {}: out of memory", m));
@@ -531,11 +637,12 @@ std::optional<ImportedClusters> ImportClusteredModel(SceneDesc& scene, const std
             }
             AIR_LOG(Info, "Clusters",
                     "mesh {} '{}': {} triangles into {} clusters in {:.2f} s (normals and blocks {:.2f} s, "
-                    "measuring {:.2f} s; the measured deviation raised the errors of {} of {} groups)",
+                    "measuring {:.2f} s; the measured deviation raised the errors of {} of {} groups, {} by the "
+                    "texture's displacement; texture coordinates within {:.3g})",
                     m, job.result.name, job.result.originalTriangles, job.result.clusters.size(),
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(),
                     job.result.normalSeconds, job.result.measureSeconds, job.result.errorsRaised,
-                    job.result.groups.size());
+                    job.result.groups.size(), job.result.textureErrorsRaised, job.result.uvError);
             for (ClusterGroup& g : job.result.groups)
             {
                 g.geometryOffset += bytes.size();
@@ -568,7 +675,8 @@ std::optional<ImportedClusters> ImportClusteredModel(SceneDesc& scene, const std
     if (!geometry)
     {
         AIR_LOG(Info, "Clusters", "no usable cluster cache ({}): building it", problem);
-        if (!BuildCache(*data, cachePath, fingerprint, std::max<u64>(options.buildTriangleBudget, 1), &problem))
+        if (!BuildCache(*data, textured, cachePath, fingerprint, std::max<u64>(options.buildTriangleBudget, 1),
+                        &problem))
         {
             return fail(problem);
         }
@@ -583,28 +691,6 @@ std::optional<ImportedClusters> ImportClusteredModel(SceneDesc& scene, const std
     {
         return fail(std::format("{}: {} meshes, the file has {}", cachePath.string(), geometry->meshes.size(),
                                 data->meshes_count));
-    }
-
-    // Materials: the file's (one more for primitives without one), as named or as the callback makes them.
-    const u32 materialBase = u32(scene.materials.size());
-    for (size_t i = 0; i <= data->materials_count; ++i)
-    {
-        const std::string name = i < data->materials_count && data->materials[i].name ? data->materials[i].name
-                                                                                      : std::format("Material{}", i);
-        Material m;
-        if (options.materialFor)
-        {
-            m = options.materialFor(name);
-        }
-        else if (i < data->materials_count && data->materials[i].has_pbr_metallic_roughness)
-        {
-            const cgltf_pbr_metallic_roughness& pbr = data->materials[i].pbr_metallic_roughness;
-            m.baseColor = float3(pbr.base_color_factor[0], pbr.base_color_factor[1], pbr.base_color_factor[2]);
-            m.roughness = std::clamp(pbr.roughness_factor, 0.0f, 1.0f);
-            m.metallic = std::clamp(pbr.metallic_factor, 0.0f, 1.0f);
-        }
-        m.name = name;
-        scene.materials.push_back(std::move(m));
     }
 
     // Instances: one per node with a mesh.
@@ -659,6 +745,48 @@ std::optional<ImportedClusters> ImportClusteredModel(SceneDesc& scene, const std
     }
     imported.instanceCount = u32(scene.clusterInstances.size()) - imported.firstInstance;
     scene.clusterGeometry = std::move(geometry);
+
+    // The meshes of the materials the scene reads as triangles too (decoded from the mapped buffers).
+    for (size_t m = 0; options.readMeshesOf && m < data->meshes_count; ++m)
+    {
+        const cgltf_mesh& mesh = data->meshes[m];
+        const bool picked = mesh.primitives_count > 0 &&
+                            std::all_of(mesh.primitives, mesh.primitives + mesh.primitives_count,
+                                        [&](const cgltf_primitive& prim)
+                                        {
+                                            return prim.type == cgltf_primitive_type_triangles && prim.material &&
+                                                   prim.material->name && options.readMeshesOf(prim.material->name);
+                                        });
+        if (!picked)
+        {
+            continue;
+        }
+        ImportedClusters::Triangles& out = imported.meshTriangles[u32(m)];
+        for (size_t p = 0; p < mesh.primitives_count; ++p)
+        {
+            const cgltf_primitive& prim = mesh.primitives[p];
+            const cgltf_accessor* position = nullptr;
+            for (size_t a = 0; a < prim.attributes_count; ++a)
+            {
+                position =
+                    prim.attributes[a].type == cgltf_attribute_type_position ? prim.attributes[a].data : position;
+            }
+            std::vector<float3> positions;
+            std::vector<u32> indices;
+            problem.clear();
+            if (!position || !prim.indices || !ReadPositions(position, positions, &problem) ||
+                !ReadIndices(prim.indices, positions.size(), indices, &problem))
+            {
+                return fail(std::format("{}: mesh {}: {}", path, m, problem.empty() ? "no triangles" : problem));
+            }
+            const u32 base = u32(out.positions.size());
+            out.positions.insert(out.positions.end(), positions.begin(), positions.end());
+            for (const u32 i : indices)
+            {
+                out.indices.push_back(base + i);
+            }
+        }
+    }
     return imported;
 }
 

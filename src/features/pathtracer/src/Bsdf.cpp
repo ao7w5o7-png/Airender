@@ -242,6 +242,12 @@ BsdfDraw SampleBsdf(const Material& material, const Direction& wo, float uLobe, 
     return {{s.wi.x, s.wi.y, s.wi.z}, ToRgb(s.weight), s.pdf, s.valid};
 }
 
+Rgb LeafTransmittance(const Material& material, float translucency, float mu)
+{
+    BindLut();
+    return ToRgb(shader::LeafTransmittance(ToShader(material), translucency, mu));
+}
+
 Rgb EstimateAlbedo(const Material& material, float cosThetaO, u32 sampleCount)
 {
     BindLut();

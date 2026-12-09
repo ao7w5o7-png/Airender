@@ -1,0 +1,193 @@
+#pragma once
+
+// Virtual shadow maps of the sun for the rasterized first surface (pathtracer.virtualShadows, docs/architecture.md
+// §8.32): clipmap levels of a virtual shadow map around the camera, a page table and a pool of physical pages
+// (VirtualShadowShared.h). Pages are marked as needed from the visibility buffer's depth, rendered only when new
+// or invalidated (a cluster new in the shadow cut where its change shows), cached across frames otherwise, and
+// evicted least recently used when the pool runs out. Each frame, after the visibility buffer:
+//   PathTracer.VirtualShadowReset     Compute: every page free (the first frame, another sun, scene or pool)
+//   PathTracer.VirtualShadowShift     Compute, a thread per physical page (frames the render origin moved): where
+//                                     the camera was when each was rendered follows the GPU's positions
+//   PathTracer.VirtualShadowMark      Compute, a thread per pixel: the pages its lookup reads, from its footprint's
+//                                     level to the blocker search's
+//   PathTracer.VirtualShadowChanges   Compute, a thread per cluster of the shadow cut: the new ones make the pages
+//                                     under them dirty (only in frames whose cut can differ from the last's)
+//   PathTracer.VirtualShadowCasting   Compute, a thread per streamed instance that began or stopped casting: the
+//                                     pages under it dirty (frames with such instances)
+//   PathTracer.VirtualShadowUpdate    Compute, a thread per table entry: pages that scrolled out freed, needed ones
+//                                     touched, the new and dirty into the render list, the others requested
+//   PathTracer.VirtualShadowEvict     Compute, a thread per physical page: the least recently used freed for the
+//                                     requests the free list lacks
+//   PathTracer.VirtualShadowAllocate  Compute, a thread per request: a physical page, into the render list
+//   PathTracer.VirtualShadowArgs      Compute: the culling's dispatch (none without pages to render)
+//   PathTracer.VirtualShadowCull      Compute, a thread per caster (cluster or chunk of a mesh instance): a pair
+//                                     for each page to render it covers
+//   PathTracer.VirtualShadowDrawArgs  Compute: the draws' dispatches
+//   PathTracer.VirtualShadowRender    Raster: the tiles to render cleared, then the pairs drawn into them (mesh
+//                                     shaders; cutouts with their test)
+//   PathTracer.VirtualShadowFinish    Compute: the pages rendered, the frame's bits cleared
+//   PathTracer.VirtualShadowReadback  Copy: the counters, read back for the statistics
+
+#include "air/features/pathtracer/PathTracer.h"
+#include "air/features/pathtracer/VirtualShadows.h"
+#include "air/rdg/RenderGraph.h"
+#include "air/renderer/RenderFeature.h"
+#include "air/renderer/Scene.h"
+#include "air/renderer/ShaderLoader.h"
+
+#include "PathTracerShared.h"
+#include "VirtualShadowShared.h"
+
+#include <filesystem>
+#include <vector>
+
+namespace air::pt
+{
+
+// Where the parts of the cache's state lie in its buffer (VirtualShadowShared.h).
+struct VirtualShadowLayout
+{
+    u32 levels = 0;
+    u32 poolPages = 0;
+    u32 budget = 0;
+    u32 bloomWords = 0;
+    u32 table = 0; // byte offsets
+    u32 physical = 0;
+    u32 free = 0;
+    u32 needed = 0;
+    u32 requests = 0;
+    u32 render = 0;
+    u32 bloom[2] = {};
+    u64 bytes = 0;
+
+    static VirtualShadowLayout Make(u32 levels, u32 poolPages, u32 budget, u32 bloomWords);
+    // The frame's data's levels, pool, budget and offsets; this frame's cluster bits in bloom[parity].
+    void Describe(gpu::VirtualShadowData& data, u32 parity) const;
+    bool operator==(const VirtualShadowLayout&) const = default;
+};
+
+// A frame's statistics from the state's counters (its first kVsmCounterStats words, after the frame's passes).
+void ReadVirtualShadowCounters(const u32* counters, const VirtualShadowLayout& layout, VirtualShadowStats& stats);
+
+// Light space's axes across the sun's direction: the same for the same direction, so that pages stay valid.
+void VirtualShadowBasis(hlsl::float3 toSun, hlsl::float3& right, hlsl::float3& up);
+// The levels' windows around an anchor at light space coordinates (x, y) (double: the windows' corners may lie
+// far from the origin, their offsets from the anchor stay small).
+void PlaceVirtualShadowLevels(double x, double y, u32 levels, gpu::VirtualShadowLevel* out);
+
+class VirtualShadowMaps
+{
+public:
+    explicit VirtualShadowMaps(rhi::Device& device);
+    ~VirtualShadowMaps();
+
+    VirtualShadowMaps(const VirtualShadowMaps&) = delete;
+    VirtualShadowMaps& operator=(const VirtualShadowMaps&) = delete;
+
+    void Initialize(const std::filesystem::path& shaderDir);
+    // The shaders exist and the device has mesh shaders (the casters are drawn by them).
+    bool IsAvailable() const;
+
+    struct Output
+    {
+        rdg::TextureRef atlas;  // D32_FLOAT: the physical pages' tiles
+        rdg::BufferRef state;   // the counters, page table and physical pages
+        u32 data = 0xFFFFFFFFu; // ByteAddressBuffer: the frame's VirtualShadowData at dataOffset (TraceConstants)
+        u32 dataOffset = 0;
+        bool IsValid() const { return atlas.IsValid(); }
+    };
+    // The frame's passes for the camera's visibility depth (its reversed infinite depth, `width` x `height`), under
+    // a sun (sky.sunRadiance > 0); clusterCutouts: some clustered mesh has clusters of cutout materials.
+    Output AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& scene, const renderer::Blackboard& blackboard,
+                     const gpu::CameraData& camera, u32 width, u32 height, rdg::TextureRef depth,
+                     const air::gpu::SkyData& sky, const RasterSettings& settings, bool clusterCutouts);
+    // What the trace declares reading.
+    static void DeclareReads(rdg::PassBuilder& builder, const Output& output);
+
+    // The latest statistics read back; active while the frames use the cache (the last frame did).
+    VirtualShadowStats GetStats() const;
+    // A frame with the cascades or traced shadows: the cache's memory goes (after such frames it starts again).
+    void SetInactive();
+
+private:
+    void UpdateChunks(const renderer::SceneDesc& desc, u64 version);
+    void ReadStats();
+    void Release();
+
+    rhi::Device& mDevice;
+    renderer::LazyComputePipeline mPages;
+    renderer::LazyComputePipeline mMark;
+    renderer::LazyComputePipeline mChanges;
+    renderer::LazyComputePipeline mCull;
+    renderer::LazyGraphicsPipeline mClear;
+    renderer::LazyGraphicsPipeline mDraw;
+    renderer::LazyGraphicsPipeline mDrawCutout;
+
+    // The cache: its state, the atlas of its physical pages, the culled pairs and the indirect arguments.
+    VirtualShadowLayout mLayout;
+    rhi::BufferHandle mState;
+    rhi::Access mStateAccess = rhi::Access::None;
+    rhi::TextureHandle mAtlas;
+    rhi::Access mAtlasAccess = rhi::Access::None;
+    u32 mAtlasWidth = 0;
+    u32 mAtlasHeight = 0;
+    rhi::BufferHandle mPairs;
+    rhi::Access mPairsAccess = rhi::Access::None;
+    u32 mPairCapacity = 0;
+    rhi::BufferHandle mArgs;
+    rhi::Access mArgsAccess = rhi::Access::None;
+
+    // The clusters' own spheres per slot of their slot table (kVsmChangesBounds).
+    rhi::BufferHandle mBounds;
+    rhi::Access mBoundsAccess = rhi::Access::None;
+    u32 mBoundsCapacity = 0;
+
+    // The mesh instances' chunks (their casters), made again when the scene's instances change.
+    std::vector<gpu::VirtualShadowChunk> mChunks;
+    rhi::BufferHandle mChunkBuffer;
+    rhi::Access mChunkAccess = rhi::Access::None;
+    u64 mChunkBytes = 0;
+    u64 mChunksVersion = ~0ull;
+    const renderer::SceneDesc* mChunksDesc = nullptr;
+    bool mChunksUploaded = false;
+    hlsl::float3 mChunkOffset{}; // GpuScene::DescriptionToGpu when uploaded: the chunks' boxes are the description's
+
+    // The depth range along the sun in the world (docs/architecture.md §8.29), kept while the scene's box stays in it.
+    double mDepthLo = 1e300;
+    double mDepthHi = -1e300;
+    hlsl::float3 mDepthSun{};
+    u64 mDepthVersion = ~0ull;
+    const renderer::SceneDesc* mDepthDesc = nullptr;
+    // The render origin the pages' rendered anchors are relative to (VirtualShadowPhysical::rendered).
+    renderer::WorldPosition mPagesOrigin;
+
+    // What the cache's pages show depends on: the sun, the scene, the depth range, the layout. A change of any, or
+    // a frame without the cache (its cluster bits no longer last frame's), starts it again.
+    std::vector<u32> mKey;
+    u64 mLastDeviceFrame = ~0ull;
+    u32 mFrame = 0;      // the cache's frames since it began
+    u32 mPassFrames = 0; // of them, those that ran the passes: the pages' last use (idle frames age none)
+    // The shadow cut differs from the last compared one only if the camera, the cut's errors or the clusters'
+    // residency changed: then it is compared again (and the cluster bits swap).
+    std::vector<u32> mCutKey;
+    u32 mBloomParity = 0;
+    // What the frame's marking and rendering read (the camera, the image, the casters and the settings): a frame
+    // with the same as a frame whose counters found nothing to do adds no passes (VirtualShadowStats::idle).
+    std::vector<u32> mFrameKey;
+    u32 mSteadyFrom = 0; // the first of the cache's frames with that key
+
+    // The counters, read back a few frames late.
+    struct Readback
+    {
+        rhi::BufferHandle buffer;
+        u64 frame = 0; // the cache's frame they were copied in (0: none)
+        u32 resets = 0;
+        rhi::Access access = rhi::Access::None;
+    };
+    std::vector<Readback> mReadbacks;
+    u64 mSubmitted = 0; // frames that copied counters
+    VirtualShadowStats mStats;
+    u32 mResets = 0;
+};
+
+} // namespace air::pt

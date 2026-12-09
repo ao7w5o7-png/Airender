@@ -4,6 +4,8 @@
 
 #include "TestHelpers.h"
 
+#include "air/renderer/Dynamics.h"
+
 #include <string>
 #include <string_view>
 
@@ -40,6 +42,9 @@ TEST(Raster_MeshesDrawWithTheSunsShadowMapsHeadless)
     h.camera = h.scene->Desc().camera;
     EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
     EXPECT(h.runner->SetParameter("pathtracer.raster", "1"));
+    EXPECT(h.runner->SetParameter("pathtracer.virtualShadows", "0")); // the cascades (VirtualShadowTests.cpp: pages)
+    // By vertex pulling, culled on the CPU (Raster_MeshInstancesDrawAsMeshletsHeadless: with mesh shaders).
+    EXPECT(h.runner->SetParameter("pathtracer.rasterMeshlets", "0"));
 
     renderer::FrameResult frame = h.Frame();
     EXPECT(frame.validationErrors.empty());
@@ -90,4 +95,60 @@ TEST(Raster_MeshesDrawWithTheSunsShadowMapsHeadless)
     frame = h.Frame();
     EXPECT(frame.validationErrors.empty());
     EXPECT(!HasPass(frame.graphText, "PathTracer.Visibility"));
+}
+
+// With mesh shaders the mesh instances are meshlets (RasterMeshlets.h), culled on the GPU like the clusters (their
+// frustum, then the depth pyramid's two passes) into lists of their own, which a mesh shader draws: the opaque ones,
+// then those of cutout materials with the alpha test. A hidden instance (a ball not thrown) is culled; the cascades
+// still draw the instances culled on the CPU.
+TEST(Raster_MeshInstancesDrawAsMeshletsHeadless)
+{
+    Headless h({"pathtracer", "tonemap"});
+    h.device->WaitIdle();
+    renderer::SceneDesc desc = BuiltinScene("textured");
+    for (renderer::Material& m : desc.materials)
+    {
+        if (m.textures != renderer::kNoTextures) // the first textured material a cutout, the others opaque
+        {
+            m.alphaCutoff = 0.5f;
+            break;
+        }
+    }
+    renderer::AddBalls(desc, 2);
+    h.scene = std::make_unique<renderer::Scene>(*h.device, std::move(desc));
+    h.camera = h.scene->Desc().camera;
+    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
+    EXPECT(h.runner->SetParameter("pathtracer.raster", "1"));
+    EXPECT(h.runner->SetParameter("pathtracer.virtualShadows", "0"));
+
+    renderer::FrameResult frame = h.Frame();
+    EXPECT(frame.validationErrors.empty());
+    EXPECT(HasPass(frame.graphText, "PathTracer.RasterCull"));
+    EXPECT(HasPass(frame.graphText, "PathTracer.VisibilityLate"));
+    EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.VisibilityMeshlets'"));
+    EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.VisibilityMeshletsCutout'"));
+    EXPECT(!ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.VisibilityInstances'"));
+    // The cutouts in their own half of the list, their own groups launched from their own arguments.
+    const std::string opaqueDraw = DispatchMeshAfter(frame.commands, "PathTracer.VisibilityMeshlets");
+    const std::string cutoutDraw = DispatchMeshAfter(frame.commands, "PathTracer.VisibilityMeshletsCutout");
+    EXPECT(!opaqueDraw.empty() && !cutoutDraw.empty() && opaqueDraw != cutoutDraw);
+    EXPECT(!ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.VisibilityClusters'"));
+    EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.SunShadowsInstances'"));
+    frame = h.Frame(); // the early pass culls by the last frame's pyramid
+    EXPECT(frame.validationErrors.empty());
+    EXPECT(h.runner->SetParameter("pathtracer.virtualShadows", "1"));
+    frame = h.Frame();
+    EXPECT(frame.validationErrors.empty());
+    EXPECT(h.runner->SetParameter("pathtracer.rasterOcclusion", "0")); // one pass, the frustum only
+    frame = h.Frame();
+    EXPECT(frame.validationErrors.empty());
+    EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.VisibilityMeshlets'"));
+    EXPECT(!HasPass(frame.graphText, "PathTracer.VisibilityLate"));
+
+    // Off: by vertex pulling again.
+    EXPECT(h.runner->SetParameter("pathtracer.rasterMeshlets", "0"));
+    frame = h.Frame();
+    EXPECT(frame.validationErrors.empty());
+    EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.VisibilityInstances'"));
+    EXPECT(!ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.VisibilityMeshlets'"));
 }

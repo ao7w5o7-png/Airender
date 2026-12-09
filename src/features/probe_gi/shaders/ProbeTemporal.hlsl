@@ -88,7 +88,7 @@ void Main(uint3 id : SV_DispatchThreadID)
         {
             continue;
         }
-        float3 offset = p.position - centre.position;
+        float3 offset = p.position + float3(f.pastOffsetX, 0.0f, f.pastOffsetZ) - centre.position;
         float plane = abs(dot(offset, n));
         float tolerance = 0.05f * length(offset) + 2.0f * centre.footprint;
         float fit = saturate(1.0f - plane / tolerance) * saturate((dot(n, UnpackNormal(p.normal)) - 0.9f) * 10.0f);

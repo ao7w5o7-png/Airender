@@ -4,10 +4,13 @@
 
 #include "TestHelpers.h"
 
+#include "air/renderer/Dynamics.h"
 #include "air/renderer/SceneFiles.h"
 
+#include <array>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -318,14 +321,18 @@ TEST(SceneFiles_ImportsObj)
     EXPECT(m.name == "Kept" && std::abs(m.roughness - 0.9f) < 1e-6f);
 }
 
-// Every scene by one name list; a file scene without its assets says how to fetch them.
+// One scene list: cornell_box and the file scenes; the test scenes are made by name but not listed; a file
+// scene without its assets says how to fetch them.
 TEST(SceneFiles_NamesAndMissingAssets)
 {
     const std::vector<std::string> names = renderer::SceneNames();
-    for (const char* name : {"cornell_box", "coated", "picapica", "sponza", "helmets"})
+    auto listed = [&](const char* name) { return std::find(names.begin(), names.end(), name) != names.end(); };
+    for (const char* name : {"cornell_box", "picapica", "sponza", "zorah", "zorah_courtyard"})
     {
-        EXPECT(std::find(names.begin(), names.end(), name) != names.end());
+        EXPECT(listed(name));
     }
+    EXPECT(names.size() == 5);
+    EXPECT(!listed("coated") && renderer::MakeScene("coated").has_value());
     EXPECT(renderer::MakeScene("cornell_box").has_value());
     std::string error;
     EXPECT(!renderer::MakeScene("no_such_scene", &error) && error.find("unknown scene") != std::string::npos);
@@ -334,4 +341,306 @@ TEST(SceneFiles_NamesAndMissingAssets)
     SetEnv("AIR_SCENE_ASSETS", TempDir("assets").string());
     EXPECT(!renderer::MakeScene("picapica", &error) && error.find("fetch-scenes picapica") != std::string::npos);
     SetEnv("AIR_SCENE_ASSETS", saved);
+}
+
+// Lily pads on a pond of 10 x 6 m at y 1 (AddLilyPads): every pad and flower on the water, above it by little, and
+// clear of what crosses its level (paving over its west margin, a floating bowl); a beam over the water is no
+// obstacle, and the same seed lays the same pads.
+TEST(SceneFiles_LilyPadsFloatOnOpenWater)
+{
+    auto pond = [](bool beam)
+    {
+        renderer::SceneDesc scene;
+        renderer::Material stone;
+        stone.name = "Stone";
+        scene.materials.push_back(stone);
+        auto box = [&](const char* name, float3 centre, float3 halfExtent)
+        {
+            scene.meshes.push_back(renderer::MakeBox(name, halfExtent));
+            renderer::Instance& instance = scene.instances.emplace_back();
+            instance.name = name;
+            instance.mesh = u32(scene.meshes.size() - 1);
+            renderer::SetTransform(instance, centre);
+        };
+        box("Paving", {1.0f, 1.0f, 3.0f}, {1.0f, 0.1f, 3.0f}); // x 0 - 2
+        box("Bowl", {6.0f, 1.0f, 3.0f}, {0.2f, 0.08f, 0.2f});
+        if (beam)
+        {
+            box("Beam", {5.0f, 3.2f, 3.0f}, {0.2f, 0.2f, 3.0f});
+        }
+        return scene;
+    };
+    const std::array<float3, 4> water = {float3(0.0f, 1.0f, 0.0f), float3(10.0f, 1.0f, 0.0f), float3(10.0f, 1.0f, 6.0f),
+                                         float3(0.0f, 1.0f, 6.0f)};
+    renderer::SceneDesc scene = pond(false);
+    const size_t before = scene.meshes.size();
+    const u32 pads = renderer::AddLilyPads(scene, water, 7);
+    EXPECT(pads >= 20 && pads <= 150);
+    // One mesh in one material, textured by the atlas the pond added.
+    EXPECT(scene.meshes.size() == before + 1 && scene.instances.size() == scene.meshes.size());
+    const renderer::Instance& lilies = scene.instances.back();
+    EXPECT(lilies.name == scene.meshes[lilies.mesh].name && lilies.name.starts_with("Lily"));
+    const renderer::Material& material = scene.materials[lilies.material];
+    EXPECT(scene.textureSets.size() == 1 && material.textures == 0);
+    const renderer::MaterialTextures& atlas = scene.textureSets[0];
+    EXPECT(atlas.width == 2048 && atlas.height == 2048 && atlas.color.size() == 2048u * 2048u &&
+           atlas.surface.size() == atlas.color.size());
+    const renderer::Mesh& mesh = scene.meshes[lilies.mesh];
+    EXPECT(mesh.indices.size() % 3 == 0 && !mesh.vertices.empty());
+    for (const u32 index : mesh.indices)
+    {
+        EXPECT(index < mesh.vertices.size());
+    }
+    for (const gpu::Vertex& v : mesh.vertices)
+    {
+        const float3 p = v.position;
+        EXPECT(p.x > 2.0f && p.x < 10.0f && p.z > 0.0f && p.z < 6.0f);
+        EXPECT(p.y > 0.99f && p.y < 1.3f);
+        EXPECT(std::abs(p.x - 6.0f) > 0.2f || std::abs(p.z - 3.0f) > 0.2f); // not on the bowl
+        EXPECT(v.u >= 0.0f && v.u <= 1.0f && v.v >= 0.0f && v.v <= 1.0f);
+        EXPECT(std::abs(hlsl::length(v.normal) - 1.0f) < 1e-3f);
+    }
+
+    // The same seed lays the same lilies, whatever stands high above the pond; a second pond shares the atlas and
+    // the material.
+    renderer::SceneDesc again = pond(true);
+    EXPECT(renderer::AddLilyPads(again, water, 7) == pads);
+    const renderer::Mesh& same = again.meshes.back();
+    EXPECT(same.vertices.size() == mesh.vertices.size() &&
+           std::memcmp(same.vertices.data(), mesh.vertices.data(), mesh.vertices.size() * sizeof(gpu::Vertex)) == 0);
+    EXPECT(again.textureSets.size() == 1 && again.textureSets[0].color == atlas.color &&
+           again.textureSets[0].surface == atlas.surface);
+    const std::array<float3, 4> second = {float3(0.0f, 1.0f, 10.0f), float3(10.0f, 1.0f, 10.0f),
+                                          float3(10.0f, 1.0f, 16.0f), float3(0.0f, 1.0f, 16.0f)};
+    const size_t materials = again.materials.size();
+    EXPECT(renderer::AddLilyPads(again, second, 8) > 0);
+    EXPECT(again.textureSets.size() == 1 && again.materials.size() == materials &&
+           again.instances.back().material == again.instances[again.instances.size() - 2].material);
+
+    // A pond walled in to slivers gets none.
+    renderer::SceneDesc narrow;
+    const std::array<float3, 4> sliver = {float3(0.0f, 1.0f, 0.0f), float3(10.0f, 1.0f, 0.0f),
+                                          float3(10.0f, 1.0f, 0.5f), float3(0.0f, 1.0f, 0.5f)};
+    EXPECT(renderer::AddLilyPads(narrow, sliver, 7) == 0 && narrow.meshes.empty());
+}
+
+// Lily pads from templates (AddLilyPads with models, as LoadLilyModels imports them): the same pads in the same
+// places as without, each an instance of every part of a template, on the water within the pad's disc; flowers
+// standing on the water; the templates' meshes, materials and textures added once, by the first pond. Without the
+// built file LoadLilyModels says how to build it.
+TEST(SceneFiles_LilyPadsFromTemplates)
+{
+    renderer::SceneDesc models;
+    auto part = [&](const std::string& name, renderer::Mesh mesh, const std::string& material)
+    {
+        mesh.name = name;
+        models.meshes.push_back(std::move(mesh));
+        u32 m = 0;
+        while (m < models.materials.size() && models.materials[m].name != material)
+        {
+            ++m;
+        }
+        if (m == models.materials.size())
+        {
+            renderer::Material made;
+            made.name = material;
+            made.textures = u32(models.textureSets.size());
+            renderer::MaterialTextures textures;
+            textures.name = material;
+            textures.width = textures.height = 2;
+            textures.color.assign(4, 0xff336644u);
+            textures.surface.assign(4, 0x00808080u);
+            models.textureSets.push_back(textures);
+            models.materials.push_back(made);
+        }
+        renderer::Instance& instance = models.instances.emplace_back();
+        instance.name = name;
+        instance.mesh = u32(models.meshes.size() - 1);
+        instance.material = m;
+        renderer::SetTransform(instance, float3(0.0f));
+    };
+    const float3 up(0.0f, 1.0f, 0.0f);
+    auto square = [&](float y, float half)
+    { return renderer::MakeQuad("", {-half, y, -half}, {-half, y, half}, {half, y, half}, {half, y, -half}, up); };
+    for (const char* name : {"LilyPad_a_0", "LilyPad_a_1", "LilyPad_b_0", "LilyPadCurled_a"})
+    {
+        const std::string pad = name;
+        part(pad + ".0", square(0.0f, 0.7f), pad.find("_b") != std::string::npos ? "LilyPad_b" : "LilyPad_a");
+        part(pad + ".1", square(-0.01f, 0.7f), "LilyPadUnderside");
+    }
+    part("WaterLily_White.0", renderer::MakeBox("", {0.5f, 0.2f, 0.5f}), "LilyPetal_White");
+    part("WaterLily_Pink.0", renderer::MakeBox("", {0.5f, 0.2f, 0.5f}), "LilyPetal_Pink");
+    part("LilyBud_Closed.0",
+         renderer::MakeQuad("", {-0.1f, 0.0f, 0.0f}, {0.1f, 0.0f, 0.0f}, {0.1f, 1.0f, 0.0f}, {-0.1f, 1.0f, 0.0f},
+                            {0.0f, 0.0f, 1.0f}),
+         "LilySepal");
+
+    const std::array<float3, 4> water = {float3(0.0f, 1.0f, 0.0f), float3(10.0f, 1.0f, 0.0f), float3(10.0f, 1.0f, 6.0f),
+                                         float3(0.0f, 1.0f, 6.0f)};
+    renderer::SceneDesc made;
+    const u32 madePads = renderer::AddLilyPads(made, water, 7);
+    renderer::SceneDesc scene;
+    const u32 pads = renderer::AddLilyPads(scene, water, 7, &models);
+    EXPECT(pads == madePads && pads > 0);
+    EXPECT(scene.meshes.size() == models.meshes.size() && scene.materials.size() == models.materials.size() &&
+           scene.textureSets.size() == models.textureSets.size());
+    u32 padParts = 0;
+    u32 blooms = 0;
+    for (const renderer::Instance& in : scene.instances)
+    {
+        const renderer::Mesh& mesh = scene.meshes[in.mesh];
+        EXPECT(in.name == mesh.name && scene.materials[in.material].textures < scene.textureSets.size());
+        float3 lo(1e30f);
+        float3 hi(-1e30f);
+        for (const gpu::Vertex& v : mesh.vertices)
+        {
+            const float3 p = renderer::TransformPoint(in.transform, v.position);
+            lo = hlsl::min(lo, p);
+            hi = hlsl::max(hi, p);
+        }
+        EXPECT(lo.x > 0.0f && hi.x < 10.0f && lo.z > 0.0f && hi.z < 6.0f);
+        if (mesh.name.starts_with("LilyPad"))
+        {
+            ++padParts;
+            // 12 - 30 cm across the square's half diagonal (0.99 of the pad's radius), its lowest point 1 - 4 mm
+            // above the water.
+            EXPECT(hi.x - lo.x > 0.1f && hi.x - lo.x < 0.62f && lo.y > 1.0f && hi.y < 1.02f);
+        }
+        else if (mesh.name.starts_with("WaterLily"))
+        {
+            ++blooms;
+            EXPECT(std::abs(lo.y - 1.001f) < 1e-4f && hi.y - lo.y > 0.03f);
+        }
+        else
+        {
+            EXPECT(mesh.name.starts_with("LilyBud") && lo.y < 1.0f && hi.y > 1.04f);
+            ++blooms;
+        }
+    }
+    EXPECT(padParts == 2 * pads && blooms > 0);
+
+    // The same seed, the same instances; a second pond adds instances of what the first added.
+    renderer::SceneDesc again;
+    EXPECT(renderer::AddLilyPads(again, water, 7, &models) == pads && again.instances.size() == scene.instances.size());
+    for (size_t i = 0; i < scene.instances.size(); ++i)
+    {
+        EXPECT(again.instances[i].mesh == scene.instances[i].mesh &&
+               std::memcmp(again.instances[i].transform, scene.instances[i].transform, sizeof(float) * 12) == 0);
+    }
+    const std::array<float3, 4> second = {float3(0.0f, 1.0f, 10.0f), float3(10.0f, 1.0f, 10.0f),
+                                          float3(10.0f, 1.0f, 16.0f), float3(0.0f, 1.0f, 16.0f)};
+    EXPECT(renderer::AddLilyPads(again, second, 8, &models) > 0);
+    EXPECT(again.meshes.size() == models.meshes.size() && again.materials.size() == models.materials.size() &&
+           again.textureSets.size() == models.textureSets.size() && again.instances.size() > scene.instances.size());
+
+    const char* previous = std::getenv("AIR_SCENE_ASSETS");
+    const std::string saved = previous ? previous : "";
+    SetEnv("AIR_SCENE_ASSETS", TempDir("no-lilies").string());
+    std::string error;
+    EXPECT(!renderer::LoadLilyModels(&error) && error.find("fetch-scenes lilies") != std::string::npos);
+    SetEnv("AIR_SCENE_ASSETS", saved);
+}
+
+// The fallen leaves' templates built in Blender from photos (LoadLeafTemplates, docs/architecture.md §8.28): the meshes
+// of leaves.glb named DryLeaf_*, each moved to its area's middle (a leaf of two layers, its upper side and its
+// underside), their materials taken once however often they are loaded; other meshes left out; none without the file.
+TEST(SceneFiles_LeafTemplates)
+{
+    if (!renderer::ModelFilesAvailable())
+    {
+        return;
+    }
+    const std::filesystem::path dir = TempDir("leaves");
+    {
+        renderer::SceneDesc none;
+        std::string problem;
+        EXPECT(renderer::LoadLeafTemplates(none, dir.string(), &problem).meshes.empty());
+        EXPECT(problem.find("fetch-scenes leaves") != std::string::npos);
+    }
+    // A leaf 10 cm long and 4 cm wide whose middle lies off its origin, its underside 0.25 mm below; and a twig.
+    std::vector<u8> bin;
+    auto put = [&](const void* data, size_t size)
+    {
+        const u8* p = static_cast<const u8*>(data);
+        bin.insert(bin.end(), p, p + size);
+    };
+    const float d = -0.00025f;
+    const float leaf[24] = {-0.04f, 0.0f, -0.02f, -0.04f, 0.0f, 0.02f, 0.06f, 0.0f, 0.02f, 0.06f, 0.0f, -0.02f,
+                            -0.04f, d,    -0.02f, -0.04f, d,    0.02f, 0.06f, d,    0.02f, 0.06f, d,    -0.02f};
+    const u16 leafIndices[12] = {0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6};
+    const float twig[9] = {0.0f, 0.0f, 0.0f, 0.1f, 0.0f, 0.0f, 0.0f, 0.1f, 0.0f};
+    const u16 twigIndices[3] = {0, 1, 2};
+    put(leaf, sizeof(leaf));               // 96 bytes at 0
+    put(leafIndices, sizeof(leafIndices)); // 24 at 96
+    put(twig, sizeof(twig));               // 36 at 120
+    put(twigIndices, sizeof(twigIndices)); // 6 at 156
+    bin.resize((bin.size() + 3) / 4 * 4, 0);
+    std::string json = R"({"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0, 1]}],
+  "nodes": [{"mesh": 0, "translation": [1, 2, 3]}, {"mesh": 1}],
+  "meshes": [{"name": "DryLeaf_Test_Gold_0",
+              "primitives": [{"attributes": {"POSITION": 0}, "indices": 1, "material": 0}]},
+             {"name": "Twig", "primitives": [{"attributes": {"POSITION": 2}, "indices": 3, "material": 1}]}],
+  "materials": [{"name": "LeafPhoto_Test_Gold", "pbrMetallicRoughness": {"baseColorFactor": [0.6, 0.4, 0.1, 1]}},
+                {"name": "Bark"}],
+  "accessors": [
+    {"bufferView": 0, "componentType": 5126, "count": 8, "type": "VEC3", "min": [-0.04, -0.00025, -0.02],
+     "max": [0.06, 0, 0.02]},
+    {"bufferView": 1, "componentType": 5123, "count": 12, "type": "SCALAR"},
+    {"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [0.1, 0.1, 0]},
+    {"bufferView": 3, "componentType": 5123, "count": 3, "type": "SCALAR"}],
+  "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 96},
+                  {"buffer": 0, "byteOffset": 96, "byteLength": 24},
+                  {"buffer": 0, "byteOffset": 120, "byteLength": 36},
+                  {"buffer": 0, "byteOffset": 156, "byteLength": 6}],
+  "buffers": [{"byteLength": )" +
+                       std::to_string(bin.size()) + "}]}";
+    json.resize((json.size() + 3) / 4 * 4, ' ');
+    // A binary glTF: its header, the JSON chunk and the binary chunk.
+    std::vector<u8> glb;
+    auto word = [&](u32 w)
+    {
+        for (u32 b = 0; b < 4; ++b)
+        {
+            glb.push_back(u8(w >> (8u * b)));
+        }
+    };
+    word(0x46546C67u); // "glTF"
+    word(2u);
+    word(u32(12 + 8 + json.size() + 8 + bin.size()));
+    word(u32(json.size()));
+    word(0x4E4F534Au); // "JSON"
+    glb.insert(glb.end(), json.begin(), json.end());
+    word(u32(bin.size()));
+    word(0x004E4942u); // "BIN"
+    glb.insert(glb.end(), bin.begin(), bin.end());
+    std::ofstream(dir / "leaves.glb", std::ios::binary)
+        .write(reinterpret_cast<const char*>(glb.data()), std::streamsize(glb.size()));
+
+    renderer::SceneDesc desc;
+    std::string problem;
+    const renderer::LeafKinds kinds = renderer::LoadLeafTemplates(desc, dir.string(), &problem);
+    EXPECT(kinds.meshes.size() == 1 && kinds.materials.size() == 1);
+    if (kinds.meshes.size() == 1 && kinds.materials.size() == 1)
+    {
+        const renderer::Mesh& mesh = desc.meshes[kinds.meshes[0]];
+        const gpu::LeafShape shape = renderer::LeafShapeOf(mesh);
+        EXPECT(std::abs(shape.halfLength - 0.05f) < 1e-4f && std::abs(shape.halfWidth - 0.02f) < 1e-4f);
+        EXPECT(std::abs(shape.area - 0.004f) < 1e-5f && std::abs(shape.curl) < 1e-3f); // one side's area
+        float3 lo(1e30f);
+        float3 hi(-1e30f);
+        for (const gpu::Vertex& v : mesh.vertices)
+        {
+            lo = hlsl::min(lo, v.position);
+            hi = hlsl::max(hi, v.position);
+        }
+        EXPECT(std::abs(lo.x + hi.x) < 1e-4f && std::abs(lo.z + hi.z) < 1e-4f); // centred, wherever the file put it
+        EXPECT(std::abs(hi.y) < 5e-4f && hi.y - lo.y < 5e-4f);
+        EXPECT(desc.materials[kinds.materials[0]].name == "LeafPhoto_Test_Gold");
+    }
+    // Loaded again (another patch of leaves in the same scene): the same meshes and materials, none added.
+    const size_t meshes = desc.meshes.size();
+    const size_t materials = desc.materials.size();
+    const renderer::LeafKinds again = renderer::LoadLeafTemplates(desc, dir.string());
+    EXPECT(again.meshes == kinds.meshes && again.materials == kinds.materials);
+    EXPECT(desc.meshes.size() == meshes && desc.materials.size() == materials);
 }

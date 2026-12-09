@@ -20,6 +20,9 @@
 #ifndef AIR_PT_COMPUTE
 #define AIR_PT_COMPUTE 0
 #endif
+#ifndef AIR_PT_GRASS
+#define AIR_PT_GRASS 1 // grass blades in the visibility buffer (GrassShared.h)
+#endif
 
 #include "air/renderer/shader/SceneShared.h"
 #include "PathTracerShared.h"
@@ -43,10 +46,12 @@ struct [raypayload] Payload
 
 #define AIR_PT_SUN_VISIBILITY 1 // ours reads the shadow maps of a rasterized first surface
 #include "SceneAccess.hlsli"
+#include "GrassBlade.hlsli"
 
 // The rasterized first surface (kFlagRaster), set by TracePixel: the camera ray's hit comes from the
 // visibility buffer, and the sun lights that surface through its shadow maps.
 static bool gRasterPrimary;
+static bool gRasterMovers; // kFlagRasterMovers
 static uint2 gPixel;
 static uint gFrameIndex;
 static float3 gCameraPosition;
@@ -68,17 +73,34 @@ bool RasterHit(float3 origin, float3 direction, out HitInfo hit)
     {
         return true; // nothing: the ray leaves the scene
     }
-    InstanceData instance = LoadInstance(v.x - 1u);
-    Vertex v0;
-    Vertex v1;
-    Vertex v2;
-    uint material;
-    LoadTriangle(instance, v.y, v0, v1, v2, material);
-    float3 p[3] = {v0.position, v1.position, v2.position};
-    for (uint k = 0u; k < 3u; ++k)
+    float3 p[3];
+    bool grass = IsGrassHit(v.x);
+    if (grass)
     {
-        float4 q = float4(p[k], 1.0f);
-        p[k] = float3(dot(instance.objectToWorld0, q), dot(instance.objectToWorld1, q), dot(instance.objectToWorld2, q));
+        // A grass blade's triangle, made again as GrassBlades.hlsl made it.
+        StructuredBuffer<FrameData> frames = ResourceDescriptorHeap[g.frameData];
+        float3 n[3];
+        float2 uv[3];
+        GrassBlade blade;
+        GrassTriangle(frames[g.frameSlot].grass, v.x, v.y, false, p, n, uv, blade);
+    }
+    else
+    {
+        InstanceData instance = LoadInstance(v.x - 1u);
+        Vertex v0;
+        Vertex v1;
+        Vertex v2;
+        uint material;
+        LoadTriangle(instance, v.y, v0, v1, v2, material);
+        p[0] = v0.position;
+        p[1] = v1.position;
+        p[2] = v2.position;
+        for (uint k = 0u; k < 3u; ++k)
+        {
+            float4 q = float4(p[k], 1.0f);
+            p[k] = float3(dot(instance.objectToWorld0, q), dot(instance.objectToWorld1, q),
+                          dot(instance.objectToWorld2, q));
+        }
     }
     float3 e1 = p[1] - p[0];
     float3 e2 = p[2] - p[0];
@@ -109,7 +131,7 @@ bool RasterHit(float3 origin, float3 direction, out HitInfo hit)
     }
     hit.hit = true;
     hit.t = t;
-    hit.instance = v.x - 1u;
+    hit.instance = grass ? v.x : v.x - 1u; // a blade keeps its ids (IsGrassHit)
     hit.primitive = v.y;
     hit.barycentrics = float2(b1, b2);
     return true;
@@ -145,7 +167,8 @@ HitInfo TraceClosest(float3 origin, float3 direction, uint bounce)
     query.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, ray);
     while (query.Proceed())
     {
-        if (CandidateIsSolid(query.CandidateType(), query.CandidateInstanceID(), query.CandidatePrimitiveIndex(),
+        if (CandidateIsSolid(query.CandidateType(), query.CandidateInstanceID(),
+                             ClusterHitPrimitive(query.CandidatePrimitiveIndex(), query.CandidateGeometryIndex()),
                              query.CandidateTriangleBarycentrics()))
         {
             query.CommitNonOpaqueTriangleHit();
@@ -169,7 +192,8 @@ HitInfo TraceClosest(float3 origin, float3 direction, uint bounce)
     query.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, ray);
     while (query.Proceed())
     {
-        if (CandidateIsSolid(query.CandidateType(), query.CandidateInstanceID(), query.CandidatePrimitiveIndex(),
+        if (CandidateIsSolid(query.CandidateType(), query.CandidateInstanceID(),
+                             ClusterHitPrimitive(query.CandidatePrimitiveIndex(), query.CandidateGeometryIndex()),
                              query.CandidateTriangleBarycentrics()))
         {
             query.CommitNonOpaqueTriangleHit();
@@ -185,6 +209,7 @@ HitInfo TraceClosest(float3 origin, float3 direction, uint bounce)
 }
 
 #include "RasterShadows.hlsli"
+#include "VirtualShadowSample.hlsli"
 
 // Shadow rays a sharp shadow's edge takes across the sun's disc (SunDiscVisibility).
 static const uint kSunEdgeRays = 8u;
@@ -211,16 +236,33 @@ float SunDiscVisibility(float3 origin, SkyData sky)
 }
 
 // The sun's visibility at a surface vertex (Integrator.hlsli): at a rasterized first surface its shadow
-// maps where they reach it, rays across the disc on a sharp shadow's edge, else a shadow ray.
+// maps where they reach it (and a ray against what the dynamics move, which they leave out), rays across the disc on a
+// sharp shadow's edge, else a shadow ray.
 float SunVisibility(float3 origin, float3 direction, float3 normal, uint bounce)
 {
-    if (bounce == 0u && gRasterPrimary && g.rasterShadows != kInvalidIndex)
+    if (bounce == 0u && gRasterPrimary && (g.rasterShadows != kInvalidIndex || g.virtualShadows != kInvalidIndex))
     {
         StructuredBuffer<FrameData> frames = ResourceDescriptorHeap[g.frameData];
-        float visible = SunShadowMapVisibility(frames[g.frameSlot].raster, g.rasterShadows, origin, normal,
-                                               dot(origin - gCameraPosition, gCameraForward), gPixel, gFrameIndex);
+        float viewDepth = dot(origin - gCameraPosition, gCameraForward);
+        float visible;
+        if (g.virtualShadows != kInvalidIndex)
+        {
+            visible = VirtualShadowVisibility(g.virtualShadows, g.virtualShadowOffset, origin, normal, viewDepth,
+                                              gPixel, gFrameIndex);
+        }
+        else
+        {
+            visible = SunShadowMapVisibility(frames[g.frameSlot].raster, g.rasterShadows, origin, normal, viewDepth,
+                                             gPixel, gFrameIndex);
+        }
         if (visible >= 0.0f)
         {
+            // A leaf near the ground casts a shadow sharper than the maps' texels: the sampled direction across the
+            // disc draws its penumbra over frames.
+            if (visible > 0.0f && gRasterMovers && !TraceVisibleMasked(origin, direction, 1e30f, kInstanceMaskMovers))
+            {
+                return 0.0f;
+            }
             return visible;
         }
         if (visible == kSunShadowEdge)
@@ -321,6 +363,49 @@ uint CountIntersections(float3 origin, float3 direction)
     return count;
 }
 
+// The alpha tests the camera ray asks for (its closest hit, as the trace's), and a ray from its first hit towards the
+// sun (accepting the first hit, as a shadow ray): the candidates traversal leaves to the shader.
+uint CountAlphaTests(float3 origin, float3 direction, float3 sun)
+{
+    RaytracingAccelerationStructure scene = ResourceDescriptorHeap[g.tlas];
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = direction;
+    ray.TMin = 0.0f;
+    ray.TMax = 1e30f;
+    uint count = 0u;
+    AIR_RAYQUERY(RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES) query;
+    query.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, ray);
+    while (query.Proceed())
+    {
+        ++count;
+        if (CandidateIsSolid(query.CandidateType(), query.CandidateInstanceID(), query.CandidatePrimitiveIndex(),
+                             query.CandidateTriangleBarycentrics()))
+        {
+            query.CommitNonOpaqueTriangleHit();
+        }
+    }
+    if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT || sun.y <= 0.0f)
+    {
+        return count;
+    }
+    ray.Origin = origin + direction * query.CommittedRayT();
+    ray.Direction = sun;
+    ray.TMin = 1e-3f * (1.0f + query.CommittedRayT());
+    AIR_RAYQUERY(RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES) shadow;
+    shadow.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, ray);
+    while (shadow.Proceed())
+    {
+        ++count;
+        if (CandidateIsSolid(shadow.CandidateType(), shadow.CandidateInstanceID(), shadow.CandidatePrimitiveIndex(),
+                             shadow.CandidateTriangleBarycentrics()))
+        {
+            shadow.CommitNonOpaqueTriangleHit();
+        }
+    }
+    return count;
+}
+
 // A lobe's light divided by its albedo, 0 where the lobe reflects (next to) nothing.
 float3 Demodulate(float3 light, float3 albedo)
 {
@@ -348,7 +433,7 @@ float3 ClusterDebugValue(uint view, PathSample s)
     {
         color = DebugColor(s.instance * 0x9E3779B9u ^ s.primitive);
     }
-    else if ((instance.flags & kInstanceClustered) != 0u)
+    else if ((instance.flags & (kInstanceClustered | kInstanceTerrain)) != 0u)
     {
         uint slot = s.primitive >> kClusterTriangleBits;
         if (view == kDebugClusters)
@@ -357,19 +442,45 @@ float3 ClusterDebugValue(uint view, PathSample s)
         }
         else
         {
-            // Blue (the original triangles) through cyan, green and yellow to red 8 levels coarser.
-            StructuredBuffer<ClusterSlotData> slots = ResourceDescriptorHeap[NonUniformResourceIndex(instance.vertexBuffer)];
-            float t = saturate(float(ClusterLevel(slots[slot].counts) + 1u) / 9.0f);
+            // Blue (the original triangles) through cyan, green and yellow to red 8 levels coarser; the terrain's
+            // nodes by their quadtree level, 0 its full resolution.
+            uint level;
+            if ((instance.flags & kInstanceTerrain) != 0u)
+            {
+                ByteAddressBuffer info = ResourceDescriptorHeap[NonUniformResourceIndex(instance.indexBuffer)];
+                level = TerrainSlotLevel(TerrainHitWord(info, s.primitive));
+            }
+            else
+            {
+                StructuredBuffer<ClusterSlotData> slots =
+                    ResourceDescriptorHeap[NonUniformResourceIndex(instance.vertexBuffer)];
+                level = ClusterLevel(slots[slot].counts);
+            }
+            float t = saturate(float(level + 1u) / 9.0f);
             color = saturate(float3(1.5f - abs(4.0f * t - 3.0f), 1.5f - abs(4.0f * t - 2.0f), 1.5f - abs(4.0f * t - 1.0f)));
         }
     }
     return color * light;
 }
 
+// kDebugVirtualShadows at the first hit (VirtualShadowDebugColor), lit by a fixed light so shapes read; black
+// without virtual shadow maps.
+float3 VirtualShadowDebugValue(PathSample s)
+{
+    if (!s.hit || g.virtualShadows == kInvalidIndex)
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+    float light = 0.4f + 0.6f * saturate(0.5f + 0.5f * dot(s.normal, float3(0.37f, 0.84f, 0.4f)));
+    float viewDepth = dot(s.position - gCameraPosition, gCameraForward);
+    return VirtualShadowDebugColor(g.virtualShadows, g.virtualShadowOffset, s.position, viewDepth) * light;
+}
+
 float3 DebugValue(uint view, PathSample s, float intersections, FrameData f)
 {
     switch (view)
     {
+    case kDebugVirtualShadows: return VirtualShadowDebugValue(s);
     case kDebugClusters:
     case kDebugClusterLevels:
     case kDebugTriangles: return ClusterDebugValue(view, s);
@@ -378,7 +489,8 @@ float3 DebugValue(uint view, PathSample s, float intersections, FrameData f)
     case kDebugRoughness: return s.material.roughness;
     case kDebugMetallic: return s.material.metallic;
     case kDebugDepth: return s.hit ? saturate(s.hitDistance / f.debugScale) : 1.0f;
-    case kDebugIntersections: return intersections / f.debugScale;
+    case kDebugIntersections:
+    case kDebugAlphaTests: return intersections / f.debugScale;
     case kDebugBounces: return float(s.bounces) / float(max(f.maxBounces, 1u));
     case kDebugDirect: return s.directRadiance;
     case kDebugIndirect: return s.radiance - s.directRadiance;
@@ -474,6 +586,7 @@ void TracePixel(uint2 pixel)
     }
     float2 size = float2(f.width, f.height);
     gRasterPrimary = (f.flags & kFlagRaster) != 0u;
+    gRasterMovers = (f.flags & kFlagRasterMovers) != 0u;
     gPixel = pixel;
     gFrameIndex = f.frameIndex;
     gCameraPosition = f.camera.position.xyz;
@@ -562,6 +675,10 @@ void TracePixel(uint2 pixel)
         if (f.debugView == kDebugIntersections)
         {
             intersections = float(CountIntersections(f.camera.position.xyz, direction));
+        }
+        else if (f.debugView == kDebugAlphaTests)
+        {
+            intersections = float(CountAlphaTests(f.camera.position.xyz, direction, f.sky.sunDirection));
         }
         float3 value = f.debugView == kDebugNone ? s.radiance : DebugValue(f.debugView, s, intersections, f);
         if (f.debugView == kDebugNeuralCoat)
@@ -679,8 +796,22 @@ void TracePixel(uint2 pixel)
         }
         float3 direction = CameraRayDirection(f.camera, firstPixel, size);
         viewDepth[pixel] = first.hit ? first.hitDistance * dot(direction, f.camera.forward.xyz) : 65504.0f;
-        // Static scene: motion comes from the camera only. Misses reproject their direction.
-        float2 previousPixel = first.hit ? CameraProject(f.previousCamera, first.position, 1.0f, size)
+        // Motion: the camera's, and a moving instance's own (a leaf in the wind: where its point was in the frame
+        // before, InstanceData::previousToWorld). Misses reproject their direction.
+        float3 previousPosition = first.position;
+        if (first.hit && IsGrassHit(first.instance))
+        {
+            previousPosition = GrassPreviousPosition(first.instance, first.primitive, first.barycentrics);
+        }
+        else if (first.hit)
+        {
+            InstanceData moved = LoadInstance(first.instance);
+            if ((moved.flags & kInstanceMoving) != 0u)
+            {
+                previousPosition = InstancePreviousPosition(moved, first.position);
+            }
+        }
+        float2 previousPixel = first.hit ? CameraProject(f.previousCamera, previousPosition, 1.0f, size)
                                          : CameraProject(f.previousCamera, direction, 0.0f, size);
         motionVectors[pixel] = previousPixel - firstPixel;
     }

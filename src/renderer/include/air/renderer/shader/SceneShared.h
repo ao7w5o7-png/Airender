@@ -56,8 +56,10 @@ struct MaterialData
     // 1: a mirror (renderer::Material::mirror) whose reflection a feature after the denoiser draws when one
     // consumes slots::kMirrorSurfaces.
     uint mirror;
-    float pad1;
-    float pad2;
+    // A back face's texture coordinates move this far along u (renderer::Material::undersideOffset).
+    float undersideOffset;
+    // The share of the sun's light a thin leaf lets through from behind (renderer::Material::translucency).
+    float translucency;
 };
 
 // A material's textures (renderer::MaterialTextures): bindless Texture2D<float4> indices on the GPU,
@@ -74,6 +76,24 @@ struct TextureSetData
     uint spread;
 };
 
+// InstanceData::flags besides kInstanceClustered (ClusterShared.h).
+// Its transform changes from frame to frame (a leaf the wind blows, a ball, Leaves.h): previousToWorld is the
+// last frame's, for motion vectors.
+AIR_CONST uint kInstanceMoving = 2u;
+// Not there this frame (a body not launched yet): its TLAS instance has mask 0, raster views skip it.
+AIR_CONST uint kInstanceHidden = 4u;
+
+// TLAS instance masks. The renderers' rays trace 0xFF; the dynamics' (kRayMaskStatic, Dynamics.h) only what holds
+// their bodies up, and a rasterized first surface's shadow rays against what moves (kInstanceMaskMovers) only that.
+AIR_CONST uint kInstanceMaskStatic = 0x01u;
+AIR_CONST uint kInstanceMaskLeaf = 0x02u;
+AIR_CONST uint kInstanceMaskBall = 0x04u;
+// Static and cut out all over (Material::IsCutout: grass, ferns, foliage): leaves settle through it to the ground, and
+// the clustered geometry's detail grid leaves it out (its blades hardly simplify).
+AIR_CONST uint kInstanceMaskFoliage = 0x08u;
+AIR_CONST uint kInstanceMaskMovers = kInstanceMaskLeaf | kInstanceMaskBall;
+AIR_CONST uint kRayMaskStatic = kInstanceMaskStatic;
+
 // One TLAS instance. InstanceID() indexes this array.
 struct InstanceData
 {
@@ -84,7 +104,8 @@ struct InstanceData
     uint vertexBuffer;
     uint indexBuffer;
     uint materialIndex; // a clustered mesh's come from its clusters
-    uint flags;         // kInstanceClustered (the light-list offset changes with materials: GpuScene::instanceLights)
+    uint flags; // kInstanceClustered, kInstanceMoving, kInstanceHidden (the light-list offset changes with materials:
+                // GpuScene::instanceLights)
     // Row-major 3x4 object-to-world transform and the 3x3 inverse transpose for normals.
     float4 objectToWorld0;
     float4 objectToWorld1;
@@ -92,7 +113,24 @@ struct InstanceData
     float4 normalToWorld0;
     float4 normalToWorld1;
     float4 normalToWorld2;
+    // The object-to-world transform of the frame before (rows): where a moving instance's points were. The same
+    // as objectToWorld for the others.
+    float4 previousToWorld0;
+    float4 previousToWorld1;
+    float4 previousToWorld2;
 };
+
+// Where a point of a moving instance (kInstanceMoving) at `world` was in the frame before: back to object space
+// through the inverse of objectToWorld (whose columns are normalToWorld's rows), out through previousToWorld.
+AIR_INLINE float3 InstancePreviousPosition(InstanceData d, float3 world)
+{
+    float3 v = world - float3(d.objectToWorld0.w, d.objectToWorld1.w, d.objectToWorld2.w);
+    float3 local = float3(d.normalToWorld0.x, d.normalToWorld0.y, d.normalToWorld0.z) * v.x +
+                   float3(d.normalToWorld1.x, d.normalToWorld1.y, d.normalToWorld1.z) * v.y +
+                   float3(d.normalToWorld2.x, d.normalToWorld2.y, d.normalToWorld2.z) * v.z;
+    float4 p = float4(local, 1.0f);
+    return float3(dot(d.previousToWorld0, p), dot(d.previousToWorld1, p), dot(d.previousToWorld2, p));
+}
 
 // An emissive triangle in world space. Next event estimation chooses one of two ways:
 //   * by power alone: the list doubles as a Walker/Vose alias table, so choosing is O(1): draw
@@ -157,7 +195,7 @@ struct LightTreeNode
 static_assert(sizeof(Vertex) == 32);
 static_assert(sizeof(MaterialData) == 112);
 static_assert(sizeof(TextureSetData) == 20);
-static_assert(sizeof(InstanceData) == 112);
+static_assert(sizeof(InstanceData) == 160);
 static_assert(sizeof(LightTriangle) == 80);
 static_assert(sizeof(LightGroup) == 64);
 static_assert(sizeof(LightTreeNode) == 64);

@@ -1,4 +1,5 @@
-// Every picked cluster's CLAS address into its instance's part of the address array.
+// Every picked cluster's CLAS address into its instance's part of the address array, for the instances whose
+// BLAS the frame builds (ClusterScan; the others' picks are what their BLAS was built from).
 
 #include "air/renderer/shader/ClusterShared.h"
 
@@ -18,6 +19,10 @@ void Main(uint3 id : SV_DispatchThreadID)
     RWStructuredBuffer<uint> cursors = ResourceDescriptorHeap[g.cursors];
     RWStructuredBuffer<uint2> addresses = ResourceDescriptorHeap[g.clasAddresses];
     uint2 pick = selected[id.x];
+    if (cursors[pick.x] == kClusterNoRange) // kept, or its mesh's coarse BLAS: nobody increments its cursor
+    {
+        return;
+    }
     uint at;
     InterlockedAdd(cursors[pick.x], 1u, at);
     if (at < g.maxSelected)

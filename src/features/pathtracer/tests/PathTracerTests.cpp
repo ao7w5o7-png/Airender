@@ -128,12 +128,12 @@ TEST(PathTracer_WritesGuidesForDenoisers)
 TEST(PathTracer_DebugViewsAndFurnaceRun)
 {
     Headless h({"pathtracer", "tonemap"});
-    for (int view = 0; view < 21; ++view) // up to the clustered meshes' views (clusters, levels, triangles)
+    for (int view = 0; view < 23; ++view) // every view: clustered meshes' 18 - 20, shadow pages 21, alpha tests 22
     {
         EXPECT(h.runner->SetParameter("pathtracer.debugView", std::to_string(view)));
         EXPECT(h.Frame().validationErrors.empty());
     }
-    EXPECT(!h.runner->SetParameter("pathtracer.debugView", "21"));
+    EXPECT(!h.runner->SetParameter("pathtracer.debugView", "23"));
     EXPECT(h.runner->SetParameter("pathtracer.furnace", "true"));
     EXPECT(h.runner->SetParameter("pathtracer.accumulate", "false"));
     EXPECT(h.Frame().validationErrors.empty());

@@ -1,0 +1,24 @@
+// air-shader-target: ps_6_6
+// The sun's shadow maps of clustered instances' clusters of cutout materials (PrimaryRaster): depth only, holes where
+// the cutout test (Cutout.hlsli) opens them, as the shadow rays see them.
+
+#include "RasterAccess.hlsli"
+
+// RasterClusters.hlsl's outputs, in their order: the triangle's texture coordinates and material, so that the test
+// reads no cluster data (the geometry pool is not in a pixel shader's state).
+struct RasterClusterCutoutInput
+{
+    float4 position : SV_Position;
+    float2 uv : TEXCOORD0;
+    nointerpolation uint instance : INSTANCE;
+    nointerpolation uint primitive : PRIMITIVE;
+    nointerpolation uint material : MATERIAL;
+};
+
+void Main(RasterClusterCutoutInput input)
+{
+    if (MaterialCutsOut(g.textureSets, input.material, input.uv))
+    {
+        discard;
+    }
+}

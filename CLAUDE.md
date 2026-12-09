@@ -64,10 +64,10 @@ docs/architecture.md. Do not name or reference other game engines anywhere in th
   run `aircli mlp-check --backend d3d12 --shaders build/shaders`: the GPU's float32 and matrix-unit
   (Shader Model 6.10 linear algebra, docs/architecture.md §3.4) kernels against the CPU's.
   `--set pathtracer.nrcLinearAlgebra=0` runs the float32 kernels for an A/B comparison.
-- Test scenes (`aircli scenes` lists them with sizes; docs/architecture.md §8.1): pick the one that
+- Test scenes (docs/architecture.md §8.1; loaded by name, `--scene NAME`, but left out of the scene lists,
+  the editor's and `aircli scenes`, which hold `cornell_box` and the file scenes): pick the one that
   stresses the change, e.g. `veach_mis` for MIS / light sampling, `many_lights` for light
-  selection (light tree: `--set pathtracer.lightTreeBounces=N`, docs/architecture.md §8.6), `door`
-  for indirect transport, `sphere_field` / `terrain` for instancing, dense geometry and memory,
+  selection (light tree: `--set pathtracer.lightTreeBounces=N`, docs/architecture.md §8.6),
   `sunset` for the physical sky (`--sun ELEVATION,AZIMUTH` gives any scene that sky, §8.9),
   `cumulus` for volumetric clouds (`--clouds COVERAGE[,BOTTOM,TOP[,WIND[,HEADING]]]` adds them to
   any scene, `--cirrus COVERAGE[,ALTITUDE[,DEPTH]]` the high cirrus over them, §8.10; in real time
@@ -78,25 +78,89 @@ docs/architecture.md. Do not name or reference other game engines anywhere in th
   `braziers` for several volumes and lights close to them (§8.13), `textured` for material textures
   and normal maps (§8.15), `coated` for clear coats and their network (§8.17), `subsurface` for
   subsurface scattering (§8.20). File scenes made from
-  real assets (§8.18): `picapica`, `sponza` (textures at scale, cutout foliage), `helmets`; fetch them
-  first with `python3 tools/air.py fetch-scenes` (into `.deps/scenes`, never committed). `zorah` /
-  `zorah_courtyard` (1.6 billion triangles, clustered geometry, §8.22) only by name: `fetch-scenes zorah`
-  (7.8 GB download, then 61 GB of clusters built next to it in 10 - 25 minutes).
+  real assets (§8.18): `picapica`, `sponza` (textures at scale, cutout foliage, indirect light in its
+  arcades); fetch them first with `python3 tools/air.py fetch-scenes` (into `.deps/scenes`, never
+  committed). `zorah` / `zorah_courtyard` (1.6 billion triangles, clustered geometry, §8.22) only by name:
+  `fetch-scenes zorah` (7.8 GB download, then 61 GB of clusters built next to it in 10 - 25 minutes; it also
+  fetches `lilies`, its water lilies made in Blender from photos, §8.22: `fetch-scenes lilies` rebuilds them after
+  `tools/blender/lilies` changes, and without them Zorah's pads are made procedurally; and `leaves`, the fallen
+  leaves' templates made from photos, §8.28, likewise).
   `--model FILE[,X,Y,Z[,HEIGHT[,YAW]]]` adds any glTF, FBX or OBJ to any scene.
   `--camera EX,EY,EZ,TX,TY,TZ[,FOV]` and `--ev EV100` move a scene's camera.
   Validate GPU against `aircli reference` on the same scene.
+- Terrain (docs/architecture.md §8.30; D3D12 with DXR clusters, the Null device validates its operations): a
+  heightfield (`SceneDesc::terrain`) drawn and traced as clusters made at run time: a restricted quadtree of 8 x 8
+  quad nodes, each a CLAS instantiated from one of 16 stitching templates, its vertices made on the GPU from streamed
+  height pages, one cluster BLAS; materials from a virtual texture baked from blended layers. Scenes `terrain` (across
+  a valley), `terrain_ridge`, `terrain_vista` (an 8 x 8 km procedural world, made in about 2 s) and `terrain_patch` /
+  `terrain_patch_mesh` (512 m of it as terrain and as a plain mesh of the same samples): validate the terrain against
+  the mesh on the GPU (`debugView=1` / `5` noise-free, then lit), the mesh against `aircli reference` (which refuses
+  terrains). `--lod-error` acts on it as on clustered meshes, and one memory-driven scale serves both: watch it with
+  `terrain_boulders` (clustered boulders on the terrain) under a small `--cluster-memory` or `--terrain-memory
+  NODES[,PAGES_MIB]` (the report's `lodScale` and `neededFill`, the clusters' and the terrain's, must settle together);
+  the report's `terrain` has the cut (nodes per level, made, restitched), pages, pools and baked tiles; debug views
+  18 - 20 show its clusters, levels and triangles. A move of the render origin moves only its instance (fly
+  `terrain_vista` with `--origin-reach 600`: no rebuild, no sky through the ground), and with `raster=1` it casts into
+  the virtual shadow maps (compare with `rasterShadows=0`). Place things with `Terrain::HeightAt` / `NormalAt` /
+  `Drop`. Cut or template changes keep `Terrain_*` green (watertight cuts bit for bit across levels, monotone errors);
+  the world and its layers must make the same bits everywhere (no `std::pow` / `sin` / `log`: `PortableMath.h`), and a
+  change to them shows as a new hash in `Terrain_ProceduralWorldIsTheSameEverywhere` (check it, then take it). Judge
+  the layers up close against photographs (`--camera` takes degrees).
+- Vegetation (docs/architecture.md §8.31): `forest` (by name) is a meadow with oaks and hazels made from photos
+  (`fetch-scenes vegetation`, Blender: `tools/blender/trees`; without it, the meadow alone) as clustered meshes
+  (`forest_mesh`: plain instances, to compare), placed by `renderer::PlaceCell`, a pure function of cell, seed, biome
+  rules and a `GroundQuery` (`Vegetation_*` tests) that makes the same bits on every platform (doubles,
+  `PortableMath.h`, one random draw a statement: `Vegetation_PlacementIsTheSameEverywhere` holds its hashes; check a
+  change, then take them); close view: its camera, wide: `--camera 60,25,90,-20,8,-40,50`. `terrain_forest` (in the
+  wood), `terrain_forest_edge` and `terrain_forest_vista` put it on the 8 x 8 km terrain, streamed by cells
+  (`VegetationCellSource` on `TerrainGround`: hazels within 600 m, oaks within 2.4 km); fly with `--camera-motion`
+  and `--origin-reach 600` to move the render origin. Raster grass: `--set pathtracer.raster=1` on materials
+  with `Material::grass` (glTF extra `grass`), `pathtracer.grass*` parameters; blades are mesh-shaded into the
+  visibility buffer and made again from their ids in the trace kernel (`GrassBlade.hlsli`), never in the TLAS; wind
+  `--wind`, trampling from the dynamics' colliders (`--balls N --throw ...`). `Material::translucency` (glTF extra)
+  lets the sun through thin leaves and blades, never more than they do not reflect. Opacity micromaps (DXR 1.2, where
+  the device has them; `--no-opacity-micromaps` turns them off) are baked from cut out meshes' alpha, and from cut
+  out clusters' (`SceneDesc::clusterMicromaps`, linked by their CLAS), so that traversal leaves the alpha test to few
+  micro-triangles: the image must not change (`debugView=2` with and without), `debugView=22` counts the
+  alpha tests of the camera ray and its sun shadow ray. Clustered foliage: a glTF mesh with `airender.leafCards` in its
+  extras has its cut out cards aggregated instead of simplified (`ClusterLeafCards.h`, `Cluster_LeafCard*` tests);
+  `aircli clusters FILE --levels M` lists each part's area per level (`partAreas`), which cards keep. Time the
+  forest as §8.31 "Performance" does (1920 x 1080, `--render-scale 0.667`, `raster=1`, `spp=1`, `--profile`, 100
+  frames to warm the clocks): its first surfaces are the leaves' triangles at a pixel's error. A part's
+  `ClusterMeshPart::errorWeight` draws it coarser (the bark's 0.5); judge a coarser canopy by its distant canopies'
+  local contrast against full detail (fewer, larger cards sparkle), not by the mean alone.
 - Blender (docs/architecture.md §8.25): a scene made in Blender is its glTF export with the add-on's extras
   (`tools/blender/airender`, installed by `python3 tools/air.py blender-install`), opened by path:
   `--scene X.glb` (aircli, aireditor; the editor loads it again whenever the file changes, which the add-on's
-  Live Link does on every edit). Headless: `python3 tools/air.py blender-export X.blend X.glb`; a scene a
-  script builds: `python3 tools/air.py blender-scene harbor` (`tools/blender/scenes/harbor.py`, the `harbor`
-  scene: a town on a bay, its .blend beside the .glb in `.deps/scenes/harbor`). No MCP server is involved:
-  `air.py` runs Blender in the background (AIR_BLENDER, PATH, or the installer's registry entry).
+  Live Link does on every edit). Headless: `python3 tools/air.py blender-export X.blend X.glb`. No MCP server
+  is involved: `air.py` runs Blender in the background (AIR_BLENDER, PATH, or the installer's registry entry).
+- Wind and fallen leaves (docs/architecture.md §8.28; needs ray tracing, the Null backend leaves them where they lie):
+  leaves are instances a GPU simulation moves every frame (`shader/DynamicsStep.hlsli`, the same code the
+  `Dynamics_*` tests step on the CPU), kicked by the walker's feet and thrown balls; the TLAS is built again in
+  frames they move and their motion vectors come from `previousToWorld`. `aircli render`: `--wind
+  SPEED[,HEADING[,GUSTINESS[,TURBULENCE]]]`, `--leaves X,Y,Z,RADIUS,COUNT[,SEED]` (dropped onto what lies below),
+  `--walker` (feet under the camera) or `--walker-path X0,Y0,Z0,X1,Y1,Z1[,SPEED[,FRAME]]` (a still camera watches
+  them), `--balls N --throw X,Y,Z,VX,VY,VZ[,RADIUS[,FRAME]]`, `--sim-step SECONDS`, `--leaf-dump FILE.csv` (every
+  leaf's state: how many are lost and where); the report's `dynamics` (awake, airborne, moved). Zorah's leaves
+  (some 30000) replace its modelled patches and strewn leaves where they lay. In calm air (`--wind 0`) the counts
+  must fall to zero, and a moving camera's frames show no trails. Clustered geometry under the leaves stays fine
+  wherever the camera looks (`--detail-error METRES`, 0: off): leaves falling through to the valley are a coarse cut.
 - Clustered geometry (docs/architecture.md §8.22; D3D12 with DXR clusters only): meshes built offline
-  into a cluster LOD DAG (`aircli clusters FILE` builds or opens a model's cache), streamed by need and
-  ray traced through a CLAS per cluster and a cluster BLAS per instance every frame. Render with
-  `--stream-frames N` (warms up until streaming settles), `--lod-error PIXELS[,SHADOW[,OFFSCREEN]]`
-  (pixels of the render height; the shadow maps' cut of the output height), `--cluster-memory G[,C]`; the
+  into a cluster LOD DAG (`aircli clusters FILE` builds or opens a model's cache; textured parts keep 16-bit texture
+  coordinates, so textures, normal maps and cutouts work on clusters, and the texture's displacement counts in the
+  errors; `aircli render --cluster-meshes` clusters any scene's meshes to compare them with the meshes; groups are
+  stored GDeflate-compressed and DirectStorage reads them straight into the pool, decompressed on the GPU, §8.33:
+  `--no-direct-storage` takes the mapped file and tasks, the report's `clusters.reads` / `meanLatencyMs` and per frame
+  `readBytes` / `latencyMs` / `streamCpuMs` compare them), streamed by need and
+  ray traced through a CLAS per cluster and a cluster BLAS per instance, kept in a block of its own and built again
+  when the instance's picks change (`frames[i].clusters.blasRebuilt` / `blasKept`; a still camera keeps every build
+  and the TLAS: `frames[i].clusters.built`; `--partitioned-tlas` changes a partitioned TLAS in place instead of
+  building one, off: it traced 5 - 12% slower on Zorah; distant instances of a mesh share levels of detail built once,
+  `--shared-levels N[,TRIANGLES[,PER_INSTANCE]]`, `frames[i].clusters.sharedInstances`). Render with
+  `--stream-frames N` (warms up until streaming settles), `--lod-error PIXELS[,SHADOW[,OFFSCREEN[,MOTION]]]`
+  (pixels of the render height; the shadow maps' cut of the output height; MOTION, 0.125: a moving camera streams
+  in no detail its motion of a frame hides, `frames[i].clusters.motionPixels` / `motionError`, 0: off),
+  `--cluster-memory G[,C]`; the
   report's `clusters` has residency, picks, overflows and `lodScale` (how much coarser than set the cut is
   to fit the pools; it must settle, `clusterStreaming.settled`, also at a maximized editor's 2576 x 1683:
   `--render-scale 0.5`, its DLSS Auto there). How dense a cut looks: `aircli triangle-sizes IMAGE.pfm` on a
@@ -113,12 +177,40 @@ docs/architecture.md. Do not name or reference other game engines anywhere in th
   new block layout only goes live with that cache: a running editor hot-reloads shaders against its old
   one. Streaming bumps `GpuScene::geometryVersion` (accumulation and shadow maps restart), never
   `GpuScene::version`, which resets every temporal history (ReSTIR, DLSS, NRD, radiance caches).
+- World cells (docs/architecture.md §8.29): a world's clustered instances in cells of a quadtree, made on background
+  tasks around the camera and dropped behind it, in slots of the clustered instance tables. `prop_world` (a test scene:
+  4 x 4 km of villages, ruins, woods and towers on a meadow; `--world-size KM` makes it larger) and `--world-fixed` (the
+  cells near the camera as fixed instances: compare its image with the streamed one's under `--world-hlod off`
+  `--world-drop 0`, which it has no part of); the report's `world` /
+  `frames[i].world` (cells, instances, slots, `cpuMs`: the streaming's work must not grow with the world's size). A slot
+  given back waits 32 frames before reuse: ReSTIR's histories name instances by index. The GPU sees positions relative
+  to a render origin on a 1024 m grid near the camera (`Scene::FollowCamera` before each frame's `Update`;
+  `GpuScene::origin`): a feature that keeps a position from frame to frame moves it by the old origin less the new
+  (`renderer::FollowOrigin`), and must not reset its history there. `--world-offset X,Y,Z` puts the scene 50 km out
+  (compare with the scene at home), `--origin-reach 0` holds the origin at the world's zero (what a float keeps there),
+  `frames[i].world.originMoved` marks a move: compare a camera moving past one with the same path under
+  `--origin-reach 1e9`, frame by frame. The dynamics' bodies move with it on the GPU (`Dynamics.Shift`, no reset), the
+  volumes with their tables: check `--wind` / `--leaves` / `--walker` / `--throw` / `--volume` the same way (in real
+  time, `--set pathtracer.accumulate=0`), and the `--leaf-dump`s of both runs (scene coordinates; turbulent leaves
+  amplify the move's rounding within tens of frames, leaves at rest stay put). `--partitioned-tlas` gives every cell a
+  TLAS partition of its own (on a par with the TLAS built anew at 16k instances, so off): compare first hits
+  (`debugView=1`, `--stream-frames 0`, the same frame), not accumulated images, whose warm-up may end a frame apart.
+  With `--world-hlod on` (off by default: in prop_world it halves the TLAS but costs 0.2 ms a frame and memory) far
+  cells show their HLOD (their instances' coarse cuts merged and clustered at load, cached in
+  `.deps/scenes/prop_world_hlod`) where it is within the pixel error, and instances under 1 - 2 pixels leave the TLAS
+  (`--world-drop PIXELS`, 0: off); the report's `world.hlod` and `frames[i].world` (`hlods`, `instancesHidden`,
+  `instancesDropped`, `instancesTraced`). Judge a switch with accumulated `debugView=2` images (one frame's jitter hides
+  it): a flight's held end against a still camera there.
 - Rasterized first surface (`--set pathtracer.raster=1`, docs/architecture.md §8.23; D3D12): a visibility
   buffer (mesh shaders for clusters, two-pass occlusion culling) replaces the camera rays, and the sun
-  lights it through cascaded shadow maps (PCSS, cached while nothing changes; sharp edges are traced by 8
-  rays across the sun's disc, `shadowEdges=0` shows the maps' steps there). Only the first surface's
+  lights it through virtual shadow maps (pages cached across frames, §8.32: `debugView=21` shows their levels and
+  pages, the report's `virtualShadows` their counts) or, with `virtualShadows=0`, cascaded shadow maps (cached
+  while nothing changes); both PCSS, sharp edges traced by 8
+  rays across the sun's disc, `shadowEdges=0` shows the maps' steps there. Only the first surface's
   sun shadows differ from tracing: compare with `rasterShadows=0` / `raster=0`; `rasterOcclusion=0`
-  must give the same image (compare `debugView=1`, noise-free). New raster passes use
+  must give the same image (compare `debugView=1`, noise-free), and so must `rasterMeshlets=0` (mesh instances by
+  vertex pulling, culled on the CPU, instead of meshlets culled with the clusters: `debugView=20`'s triangle ids
+  differ only in depth ties; a streamed cut differs from run to run). New raster passes use
   `PassFlags::Raster`, `BeginRendering` / `EndRendering` and graphics pipelines (`LazyGraphicsPipeline`,
   stage named by `// air-shader-target: vs_6_6` etc. in the shader's first line).
 - Real-time volumes (`pathtracer.volumeMarch`, on when `accumulate=0`; docs/architecture.md §8.13):
@@ -199,6 +291,16 @@ docs/architecture.md. Do not name or reference other game engines anywhere in th
   (`pathtracer.textureFilter`: mips, normal maps' spread as roughness; §8.15) and path regularization
   (`pathtracer.regularize`: caustics spread; §8.2). Switch them to 0 / 2 to see their part; accumulating
   (and the CPU reference) they are off.
+- Exposure (docs/architecture.md §8.27; the editor runs `exposure` between the denoiser and `tonemap`): eye
+  adaptation meters the output (the geometric mean of 10 - 90% of the lit pixels, `compensation` 0.5 for ACES;
+  darker where the brighter half lies over `highlightStops` above it: shade with sunlit parts washed out)
+  and follows it over time once the camera moves; a still camera takes it at once, so renders stay deterministic
+  (`--set exposure.timeStep=S` makes a moving camera's too). Local exposure (a bilateral grid of log luminance)
+  moves bright and dark regions towards middle grey. The report's `exposure` status has the metered
+  `targetEv100` and the adapted `ev100` (read back a few frames late: render more frames than that); `view=1`
+  shows the regions' smoothed luminance, `view=2` the local change. It stands aside in the white furnace and
+  display debug views; compare against the camera's EV100 with `--set exposure.autoExposure=0 --set
+  exposure.local=0`, and check images for halos at edges between sunlit and shaded regions.
 - Real time is judged over frames, and a static camera hides trails: `--camera-motion
   RIGHT,UP,FORWARD[,YAW[,PITCH[,FRAMES[,START]]]]` moves the camera every frame (only for FRAMES frames, then
   holds it: what a move leaves behind; after standing still for START frames: what a move does to a converged

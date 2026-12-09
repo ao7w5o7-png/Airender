@@ -14,6 +14,7 @@
 #include "air/renderer/Volume.h"
 #include "air/renderer/shader/SceneShared.h"
 #include "air/renderer/shader/SkyShared.h"
+#include "air/renderer/shader/TerrainShared.h"
 #include "air/renderer/shader/VolumeShared.h"
 
 #include "PathTracerShared.h"
@@ -177,6 +178,12 @@ struct SceneHooks
         v1 = LoadVertex(instance, LoadIndex(instance, primitive * 3u + 1u));
         v2 = LoadVertex(instance, LoadIndex(instance, primitive * 3u + 2u));
         material = instance.materialIndex;
+    }
+    // The terrain is drawn by the GPU alone (docs/architecture.md §8.30): the reference renders no terrain.
+    bool TerrainMaterialSample(InstanceData /*instance*/, float3 /*position*/, float /*footprint*/, bool /*coarse*/,
+                               float3& /*baseColor*/, float& /*roughness*/, float3& /*normal*/) const
+    {
+        return false;
     }
     MaterialData LoadMaterial(uint material) const { return tables.materials[material]; }
     TextureSetData LoadTextureSet(uint /*table*/, uint set) const

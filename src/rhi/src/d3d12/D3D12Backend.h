@@ -172,9 +172,11 @@ struct D3D12Heap
 struct D3D12AccelStruct
 {
     bool isTlas = false;
-    bool destroyed = false; // Destroy*() called, the release waits for the GPU (hidden from GetResourceList)
+    bool partitioned = false; // a partitioned TLAS (`ptlas`; also isTlas, `tlas` holding its name and instances)
+    bool destroyed = false;   // Destroy*() called, the release waits for the GPU (hidden from GetResourceList)
     BlasDesc blas;
     TlasDesc tlas;
+    PartitionedTlasDesc ptlas;
     ComPtr<ID3D12Resource> resource; // the shared buffer when packed
     GpuAllocation allocation;
     PackedRange packed;
@@ -182,6 +184,12 @@ struct D3D12AccelStruct
     u64 scratchSize = 0;
     BindlessIndex srv = kInvalidBindless;
     std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> geometries; // BLAS
+    // A BLAS's geometries with opacity micromaps point at their triangles and linkage, kept here (D3D12OpacityMicromaps
+    // .cpp, LinkOpacityMicromaps); an array of opacity micromaps (`micromaps`) keeps its description.
+    std::vector<D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC> ommTriangles;
+    std::vector<D3D12_RAYTRACING_GEOMETRY_OMM_LINKAGE_DESC> ommLinkage;
+    bool micromaps = false;
+    OpacityMicromapArrayDesc omm;
     // TLAS: instance descriptors are written into a ring of upload memory, one slot per build,
     // so a build never overwrites instances the GPU may still read.
     ComPtr<ID3D12Resource> instanceRing;
@@ -326,10 +334,13 @@ public:
     void DispatchRays(u32 width, u32 height, u32 depth) override;
 
     void BuildBlas(AccelStructHandle blas, BufferHandle scratch) override;
+    void BuildOpacityMicromapArray(AccelStructHandle array, BufferHandle scratch) override;
     void BuildTlas(AccelStructHandle tlas, std::span<const TlasInstance> instances, BufferHandle scratch) override;
     void BuildTlasFromBuffer(AccelStructHandle tlas, BufferHandle instances, u64 offset, u32 count,
                              BufferHandle scratch) override;
     void ExecuteClusterOperations(std::span<const ClusterOperation> operations) override;
+    void BuildPartitionedTlas(AccelStructHandle tlas, BufferSpan ops, BufferSpan opCount, BufferHandle scratch,
+                              bool initial) override;
     void ConvertMatrices(std::span<const MatrixConversion> conversions) override;
 
     void BeginRenderPass(TextureHandle target, const float* clearColor) override;
@@ -445,6 +456,12 @@ public:
 
     AccelStructHandle CreateBlas(const BlasDesc& desc) override;
     AccelStructHandle CreateTlas(const TlasDesc& desc) override;
+    AccelStructHandle CreatePartitionedTlas(const PartitionedTlasDesc& desc) override;
+    AccelStructHandle CreateOpacityMicromapArray(const OpacityMicromapArrayDesc& desc) override;
+    // A BLAS geometry's opacity micromaps (D3D12OpacityMicromaps.cpp): turns geometries[i] into OMM triangles linked
+    // to `g`'s array; LinkOpacityMicromaps points every such geometry of `geometries` at `as`'s descriptions.
+    void AddOpacityMicromaps(D3D12AccelStruct& as, const RayTracingGeometryTriangles& g, const std::string& name);
+    static void LinkOpacityMicromaps(const D3D12AccelStruct& as, std::span<D3D12_RAYTRACING_GEOMETRY_DESC> geometries);
     void DestroyAccelStruct(AccelStructHandle as) override;
     u64 GetAccelStructScratchSize(AccelStructHandle as) override;
     ClusterOpSizes GetClusterOperationSizes(const ClusterOpLimits& limits) override;
@@ -458,6 +475,7 @@ public:
     void DestroyPipeline(PipelineHandle pipeline) override;
 
     std::unique_ptr<Swapchain> CreateSwapchain(const SwapchainDesc& desc) override;
+    std::unique_ptr<FileReader> CreateFileReader() override; // D3D12FileReads.cpp: DirectStorage
     void* GetNativeObject(NativeObject object) override;
     void* GetNativeResource(TextureHandle texture) override;
     void* GetNativeResource(BufferHandle buffer) override;

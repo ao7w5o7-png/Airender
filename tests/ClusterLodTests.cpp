@@ -1,15 +1,19 @@
 // The clustered meshes' level of detail (docs/architecture.md §8.22): the traversal's test on the CPU
-// (shader/ClusterLod.hlsli), coarser only out of the view's cone and never so that a cut opens, and the
-// memory-driven scale (renderer::NextClusterLodScale) that coarsens every cut alike until it fits the pools, and the
-// errors' units (renderer::ClusterErrorAngles).
+// (shader/ClusterLod.hlsli), coarser only out of the view's cone, finer where bodies rest (the detail grid,
+// renderer::BuildDetailGrid), and never so that a cut opens, and the memory-driven scale
+// (renderer::NextClusterLodScale) that coarsens every cut alike until it fits the pools, and the errors' units
+// (renderer::ClusterErrorAngles); what a moving camera leaves unrequested (ClusterMotionHides).
 
 #include "TestFramework.h"
 
+#include "air/renderer/Dynamics.h"
 #include "air/renderer/Scene.h"
+#include "air/renderer/Transfer.h"
 #include "air/renderer/shader/ClusterShared.h"
 
 #include <cmath>
 #include <cstdio>
+#include <vector>
 
 using namespace air;
 using namespace air::hlsl;
@@ -18,10 +22,13 @@ using namespace air::gpu;
 namespace
 {
 
-// ClusterLod.hlsli on the CPU.
+// ClusterLod.hlsli on the CPU, reading its detail grid from `detail`.
 struct ClusterLod
 {
-// NOLINTBEGIN(readability-identifier-naming)
+    std::vector<u32> detail;
+
+    // NOLINTBEGIN(readability-identifier-naming)
+    u32 DetailGridWord(u32 /*grid*/, u32 index) const { return detail[index]; }
 #include "air/renderer/shader/ClusterLod.hlsli"
     // NOLINTEND(readability-identifier-naming)
 };
@@ -115,6 +122,159 @@ TEST(Cluster_LevelOfDetailIsCoarserOnlyOutOfView)
     if (violations != 0 || relaxed <= 100)
     {
         std::fprintf(stderr, "  %u pairs with the coarser sphere fine enough alone, %u relaxed\n", violations, relaxed);
+    }
+}
+
+TEST(Cluster_LevelOfDetailIsFineWhereBodiesRest)
+{
+    // A camera that takes an error of 1 at 10 m, and leaves at two places: within a cell or two of them, no world
+    // error above 5 cm whatever the camera takes; elsewhere, and on foliage, the camera's.
+    ClusterLod lod;
+    const float3 leaves[] = {float3(5.0f, 0.0f, -3.0f), float3(-4.0f, 1.0f, 6.0f)};
+    lod.detail = renderer::BuildDetailGrid(leaves, 0.25f, float3(24.0f, 6.0f, 24.0f));
+    ClusterTraversalConstants view = MakeView();
+    view.errorScale = 10.0f;
+    view.detailGrid = 0;
+    view.detailError = 0.05f;
+    ClusterTraversalConstants noGrid = view;
+    noGrid.detailError = 0.0f;
+    ClusterInstanceData instance = Identity();
+    // Fine enough for the camera alone, not with the grid.
+    auto refines = [&](float3 c, float r, float e)
+    { return lod.ClusterFineEnough(noGrid, instance, c, r, e) && !lod.ClusterFineEnough(view, instance, c, r, e); };
+    auto keeps = [&](float3 c, float r, float e)
+    { return lod.ClusterFineEnough(noGrid, instance, c, r, e) && lod.ClusterFineEnough(view, instance, c, r, e); };
+    EXPECT(refines(leaves[0], 0.1f, 0.08f));
+    EXPECT(keeps(leaves[0], 0.1f, 0.04f));
+    EXPECT(refines(leaves[1] + float3(0.3f, 0.0f, 0.0f), 0.05f, 0.08f)); // the next cell
+    EXPECT(keeps(leaves[0] + float3(2.0f, 0.0f, 0.0f), 0.1f, 0.08f));
+    EXPECT(keeps(float3(0.0f, -10.0f, 0.0f), 0.1f, 0.08f)); // outside the grid
+    // A sphere holding a leaf's cell, however large, at its level of the grid.
+    EXPECT(refines(leaves[0] + float3(12.0f, 0.0f, 0.0f), 15.0f, 0.1f));
+    // Scaled instances: the world's error counts.
+    instance.objectToWorld0.x = 2.0f;
+    instance.objectToWorld1.y = 2.0f;
+    instance.objectToWorld2.z = 2.0f;
+    instance.scale = 2.0f;
+    EXPECT(refines(leaves[0] * 0.5f, 0.05f, 0.03f));
+    EXPECT(keeps(leaves[0] * 0.5f, 0.05f, 0.02f));
+    // Foliage takes the camera's.
+    instance = Identity();
+    instance.flags = kClusterInstanceFoliage;
+    EXPECT(keeps(leaves[0], 0.1f, 0.08f));
+    instance.flags = 0;
+
+    // A cut stays closed: random spheres around the leaves, each held by a coarser one.
+    u32 seed = 11u;
+    u32 violations = 0;
+    u32 refined = 0; // children the grid kept fine
+    for (u32 i = 0; i < 40000; ++i)
+    {
+        const float3 around = leaves[i & 1u];
+        const float3 child =
+            around + float3(Uniform(seed) - 0.5f, Uniform(seed) - 0.5f, Uniform(seed) - 0.5f) * (Uniform(seed) * 6.0f);
+        const float childRadius = Uniform(seed) * Uniform(seed) * 1.5f;
+        const float3 offset = float3(Uniform(seed) - 0.5f, Uniform(seed) - 0.5f, Uniform(seed) - 0.5f);
+        const float3 parent = child + offset * (Uniform(seed) * 3.0f);
+        const float parentRadius = childRadius + length(parent - child) + 1e-3f + Uniform(seed) * Uniform(seed) * 4.0f;
+        const float childError = Uniform(seed) * 0.12f;
+        const float parentError = childError * (1.0f + Uniform(seed) * 2.0f);
+        const bool parentFine = lod.ClusterFineEnough(view, instance, parent, parentRadius, parentError);
+        const bool childFine = lod.ClusterFineEnough(view, instance, child, childRadius, childError);
+        violations += parentFine && !childFine ? 1u : 0u;
+        refined += !childFine && lod.ClusterFineEnough(noGrid, instance, child, childRadius, childError) ? 1u : 0u;
+    }
+    EXPECT(violations == 0);
+    EXPECT(refined > 1000);
+    if (violations != 0 || refined <= 1000)
+    {
+        std::fprintf(stderr, "  %u pairs with the coarser sphere fine enough alone, %u refined\n", violations, refined);
+    }
+}
+
+TEST(Cluster_MovingCameraLeavesDetailItCannotSeeUnrequested)
+{
+    // ClusterMotionHides: a group too coarse for the view is not requested where its error is below what the camera's
+    // motion of a frame (times ClusterSettings::motionLod) carries its surface across the view: the translation's part
+    // across the directions to it, the rotation times its distance.
+    ClusterLod lod;
+    const ClusterTraversalConstants view = MakeView(); // at the origin, looking down -z
+    const ClusterInstanceData instance = Identity();
+    // The half floats of ClusterTraverseConstants::motionXY / motionZR.
+    auto motion = [&lod](float3 translation, float rotation)
+    {
+        const u32 xy = u32(renderer::FloatToHalf(translation.x)) | u32(renderer::FloatToHalf(translation.y)) << 16;
+        const u32 zr = u32(renderer::FloatToHalf(translation.z)) | u32(renderer::FloatToHalf(rotation)) << 16;
+        return lod.ClusterUnpackMotion(xy, zr);
+    };
+    const float4 unpacked = motion(float3(0.25f, -0.5f, 0.125f), 0.0625f);
+    EXPECT(unpacked.x == 0.25f && unpacked.y == -0.5f && unpacked.z == 0.125f && unpacked.w == 0.0625f);
+    // A still camera requests everything.
+    const float4 still = motion(float3(0.0f, 0.0f, 0.0f), 0.0f);
+    EXPECT(!lod.ClusterMotionHides(view, still, instance, float3(10.0f, 0.0f, 0.0f), 0.1f, 1e-3f));
+    EXPECT(!lod.ClusterMotionHides(view, still, instance, float3(0.0f, 0.0f, -10.0f), 0.1f, 1e-6f));
+    // 8 cm forward: nothing where it heads (ahead, and behind as it recedes), up to 8 cm at right angles to it, and
+    // 8 cm times the sine of 45 degrees (less the sphere's angular radius) half way.
+    const float4 forward = motion(float3(0.0f, 0.0f, -0.08f), 0.0f);
+    EXPECT(!lod.ClusterMotionHides(view, forward, instance, float3(0.0f, 0.0f, -10.0f), 0.1f, 0.01f));
+    EXPECT(!lod.ClusterMotionHides(view, forward, instance, float3(0.0f, 0.0f, 10.0f), 0.1f, 0.01f));
+    EXPECT(lod.ClusterMotionHides(view, forward, instance, float3(10.0f, 0.0f, 0.0f), 0.1f, 0.079f));
+    EXPECT(!lod.ClusterMotionHides(view, forward, instance, float3(10.0f, 0.0f, 0.0f), 0.1f, 0.081f));
+    EXPECT(lod.ClusterMotionHides(view, forward, instance, float3(7.0710678f, 0.0f, -7.0710678f), 0.1f, 0.055f));
+    EXPECT(!lod.ClusterMotionHides(view, forward, instance, float3(7.0710678f, 0.0f, -7.0710678f), 0.1f, 0.057f));
+    // A sphere reaching the camera's heading (a radius of 8 at 10 m spans 53 degrees), or holding the camera: nothing.
+    EXPECT(!lod.ClusterMotionHides(view, forward, instance, float3(7.0710678f, 0.0f, -7.0710678f), 8.0f, 1e-3f));
+    EXPECT(!lod.ClusterMotionHides(view, forward, instance, float3(0.0f, 0.0f, -1.0f), 2.0f, 1e-3f));
+    // Turning 0.01 radians a frame: 0.01 of the distance, alike in every direction.
+    const float4 turning = motion(float3(0.0f, 0.0f, 0.0f), 0.01f);
+    EXPECT(lod.ClusterMotionHides(view, turning, instance, float3(0.0f, 0.0f, -10.0f), 0.1f, 0.098f));
+    EXPECT(!lod.ClusterMotionHides(view, turning, instance, float3(0.0f, 0.0f, -10.0f), 0.1f, 0.1f));
+    EXPECT(lod.ClusterMotionHides(view, turning, instance, float3(0.0f, 20.0f, 0.0f), 0.1f, 0.198f));
+    // Scaled instances: the world's error counts.
+    ClusterInstanceData scaled = instance;
+    scaled.objectToWorld0.x = 2.0f;
+    scaled.objectToWorld1.y = 2.0f;
+    scaled.objectToWorld2.z = 2.0f;
+    scaled.scale = 2.0f;
+    EXPECT(lod.ClusterMotionHides(view, turning, scaled, float3(0.0f, 0.0f, -5.0f), 0.05f, 0.049f));
+    EXPECT(!lod.ClusterMotionHides(view, turning, scaled, float3(0.0f, 0.0f, -5.0f), 0.05f, 0.05f));
+    // Where bodies rest (the detail grid) groups coarser than its error are requested all the same.
+    ClusterLod grid;
+    const float3 leaf = float3(10.0f, 0.0f, 0.0f);
+    grid.detail = renderer::BuildDetailGrid(std::span<const float3>(&leaf, 1), 0.25f, float3(24.0f, 6.0f, 24.0f));
+    ClusterTraversalConstants rest = view;
+    rest.detailGrid = 0;
+    rest.detailError = 0.05f;
+    EXPECT(!grid.ClusterMotionHides(rest, forward, instance, leaf, 0.1f, 0.07f));
+    EXPECT(grid.ClusterMotionHides(rest, forward, instance, leaf, 0.1f, 0.04f));
+    EXPECT(grid.ClusterMotionHides(rest, forward, instance, float3(-10.0f, 0.0f, 0.0f), 0.1f, 0.07f));
+
+    // Requests stay closed upwards: where a sphere holding another, of an error at least as large, is left out, so is
+    // that one. Random pairs and motions.
+    u32 seed = 13u;
+    u32 violations = 0;
+    u32 hidden = 0;
+    for (u32 i = 0; i < 40000; ++i)
+    {
+        const float3 heading = float3(Uniform(seed) - 0.5f, Uniform(seed) - 0.5f, Uniform(seed) - 0.5f);
+        const float4 m = motion(heading * (Uniform(seed) * 0.4f), Uniform(seed) < 0.5f ? 0.0f : Uniform(seed) * 0.01f);
+        const float3 child = float3(Uniform(seed) - 0.5f, Uniform(seed) - 0.5f, Uniform(seed) - 0.5f) * 40.0f;
+        const float childRadius = Uniform(seed) * Uniform(seed) * 2.0f;
+        const float3 offset = float3(Uniform(seed) - 0.5f, Uniform(seed) - 0.5f, Uniform(seed) - 0.5f);
+        const float3 parent = child + offset * (Uniform(seed) * 3.0f);
+        const float parentRadius = childRadius + length(parent - child) + 1e-3f + Uniform(seed) * Uniform(seed) * 4.0f;
+        const float childError = Uniform(seed) * 0.1f;
+        const float parentError = childError * (1.0f + Uniform(seed) * 2.0f);
+        const bool parentHidden = lod.ClusterMotionHides(view, m, instance, parent, parentRadius, parentError);
+        const bool childHidden = lod.ClusterMotionHides(view, m, instance, child, childRadius, childError);
+        violations += parentHidden && !childHidden ? 1u : 0u;
+        hidden += childHidden ? 1u : 0u;
+    }
+    EXPECT(violations == 0);
+    EXPECT(hidden > 4000);
+    if (violations != 0 || hidden <= 4000)
+    {
+        std::fprintf(stderr, "  %u pairs with the coarser sphere left out alone, %u left out\n", violations, hidden);
     }
 }
 

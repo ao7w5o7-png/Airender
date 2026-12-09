@@ -1,8 +1,8 @@
 // The level of detail of the traversed instances: one step down their meshes' trees per dispatch. A
 // node too coarse for the camera passes its children to the next step; a leaf's group whose simplified
-// version is too coarse is needed (the CPU streams it in if it is not resident), and of a resident one
-// the clusters fine enough are picked: those simplified from nothing, or from a group fine enough already
-// or not resident (then this coarser cluster stands in for it).
+// version is too coarse is needed (the CPU streams it in if it is not resident; not while the camera moves
+// too fast to see it), and of a resident one the clusters fine enough are picked: those simplified from
+// nothing, or from a group fine enough already or not resident (then this coarser cluster stands in for it).
 
 #include "ClusterCommon.hlsli"
 
@@ -51,8 +51,14 @@ void Main(uint3 id : SV_DispatchThreadID)
         }
         return;
     }
-    RWStructuredBuffer<uint> needed = ResourceDescriptorHeap[g.needed];
-    InterlockedOr(needed[node.group >> 5u], 1u << (node.group & 31u));
+    // Needed unless the camera moves too fast to see it (ClusterMotionHides): then it is drawn if resident, but not
+    // streamed in, nor kept from eviction.
+    if (!ClusterMotionHides(g.view, ClusterUnpackMotion(g.motionXY, g.motionZR), instance, node.center, node.radius,
+                            node.error))
+    {
+        RWStructuredBuffer<uint> needed = ResourceDescriptorHeap[g.needed];
+        InterlockedOr(needed[node.group >> 5u], 1u << (node.group & 31u));
+    }
     ClusterGroupData group = groups[node.group];
     if (group.firstSlot == kClusterNotResident)
     {

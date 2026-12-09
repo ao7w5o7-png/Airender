@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <imgui.h>
@@ -81,8 +82,8 @@ TEST(Editor_RunsFramesHeadless)
     {
         HeadlessUi ui;
         editor::EditorApp app(*device, tasks, SmallOptions());
-        // nrd needs D3D12 and declines here: pathtracer, taa, tonemap.
-        EXPECT(app.GetActiveFeatures().size() == 3);
+        // nrd needs D3D12 and declines here: pathtracer, taa, exposure, tonemap.
+        EXPECT(app.GetActiveFeatures().size() == 4);
         for (int i = 0; i < 4; ++i)
         {
             ui.Frame(app);
@@ -156,6 +157,86 @@ TEST(Editor_SwitchesScenesAndDebugViews)
     const auto path = std::filesystem::temp_directory_path() / "airender_editor_test";
     EXPECT(app.SaveScreenshot(path));
     EXPECT(std::filesystem::exists(path.string() + ".ppm") && std::filesystem::exists(path.string() + ".pfm"));
+}
+
+// A terrain, like clustered meshes and a world, needs DXR clustered geometry: without it the editor refuses the scene
+// and keeps the one it shows, rather than stopping at the terrain's first cluster operation.
+TEST(Editor_RefusesScenesThatNeedClusteredGeometry)
+{
+    auto device = rhi::CreateDevice({.backend = rhi::Backend::Null, .clusteredGeometry = false});
+    TaskSystem tasks(2);
+    HeadlessUi ui;
+    editor::EditorApp app(*device, tasks, SmallOptions());
+    EXPECT(!app.LoadScene("terrain"));
+    ui.Frame(app);
+    EXPECT(app.GetLastResult().validationErrors.empty());
+}
+
+// The dynamics' controls: every scene has balls to throw; dropped leaves load the scene again with them (the view
+// kept) and stay on it until another scene loads.
+TEST(Editor_ThrowsBallsAndDropsLeaves)
+{
+    auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
+    TaskSystem tasks(2);
+    HeadlessUi ui;
+    editor::EditorApp app(*device, tasks, SmallOptions());
+    EXPECT(app.GetScene()->Desc().dynamics.ballCount == gpu::kMaxBalls);
+    ui.Frame(app);
+    EXPECT(app.ThrowBall());
+    app.MutableCamera().yaw += 0.3f;
+    const float yaw = app.MutableCamera().yaw;
+    EXPECT(app.DropLeaves(120, 0.6f));
+    EXPECT(app.GetScene()->Desc().dynamics.leafCount == 120);
+    EXPECT(app.GetScene()->Desc().dynamics.ballCount == gpu::kMaxBalls);
+    EXPECT(app.MutableCamera().yaw == yaw);
+    for (int i = 0; i < 4; ++i)
+    {
+        ui.Frame(app);
+        EXPECT(app.GetLastResult().validationErrors.empty());
+    }
+    EXPECT(app.GetScene()->GetDynamicsStats().simulated);
+    EXPECT(app.DropLeaves(30, 0.4f));
+    EXPECT(app.GetScene()->Desc().dynamics.leafCount == 150);
+    ui.Frame(app);
+    EXPECT(app.LoadScene("furnace"));
+    EXPECT(app.GetScene()->Desc().dynamics.leafCount == 0);
+    ui.Frame(app);
+    EXPECT(app.GetLastResult().validationErrors.empty());
+}
+
+// A world's render origin follows the camera (docs/architecture.md §8.29): the view the editor keeps across a reload
+// of the scene, and the leaves it drops, stay where they were in the description, not that far from its zero.
+TEST(Editor_KeepsPlacesAcrossRenderOriginMoves)
+{
+    auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
+    TaskSystem tasks(2);
+    HeadlessUi ui;
+    editor::EditorOptions options = SmallOptions();
+    options.scene = "prop_world";
+    editor::EditorApp app(*device, tasks, options);
+    EXPECT(app.GetScene()->Desc().world != nullptr);
+    ui.Frame(app);
+    app.MutableCamera().position.x += 1500.0f; // past the reach (1024 m): the origin moves by its step
+    ui.Frame(app);
+    const renderer::WorldPosition eye = app.GetScene()->RenderOrigin() + app.MutableCamera().position;
+    EXPECT(app.GetScene()->RenderOrigin().x != 0.0);
+    const auto kept = [&](const renderer::WorldPosition& at)
+    {
+        const renderer::WorldPosition d = app.GetScene()->RenderOrigin() + app.MutableCamera().position - at;
+        return std::abs(d.x) < 0.01 && std::abs(d.y) < 0.01 && std::abs(d.z) < 0.01;
+    };
+    EXPECT(app.DropLeaves(8, 0.5f)); // loads the scene again
+    EXPECT(kept(eye));
+    const renderer::SceneDesc& desc = app.GetScene()->Desc();
+    EXPECT(desc.dynamics.leafCount == 8);
+    for (u32 i = 0; i < desc.dynamics.leafCount; ++i)
+    {
+        const float(&t)[3][4] = desc.instances[desc.dynamics.firstLeaf + i].transform;
+        EXPECT(std::hypot(double(t[0][3]) - eye.x, double(t[2][3]) - eye.z) < 2.5); // ahead, by the disc's edge
+    }
+    ui.Frame(app);
+    EXPECT(kept(eye) && app.GetScene()->RenderOrigin().x != 0.0);
+    EXPECT(app.GetLastResult().validationErrors.empty());
 }
 
 // The smoke scene: its volume in the Scene panel (and its controls' IDs clash with no others) and
@@ -464,7 +545,8 @@ TEST(Editor_ClusterLodErrorsReachTheScene)
 }
 
 // A scene loaded from a model file is loaded again once the file changes (tools/blender's live link writes
-// it anew after every edit): a view moved here stays (this file has no camera: its view of the bounds moves).
+// it anew after every edit): a view moved here stays (this file has no camera: its view of the bounds moves). Its
+// triangles are the file's and the balls' the editor adds to every scene (hidden until thrown).
 TEST(Editor_ReloadsAChangedModelFile)
 {
     if (!renderer::ModelFilesAvailable())
@@ -479,7 +561,8 @@ TEST(Editor_ReloadsAChangedModelFile)
     HeadlessUi ui;
     editor::EditorApp app(*device, tasks, SmallOptions());
     EXPECT(app.LoadScene(file.string()));
-    EXPECT(app.GetScene()->GetTriangleCount() == 1);
+    EXPECT(app.GetScene()->Desc().instances.size() == 1 + gpu::kMaxBalls);
+    const u32 triangles = app.GetScene()->GetTriangleCount();
     app.MutableCamera().yaw += 0.5f;
     const float yaw = app.MutableCamera().yaw;
     ui.Frame(app, 1.0f); // unchanged: nothing happens
@@ -487,7 +570,7 @@ TEST(Editor_ReloadsAChangedModelFile)
     std::ofstream(file, std::ios::app) << "v 0 0 1\nf 1 2 4\n";
     std::filesystem::last_write_time(file, std::filesystem::last_write_time(file) + std::chrono::seconds(2));
     ui.Frame(app, 1.0f);
-    EXPECT(app.GetScene()->GetTriangleCount() == 2);
+    EXPECT(app.GetScene()->GetTriangleCount() == triangles + 1);
     EXPECT(app.MutableCamera().yaw == yaw);
     EXPECT(app.GetLastResult().validationErrors.empty());
 }

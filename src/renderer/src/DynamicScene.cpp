@@ -1,0 +1,673 @@
+#include "DynamicScene.h"
+
+#include "ClusterScene.h"
+#include "TerrainScene.h"
+#include "air/core/Log.h"
+#include "air/core/Profiler.h"
+#include "air/renderer/RenderFeature.h"
+#include "air/renderer/UploadQueue.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <format>
+#include <numbers>
+#include <optional>
+#include <unordered_map>
+
+namespace air::renderer
+{
+
+using rhi::Access;
+using rhi::BufferUsage;
+
+namespace
+{
+
+// The clustered geometry the leaves rest on stays fine out of the camera's sight too (ClusterSettings::detailError) in
+// cells of 25 cm around them, over their box grown by 24 m across and 6 m up and down (blown further, they rest on what
+// the camera's cut holds). Cells of 1 m held 3500 cubic metres of Zorah.
+constexpr float kDetailCell = 0.25f;
+constexpr u64 kDetailFrames = 16;
+constexpr hlsl::float3 kDetailMargin{24.0f, 6.0f, 24.0f};
+
+} // namespace
+
+DynamicScene::DynamicScene(rhi::Device& device, const SceneDesc& desc, std::span<const u8> regularDescs,
+                           rhi::BufferHandle instances, rhi::AccelStructHandle tlas, ClusterScene* clusters,
+                           u64* motionVersion)
+    : mDevice(device), mClusters(clusters), mMotionVersion(motionVersion), mInstances(instances), mTlas(tlas),
+      mRegularCount(u32(regularDescs.size() / rhi::kTlasInstanceBytes))
+{
+    const Dynamics& d = desc.dynamics;
+    mFirstLeaf = d.firstLeaf;
+    mLeafCount = d.leafCount;
+    mFirstBall = d.firstBall;
+    mBallCount = std::min(d.ballCount, gpu::kMaxBalls);
+    mLeafDensity = d.leafDensity;
+    mBallMass = d.ballMass;
+    mWind = d.wind;
+    mWalker = d.walker;
+    float3 lo;
+    float3 hi;
+    SceneBounds(desc, lo, hi);
+    mBottom = lo.y <= hi.y ? lo.y - 20.0f : -1000.0f;
+    mSimulated = device.GetCapabilities().rayTracing;
+
+    // A shape per leaf mesh, and every leaf where its instance lies.
+    std::vector<gpu::LeafShape> shapes;
+    std::unordered_map<u32, u32> shapeOfMesh;
+    std::vector<gpu::LeafState> leaves(std::max(mLeafCount, 1u));
+    size_t drop = 0;
+    for (u32 i = 0; i < mLeafCount; ++i)
+    {
+        const Instance& in = desc.instances[mFirstLeaf + i];
+        const auto [it, added] = shapeOfMesh.try_emplace(in.mesh, u32(shapes.size()));
+        if (added)
+        {
+            shapes.push_back(LeafShapeOf(desc.meshes[in.mesh]));
+        }
+        const bool dropped = drop < d.dropped.size() && d.dropped[drop] == i;
+        const float reach = dropped && drop < d.reach.size() ? d.reach[drop] : 200.0f;
+        drop += dropped ? 1 : 0;
+        leaves[i] = MakeLeafState(in.transform, it->second, dropped, reach);
+    }
+    AIR_CHECK(shapes.size() <= 0xFFFF, "scene '{}': {} leaf meshes, at most 65535", desc.name, shapes.size());
+    if (shapes.empty())
+    {
+        shapes.push_back({});
+    }
+    std::vector<gpu::BallState> balls(gpu::kMaxBalls);
+    for (gpu::BallState& b : balls)
+    {
+        b.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
+    }
+    const std::vector<gpu::Collider> colliders(gpu::kMaxColliders);
+    gpu::WalkerState walker{};
+    walker.heading = {1.0f, 0.0f, 0.0f};
+    const gpu::DynamicsCounters counters{};
+
+    UploadQueue uploads(mDevice);
+    auto make = [&](const void* data, u64 bytes, u32 stride, const char* name)
+    {
+        const rhi::BufferHandle b = mDevice.CreateBuffer(
+            {.size = std::max<u64>(bytes, std::max<u64>(stride, 16)), // an element at least, where there are none
+             .stride = stride,
+             .usage = BufferUsage::ShaderResource | BufferUsage::UnorderedAccess | BufferUsage::CopyDst |
+                      BufferUsage::CopySrc,
+             .debugName = name});
+        AIR_CHECK(b.IsValid(), "out of video memory for the scene's dynamics ({})", name);
+        uploads.WriteBuffer(b, 0, {static_cast<const u8*>(data), size_t(bytes)});
+        return b;
+    };
+    mLeaves = make(leaves.data(), leaves.size() * sizeof(gpu::LeafState), sizeof(gpu::LeafState), "Dynamics.Leaves");
+    mShapes = make(shapes.data(), shapes.size() * sizeof(gpu::LeafShape), sizeof(gpu::LeafShape), "Dynamics.Shapes");
+    mBalls = make(balls.data(), balls.size() * sizeof(gpu::BallState), sizeof(gpu::BallState), "Dynamics.Balls");
+    mColliders =
+        make(colliders.data(), colliders.size() * sizeof(gpu::Collider), sizeof(gpu::Collider), "Dynamics.Colliders");
+    mWalkerState = make(&walker, sizeof(walker), sizeof(walker), "Dynamics.Walker");
+    mCounters = make(&counters, sizeof(counters), 0, "Dynamics.Counters"); // raw
+    if (mClusters && mLeafCount > 0)
+    {
+        std::vector<float3> points(mLeafCount);
+        for (u32 i = 0; i < mLeafCount; ++i)
+        {
+            points[i] = leaves[i].position;
+        }
+        const std::vector<u32> grid = BuildDetailGrid(points, kDetailCell, kDetailMargin);
+        mDetailGrid = make(grid.data(), grid.size() * sizeof(u32), 0, "Dynamics.DetailGrid"); // raw
+    }
+    std::vector<rhi::Barrier> barriers;
+    if (!mClusters)
+    {
+        // The regular instances' TLAS instances, raw: the steps rewrite theirs, the TLAS is built from them.
+        mRegularDescs = make(regularDescs.data(), regularDescs.size(), 0, "Dynamics.RegularInstances");
+        mTlasScratch = mDevice.CreateBuffer({.size = std::max<u64>(mDevice.GetAccelStructScratchSize(mTlas), 256),
+                                             .usage = BufferUsage::UnorderedAccess,
+                                             .debugName = "Dynamics.TlasScratch"});
+        mTlasToken = mDevice.CreateBuffer({.size = 256,
+                                           .usage = BufferUsage::ShaderResource | BufferUsage::UnorderedAccess,
+                                           .debugName = "Dynamics.TlasBuilt"});
+        AIR_CHECK(mTlasScratch.IsValid() && mTlasToken.IsValid(), "out of video memory for the scene's TLAS builds");
+        barriers.push_back(rhi::Barrier::Buf(mTlasScratch, Access::None, Access::UAVCompute));
+        barriers.push_back(rhi::Barrier::Buf(mTlasToken, Access::None, Access::SRVCompute));
+    }
+    // The counters and the balls, read back a few frames later.
+    for (u32 i = 0; i < mDevice.GetFramesInFlight() + 2; ++i)
+    {
+        Readback r;
+        r.buffer =
+            mDevice.CreateBuffer({.size = sizeof(gpu::DynamicsCounters) + gpu::kMaxBalls * sizeof(gpu::BallState),
+                                  .usage = BufferUsage::CopyDst,
+                                  .memory = rhi::MemoryLocation::Readback,
+                                  .debugName = std::format("Dynamics.Readback[{}]", i)});
+        AIR_CHECK(r.buffer.IsValid(), "out of memory for the dynamics' readback");
+        barriers.push_back(rhi::Barrier::Buf(r.buffer, Access::None, Access::CopyDst));
+        mReadbacks.push_back(r);
+    }
+    uploads.MakeAvailable(rhi::QueueType::Graphics, Access::SRVCompute);
+    auto cmd = mDevice.CreateCommandList(rhi::QueueType::Graphics);
+    cmd->Begin();
+    cmd->Barriers(barriers);
+    cmd->End();
+    rhi::CommandList* lists[] = {cmd.get()};
+    mDevice.Submit(rhi::QueueType::Graphics, lists);
+    mStats.simulated = mSimulated;
+    mStats.leaves = mLeafCount;
+}
+
+DynamicScene::~DynamicScene()
+{
+    // The TLAS's own buffers exist without clustered meshes only (theirs build it), the bodies' where there are some.
+    for (rhi::BufferHandle b : {mLeaves, mShapes, mBalls, mColliders, mWalkerState, mCounters, mDetailGrid,
+                                mTlasScratch, mTlasToken, mRegularDescs})
+    {
+        if (b.IsValid())
+        {
+            mDevice.DestroyBuffer(b);
+        }
+    }
+    for (const Readback& r : mReadbacks)
+    {
+        mDevice.DestroyBuffer(r.buffer);
+    }
+    mBodiesPipeline.Destroy(mDevice);
+    mLeavesPipeline.Destroy(mDevice);
+    mShiftPipeline.Destroy(mDevice);
+}
+
+void DynamicScene::MoveRegular(std::vector<gpu::InstanceData> data, std::vector<u8> descs,
+                               std::vector<std::pair<u32, u32>> ranges)
+{
+    AIR_CHECK(!mClusters && descs.size() == u64(mRegularCount) * rhi::kTlasInstanceBytes &&
+                  data.size() <= mRegularCount,
+              "the render origin moved {} TLAS instances of {}", descs.size() / rhi::kTlasInstanceBytes, mRegularCount);
+    mRegularData = std::move(data);
+    mRegularMoves = std::move(descs);
+    mRegularRanges = std::move(ranges);
+}
+
+void DynamicScene::MoveOrigin(float3 shift)
+{
+    mShift = mShift + shift;
+    mMovedFrom = mMovedFrom + shift;
+    for (gpu::BallThrow& t : mThrows)
+    {
+        t.position = t.position - shift;
+    }
+    if (mWalkerEyes)
+    {
+        mWalkerEyes = *mWalkerEyes - shift;
+    }
+    for (gpu::BallState& b : mStats.balls)
+    {
+        b.position = b.position - shift;
+    }
+}
+
+std::vector<gpu::LeafState> DynamicScene::ReadLeaves()
+{
+    std::vector<gpu::LeafState> leaves(mLeafCount);
+    if (mLeafCount == 0)
+    {
+        return leaves;
+    }
+    const u64 bytes = u64(mLeafCount) * sizeof(gpu::LeafState);
+    const rhi::BufferHandle readback = mDevice.CreateBuffer({.size = bytes,
+                                                             .usage = BufferUsage::CopyDst,
+                                                             .memory = rhi::MemoryLocation::Readback,
+                                                             .debugName = "Dynamics.LeafDump"});
+    AIR_CHECK(readback.IsValid(), "out of memory for the leaves' readback");
+    mDevice.WaitIdle();
+    auto cmd = mDevice.CreateCommandList(rhi::QueueType::Graphics);
+    cmd->Begin();
+    const rhi::Barrier before[] = {rhi::Barrier::Buf(mLeaves, Access::SRVCompute, Access::CopySrc),
+                                   rhi::Barrier::Buf(readback, Access::None, Access::CopyDst)};
+    cmd->Barriers(before);
+    cmd->CopyBuffer(readback, 0, mLeaves, 0, bytes);
+    const rhi::Barrier after[] = {rhi::Barrier::Buf(mLeaves, Access::CopySrc, Access::SRVCompute)};
+    cmd->Barriers(after);
+    cmd->End();
+    rhi::CommandList* lists[] = {cmd.get()};
+    mDevice.Submit(rhi::QueueType::Graphics, lists);
+    mDevice.WaitIdle();
+    if (const void* mapped = mDevice.GetMappedPointer(readback))
+    {
+        std::memcpy(leaves.data(), mapped, bytes);
+    }
+    mDevice.DestroyBuffer(readback);
+    return leaves;
+}
+
+bool DynamicScene::Throw(float3 position, float3 velocity, float radius)
+{
+    if (mBallCount == 0 || mThrows.size() >= gpu::kMaxThrows)
+    {
+        return false;
+    }
+    gpu::BallThrow t{};
+    t.position = position;
+    t.radius = std::max(radius, 0.01f);
+    t.velocity = velocity;
+    t.ball = mNextBall;
+    mNextBall = (mNextBall + 1) % mBallCount;
+    mThrows.push_back(t);
+    return true;
+}
+
+void DynamicScene::ReadStats(u64 frame)
+{
+    const u64 latency = mDevice.GetFramesInFlight() + 1;
+    if (frame <= latency)
+    {
+        return;
+    }
+    const u64 source = frame - latency;
+    const Readback& r = mReadbacks[source % mReadbacks.size()];
+    if (r.frame != source)
+    {
+        return;
+    }
+    const u8* bytes = static_cast<const u8*>(mDevice.GetMappedPointer(r.buffer));
+    AIR_CHECK(bytes, "the dynamics' readback is not mapped");
+    gpu::DynamicsCounters counters;
+    std::memcpy(&counters, bytes, sizeof(counters));
+    mStats.frame = source;
+    mStats.awakeLeaves = std::min(counters.awakeLeaves, mLeafCount);
+    mStats.airborneLeaves = std::min(counters.airborneLeaves, mLeafCount);
+    mStats.movedLeaves = std::min(counters.movedLeaves, mLeafCount);
+    std::memcpy(&mStats.fastestLeaf, &counters.fastestBits, sizeof(float));
+    mStats.fastestLeaf = std::isfinite(mStats.fastestLeaf) ? mStats.fastestLeaf : 0.0f;
+    mStats.simulatedSeconds = r.simulatedSeconds;
+    mDetailMarked = mDetailMarked || counters.detailMarks > 0;
+    mStats.balls.resize(mBallCount);
+    if (mBallCount > 0)
+    {
+        std::memcpy(mStats.balls.data(), bytes + sizeof(counters), mBallCount * sizeof(gpu::BallState));
+        // In the coordinates of now: the render origin may have moved since that frame (MoveOrigin moves the balls
+        // read before).
+        const float3 moved = (mMovedFrom - r.movedFrom).ToFloat();
+        for (gpu::BallState& b : mStats.balls)
+        {
+            b.position = b.position - moved;
+        }
+    }
+}
+
+void DynamicScene::AddFramePasses(FrameContext& context, const std::filesystem::path& shaderRoot)
+{
+    AIR_PROFILE_SCOPE("Dynamics.AddFramePasses");
+    rdg::RenderGraph& graph = context.graph;
+    const u64 frame = ++mFrame;
+    ReadStats(frame);
+    if (!mPipelinesLoaded)
+    {
+        const std::filesystem::path dir = shaderRoot / "renderer";
+        mBodiesPipeline.Load(mDevice, dir, "DynamicsBodies.cs", "Dynamics.Bodies", sizeof(gpu::DynamicsConstants));
+        mLeavesPipeline.Load(mDevice, dir, "DynamicsLeaves.cs", "Dynamics.Leaves", sizeof(gpu::DynamicsConstants));
+        mShiftPipeline.Load(mDevice, dir, "DynamicsShift.cs", "Dynamics.Shift", sizeof(gpu::DynamicsShiftConstants));
+        mPipelinesLoaded = true;
+        if (mSimulated &&
+            !(mBodiesPipeline.IsAvailable() && mLeavesPipeline.IsAvailable() && mShiftPipeline.IsAvailable()))
+        {
+            AIR_LOG(Warning, "Dynamics",
+                    "the dynamics' shaders are missing in {} (build the renderer's shaders): "
+                    "nothing moves",
+                    dir.string());
+            mSimulated = false;
+            mStats.simulated = false;
+        }
+    }
+
+    // A clustered scene's ground is there once its coarsest groups are: nothing steps before. The dropped leaves are
+    // put on the ground once streaming has settled (or after kStartFrames), from a TLAS built since: until then the cut
+    // under the leaves out of the camera's sight is still the coarse one (the detail grid's groups are coming in), with
+    // gaps between its meshes that leaves fell through to the valley.
+    constexpr u32 kStartFrames = 240;
+    bool ready = mSimulated;
+    if (mClusters && !mStarted)
+    {
+        const bool coarse = mClusters->CoarseReady();
+        mCoarseFrames = coarse ? mCoarseFrames + 1 : 0;
+        mSettledFrames = coarse && !mClusters->IsStreaming() ? mSettledFrames + 1 : 0;
+        ready = ready && coarse && (mSettledFrames > 2 || mCoarseFrames > kStartFrames);
+    }
+    else if (mClusters)
+    {
+        ready = ready && mClusters->CoarseReady();
+    }
+    const float frameSeconds = ready ? std::clamp(mTimeStep, 0.0f, 0.05f) : 0.0f;
+    const u32 substeps = frameSeconds > 0.0f
+                             ? std::clamp(u32(std::ceil(frameSeconds * 240.0f - 1e-3f)), 1u, gpu::kMaxDynamicsSubsteps)
+                             : 0u;
+    // Quiet: nothing awake as of the last readback and nothing to stir it (no wind, no feet, no throw), so a frame's
+    // steps would change nothing (and an accumulating render goes on accumulating).
+    bool ballsAwake = false;
+    for (const gpu::BallState& b : mStats.balls)
+    {
+        ballsAwake = ballsAwake || (b.radius > 0.0f && (b.flags & (gpu::kBodyAsleep | gpu::kBodyLost)) == 0u);
+    }
+    const bool quiet = mStats.frame > 0 && mStats.awakeLeaves == 0 && mStats.movedLeaves == 0 && !ballsAwake &&
+                       mWind.speed <= 0.0f && !mWalker && mThrows.empty();
+    const bool start = ready && !mStarted;
+    const bool steps = ready && (start || !mThrows.empty() || (substeps > 0 && !quiet));
+    // Moving: as of the last readback something was awake or had moved, or a ball is thrown, or nothing was read back
+    // yet; held for a readback's latency (a ball thrown shows in the readback of its frame). Its steps move instances:
+    // the TLAS is built again and an accumulated image starts again. Otherwise the wind and the feet still step every
+    // frame, to wake what they stir: what wakes has moved a few millimetres when the next readback brings it into the
+    // TLAS and restarts the accumulation, which goes on while the wind blows over leaves it cannot lift.
+    if (start || !mThrows.empty() || mStats.frame == 0 || mStats.awakeLeaves > 0 || mStats.movedLeaves > 0 ||
+        ballsAwake)
+    {
+        mMovingUntil = frame + mDevice.GetFramesInFlight() + 1;
+    }
+    const bool moving = steps && frame <= mMovingUntil;
+    const bool run = steps || (ready && mMovedLast);
+    mStarted = mStarted || ready;
+    mMovedLast = steps;
+
+    gpu::DynamicsFrame f{};
+    if (run)
+    {
+        mClock.Advance(mWind, substeps > 0 ? frameSeconds : 0.0);
+        mSimulatedSeconds += substeps > 0 ? frameSeconds : 0.0;
+        f.tlas = mDevice.GetBindlessSRV(mTlas);
+        f.instances = mDevice.GetBindlessUAV(mInstances);
+        f.descs = mDevice.GetBindlessUAV(mClusters ? mClusters->RegularDescs() : mRegularDescs);
+        f.leaves = mDevice.GetBindlessUAV(mLeaves);
+        f.shapes = mDevice.GetBindlessSRV(mShapes);
+        f.balls = mDevice.GetBindlessUAV(mBalls);
+        f.colliders = mDevice.GetBindlessUAV(mColliders);
+        f.walker = mDevice.GetBindlessUAV(mWalkerState);
+        f.counters = mDevice.GetBindlessUAV(mCounters);
+        f.firstLeaf = mFirstLeaf;
+        f.leafCount = mLeafCount;
+        f.firstBall = mFirstBall;
+        f.ballCount = mBallCount;
+        f.throwCount = u32(std::min<size_t>(mThrows.size(), gpu::kMaxThrows));
+        for (u32 i = 0; i < f.throwCount; ++i)
+        {
+            f.throws[i] = mThrows[i];
+        }
+        mThrows.erase(mThrows.begin(), mThrows.begin() + f.throwCount);
+        f.walkerOn = mWalker ? 1u : 0u;
+        f.substeps = steps ? substeps : 0u;
+        f.timeStep = steps && substeps > 0 ? frameSeconds / float(substeps) : 0.0f;
+        f.leafDensity = mLeafDensity;
+        f.ballMass = mBallMass;
+        f.bottom = float(double(mBottom) - mMovedFrom.y); // (the description's: the GPU's heights are the origin's)
+        f.walkerEyes = mWalkerEyes.value_or(
+            float3(context.camera.position.x, context.camera.position.y, context.camera.position.z));
+        f.frame = u32(frame);
+        f.time = float(std::fmod(mSimulatedSeconds, 3600.0));
+        f.detailGrid = mDetailGrid.IsValid() ? mDevice.GetBindlessUAV(mDetailGrid) : gpu::kNoDetailGrid;
+        f.traceShift = mSimulated ? mShift : float3(0.0f, 0.0f, 0.0f); // (Dynamics.Shift runs first)
+        f.wind = MakeWindData(mWind, mClock);
+        PlaceWind(f.wind, mMovedFrom.x, mMovedFrom.y, mMovedFrom.z);
+    }
+
+    const auto import = [&](rhi::BufferHandle b, Access access) { return graph.ImportBuffer(b, access, access); };
+    // A terrain's passes, after the steps (TerrainScene): its BLAS when they built it again, which the TLAS reads. They
+    // write the TLAS's token too, and their InstanceData where the render origin moved (into `sceneInstances`, else an
+    // import of their own handed back), which a TLAS built after them reads.
+    const auto terrainPasses = [&](rdg::BufferRef token, rdg::BufferRef& sceneInstances)
+    {
+        if (!mTerrain)
+        {
+            return rdg::BufferRef{};
+        }
+        TerrainScene::Handover handover{.instances = sceneInstances, .tlasToken = token};
+        const rdg::BufferRef blas = mTerrain->AddTerrainPasses(context, shaderRoot, handover);
+        sceneInstances = handover.instances;
+        return blas;
+    };
+    const auto terrainMoved = [&] { return mTerrain && mTerrain->Moved(); };
+    // Without clustered meshes: the regular instances' TLAS instances and InstanceData after the render origin moved
+    // (MoveRegular), before the TLAS is built from them. True when it wrote them.
+    const auto placeRegular = [&](rdg::BufferRef& regularDescs, rdg::BufferRef& sceneInstances)
+    {
+        if (mRegularMoves.empty())
+        {
+            return false;
+        }
+        if (!regularDescs.IsValid())
+        {
+            regularDescs = import(mRegularDescs, Access::SRVCompute);
+        }
+        if (!sceneInstances.IsValid())
+        {
+            sceneInstances = import(mInstances, Access::SRVCompute);
+        }
+        UploadRegularMoves(graph, regularDescs, sceneInstances, mRegularData, mRegularMoves, mRegularRanges);
+        return true;
+    };
+    // The TLAS from the regular instances (without clustered meshes).
+    const auto buildTlas =
+        [&](rdg::BufferRef descs, rdg::BufferRef token, rdg::BufferRef instances, rdg::BufferRef terrainBlas)
+    {
+        const rdg::BufferRef scratch = import(mTlasScratch, Access::UAVCompute);
+        const rhi::AccelStructHandle tlas = mTlas;
+        const u32 count = mRegularCount;
+        graph.AddPass(
+            "Dynamics.BuildTlas", rdg::PassFlags::Compute | rdg::PassFlags::NeverCull,
+            [&](rdg::PassBuilder& b)
+            {
+                b.Read(descs, Access::SRVCompute);
+                if (instances.IsValid())
+                {
+                    b.Read(instances, Access::SRVCompute);
+                }
+                if (terrainBlas.IsValid())
+                {
+                    b.Read(terrainBlas, Access::AccelStructRead);
+                }
+                b.Write(scratch, Access::UAVCompute);
+                b.Write(token, Access::UAVCompute); // what the compute queue's tracers wait for
+            },
+            [tlas, descs, scratch, count](rdg::PassContext& ctx)
+            { ctx.cmd.BuildTlasFromBuffer(tlas, ctx.Get(descs), 0, count, ctx.Get(scratch)); });
+        context.blackboard.SetBuffer(slots::kSceneTlasBuilt, token);
+    };
+    std::optional<ClusterScene::Traced> traced;
+    ClusterScene::DynamicInput clusterInput;
+    if (mClusters)
+    {
+        traced = mClusters->ImportTraced(graph);
+        if (mDetailGrid.IsValid())
+        {
+            if (mDetailMarked && frame >= mDetailVersionFrame + kDetailFrames)
+            {
+                ++mDetailVersion;
+                mDetailVersionFrame = frame;
+                mDetailMarked = false;
+            }
+            clusterInput.detailGrid = import(mDetailGrid, Access::SRVCompute);
+            clusterInput.detailGridIndex = mDevice.GetBindlessSRV(mDetailGrid);
+            clusterInput.detailVersion = mDetailVersion;
+        }
+    }
+    // The render origin moved: every body moves by it first, whether or not the bodies step this frame (they were made,
+    // and some may have moved, in the coordinates before; the CPU left their instances to this pass).
+    const bool shift = mSimulated && (mShift.x != 0.0f || mShift.y != 0.0f || mShift.z != 0.0f);
+    rdg::BufferRef descs, instances, leaves, balls, colliders, walker;
+    if (run || shift)
+    {
+        descs = traced ? traced->regularDescs : import(mRegularDescs, Access::SRVCompute);
+        instances = import(mInstances, Access::SRVCompute);
+        leaves = import(mLeaves, Access::SRVCompute);
+        balls = import(mBalls, Access::SRVCompute);
+        colliders = import(mColliders, Access::SRVCompute);
+        walker = import(mWalkerState, Access::SRVCompute);
+    }
+    if (shift)
+    {
+        const gpu::DynamicsShiftConstants c{
+            .instances = mDevice.GetBindlessUAV(mInstances),
+            .descs = mDevice.GetBindlessUAV(mClusters ? mClusters->RegularDescs() : mRegularDescs),
+            .leaves = mDevice.GetBindlessUAV(mLeaves),
+            .balls = mDevice.GetBindlessUAV(mBalls),
+            .colliders = mDevice.GetBindlessUAV(mColliders),
+            .walker = mDevice.GetBindlessUAV(mWalkerState),
+            .detailGrid = mDetailGrid.IsValid() ? mDevice.GetBindlessUAV(mDetailGrid) : gpu::kNoDetailGrid,
+            .firstLeaf = mFirstLeaf,
+            .leafCount = mLeafCount,
+            .firstBall = mFirstBall,
+            .ballCount = mBallCount,
+            .shift = mShift};
+        const rhi::PipelineHandle pipeline = mShiftPipeline.Get(mDevice);
+        const u32 groups = (std::max({mLeafCount, mBallCount, gpu::kMaxColliders}) + 63) / 64;
+        graph.AddPass(
+            "Dynamics.Shift", rdg::PassFlags::Compute | rdg::PassFlags::NeverCull,
+            [&](rdg::PassBuilder& b)
+            {
+                b.Write(instances, Access::UAVCompute);
+                b.Write(descs, Access::UAVCompute);
+                b.Write(leaves, Access::UAVCompute);
+                b.Write(balls, Access::UAVCompute);
+                b.Write(colliders, Access::UAVCompute);
+                b.Write(walker, Access::UAVCompute);
+                if (clusterInput.detailGrid.IsValid())
+                {
+                    b.Write(clusterInput.detailGrid, Access::UAVCompute);
+                }
+            },
+            [c, pipeline, groups](rdg::PassContext& ctx)
+            {
+                ctx.cmd.SetPipeline(pipeline);
+                ctx.cmd.PushConstants(&c, sizeof(c));
+                ctx.cmd.Dispatch(groups, 1, 1);
+            });
+        mShift = {};
+        // Every body moved in the TLAS: the clustered meshes' frame passes build it again from the instances so moved.
+        clusterInput.moved = true;
+        clusterInput.instances = instances;
+    }
+    if (run)
+    {
+        const rdg::BufferRef token = traced ? traced->tlasToken : import(mTlasToken, Access::SRVCompute);
+        const rdg::BufferRef shapes = import(mShapes, Access::SRVCompute);
+        context.blackboard.SetBuffer(slots::kDynamicsColliders, colliders);
+        const rdg::BufferRef counters = import(mCounters, Access::SRVCompute);
+        const rdg::UploadAllocator::Allocation data = graph.AllocateUpload(sizeof(f), 16);
+        std::memcpy(data.cpu, &f, sizeof(f));
+        const gpu::DynamicsConstants constants{.frameData = data.srv, .frameOffset = u32(data.offset)};
+        const rhi::PipelineHandle bodiesPipeline = mBodiesPipeline.Get(mDevice);
+        const rhi::PipelineHandle leavesPipeline = mLeavesPipeline.Get(mDevice);
+        // The steps trace the TLAS an earlier frame built: what it is made of is read before this frame changes it.
+        auto traces = [&](rdg::PassBuilder& b)
+        {
+            if (traced)
+            {
+                b.Read(traced->slots, Access::SRVCompute);
+                b.Read(traced->pool, Access::SRVCompute);
+                b.Read(traced->clasPool, Access::AccelStructRead);
+                b.Read(traced->blas, Access::AccelStructRead);
+                b.Read(traced->blasPool, Access::AccelStructRead);
+                b.Read(traced->coarseBlas, Access::AccelStructRead);
+                b.Read(traced->sharedBlas, Access::AccelStructRead);
+            }
+            b.Read(token, Access::SRVCompute);
+            b.Write(instances, Access::UAVCompute);
+            b.Write(descs, Access::UAVCompute);
+            b.Write(colliders, Access::UAVCompute);
+            b.Write(counters, Access::UAVCompute);
+        };
+        graph.AddPass(
+            "Dynamics.Bodies", rdg::PassFlags::Compute | rdg::PassFlags::NeverCull,
+            [&](rdg::PassBuilder& b)
+            {
+                traces(b);
+                b.Write(balls, Access::UAVCompute);
+                b.Write(walker, Access::UAVCompute);
+            },
+            [constants, bodiesPipeline](rdg::PassContext& ctx)
+            {
+                ctx.cmd.SetPipeline(bodiesPipeline);
+                ctx.cmd.PushConstants(&constants, sizeof(constants));
+                ctx.cmd.Dispatch(1, 1, 1);
+            });
+        if (mLeafCount > 0)
+        {
+            const u32 groups = (mLeafCount + 63) / 64;
+            graph.AddPass(
+                "Dynamics.Leaves", rdg::PassFlags::Compute | rdg::PassFlags::NeverCull,
+                [&](rdg::PassBuilder& b)
+                {
+                    traces(b);
+                    b.Write(leaves, Access::UAVCompute);
+                    b.Read(shapes, Access::SRVCompute);
+                    if (clusterInput.detailGrid.IsValid())
+                    {
+                        b.Write(clusterInput.detailGrid, Access::UAVCompute);
+                    }
+                },
+                [constants, leavesPipeline, groups](rdg::PassContext& ctx)
+                {
+                    ctx.cmd.SetPipeline(leavesPipeline);
+                    ctx.cmd.PushConstants(&constants, sizeof(constants));
+                    ctx.cmd.Dispatch(groups, 1, 1);
+                });
+        }
+        Readback& r = mReadbacks[frame % mReadbacks.size()];
+        const rdg::BufferRef readback = import(r.buffer, Access::CopyDst);
+        const u32 ballBytes = mBallCount * u32(sizeof(gpu::BallState));
+        graph.AddPass(
+            "Dynamics.Readback", rdg::PassFlags::Copy | rdg::PassFlags::NeverCull,
+            [&](rdg::PassBuilder& b)
+            {
+                b.Read(counters, Access::CopySrc);
+                b.Read(balls, Access::CopySrc);
+                b.Write(readback, Access::CopyDst);
+            },
+            [readback, counters, balls, ballBytes](rdg::PassContext& ctx)
+            {
+                ctx.cmd.CopyBuffer(ctx.Get(readback), 0, ctx.Get(counters), 0, sizeof(gpu::DynamicsCounters));
+                if (ballBytes > 0)
+                {
+                    ctx.cmd.CopyBuffer(ctx.Get(readback), sizeof(gpu::DynamicsCounters), ctx.Get(balls), 0, ballBytes);
+                }
+            });
+        r.frame = frame;
+        r.simulatedSeconds = float(mSimulatedSeconds);
+        r.movedFrom = mMovedFrom;
+
+        // The TLAS from the instances as moved, which the build reads back into SRVCompute for the features.
+        const rdg::BufferRef terrainBlas = terrainPasses(token, instances);
+        if (mClusters)
+        {
+            clusterInput.moved = clusterInput.moved || moving;
+            clusterInput.instances = instances;
+            clusterInput.terrainBlas = terrainBlas;
+            mClusters->AddFramePasses(context, shaderRoot, clusterInput);
+        }
+        else if (placeRegular(descs, instances) || moving || shift || terrainMoved() || terrainBlas.IsValid())
+        {
+            buildTlas(descs, token, instances, terrainBlas);
+        }
+        if (moving)
+        {
+            ++*mMotionVersion;
+        }
+    }
+    else
+    {
+        const rdg::BufferRef token = traced ? traced->tlasToken : import(mTlasToken, Access::SRVCompute);
+        const rdg::BufferRef terrainBlas = terrainPasses(token, instances);
+        if (mClusters)
+        {
+            clusterInput.terrainBlas = terrainBlas;
+            clusterInput.instances = instances;
+            mClusters->AddFramePasses(context, shaderRoot, clusterInput);
+        }
+        else if (placeRegular(descs, instances) || shift || terrainMoved() || terrainBlas.IsValid())
+        {
+            if (!descs.IsValid())
+            {
+                descs = import(mRegularDescs, Access::SRVCompute);
+            }
+            buildTlas(descs, token, instances, terrainBlas);
+        }
+    }
+}
+
+} // namespace air::renderer

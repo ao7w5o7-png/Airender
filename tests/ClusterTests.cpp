@@ -1,20 +1,32 @@
 // Clustered meshes (ClusterGeometry.h, ClusterScene): the builder's DAG and trees are consistent, every
 // level of detail of a closed mesh is closed (no cracks between groups at different levels, nothing drawn
-// twice), the cache file reads back what was written, and a scene of clustered instances streams its
-// coarsest groups, builds its BLAS and TLAS on the Null backend without validation errors.
+// twice), the cache file reads back what was written, the instances' BLAS blocks follow their cluster counts
+// (ClusterBlasPool), and a scene of clustered instances streams its coarsest groups, builds its BLAS and TLAS
+// on the Null backend without validation errors, also through the Null backend's FileReader, and takes the camera's
+// motion into its requests.
 
 #include "TestHelpers.h"
 
 #include "air/core/RangeAllocator.h"
+#include "air/renderer/ClusterBlasPool.h"
 #include "air/renderer/ClusterGeometry.h"
+#include "air/renderer/Dynamics.h"
+#include "air/renderer/TlasPartitions.h"
+#include "air/rhi/RHIFileReads.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <format>
+#include <fstream>
+#include <functional>
 #include <map>
+#include <span>
+#include <utility>
 
 using namespace air;
 using namespace airtest;
@@ -330,12 +342,29 @@ std::vector<float3> CutTriangles(const renderer::ClusterGeometry& geometry, cons
     return corners;
 }
 
+// The triangles of clusters named as (mesh-local group, cluster within it): 3 corners each.
+std::vector<float3> ClusterTriangles(const renderer::ClusterGeometry& geometry, const ClusteredMesh& mesh,
+                                     std::span<const std::pair<u32, u32>> clusters)
+{
+    std::vector<float3> corners;
+    for (const auto& [g, c] : clusters)
+    {
+        const ClusterGroup& group = mesh.groups[g];
+        const std::span<const u8> bytes = geometry.GroupGeometry(group);
+        const ClusterRecord& r = mesh.clusters[group.firstCluster + c];
+        for (u32 t = 0; t < r.triangleCount * 3u; ++t)
+        {
+            corners.push_back(VertexPosition(bytes, r, bytes[r.indexOffset + t]));
+        }
+    }
+    return corners;
+}
+
 // Of a closed mesh every level of detail must be closed: every directed edge matched by its reverse, once.
-Cut CutAt(const renderer::ClusterGeometry& geometry, const ClusteredMesh& mesh, float threshold)
+Cut EdgesOf(std::span<const float3> corners)
 {
     Cut cut;
     std::map<std::pair<PositionKey, PositionKey>, u32> edges;
-    const std::vector<float3> corners = CutTriangles(geometry, mesh, threshold);
     for (size_t t = 0; t + 2 < corners.size(); t += 3)
     {
         const PositionKey k[3] = {KeyOf(corners[t]), KeyOf(corners[t + 1]), KeyOf(corners[t + 2])};
@@ -357,6 +386,11 @@ Cut CutAt(const renderer::ClusterGeometry& geometry, const ClusteredMesh& mesh, 
         }
     }
     return cut;
+}
+
+Cut CutAt(const renderer::ClusterGeometry& geometry, const ClusteredMesh& mesh, float threshold)
+{
+    return EdgesOf(CutTriangles(geometry, mesh, threshold));
 }
 
 float SegmentDistance(float3 p, float3 a, float3 b)
@@ -392,6 +426,33 @@ float NearestTriangle(float3 p, std::span<const float3> corners)
         best = std::min(best, TriangleDistance(p, corners[t], corners[t + 1], corners[t + 2]));
     }
     return best;
+}
+
+// The Cornell box with six clustered instances in a row: grids and spheres.
+renderer::SceneDesc ClusteredCornellBox(std::shared_ptr<const renderer::ClusterGeometry> geometry = nullptr)
+{
+    std::vector<std::vector<TestMesh>> meshes = {{MakeGrid(64)}, {MakeSphere(4)}};
+    renderer::SceneDesc desc = renderer::MakeCornellBox();
+    desc.clusterGeometry = geometry ? std::move(geometry) : Build(meshes);
+    const u32 materialBase = u32(desc.materials.size());
+    desc.materials.push_back({.name = "Clustered"});
+    for (u32 i = 0; i < 6; ++i)
+    {
+        renderer::ClusterInstance instance{
+            .name = std::format("Clustered{}", i), .mesh = i % 2, .materialBase = materialBase};
+        instance.transform[0][0] = instance.transform[1][1] = instance.transform[2][2] = 0.2f;
+        instance.transform[0][3] = float(i) * 0.3f - 0.75f;
+        instance.transform[1][3] = 0.2f;
+        desc.clusterInstances.push_back(instance);
+    }
+    return desc;
+}
+
+// A temporary file of this test run: runs from several trees at once must not share one (a test damages its file).
+std::filesystem::path TempFile(std::string_view name)
+{
+    static const u64 run = u64(std::chrono::steady_clock::now().time_since_epoch().count());
+    return std::filesystem::temp_directory_path() / std::format("{}_{:x}", name, run);
 }
 
 } // namespace
@@ -537,6 +598,48 @@ TEST(Cluster_EveryLevelOfDetailOfAClosedMeshIsClosed)
     }
 }
 
+// A mesh's shared levels (renderer::ChooseSharedLevels): cuts of its DAG at one error each, coarse to fine, each
+// closed and the traversal's cut at that error, at least twice the triangles of the one before, within the limits.
+TEST(Cluster_SharedLevelsAreClosedCuts)
+{
+    std::vector<std::vector<TestMesh>> meshes = {{MakeSphere(5)}};
+    const auto geometry = Build(meshes);
+    const ClusteredMesh& mesh = geometry->meshes[0];
+    const std::vector<renderer::ClusterSharedLevel> levels = renderer::ChooseSharedLevels(mesh, 4, 1u << 30);
+    EXPECT(levels.size() >= 3);
+    u64 previous = CutAt(*geometry, mesh, mesh.fine.error).triangles; // the coarsest groups
+    float error = mesh.fine.error;
+    for (const renderer::ClusterSharedLevel& level : levels)
+    {
+        const Cut cut = EdgesOf(ClusterTriangles(*geometry, mesh, level.clusters));
+        EXPECT(cut.openEdges == 0 && cut.extraEdges == 0);
+        EXPECT(cut.triangles == level.triangles && level.triangles >= 2 * previous);
+        EXPECT(level.error < error);
+        EXPECT(CutAt(*geometry, mesh, level.error).triangles == level.triangles);
+        if (cut.openEdges != 0 || cut.extraEdges != 0 || level.triangles < 2 * previous)
+        {
+            std::fprintf(stderr, "  level at %g: %u triangles (%llu before), %llu open edges, %llu used twice\n",
+                         level.error, level.triangles, static_cast<unsigned long long>(previous),
+                         static_cast<unsigned long long>(cut.openEdges),
+                         static_cast<unsigned long long>(cut.extraEdges));
+        }
+        previous = level.triangles;
+        error = level.error;
+    }
+    // The limits: the coarsest of them, none over the triangles.
+    const std::vector<renderer::ClusterSharedLevel> few = renderer::ChooseSharedLevels(mesh, 2, 1u << 30);
+    EXPECT(few.size() == 2 && levels.size() >= 2 && few[0].triangles == levels[0].triangles &&
+           few[1].triangles == levels[1].triangles);
+    const u32 most = levels.size() >= 2 ? levels[1].triangles : 0;
+    const std::vector<renderer::ClusterSharedLevel> small = renderer::ChooseSharedLevels(mesh, 8, most);
+    EXPECT(small.size() == 2);
+    for (const renderer::ClusterSharedLevel& level : small)
+    {
+        EXPECT(level.triangles <= most);
+    }
+    EXPECT(renderer::ChooseSharedLevels(mesh, 0, 1u << 30).empty());
+}
+
 TEST(Cluster_ErrorsBoundWhatTheLevelsOfDetailMove)
 {
     // A level of detail chosen by its error must not move the surface much further than that error: else a
@@ -626,11 +729,31 @@ TEST(Cluster_ErrorsBoundWhatTheLevelsOfDetailMove)
     }
 }
 
+#ifdef _WIN32
+// A second build of the same cache (another process meeting it stale) cannot open the first one's temporary file:
+// sharing it, the two would truncate and interleave their writes into a file whose checks pass.
+TEST(Cluster_CacheWriterKeepsItsFileToItself)
+{
+    const std::filesystem::path path = TempFile("air_cluster_exclusive.clusters");
+    std::filesystem::path partial = path;
+    partial += ".partial";
+    std::string error;
+    {
+        renderer::ClusterCacheWriter first;
+        EXPECT(first.Open(path, 1, &error));
+        renderer::ClusterCacheWriter second;
+        EXPECT(!second.Open(path, 1, &error));
+        EXPECT(std::filesystem::exists(partial));
+    }
+    EXPECT(!std::filesystem::exists(partial)); // the unfinished build removed its own
+}
+#endif
+
 TEST(Cluster_CacheReadsBackWhatWasWritten)
 {
     std::vector<std::vector<TestMesh>> meshes = {{MakeGrid(40)}, {MakeSphere(3), MakeGrid(24, 1.0f)}};
     const auto geometry = Build(meshes);
-    const std::filesystem::path path = std::filesystem::temp_directory_path() / "air_cluster_test.clusters";
+    const std::filesystem::path path = TempFile("air_cluster_test.clusters");
     std::string error;
     {
         renderer::ClusterCacheWriter writer;
@@ -651,6 +774,9 @@ TEST(Cluster_CacheReadsBackWhatWasWritten)
         EXPECT(writer.Finish(1234, &error));
     }
     EXPECT(renderer::LoadClusterCache(path, 4321, &error) == nullptr); // stale
+    u32 compressed = 0;
+    u64 storedBytes = 0;
+    u64 geometryBytes = 0;
     {
         const auto loaded = renderer::LoadClusterCache(path, 1234, &error);
         EXPECT(loaded != nullptr && loaded->meshes.size() == 2);
@@ -663,15 +789,28 @@ TEST(Cluster_CacheReadsBackWhatWasWritten)
                    a.originalTriangles == b.originalTriangles && a.groups.size() == b.groups.size());
             for (size_t g = 0; g < a.groups.size() && g < b.groups.size(); ++g)
             {
+                // Stored compressed with the codec (rhi::GDeflateAvailable), else as they are.
+                const ClusterGroup& stored = b.groups[g];
+                EXPECT(stored.IsCompressed() == rhi::GDeflateAvailable());
+                EXPECT(stored.IsCompressed() ? stored.storedBytes > 0 : stored.storedBytes == stored.geometryBytes);
+                compressed += stored.IsCompressed() ? 1 : 0;
+                storedBytes += stored.StoredBytes();
+                geometryBytes += stored.geometryBytes;
                 ClusterGroup moved = a.groups[g];
-                moved.geometryOffset = b.groups[g].geometryOffset;
-                EXPECT(moved == b.groups[g]);
-                const std::span<const u8> x = geometry->GroupGeometry(a.groups[g]);
-                const std::span<const u8> y = loaded->GroupGeometry(b.groups[g]);
+                moved.geometryOffset = stored.geometryOffset;
+                moved.storedBytes = stored.storedBytes;
+                moved.compressed = stored.compressed;
+                EXPECT(moved == stored);
+                std::vector<u8> scratchX;
+                std::vector<u8> scratchY;
+                const std::span<const u8> x = geometry->GroupGeometry(a.groups[g], scratchX);
+                const std::span<const u8> y = loaded->GroupGeometry(stored, scratchY);
                 EXPECT(std::equal(x.begin(), x.end(), y.begin(), y.end()));
             }
         }
     } // unmapped before it is removed
+    // The vertices' 16 bytes compress to about three quarters, the triangles' to about a half.
+    EXPECT(!rhi::GDeflateAvailable() || (compressed > 0 && storedBytes < geometryBytes * 9 / 10));
     std::error_code ec;
     std::filesystem::remove(path, ec);
 }
@@ -774,6 +913,51 @@ TEST(Cluster_RangeAllocatorReusesFreedRanges)
     EXPECT(ranges.Used() == 0 && ranges.FreeRanges() == 1 && ranges.LargestFree() == 1000);
 }
 
+// The blocks that keep the instances' cluster BLAS from frame to frame follow each instance's cluster count read back:
+// a quarter over the count, grown when the count outgrew the block, shrunk once it needed under half of it for a while,
+// gone once the instance was not traversed for a while; freed bytes wait out the frames in flight; a count the pool
+// cannot hold leaves its instance in the arena and frees the blocks of the instances not traversed.
+TEST(Cluster_BlasBlocksFollowTheCounts)
+{
+    using Pool = renderer::ClusterBlasPool;
+    EXPECT(Pool::CapacityFor(0) == 16 && Pool::CapacityFor(13) == 16 && Pool::CapacityFor(14) == 20);
+    EXPECT(Pool::CapacityFor(100) == 128 && Pool::CapacityFor(130) == 192 && Pool::CapacityFor(1000) == 1280);
+    auto bytesFor = [](u32 capacity) { return u64(capacity) * 64 + 256; };
+    Pool pool(64 << 10, 4, bytesFor, {.idleFrames = 10, .shrinkFrames = 5, .reuseDelay = 3});
+    auto update = [&](u64 frame, std::array<u32, 4> counts)
+    {
+        const std::span<const u32> changed = pool.Update(counts, frame);
+        return std::vector<u32>(changed.begin(), changed.end());
+    };
+    // Blocks for the traversed instances.
+    EXPECT((update(1, {100, 0, 10, 0}) == std::vector<u32>{0, 2}));
+    EXPECT(pool.Get(0).capacity == 128 && pool.Get(0).offset == 0 && pool.Get(0).generation == 1);
+    EXPECT(pool.Get(1).capacity == 0 && pool.Get(2).capacity == 16);
+    EXPECT(pool.BlockCount() == 2 && pool.UsedBytes() == bytesFor(128) + bytesFor(16));
+    // Counts within their blocks change nothing; one that outgrew its block moves it.
+    EXPECT(update(2, {120, 0, 10, 0}).empty());
+    EXPECT((update(3, {130, 0, 10, 0}) == std::vector<u32>{0}));
+    EXPECT(pool.Get(0).capacity == 192 && pool.Get(0).generation == 2 && pool.Get(0).offset != 0);
+    // The old block's bytes wait out the reuse delay, then come back.
+    EXPECT((update(4, {130, 100, 10, 0}) == std::vector<u32>{1}));
+    EXPECT(pool.Get(1).capacity == 128 && pool.Get(1).offset != 0);
+    EXPECT((update(6, {130, 100, 10, 100}) == std::vector<u32>{3}));
+    EXPECT(pool.Get(3).capacity == 128 && pool.Get(3).offset == 0);
+    // A block over twice what its count needs shrinks once that lasted shrinkFrames.
+    EXPECT(update(7, {20, 100, 10, 100}).empty());
+    EXPECT(update(11, {20, 100, 10, 100}).empty());
+    EXPECT((update(12, {20, 100, 10, 100}) == std::vector<u32>{0}));
+    EXPECT(pool.Get(0).capacity == 28 && pool.Get(0).generation == 3);
+    // A block whose instance is not traversed for idleFrames goes.
+    EXPECT(update(15, {20, 100, 0, 100}).empty());
+    EXPECT((update(22, {20, 100, 0, 100}) == std::vector<u32>{2}));
+    EXPECT(pool.Get(2).capacity == 0 && pool.Get(2).generation == 2 && pool.BlockCount() == 3);
+    // A count the pool cannot hold: the instance keeps its block (built in the arena meanwhile), and the blocks of the
+    // instances not traversed go to make room.
+    EXPECT((update(23, {20, 0, 0, 2000}) == std::vector<u32>{1}));
+    EXPECT(pool.Get(3).capacity == 128 && pool.Get(1).capacity == 0 && pool.BlockCount() == 2);
+}
+
 TEST(Cluster_SceneValidatesItsInstances)
 {
     std::vector<std::vector<TestMesh>> meshes = {{MakeGrid(16)}};
@@ -790,20 +974,7 @@ TEST(Cluster_SceneValidatesItsInstances)
 
 TEST(Cluster_SceneStreamsAndBuildsItsTlasHeadless)
 {
-    std::vector<std::vector<TestMesh>> meshes = {{MakeGrid(64)}, {MakeSphere(4)}};
-    renderer::SceneDesc desc = renderer::MakeCornellBox();
-    desc.clusterGeometry = Build(meshes);
-    const u32 materialBase = u32(desc.materials.size());
-    desc.materials.push_back({.name = "Clustered"});
-    for (u32 i = 0; i < 6; ++i)
-    {
-        renderer::ClusterInstance instance{
-            .name = std::format("Clustered{}", i), .mesh = i % 2, .materialBase = materialBase};
-        instance.transform[0][0] = instance.transform[1][1] = instance.transform[2][2] = 0.2f;
-        instance.transform[0][3] = float(i) * 0.3f - 0.75f;
-        instance.transform[1][3] = 0.2f;
-        desc.clusterInstances.push_back(instance);
-    }
+    renderer::SceneDesc desc = ClusteredCornellBox();
     EXPECT(renderer::Validate(desc).empty());
     auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
     {
@@ -812,7 +983,8 @@ TEST(Cluster_SceneStreamsAndBuildsItsTlasHeadless)
         renderer::RegisterBuiltinFeatures(registry);
         renderer::Scene scene(*device, std::move(desc), {.geometryBytes = 8u << 20, .clasBytes = 8u << 20});
         EXPECT(scene.Get().framePasses != nullptr);
-        renderer::FrameRunner runner(*device, tasks, {.width = 32, .height = 18, .captureGraph = true});
+        renderer::FrameRunner runner(*device, tasks,
+                                     {.width = 32, .height = 18, .captureCommands = true, .captureGraph = true});
         EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
         // The coarsest groups stream in (read on worker tasks, sized and built over the next frames) before
         // the coarse BLAS can be built.
@@ -831,13 +1003,499 @@ TEST(Cluster_SceneStreamsAndBuildsItsTlasHeadless)
         const renderer::ClusterStats stats = scene.GetClusterStats();
         EXPECT(stats.coarseReady && stats.residentGroups > 0 && stats.validationErrors == 0 && !stats.overflow);
         EXPECT(stats.residentClusters > 0 && stats.geometryBytesUsed > 0 && stats.clasBytesUsed > 0);
-        for (const char* pass : {"Clusters.Seed", "Clusters.Traverse", "Clusters.Scan", "Clusters.BuildBlas",
-                                 "Clusters.Instances", "Clusters.BuildTlas", "Clusters.Feedback"})
+        // A still camera keeps the last build once nothing streams in or out: the traversal runs (its feedback
+        // drives the streaming), but the cluster BLAS and the TLAS are not built again until the view moves.
+        renderer::Camera camera = scene.Desc().camera;
+        std::vector<std::string> commands;
+        auto render = [&]
         {
-            EXPECT(graph.find(pass) != std::string::npos);
+            scene.Update();
+            const renderer::FrameResult result = runner.RenderFrame(scene.Get(), camera);
+            EXPECT(result.validationErrors.empty());
+            commands = result.commands;
+            return result.graphText;
+        };
+        bool kept = false;
+        for (u32 frame = 0; frame < 32 && !kept; ++frame)
+        {
+            const std::string still = render();
+            kept = !scene.GetClusterStats().builtThisFrame;
+            if (kept)
+            {
+                EXPECT(still.find("Clusters.Traverse") != std::string::npos);
+                EXPECT(still.find("Clusters.Feedback") != std::string::npos);
+                EXPECT(still.find("Clusters.BuildBlas") == std::string::npos);
+                EXPECT(still.find("Clusters.BuildTlas") == std::string::npos);
+            }
         }
+        EXPECT(kept);
+        camera.position.x += 0.05f;
+        graph = render();
+        EXPECT(scene.GetClusterStats().builtThisFrame);
+        for (const char* pass :
+             {"Clusters.Seed", "Clusters.Traverse", "Clusters.Hash", "Clusters.Scan", "Clusters.Fill",
+              "Clusters.BuildBlas", "Clusters.Instances", "Clusters.BuildTlas", "Clusters.Feedback"})
+        {
+            EXPECT(graph.find(std::format("] {} (", pass)) != std::string::npos);
+        }
+        // Without ClusterSettings::partitionedTlas the TLAS is built anew.
+        EXPECT(ContainsLine(commands, "BuildTlasFromBuffer") && !ContainsLine(commands, "BuildPartitionedTlas"));
+        // The instances whose picks changed are built into their blocks and, without one that holds them, the arena:
+        // one batch each, as many arguments as the scan counted on the GPU.
+        EXPECT(ContainsLine(commands, "ClusterOperation BuildBlasFromClas explicit args 6"));
+        EXPECT(ContainsLine(commands, "ClusterOperation BuildBlasFromClas implicit args 6"));
+        const renderer::ClusterStats moved = scene.GetClusterStats();
+        EXPECT(moved.blasPoolBytes > 0 && moved.blasPoolUsed <= moved.blasPoolBytes);
+        // Validation builds every frame and measures what the explicit builds wrote (GetSizes after them).
+        renderer::ClusterSettings validating = scene.GetClusterSettings();
+        validating.validate = true;
+        scene.SetClusterSettings(validating);
+        graph = render();
+        EXPECT(scene.GetClusterStats().builtThisFrame &&
+               graph.find("Clusters.ValidationReadback") != std::string::npos);
+        EXPECT(ContainsLine(commands, "ClusterOperation BuildBlasFromClas sizes args 6"));
     }
     device->WaitIdle();
+}
+
+// Groups read by the device's FileReader straight into the pool (ClusterSettings::fileReads; the Null backend's reader
+// checks every request: inside the file and the pool, clear of the reads queued and in flight, its GDeflate data
+// whole) and, after a read failed (a damaged group), by tasks again; the damaged group reads as zeros.
+TEST(Cluster_FileReadsStreamIntoThePoolHeadless)
+{
+    const std::filesystem::path path = TempFile("air_cluster_reads_test.clusters");
+    std::string error;
+    {
+        std::vector<std::vector<TestMesh>> meshes = {{MakeGrid(64)}, {MakeSphere(4)}};
+        const auto built = Build(meshes);
+        renderer::ClusterCacheWriter writer;
+        EXPECT(writer.Open(path, u32(built->meshes.size()), &error));
+        for (u32 i = 0; i < built->meshes.size(); ++i)
+        {
+            ClusteredMesh mesh = built->meshes[i];
+            std::vector<u8> bytes;
+            for (ClusterGroup& g : mesh.groups)
+            {
+                const std::span<const u8> source = built->GroupGeometry(g);
+                g.geometryOffset = bytes.size();
+                bytes.insert(bytes.end(), source.begin(), source.end());
+            }
+            EXPECT(writer.Add(i, std::move(mesh), bytes));
+        }
+        EXPECT(writer.Finish(77, &error));
+    }
+    auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
+    TaskSystem tasks(2);
+    renderer::FeatureRegistry registry;
+    renderer::RegisterBuiltinFeatures(registry);
+    // Streams the coarsest groups in; `uploaded`: a frame copied groups into the pool (tasks read them).
+    const auto stream = [&](bool& uploaded)
+    {
+        renderer::ClusterStats stats;
+        std::shared_ptr<const renderer::ClusterGeometry> geometry = renderer::LoadClusterCache(path, 77, &error);
+        EXPECT(geometry != nullptr);
+        if (!geometry)
+        {
+            return stats;
+        }
+        renderer::Scene scene(
+            *device, ClusteredCornellBox(std::move(geometry)),
+            {.geometryBytes = 8u << 20, .clasBytes = 8u << 20, .fileReads = renderer::ClusterSettings::FileReads::On});
+        renderer::FrameRunner runner(*device, tasks, {.width = 32, .height = 18, .captureGraph = true});
+        EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
+        for (u32 frame = 0; frame < 64 && !(scene.GetClusterStats().coarseReady && frame >= 4); ++frame)
+        {
+            scene.Update();
+            const renderer::FrameResult result = runner.RenderFrame(scene.Get(), scene.Desc().camera);
+            EXPECT(result.validationErrors.empty());
+            for (const std::string& e : result.validationErrors)
+            {
+                std::fprintf(stderr, "  frame %u: %s\n", frame, e.c_str());
+            }
+            uploaded = uploaded || result.graphText.find("Clusters.Upload") != std::string::npos;
+        }
+        stats = scene.GetClusterStats();
+        device->WaitIdle();
+        return stats;
+    };
+    bool uploaded = false;
+    const renderer::ClusterStats read = stream(uploaded);
+    EXPECT(read.reads == renderer::ClusterStats::Reads::FileReader && read.coarseReady && read.residentGroups > 0);
+    EXPECT(!uploaded && read.loads == read.residentGroups && read.latencyFramesSum >= 3.0 * double(read.loads));
+    EXPECT(read.readBytes > 0 && read.readBytes <= read.streamedBytes);
+    EXPECT(!rhi::GDeflateAvailable() || read.readBytes < read.streamedBytes); // compressed reads
+
+    // A coarsest group's compressed bytes zeroed: its read fails, the reader goes, tasks read every group again.
+    if (rhi::GDeflateAvailable())
+    {
+        u64 offset = 0;
+        u64 size = 0;
+        {
+            const auto geometry = renderer::LoadClusterCache(path, 77, &error);
+            for (size_t g = 0; geometry && g < geometry->meshes[0].groups.size() && size == 0; ++g)
+            {
+                const ClusterGroup& group = geometry->meshes[0].groups[g];
+                if (group.IsCoarsest() && group.IsCompressed())
+                {
+                    offset = group.geometryOffset;
+                    size = group.storedBytes;
+                }
+            }
+        }
+        EXPECT(size > 0);
+        {
+            std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
+            file.seekp(std::streamoff(offset));
+            const std::vector<char> zeros(size, 0);
+            file.write(zeros.data(), std::streamsize(zeros.size()));
+            EXPECT(bool(file));
+        }
+        uploaded = false;
+        const renderer::ClusterStats fallen = stream(uploaded);
+        EXPECT(fallen.reads == renderer::ClusterStats::Reads::MappedFile && fallen.coarseReady && uploaded);
+        EXPECT(fallen.residentGroups == read.residentGroups);
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+// ClusterSettings::motionLod: while the camera moves the requests leave out detail its motion carries across the view
+// too fast to see (ClusterMotionHides, Cluster_MovingCameraLeavesDetailItCannotSeeUnrequested). The scene takes the
+// fastest translation and rotation of the last 4 frames, times motionLod, so a frame's jolt holds for 4 frames, and
+// nothing once the camera stands still; the set error and the memory-driven scale stay as they were.
+TEST(Cluster_MovingCameraRequestsByItsMotionHeadless)
+{
+    auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
+    TaskSystem tasks(2);
+    renderer::FeatureRegistry registry;
+    renderer::RegisterBuiltinFeatures(registry);
+    renderer::Scene scene(*device, ClusteredCornellBox(),
+                          {.motionLod = 0.25f, .geometryBytes = 8u << 20, .clasBytes = 8u << 20});
+    renderer::FrameRunner runner(*device, tasks, {.width = 32, .height = 18});
+    EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
+    renderer::Camera camera = scene.Desc().camera;
+    auto render = [&]
+    {
+        scene.Update();
+        const renderer::FrameResult result = runner.RenderFrame(scene.Get(), camera);
+        EXPECT(result.validationErrors.empty());
+        return scene.GetClusterStats();
+    };
+    auto near = [](float a, float b) { return std::abs(a - b) <= 1e-5f + 1e-4f * std::abs(b); };
+    renderer::ClusterStats s = render();
+    EXPECT(s.motionError == 0.0f && s.motionPixels == 0.0f);
+    // 4 cm a frame; one frame of 8 cm holds for 4 frames.
+    std::vector<float> errors;
+    for (u32 frame = 0; frame < 10; ++frame)
+    {
+        camera.position.x += frame == 2 ? 0.08f : 0.04f;
+        errors.push_back(render().motionError);
+    }
+    for (u32 frame = 0; frame < 10; ++frame)
+    {
+        EXPECT(near(errors[frame], frame >= 2 && frame < 6 ? 0.02f : 0.01f));
+    }
+    // A turn of 0.02 radians: pixels of the render height (18: no render scale).
+    const float pixel = 2.0f * std::tan(camera.verticalFov * 0.5f) / 18.0f;
+    const float3 before = camera.Forward();
+    camera.yaw += 0.02f;
+    const float turned = std::acos(std::clamp(hlsl::dot(before, camera.Forward()), -1.0f, 1.0f));
+    s = render();
+    EXPECT(turned > 0.015f && near(s.motionPixels, turned * 0.25f / pixel) && near(s.motionError, 0.01f));
+    EXPECT(s.lodScale == 1.0f);
+    // Standing still: nothing at once; moving again, the fastest of the last 4 frames (the turn and the still frame
+    // among them).
+    s = render();
+    EXPECT(s.motionPixels == 0.0f && s.motionError == 0.0f);
+    camera.position.x += 0.02f;
+    s = render();
+    EXPECT(near(s.motionPixels, turned * 0.25f / pixel) && near(s.motionError, 0.01f));
+    // Off: nothing.
+    renderer::ClusterSettings off = scene.GetClusterSettings();
+    off.motionLod = 0.0f;
+    scene.SetClusterSettings(off);
+    camera.position.x += 0.04f;
+    s = render();
+    EXPECT(s.motionPixels == 0.0f && s.motionError == 0.0f);
+}
+
+// Shared levels of detail (ClusterSettings::sharedLevels): their BLAS built once, after their groups streamed in, one
+// per level in one implicit build; none without them.
+TEST(Cluster_SharedLevelsAreBuiltOnceHeadless)
+{
+    for (const u32 levels : {4u, 0u})
+    {
+        auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
+        {
+            TaskSystem tasks(2);
+            renderer::FeatureRegistry registry;
+            renderer::RegisterBuiltinFeatures(registry);
+            renderer::Scene scene(*device, ClusteredCornellBox(),
+                                  {.geometryBytes = 8u << 20, .clasBytes = 8u << 20, .sharedLevels = levels});
+            renderer::FrameRunner runner(*device, tasks,
+                                         {.width = 32, .height = 18, .captureCommands = true, .captureGraph = true});
+            EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
+            const u32 sharedLevels = scene.GetClusterStats().sharedLevels;
+            u32 builds = 0;
+            for (u32 frame = 0; frame < 48; ++frame)
+            {
+                scene.Update();
+                const renderer::FrameResult result = runner.RenderFrame(scene.Get(), scene.Desc().camera);
+                EXPECT(result.validationErrors.empty());
+                if (result.graphText.find("] Clusters.SharedBlas (") == std::string::npos)
+                {
+                    continue;
+                }
+                ++builds;
+                EXPECT(scene.GetClusterStats().coarseReady);
+                // The pass's one operation: a BLAS per level.
+                const auto begin =
+                    std::find_if(result.commands.begin(), result.commands.end(), [](const std::string& l)
+                                 { return l.find("BeginEvent 'Clusters.SharedBlas'") != std::string::npos; });
+                const auto op = std::find_if(begin, result.commands.end(), [](const std::string& l)
+                                             { return l.find("ClusterOperation") != std::string::npos; });
+                EXPECT(op != result.commands.end() &&
+                       op->find(std::format("BuildBlasFromClas implicit args {}", sharedLevels)) != std::string::npos);
+            }
+            const renderer::ClusterStats stats = scene.GetClusterStats();
+            EXPECT(stats.validationErrors == 0 && !stats.overflow);
+            if (levels > 0) // three instances of each mesh: both share levels
+            {
+                EXPECT(sharedLevels >= 2 && stats.sharedGeometryBytes > 0 && stats.sharedReady && builds == 1);
+            }
+            else
+            {
+                EXPECT(sharedLevels == 0 && stats.sharedGeometryBytes == 0 && !stats.sharedReady && builds == 0);
+            }
+        }
+        device->WaitIdle();
+    }
+}
+
+// A partitioned TLAS's partitions: every instance in one, none over the size, compact, what moves anywhere in the
+// global partition; and an object box's world box under a transform.
+TEST(Cluster_PartitionsHoldEveryInstance)
+{
+    std::vector<renderer::InstanceBounds> bounds;
+    std::vector<u8> global;
+    for (u32 i = 0; i < 1000; ++i) // a 40 x 25 grid of boxes half a metre wide
+    {
+        const float x = float(i % 40);
+        const float z = float(i / 40);
+        bounds.push_back({{x, 0.0f, z}, {x + 0.5f, 1.0f, z + 0.5f}});
+        global.push_back(i % 100 == 7 ? 1 : 0);
+    }
+    const renderer::TlasPartitions split = renderer::PartitionInstances(bounds, global, 64);
+    EXPECT(split.partitionOf.size() == bounds.size() && split.globalCount == 10);
+    // 990 instances halved four times: 16 partitions of 61 or 62.
+    EXPECT(split.partitionCount == 16 && split.maxPerPartition == 62);
+    std::vector<u32> sizes(split.partitionCount, 0);
+    std::vector<renderer::InstanceBounds> boxes(split.partitionCount, {{1e9f, 1e9f, 1e9f}, {-1e9f, -1e9f, -1e9f}});
+    for (u32 i = 0; i < bounds.size(); ++i)
+    {
+        const u32 p = split.partitionOf[i];
+        if (global[i] != 0)
+        {
+            EXPECT(p == rhi::kPtlasGlobalPartition);
+            continue;
+        }
+        EXPECT(p < split.partitionCount);
+        if (p < split.partitionCount)
+        {
+            ++sizes[p];
+            boxes[p].min = hlsl::min(boxes[p].min, bounds[i].min);
+            boxes[p].max = hlsl::max(boxes[p].max, bounds[i].max);
+        }
+    }
+    for (u32 p = 0; p < split.partitionCount; ++p)
+    {
+        EXPECT(sizes[p] >= 61 && sizes[p] <= 62);
+        // Compact: a quarter of the grid each way at most (10 x 6.25 metres, boxes' own width added).
+        EXPECT(boxes[p].max.x - boxes[p].min.x <= 10.5f && boxes[p].max.z - boxes[p].min.z <= 7.5f);
+    }
+    // A unit box turned about y, scaled by 2 and moved: x from z, z from -x.
+    const float m[3][4] = {{0.0f, 0.0f, 2.0f, 10.0f}, {0.0f, 2.0f, 0.0f, 20.0f}, {-2.0f, 0.0f, 0.0f, 30.0f}};
+    const renderer::InstanceBounds world = renderer::TransformBounds({{0.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 1.0f}}, m);
+    EXPECT(world.min.x == 10.0f && world.max.x == 12.0f && world.min.y == 20.0f && world.max.y == 22.0f);
+    EXPECT(world.min.z == 28.0f && world.max.z == 30.0f);
+}
+
+// With a partitioned TLAS the first build writes every instance and later ones change it in place: the operations
+// ClusterTlasOps writes, applied by one BuildPartitionedTlas a frame.
+TEST(Cluster_PartitionedTlasChangesInPlaceHeadless)
+{
+    auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
+    {
+        TaskSystem tasks(2);
+        renderer::FeatureRegistry registry;
+        renderer::RegisterBuiltinFeatures(registry);
+        renderer::Scene scene(*device, ClusteredCornellBox(),
+                              {.geometryBytes = 8u << 20, .clasBytes = 8u << 20, .partitionedTlas = true});
+        renderer::FrameRunner runner(*device, tasks,
+                                     {.width = 32, .height = 18, .captureCommands = true, .captureGraph = true});
+        EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
+        renderer::Camera camera = scene.Desc().camera;
+        renderer::FrameResult result;
+        auto render = [&]
+        {
+            scene.Update();
+            result = runner.RenderFrame(scene.Get(), camera);
+            EXPECT(result.validationErrors.empty());
+            for (const std::string& e : result.validationErrors)
+            {
+                std::fprintf(stderr, "  %s\n", e.c_str());
+            }
+        };
+        auto built = [&](std::string_view kind)
+        {
+            return std::any_of(result.commands.begin(), result.commands.end(),
+                               [&](const std::string& line) {
+                                   return line.find("BuildPartitionedTlas") != std::string::npos &&
+                                          line.find(kind) != std::string::npos;
+                               });
+        };
+        render();
+        EXPECT(built(" initial ops ") && !built(" update ops "));
+        for (u32 frame = 0; frame < 64 && !(scene.GetClusterStats().coarseReady && frame >= 4); ++frame)
+        {
+            render();
+        }
+        EXPECT(scene.GetClusterStats().coarseReady);
+        camera.position.x += 0.05f;
+        render();
+        EXPECT(scene.GetClusterStats().builtThisFrame);
+        EXPECT(result.graphText.find("] Clusters.TlasOps (") != std::string::npos &&
+               result.graphText.find("] Clusters.Instances (") == std::string::npos);
+        EXPECT(built(" update ops ") && !built(" initial ops ") &&
+               !ContainsLine(result.commands, "BuildTlasFromBuffer"));
+        // The Cornell box's instances and the six clustered ones fit one partition.
+        const renderer::ClusterStats stats = scene.GetClusterStats();
+        EXPECT(stats.tlasPartitions == 1 && stats.tlasGlobalInstances == 0);
+    }
+    device->WaitIdle();
+}
+
+// A frame that keeps the cluster BLAS (a still camera) changes the partitioned TLAS where regular instances moved (a
+// thrown ball): ClusterTlasOps looks at the regular instances only. The clustered ones' verdicts are the last build's,
+// whose instances built again were updated again in every such frame.
+TEST(Cluster_KeptFrameChangesOnlyRegularInstancesHeadless)
+{
+    renderer::SceneDesc desc = ClusteredCornellBox();
+    renderer::AddBalls(desc, 1);
+    // Whole thread groups of regular instances (copies of the first): the clustered ones take a group of their own.
+    for (u32 i = 0; desc.instances.size() % 64 != 0; ++i)
+    {
+        renderer::Instance copy = desc.instances[0];
+        copy.name = std::format("Copy{}", i);
+        desc.instances.push_back(copy);
+    }
+    const u32 regularGroups = u32(desc.instances.size() / 64);
+    EXPECT(renderer::Validate(desc).empty());
+    auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
+    {
+        TaskSystem tasks(2);
+        renderer::FeatureRegistry registry;
+        renderer::RegisterBuiltinFeatures(registry);
+        renderer::Scene scene(*device, std::move(desc),
+                              {.geometryBytes = 8u << 20, .clasBytes = 8u << 20, .partitionedTlas = true});
+        renderer::FrameRunner runner(*device, tasks,
+                                     {.width = 32, .height = 18, .captureCommands = true, .captureGraph = true});
+        EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
+        renderer::Camera camera = scene.Desc().camera;
+        renderer::FrameResult result;
+        auto render = [&]
+        {
+            scene.Update();
+            result = runner.RenderFrame(scene.Get(), camera);
+            EXPECT(result.validationErrors.empty());
+        };
+        auto opsPass = [&] { return result.graphText.find("] Clusters.TlasOps (") != std::string::npos; };
+        // The thread groups ClusterTlasOps dispatches, 64 TLAS instances each.
+        auto opsGroups = [&]
+        {
+            const auto begin = std::find_if(result.commands.begin(), result.commands.end(), [](const std::string& l)
+                                            { return l.find("BeginEvent 'Clusters.TlasOps'") != std::string::npos; });
+            const auto dispatch = std::find_if(begin, result.commands.end(), [](const std::string& l)
+                                               { return l.find("Dispatch ") != std::string::npos; });
+            return dispatch == result.commands.end()
+                       ? 0u
+                       : u32(std::stoul(dispatch->substr(dispatch->find("Dispatch ") + 9)));
+        };
+        // Streaming settles, the dynamics start after it and come to rest (the Null device's readbacks hold zeros):
+        // then neither the cluster BLAS nor the TLAS are built.
+        bool kept = false;
+        for (u32 frame = 0; frame < 128 && !kept; ++frame)
+        {
+            render();
+            kept = scene.GetDynamicsStats().frame > 0 && !scene.GetClusterStats().builtThisFrame && !opsPass();
+        }
+        EXPECT(kept);
+        EXPECT(scene.Throw(float3(0.0f, 1.0f, 2.0f), float3(0.0f, 1.0f, -3.0f), 0.11f));
+        render();
+        EXPECT(!scene.GetClusterStats().builtThisFrame && opsPass());
+        EXPECT(opsGroups() == regularGroups);
+        // A frame that builds the cluster BLAS looks at every instance.
+        camera.position.x += 0.05f;
+        render();
+        EXPECT(scene.GetClusterStats().builtThisFrame && opsPass());
+        EXPECT(opsGroups() == regularGroups + 1);
+    }
+    device->WaitIdle();
+}
+
+// A partitioned TLAS changes only by BuildPartitionedTlas: the Null device reports a TLAS built anew over one (which
+// would leave its partitions behind), and a partitioned build of a regular TLAS.
+TEST(NullDevice_PartitionedTlasTakesOnlyPartitionedBuilds)
+{
+    auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
+    device->SetCommandCapture(true);
+    const rhi::AccelStructHandle partitioned = device->CreatePartitionedTlas(
+        {.maxInstances = 4, .partitionCount = 1, .maxInstancesPerPartition = 4, .debugName = "Partitioned"});
+    const rhi::AccelStructHandle regular = device->CreateTlas({.maxInstances = 4, .debugName = "Regular"});
+    const rhi::BufferHandle input =
+        device->CreateBuffer({.size = 4 * rhi::kTlasInstanceBytes,
+                              .usage = rhi::BufferUsage::ShaderResource | rhi::BufferUsage::AccelStructBuildInput,
+                              .debugName = "Input"});
+    const u64 scratchBytes =
+        std::max(device->GetAccelStructScratchSize(partitioned), device->GetAccelStructScratchSize(regular));
+    const rhi::BufferHandle scratch = device->CreateBuffer(
+        {.size = std::max<u64>(scratchBytes, 256), .usage = rhi::BufferUsage::UnorderedAccess, .debugName = "Scratch"});
+    bool first = true;
+    const auto record = [&](const std::function<void(rhi::CommandList&)>& build)
+    {
+        auto cmd = device->CreateCommandList(rhi::QueueType::Compute);
+        cmd->Begin();
+        if (std::exchange(first, false))
+        {
+            const rhi::Barrier barriers[] = {rhi::Barrier::Buf(input, rhi::Access::None, rhi::Access::SRVCompute),
+                                             rhi::Barrier::Buf(scratch, rhi::Access::None, rhi::Access::UAVCompute)};
+            cmd->Barriers(barriers);
+        }
+        build(*cmd);
+        cmd->End();
+        rhi::CommandList* lists[] = {cmd.get()};
+        device->Submit(rhi::QueueType::Compute, lists);
+        return device->TakeCapturedCommands();
+    };
+    const char* report = "a partitioned TLAS (BuildPartitionedTlas)";
+    EXPECT(ContainsLine(record([&](rhi::CommandList& c) { c.BuildTlasFromBuffer(partitioned, input, 0, 4, scratch); }),
+                        report));
+    EXPECT(ContainsLine(record([&](rhi::CommandList& c) { c.BuildTlas(partitioned, {}, scratch); }), report));
+    EXPECT(ContainsLine(
+        record([&](rhi::CommandList& c) { c.BuildPartitionedTlas(regular, {input, 0}, {input, 64}, scratch, true); }),
+        "is not a partitioned TLAS"));
+    // Each build of its own kind: nothing to report.
+    EXPECT(!ContainsLine(record([&](rhi::CommandList& c) { c.BuildTlasFromBuffer(regular, input, 0, 4, scratch); }),
+                         "VALIDATION"));
+    EXPECT(!ContainsLine(record([&](rhi::CommandList& c) { c.BuildTlas(regular, {}, scratch); }), "VALIDATION"));
+    EXPECT(!ContainsLine(record([&](rhi::CommandList& c)
+                                { c.BuildPartitionedTlas(partitioned, {input, 0}, {input, 64}, scratch, true); }),
+                         "VALIDATION"));
+    device->WaitIdle();
+    device->DestroyBuffer(scratch);
+    device->DestroyBuffer(input);
+    device->DestroyAccelStruct(regular);
+    device->DestroyAccelStruct(partitioned);
 }
 
 // The path tracer's rasterized first surface draws the clustered meshes' cut with mesh shaders: culled into
@@ -845,20 +1503,7 @@ TEST(Cluster_SceneStreamsAndBuildsItsTlasHeadless)
 // pass; the shadow cut into the sun's cascades.
 TEST(Cluster_RasterDrawsTheCutInTwoPassesHeadless)
 {
-    std::vector<std::vector<TestMesh>> meshes = {{MakeGrid(64)}, {MakeSphere(4)}};
-    renderer::SceneDesc desc = renderer::MakeCornellBox();
-    desc.clusterGeometry = Build(meshes);
-    const u32 materialBase = u32(desc.materials.size());
-    desc.materials.push_back({.name = "Clustered"});
-    for (u32 i = 0; i < 6; ++i)
-    {
-        renderer::ClusterInstance instance{
-            .name = std::format("Clustered{}", i), .mesh = i % 2, .materialBase = materialBase};
-        instance.transform[0][0] = instance.transform[1][1] = instance.transform[2][2] = 0.2f;
-        instance.transform[0][3] = float(i) * 0.3f - 0.75f;
-        instance.transform[1][3] = 0.2f;
-        desc.clusterInstances.push_back(instance);
-    }
+    renderer::SceneDesc desc = ClusteredCornellBox();
     desc.sky.physical = true; // a sun, for the shadow maps
     desc.sky.sunElevation = 60.0f;
     auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
@@ -873,6 +1518,7 @@ TEST(Cluster_RasterDrawsTheCutInTwoPassesHeadless)
         EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
         EXPECT(runner.SetParameter("pathtracer.accumulate", "0"));
         EXPECT(runner.SetParameter("pathtracer.raster", "1"));
+        EXPECT(runner.SetParameter("pathtracer.virtualShadows", "0")); // the cascades (VirtualShadowTests.cpp: pages)
         auto render = [&]
         {
             scene.Update();

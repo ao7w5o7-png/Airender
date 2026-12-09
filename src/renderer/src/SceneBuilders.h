@@ -14,8 +14,6 @@ u32 AddMaterial(SceneDesc& scene, Material material);
 u32 AddMesh(SceneDesc& scene, Mesh mesh);
 Instance& AddInstance(SceneDesc& scene, std::string name, u32 mesh, u32 material);
 
-// Object-to-world transform whose columns are the world-space object axes and the translation.
-void SetBasis(Instance& instance, float3 x, float3 y, float3 z, float3 translation);
 // Points the camera from `eye` at `target` (camera yaw 0 / pitch 0 looks down -z).
 void LookAt(Camera& camera, float3 eye, float3 target);
 
@@ -48,18 +46,26 @@ float3 Hue(float h);
 
 // Test scenes (TestScenes.cpp), registered in SceneLibrary.cpp; see Scene.h for what each one tests.
 SceneDesc MakeVeachMis();
-SceneDesc MakeMaterialGrid();
-SceneDesc MakeSphereField();
 SceneDesc MakeManyLights();
-SceneDesc MakeDoor();
-SceneDesc MakeTerrain();
 SceneDesc MakeSunset();
 SceneDesc MakeCumulus();
 SceneDesc MakeSmoke();
 SceneDesc MakeBraziers();
 SceneDesc MakeTextured();
 SceneDesc MakeCoated();
-SceneDesc MakeCarPaint();
 SceneDesc MakeSubsurface();
+// The terrain's (TerrainScenes.cpp, docs/architecture.md §8.30).
+SceneDesc MakeTerrain();
+SceneDesc MakeTerrainRidge();
+SceneDesc MakeTerrainVista();
+SceneDesc MakeTerrainBoulders();
+SceneDesc MakeTerrainPatch();
+SceneDesc MakeTerrainPatchMesh();
+// The vegetation's (VegetationScene.cpp, docs/architecture.md §8.31).
+SceneDesc MakeForest();
+SceneDesc MakeForestMesh();
+SceneDesc MakeTerrainForest();
+SceneDesc MakeTerrainForestEdge();
+SceneDesc MakeTerrainForestVista();
 
 } // namespace air::renderer::detail

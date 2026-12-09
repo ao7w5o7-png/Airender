@@ -4,9 +4,14 @@
 #include "air/core/Log.h"
 #include "air/core/Profiler.h"
 #include "air/renderer/NeuralTextures.h"
+#include "air/renderer/OpacityMicromaps.h"
+#include "air/renderer/World.h"
 
 #include "ClusterScene.h"
+#include "DynamicScene.h"
 #include "ParallelFor.h"
+#include "TerrainScene.h"
+#include "WorldStreamer.h"
 
 #include <algorithm>
 #include <array>
@@ -94,6 +99,27 @@ std::vector<u32> FirstLightIndices(const SceneDesc& desc)
     return first;
 }
 
+namespace
+{
+
+// A TLAS instance as the GPU builds TLAS from them (D3D12_RAYTRACING_INSTANCE_DESC's layout).
+void PackTlasInstance(const rhi::TlasInstance& t, u64 address, u8* out)
+{
+    u32 words[16] = {};
+    std::memcpy(words, t.transform, sizeof(t.transform));
+    words[12] = (t.instanceId & 0xFFFFFF) | (t.mask & 0xFF) << 24;
+    words[13] = (t.hitGroupOffset & 0xFFFFFF) |
+                (rhi::kTlasInstanceFlagCullDisable | (t.opaque           ? rhi::kTlasInstanceFlagForceOpaque
+                                                      : t.forceNonOpaque ? rhi::kTlasInstanceFlagForceNonOpaque
+                                                                         : 0u))
+                    << 24;
+    words[14] = u32(address);
+    words[15] = u32(address >> 32);
+    std::memcpy(out, words, sizeof(words));
+}
+
+} // namespace
+
 gpu::InstanceData MakeInstanceData(const Instance& in, u32 vertexBuffer, u32 indexBuffer)
 {
     gpu::InstanceData data{};
@@ -109,6 +135,9 @@ gpu::InstanceData MakeInstanceData(const Instance& in, u32 vertexBuffer, u32 ind
     data.normalToWorld0 = normal[0];
     data.normalToWorld1 = normal[1];
     data.normalToWorld2 = normal[2];
+    data.previousToWorld0 = data.objectToWorld0;
+    data.previousToWorld1 = data.objectToWorld1;
+    data.previousToWorld2 = data.objectToWorld2;
     return data;
 }
 
@@ -255,13 +284,21 @@ std::vector<gpu::LightGroup> BuildLightGroups(const std::vector<gpu::LightTriang
     return groups;
 }
 
-Scene::Scene(rhi::Device& device, SceneDesc desc, const ClusterSettings& clusters)
+Scene::Scene(rhi::Device& device, SceneDesc desc, const ClusterSettings& clusters, const TerrainSettings& terrain)
     : mDevice(device), mUploads(std::make_unique<UploadQueue>(device)), mDesc(std::move(desc)),
-      mClusterSettings(clusters)
+      mClusterSettings(clusters), mTerrainSettings(terrain)
 {
     const std::string problem = Validate(mDesc);
     AIR_CHECK(problem.empty(), "scene '{}': {}", mDesc.name, problem);
+    if (mDesc.world) // its cells' instances take slots after the clustered instances (World.h)
+    {
+        const std::string worldProblem = ValidateWorld(*mDesc.world, mDesc);
+        AIR_CHECK(worldProblem.empty(), "scene '{}': {}", mDesc.name, worldProblem);
+        mWorld = std::make_unique<WorldStreamer>(mDesc.world, *mDesc.clusterGeometry);
+    }
     SceneBounds(mDesc, mGpu.boundsMin, mGpu.boundsMax);
+    mBoundsMin = mGpu.boundsMin;
+    mBoundsMax = mGpu.boundsMax;
     mGpu.desc = &mDesc;
     const auto uploadStart = std::chrono::steady_clock::now();
     UploadTextures();
@@ -293,7 +330,7 @@ Scene::Scene(rhi::Device& device, SceneDesc desc, const ClusterSettings& cluster
     for (u32 i = 0; i < slots; ++i)
     {
         mInstanceLightRing.push_back(
-            mDevice.CreateBuffer({.size = (mDesc.instances.size() + mDesc.clusterInstances.size()) * sizeof(u32),
+            mDevice.CreateBuffer({.size = InstanceCount() * sizeof(u32),
                                   .stride = sizeof(u32),
                                   .usage = BufferUsage::ShaderResource,
                                   .memory = MemoryLocation::DeviceLocalHost,
@@ -305,6 +342,9 @@ Scene::Scene(rhi::Device& device, SceneDesc desc, const ClusterSettings& cluster
 Scene::~Scene()
 {
     WaitForRebuilds();
+    mWorld.reset(); // waits for the cells being made
+    mDynamics.reset();
+    mTerrain.reset();
     mClusters.reset(); // waits for its reads
     mUploads.reset();  // waits for the copies into the resources released below
     for (GpuMesh& mesh : mMeshes)
@@ -534,6 +574,12 @@ void Scene::Upload()
     };
 
     u64 scratchSize = 0;
+    // The cut out meshes' opacity micromaps (OpacityMicromaps.h), where the device has them.
+    if (mDevice.GetCapabilities().opacityMicromaps)
+    {
+        mMicromaps = std::make_unique<OpacityMicromapSet>(mDevice, *mUploads, mDesc);
+        scratchSize = mMicromaps->ScratchSize();
+    }
     for (const Mesh& mesh : mDesc.meshes)
     {
         GpuMesh gpu;
@@ -547,6 +593,10 @@ void Scene::Upload()
                                    .vertexStride = sizeof(gpu::Vertex),
                                    .indexBuffer = gpu.indices,
                                    .indexCount = u32(mesh.indices.size())});
+        if (mMicromaps)
+        {
+            mMicromaps->Link(u32(mMeshes.size()), blas.geometries.back());
+        }
         blas.debugName = mesh.name + ".BLAS";
         gpu.blas = mDevice.CreateBlas(blas);
         AIR_CHECK(gpu.blas.IsValid(), "failed to create BLAS for mesh '{}'", mesh.name);
@@ -555,55 +605,169 @@ void Scene::Upload()
         mMeshes.push_back(gpu);
     }
 
-    std::vector<gpu::InstanceData> instances;
-    std::vector<rhi::TlasInstance> tlasInstances;
+    std::vector<gpu::InstanceData> instances(mDesc.instances.size());
+    std::vector<rhi::TlasInstance> tlasInstances(mDesc.instances.size());
+    const Dynamics& dynamics = mDesc.dynamics;
+    mGpu.origin = mDesc.origin + mOrigin;
     for (size_t i = 0; i < mDesc.instances.size(); ++i)
     {
-        const Instance& in = mDesc.instances[i];
-        instances.push_back(MakeInstanceData(in, mDevice.GetBindlessSRV(mMeshes[in.mesh].vertices),
-                                             mDevice.GetBindlessSRV(mMeshes[in.mesh].indices)));
-        rhi::TlasInstance tlas;
-        std::memcpy(tlas.transform, in.transform, sizeof(tlas.transform));
-        tlas.instanceId = u32(i);
-        tlas.blas = mMeshes[in.mesh].blas;
-        // Cutouts stop the rays that meet them for the alpha test (Cutout.hlsli); the rest never do.
-        const Material& material = mDesc.materials[in.material];
-        tlas.opaque = !(material.alphaCutoff > 0.0f && material.textures != kNoTextures);
-        tlasInstances.push_back(tlas);
+        MakeRegularInstance(i, instances[i], tlasInstances[i]);
     }
-    const u32 tlasCount = u32(tlasInstances.size() + mDesc.clusterInstances.size());
-    mGpu.tlas = mDevice.CreateTlas(
-        {.maxInstances = std::max(tlasCount, 1u), .allowUpdate = false, .debugName = mDesc.name + ".TLAS"});
+    // A world's instances take slots after the clustered instances (WorldStreamer), empty until its cells come in; a
+    // terrain (TerrainScene) one TLAS instance of its cluster BLAS, its ID after all others (its place in the TLAS
+    // the last regular one's).
+    const u32 worldSlots = mWorld ? mWorld->Capacity() : 0;
+    const bool terrain = mDesc.terrain != nullptr;
+    const u32 tlasCount = u32(tlasInstances.size() + mDesc.clusterInstances.size() + worldSlots) + (terrain ? 1u : 0u);
+    const bool clustered = mDesc.clusterGeometry && (!mDesc.clusterInstances.empty() || worldSlots > 0);
+    // Clustered meshes: a partitioned TLAS (ClusterSettings::partitionedTlas), which every frame changes in place where
+    // instances changed, its partitions made from the instances' bounds (what moves anywhere, thrown balls, in the
+    // global one), and a partition per cell a world may hold at once, which its instances take as they stream in
+    // (ClusterScene::AddPartition; the empty slots lie in the global partition, disabled); else a TLAS built anew.
+    std::vector<u32> partitions;
+    u32 firstCellPartition = 0;
+    u32 cellPartitions = 0;
+    if (clustered && mClusterSettings.partitionedTlas && mDevice.GetCapabilities().clusteredGeometry && !terrain)
+    {
+        std::vector<InstanceBounds> meshBounds(mDesc.meshes.size());
+        for (size_t m = 0; m < mDesc.meshes.size(); ++m)
+        {
+            const std::vector<gpu::Vertex>& vertices = mDesc.meshes[m].vertices;
+            if (!vertices.empty())
+            {
+                meshBounds[m] = {vertices[0].position, vertices[0].position};
+            }
+            for (const gpu::Vertex& v : vertices)
+            {
+                meshBounds[m].min = hlsl::min(meshBounds[m].min, v.position);
+                meshBounds[m].max = hlsl::max(meshBounds[m].max, v.position);
+            }
+        }
+        std::vector<InstanceBounds> bounds;
+        std::vector<u8> global;
+        bounds.reserve(tlasCount);
+        global.reserve(tlasCount);
+        for (size_t i = 0; i < mDesc.instances.size(); ++i)
+        {
+            const Instance& in = mDesc.instances[i];
+            bounds.push_back(TransformBounds(meshBounds[in.mesh], in.transform));
+            global.push_back(i >= dynamics.firstBall && i - dynamics.firstBall < dynamics.ballCount ? 1 : 0);
+        }
+        for (const ClusterInstance& in : mDesc.clusterInstances)
+        {
+            bounds.push_back(ClusterInstanceBounds(mDesc.clusterGeometry->meshes[in.mesh], in));
+            global.push_back(0);
+        }
+        TlasPartitions split = PartitionInstances(bounds, global);
+        partitions = std::move(split.partitionOf);
+        u32 perPartition = std::max(split.maxPerPartition, 1u);
+        if (mWorld)
+        {
+            firstCellPartition = split.partitionCount;
+            cellPartitions = mWorld->Desc().CellCapacity();
+            for (const WorldLevel& level : mWorld->Desc().levels)
+            {
+                perPartition = std::max(perPartition, level.maxInstancesPerCell + 1u); // and its HLOD's
+            }
+            partitions.resize(partitions.size() + worldSlots, rhi::kPtlasGlobalPartition);
+        }
+        mGpu.tlas = mDevice.CreatePartitionedTlas({.maxInstances = tlasCount,
+                                                   .partitionCount = split.partitionCount + cellPartitions,
+                                                   .maxInstancesPerPartition = perPartition,
+                                                   .maxGlobalInstances = split.globalCount + worldSlots,
+                                                   .debugName = mDesc.name + ".TLAS"});
+    }
+    else
+    {
+        mGpu.tlas = mDevice.CreateTlas(
+            {.maxInstances = std::max(tlasCount, 1u), .allowUpdate = false, .debugName = mDesc.name + ".TLAS"});
+    }
     AIR_CHECK(mGpu.tlas.IsValid(), "failed to create the TLAS of scene '{}'", mDesc.name);
-    if (mDesc.clusterGeometry && !mDesc.clusterInstances.empty())
+    // The regular instances as the GPU builds TLAS from them: every frame with clustered meshes (ClusterScene), in the
+    // frames things move with dynamics (DynamicScene).
+    std::vector<u8> regular;
+    if (terrain)
+    {
+        mTerrain = std::make_unique<TerrainScene>(
+            mDevice, mDesc, mTerrainSettings, mClusterSettings,
+            u32(mDesc.instances.size() + mDesc.clusterInstances.size()) + worldSlots, &mGpu.geometryVersion);
+    }
+    if (clustered || dynamics.Any() || terrain)
+    {
+        regular.resize(tlasInstances.size() * rhi::kTlasInstanceBytes);
+        for (size_t i = 0; i < tlasInstances.size(); ++i)
+        {
+            PackTlasInstance(tlasInstances[i], mDevice.GetGpuAddress(tlasInstances[i].blas),
+                             regular.data() + i * rhi::kTlasInstanceBytes);
+        }
+        if (mTerrain) // last of the regular ones: the GPU builds every TLAS of a scene with a terrain
+        {
+            regular.resize(regular.size() + rhi::kTlasInstanceBytes);
+            mTerrain->WriteTlasInstance(regular.data() + regular.size() - rhi::kTlasInstanceBytes);
+        }
+    }
+    if (clustered)
     {
         // Clustered meshes: the TLAS is built anew every frame on the GPU (ClusterScene), the regular
         // instances first, as the CPU writes them here.
-        std::vector<u8> regular(tlasInstances.size() * rhi::kTlasInstanceBytes);
-        for (size_t i = 0; i < tlasInstances.size(); ++i)
+        ClusterStreaming streaming{.capacity = worldSlots,
+                                   .materialBase = mWorld ? mWorld->Desc().materialBase : std::vector<u32>{},
+                                   .firstPartition = firstCellPartition,
+                                   .partitions = cellPartitions};
+        if (mWorld) // a cell's HLOD has one instance at most
         {
-            const rhi::TlasInstance& t = tlasInstances[i];
-            u32 words[16] = {};
-            std::memcpy(words, t.transform, sizeof(t.transform));
-            words[12] = (t.instanceId & 0xFFFFFF) | (t.mask & 0xFF) << 24;
-            words[13] = (t.hitGroupOffset & 0xFFFFFF) |
-                        (rhi::kTlasInstanceFlagCullDisable | (t.opaque ? rhi::kTlasInstanceFlagForceOpaque : 0x8u))
-                            << 24;
-            const u64 address = mDevice.GetGpuAddress(t.blas);
-            words[14] = u32(address);
-            words[15] = u32(address >> 32);
-            std::memcpy(regular.data() + i * rhi::kTlasInstanceBytes, words, sizeof(words));
+            streaming.meshInstances.assign(mDesc.clusterGeometry->meshes.size(), 0);
+            for (const WorldHlod& hlod : mWorld->Desc().hlods)
+            {
+                streaming.meshInstances[hlod.mesh] = 1;
+            }
+        }
+        // The cut out clusters' opacity micromaps (built below, before the frames' CLAS builds link them).
+        if (mDevice.GetCapabilities().opacityMicromaps && !mDesc.clusterMicromaps.empty())
+        {
+            mClusterMicromaps = std::make_unique<ClusterOpacityMicromapSet>(mDevice, *mUploads, mDesc);
+            scratchSize = std::max(scratchSize, mClusterMicromaps->ScratchSize());
         }
         mClusters = std::make_unique<ClusterScene>(mDevice, mDesc, mClusterSettings, u32(mDesc.instances.size()),
-                                                   regular, mGpu.tlas, &mGpu.geometryVersion);
+                                                   regular, mGpu.tlas, partitions, &mGpu.geometryVersion, streaming,
+                                                   mClusterMicromaps.get());
+        mGpu.clustered = true;
         for (u32 i = 0; i < mDesc.clusterInstances.size(); ++i)
         {
             instances.push_back(mClusters->MakeInstanceData(i));
         }
+        for (u32 i = 0; i < worldSlots; ++i) // empty until a cell's instance takes them
+        {
+            instances.push_back(mClusters->MakeInstanceData(u32(mDesc.clusterInstances.size()) + i));
+            instances.back().flags |= gpu::kInstanceHidden;
+        }
         mGpu.framePasses = mClusters.get();
     }
-    mInstances = uploadBuffer(instances.data(), instances.size() * sizeof(gpu::InstanceData), sizeof(gpu::InstanceData),
-                              BufferUsage::ShaderResource | BufferUsage::CopyDst, mDesc.name + ".Instances");
+    if (mTerrain) // after the world's slots
+    {
+        instances.push_back(mTerrain->MakeInstanceData());
+    }
+    if (dynamics.Any() || mWorld || mTerrain)
+    {
+        // The dynamics rewrite their instances' data every frame they move, a world's cells theirs as they come and go,
+        // a moved render origin every instance's: no shared, immutable buffer.
+        const u64 bytes = instances.size() * sizeof(gpu::InstanceData);
+        mInstances = mDevice.CreateBuffer(
+            {.size = bytes,
+             .stride = sizeof(gpu::InstanceData),
+             .usage = BufferUsage::ShaderResource | BufferUsage::UnorderedAccess | BufferUsage::CopyDst,
+             .memory = MemoryLocation::DeviceLocal,
+             .debugName = mDesc.name + ".Instances"});
+        AIR_CHECK(mInstances.IsValid(), "out of device memory uploading scene '{}'", mDesc.name);
+        mUploads->WriteBuffer(mInstances, 0, {reinterpret_cast<const u8*>(instances.data()), size_t(bytes)});
+        mGeometryBytes += bytes;
+    }
+    else
+    {
+        mInstances =
+            uploadBuffer(instances.data(), instances.size() * sizeof(gpu::InstanceData), sizeof(gpu::InstanceData),
+                         BufferUsage::ShaderResource | BufferUsage::CopyDst, mDesc.name + ".Instances");
+    }
     // The graphics queue waits for the copies on the GPU, then takes everything into SRVCompute.
     mUploads->MakeAvailable(rhi::QueueType::Graphics, Access::SRVCompute);
     scratchSize = std::max(scratchSize, mDevice.GetAccelStructScratchSize(mGpu.tlas));
@@ -615,11 +779,19 @@ void Scene::Upload()
     cmd->BeginEvent("Scene.BuildAccelStructs");
     cmd->Barriers(std::array{Barrier::Buf(scratch, Access::None, Access::UAVCompute)});
     // Builds that share the scratch buffer are serialized by the UAV barrier each build ends with.
+    if (mMicromaps)
+    {
+        mMicromaps->Build(*cmd, scratch); // before the BLAS that link them
+    }
+    if (mClusterMicromaps)
+    {
+        mClusterMicromaps->Build(*cmd, scratch);
+    }
     for (const GpuMesh& mesh : mMeshes)
     {
         cmd->BuildBlas(mesh.blas, scratch);
     }
-    if (!mClusters) // else every frame builds it (ClusterScene)
+    if (!mClusters && !tlasInstances.empty()) // else every frame builds it (ClusterScene; a terrain's first frame)
     {
         cmd->BuildTlas(mGpu.tlas, tlasInstances, scratch);
     }
@@ -629,6 +801,240 @@ void Scene::Upload()
     mDevice.Submit(rhi::QueueType::Graphics, lists);
     mDevice.DestroyBuffer(scratch); // deferred until the GPU is done with the builds
     mGpu.instances = mInstances;
+    if (dynamics.Any())
+    {
+        mDynamics = std::make_unique<DynamicScene>(mDevice, mDesc, regular, mInstances, mGpu.tlas, mClusters.get(),
+                                                   &mGpu.motionVersion);
+        mGpu.framePasses = mDynamics.get(); // it runs the clustered meshes' passes after its own
+        mGpu.movers = dynamics.leafCount > 0;
+    }
+    if (mTerrain)
+    {
+        // Its passes come before the TLAS is built: the dynamics run them after their steps, else it runs the
+        // clustered meshes' passes after its own, or builds the TLAS itself. A move of the render origin writes the
+        // scene's InstanceData (Scene::MoveOrigin).
+        mTerrain->SetTlasBuilder(mDynamics != nullptr, mClusters.get(), mGpu.tlas, regular);
+        mTerrain->SetSceneInstances(mInstances);
+        if (mClusters)
+        {
+            mClusters->SetSceneInstances(mInstances);
+        }
+        if (mDynamics)
+        {
+            mDynamics->SetTerrain(mTerrain.get());
+        }
+        else
+        {
+            mGpu.framePasses = mTerrain.get();
+        }
+    }
+    if (mWorld)
+    {
+        mClusters->SetSceneInstances(mInstances);
+        mWorld->Attach(mClusters.get(), mGpu.framePasses);
+        mGpu.framePasses = mWorld.get(); // it hands its cells' instances over before those passes
+    }
+}
+
+void Scene::MakeRegularInstance(size_t i, gpu::InstanceData& data, rhi::TlasInstance& tlas) const
+{
+    // Relative to the render origin: the description's translation less the origin, in double precision.
+    Instance in = mDesc.instances[i];
+    in.transform[0][3] = float(double(in.transform[0][3]) - mOrigin.x);
+    in.transform[1][3] = float(double(in.transform[1][3]) - mOrigin.y);
+    in.transform[2][3] = float(double(in.transform[2][3]) - mOrigin.z);
+    data = MakeInstanceData(in, mDevice.GetBindlessSRV(mMeshes[in.mesh].vertices),
+                            mDevice.GetBindlessSRV(mMeshes[in.mesh].indices));
+    tlas = {};
+    std::memcpy(tlas.transform, in.transform, sizeof(tlas.transform));
+    tlas.instanceId = u32(i);
+    tlas.blas = mMeshes[in.mesh].blas;
+    // Cutouts stop the rays that meet them for the alpha test (Cutout.hlsli); the rest never do.
+    const Material& material = mDesc.materials[in.material];
+    tlas.opaque = !material.IsCutout();
+    tlas.forceNonOpaque = !mMicromaps || !mMicromaps->Has(in.mesh); // else its micromaps decide
+    tlas.mask = material.IsFoliage() ? gpu::kInstanceMaskFoliage : gpu::kInstanceMaskStatic;
+    // What moves (Dynamics.h): leaves and balls carry their own TLAS masks, which the simulation's rays leave out, and
+    // the balls are out of sight until thrown.
+    const Dynamics& dynamics = mDesc.dynamics;
+    if (i >= dynamics.firstLeaf && i - dynamics.firstLeaf < dynamics.leafCount)
+    {
+        // A dropped leaf is out of sight until the first frame that steps puts it on the ground.
+        const bool dropped = std::ranges::binary_search(dynamics.dropped, u32(i - dynamics.firstLeaf));
+        data.flags |= gpu::kInstanceMoving | (dropped ? gpu::kInstanceHidden : 0u);
+        tlas.mask = dropped ? 0u : gpu::kInstanceMaskLeaf;
+    }
+    else if (i >= dynamics.firstBall && i - dynamics.firstBall < dynamics.ballCount)
+    {
+        data.flags |= gpu::kInstanceMoving | gpu::kInstanceHidden;
+        tlas.mask = 0;
+    }
+}
+
+bool Scene::FollowCamera(Camera& camera)
+{
+    // Where the render origin belongs in the world: a point of the world's grid of kOriginStep nearest the camera
+    // (horizontally: its height is the world's zero), or the world's zero itself (reach 0).
+    WorldPosition world = mDesc.origin + mOrigin;
+    if (mOriginReach <= 0.0)
+    {
+        world = {};
+    }
+    else if (!mOriginPlaced || std::hypot(double(camera.position.x), double(camera.position.z)) > mOriginReach)
+    {
+        const WorldPosition eye = world + camera.position;
+        world = {std::round(eye.x / kOriginStep) * kOriginStep, 0.0, std::round(eye.z / kOriginStep) * kOriginStep};
+    }
+    mOriginPlaced = true;
+    const WorldPosition target = world - mDesc.origin;
+    if (target == mOrigin)
+    {
+        return false;
+    }
+    if (!CanMoveOrigin()) // (a scene without a world or a terrain keeps it by design)
+    {
+        return false;
+    }
+    // The camera stays where it was in the world (the step is a whole number of metres: exact for a float near the
+    // origin).
+    camera.position = (mOrigin + camera.position - target).ToFloat();
+    MoveOrigin(target);
+    return true;
+}
+
+size_t Scene::InstanceCount() const
+{
+    return mDesc.instances.size() + mDesc.clusterInstances.size() + (mWorld ? mWorld->Capacity() : 0) +
+           (mDesc.terrain ? 1 : 0);
+}
+
+bool Scene::CanMoveOrigin() const
+{
+    return (mClusters && mWorld) || mTerrain;
+}
+
+void Scene::MoveOrigin(const WorldPosition& origin)
+{
+    AIR_PROFILE_SCOPE("Scene.MoveOrigin");
+    const float3 shift = (origin - mOrigin).ToFloat(); // whole steps (and the description's offset at first)
+    mOrigin = origin;
+    mGpu.origin = mDesc.origin + mOrigin;
+    mGpu.boundsMin = (WorldPosition{} + mBoundsMin - mOrigin).ToFloat();
+    mGpu.boundsMax = (WorldPosition{} + mBoundsMax - mOrigin).ToFloat();
+    // The regular instances' data and TLAS instances, every clustered instance's transform and the world's cells, all
+    // from their positions in double precision: the next frame writes them (no BLAS is built again). The bodies the
+    // dynamics move (leaves, balls) are where the GPU put them: it moves them by the shift (Dynamics.Shift).
+    std::vector<gpu::InstanceData> data(mDesc.instances.size());
+    std::vector<u8> descs(mDesc.instances.size() * rhi::kTlasInstanceBytes);
+    for (size_t i = 0; i < mDesc.instances.size(); ++i)
+    {
+        rhi::TlasInstance tlas;
+        MakeRegularInstance(i, data[i], tlas);
+        PackTlasInstance(tlas, mDevice.GetGpuAddress(tlas.blas), descs.data() + i * rhi::kTlasInstanceBytes);
+    }
+    std::vector<std::pair<u32, u32>> ranges{{0u, u32(mDesc.instances.size())}};
+    if (mDynamics && mDynamics->IsSimulated())
+    {
+        const Dynamics& d = mDesc.dynamics;
+        for (const auto& [first, count] : {std::pair{d.firstLeaf, d.leafCount}, std::pair{d.firstBall, d.ballCount}})
+        {
+            if (count == 0)
+            {
+                continue;
+            }
+            std::vector<std::pair<u32, u32>> rest;
+            for (const auto& [a, n] : ranges) // [a, a + n) without [first, first + count)
+            {
+                const u32 end = a + n;
+                const u32 cutFrom = std::clamp(first, a, end);
+                const u32 cutTo = std::clamp(first + count, a, end);
+                if (cutFrom > a)
+                {
+                    rest.emplace_back(a, cutFrom - a);
+                }
+                if (end > cutTo)
+                {
+                    rest.emplace_back(cutTo, end - cutTo);
+                }
+            }
+            ranges = std::move(rest);
+        }
+        mDynamics->MoveOrigin(shift);
+    }
+    if (mTerrain)
+    {
+        // The last regular TLAS instance; its InstanceData (after the clustered ones') it writes itself.
+        mTerrain->MoveOrigin(mOrigin);
+        descs.resize(descs.size() + rhi::kTlasInstanceBytes);
+        mTerrain->WriteTlasInstance(descs.data() + descs.size() - rhi::kTlasInstanceBytes);
+        ranges.emplace_back(u32(mDesc.instances.size()), 1u);
+    }
+    // Whoever builds the TLAS writes them.
+    if (mClusters)
+    {
+        mClusters->MoveOrigin(mOrigin, std::move(data), std::move(descs), std::move(ranges));
+    }
+    else if (mDynamics)
+    {
+        mDynamics->MoveRegular(std::move(data), std::move(descs), std::move(ranges));
+    }
+    else
+    {
+        mTerrain->MoveRegular(std::move(data), std::move(descs), std::move(ranges));
+    }
+    if (mWorld)
+    {
+        mWorld->MoveOrigin(mOrigin);
+    }
+    UploadVolumeTables(); // their places
+    mOriginMoved = true;  // the lights' list, tree and groups: the next Update writes them
+}
+
+void Scene::SetWind(const Wind& wind)
+{
+    mDesc.dynamics.wind = wind;
+    if (mDynamics)
+    {
+        mDynamics->SetWind(wind);
+    }
+}
+
+void Scene::SetWalker(bool on, std::optional<float3> eyes)
+{
+    mDesc.dynamics.walker = on;
+    if (mDynamics)
+    {
+        mDynamics->SetWalker(on, eyes);
+    }
+}
+
+void Scene::SetTimeStep(float seconds)
+{
+    mGpu.timeStep = seconds;
+    if (mDynamics)
+    {
+        mDynamics->SetTimeStep(seconds);
+    }
+}
+
+bool Scene::Throw(float3 position, float3 velocity, float radius)
+{
+    if (!mDynamics || !mDynamics->Throw(position, velocity, radius))
+    {
+        return false;
+    }
+    mGpu.movers = true;
+    return true;
+}
+
+std::vector<gpu::LeafState> Scene::ReadLeaves()
+{
+    return mDynamics ? mDynamics->ReadLeaves() : std::vector<gpu::LeafState>{};
+}
+
+DynamicsStats Scene::GetDynamicsStats() const
+{
+    return mDynamics ? mDynamics->GetStats() : DynamicsStats{};
 }
 
 void Scene::SetClusterSettings(const ClusterSettings& settings)
@@ -638,6 +1044,29 @@ void Scene::SetClusterSettings(const ClusterSettings& settings)
     {
         mClusters->SetSettings(settings);
     }
+    if (mTerrain)
+    {
+        mTerrain->SetSettings(mTerrainSettings, settings);
+    }
+}
+
+void Scene::SetTerrainSettings(const TerrainSettings& settings)
+{
+    mTerrainSettings = settings;
+    if (mTerrain)
+    {
+        mTerrain->SetSettings(settings, mClusterSettings);
+    }
+}
+
+TerrainStats Scene::GetTerrainStats() const
+{
+    return mTerrain ? mTerrain->GetStats() : TerrainStats{};
+}
+
+bool Scene::IsStreamingTerrain() const
+{
+    return mTerrain && mTerrain->IsStreaming();
 }
 
 ClusterStats Scene::GetClusterStats() const
@@ -647,7 +1076,12 @@ ClusterStats Scene::GetClusterStats() const
 
 bool Scene::IsStreamingClusters() const
 {
-    return mClusters && mClusters->IsStreaming();
+    return (mClusters && mClusters->IsStreaming()) || (mWorld && mWorld->IsStreaming());
+}
+
+WorldStats Scene::GetWorldStats() const
+{
+    return mWorld ? mWorld->GetStats() : WorldStats{};
 }
 
 void Scene::SetMaterial(u32 index, const Material& material)
@@ -655,6 +1089,13 @@ void Scene::SetMaterial(u32 index, const Material& material)
     AIR_CHECK(index < mDesc.materials.size(), "SetMaterial: index {} out of range", index);
     Material changed = material;
     changed.alphaCutoff = mDesc.materials[index].alphaCutoff; // the acceleration structure holds it
+    changed.foliage = mDesc.materials[index].foliage;         // as do its instances' masks
+    if ((mMicromaps && mMicromaps->Uses(index)) ||            // and its opacity micromaps its cutout
+        (mClusterMicromaps && mClusterMicromaps->Uses(index)))
+    {
+        changed.textures = mDesc.materials[index].textures;
+        changed.uvScale = mDesc.materials[index].uvScale;
+    }
     if (!(mDesc.materials[index] == changed))
     {
         mDesc.materials[index] = changed;
@@ -756,7 +1197,7 @@ void Scene::Update()
         ApplyVolumes(build->descs, build->jobs);
         mDirty = true;
     }
-    if (!mDirty)
+    if (!mDirty && !mOriginMoved)
     {
         return;
     }
@@ -770,8 +1211,9 @@ void Scene::Update()
                                        [](const Material& m) { return m.ToGpu().mirror != 0u; });
     mGpu.subsurfaceMaterials = std::any_of(mDesc.materials.begin(), mDesc.materials.end(), [](const Material& m)
                                            { return m.ToGpu().subsurfaceRadius != float3(0.0f); });
-    ++mGpu.version;
+    mGpu.version += mDirty ? 1u : 0u; // (a render origin that moved the lights changes nothing in the image)
     mDirty = false;
+    mOriginMoved = false;
 }
 
 void Scene::WriteDynamicData()
@@ -788,6 +1230,10 @@ void Scene::WriteDynamicData()
 
     double totalPower = 0.0;
     std::vector<gpu::LightTriangle> lights = BuildLightTriangles(mDesc, &totalPower);
+    for (gpu::LightTriangle& light : lights) // relative to the render origin (docs/architecture.md §8.29)
+    {
+        light.p0 = (WorldPosition{} + light.p0 - mOrigin).ToFloat();
+    }
     const std::vector<gpu::LightTreeNode> tree = BuildLightTree(lights); // also sets the lights' trails
     mGpu.lightGroups = BuildLightGroups(lights, mDesc);
     mGpu.lightTriangles = lights;
@@ -822,7 +1268,7 @@ void Scene::WriteDynamicData()
     WriteBuffer(mDevice, mLightTreeRing[mRingSlot], tree.data(), tree.size() * sizeof(gpu::LightTreeNode));
     mGpu.lightTree = mLightTreeRing[mRingSlot];
     std::vector<u32> firstLights = FirstLightIndices(mDesc);
-    firstLights.resize(mDesc.instances.size() + mDesc.clusterInstances.size(), gpu::kInvalidIndex); // clusters emit not
+    firstLights.resize(InstanceCount(), gpu::kInvalidIndex); // clustered meshes and the terrain emit not
     WriteBuffer(mDevice, mInstanceLightRing[mRingSlot], firstLights.data(), firstLights.size() * sizeof(u32));
     mGpu.instanceLights = mInstanceLightRing[mRingSlot];
     const gpu::LightGroup noGroup{};
@@ -1170,8 +1616,15 @@ void Scene::ApplyVolumes(const std::vector<Volume>& descs, std::vector<VolumeJob
     {
         DestroyVolume(old);
     }
+    UploadVolumeTables();
+    mVolumesBuilt = true;
+}
 
-    // The tables the GPU reads: the volumes that loaded.
+void Scene::UploadVolumeTables()
+{
+    // The tables the GPU reads: the volumes that loaded, placed relative to the render origin (their grids and bricks
+    // are relative to their corners).
+    const auto place = [&](float3& p) { p = (WorldPosition{} + p - mOrigin).ToFloat(); };
     mGpu.volumes.clear();
     mGpu.volumeMarch.clear();
     mGpu.volumeLevels.clear();
@@ -1179,11 +1632,17 @@ void Scene::ApplyVolumes(const std::vector<Volume>& descs, std::vector<VolumeJob
     {
         if (volume.data.enabled != 0)
         {
-            mGpu.volumes.push_back(volume.data);
+            place(mGpu.volumes.emplace_back(volume.data).origin);
             gpu::VolumeMarchData march = volume.march;
             march.levels = u32(mGpu.volumeLevels.size());
+            place(march.boundsMin);
+            place(march.boundsMax);
+            place(march.aoCorner);
             mGpu.volumeMarch.push_back(march);
-            mGpu.volumeLevels.insert(mGpu.volumeLevels.end(), std::begin(volume.levels), std::end(volume.levels));
+            for (const gpu::VolumeBrickLevel& level : volume.levels)
+            {
+                place(mGpu.volumeLevels.emplace_back(level).corner);
+            }
         }
     }
     for (rhi::BufferHandle* table : {&mGpu.volumeTable, &mGpu.volumeMarchTable, &mGpu.volumeLevelTable})
@@ -1209,7 +1668,6 @@ void Scene::ApplyVolumes(const std::vector<Volume>& descs, std::vector<VolumeJob
         mGpu.volumeLevelTable =
             table(mGpu.volumeLevels.data(), mGpu.volumeLevels.size(), sizeof(gpu::VolumeBrickLevel), "VolumeLevels");
     }
-    mVolumesBuilt = true;
 }
 
 void Scene::DestroyAerial()

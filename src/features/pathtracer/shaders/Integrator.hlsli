@@ -93,6 +93,7 @@
 #include "air/renderer/shader/CloudLookup.hlsli"
 #include "CloudMaps.hlsli"
 #include "air/renderer/shader/SkyLookup.hlsli"
+#include "air/renderer/shader/TerrainShared.h"
 #include "air/renderer/shader/VolumeLookup.hlsli"
 
 // ReSTIR GI's candidate recording (kFlagReSTIRGI) is compiled only where it is used (PathTracerGi.hlsl):
@@ -179,6 +180,9 @@ struct Surface
     float3 emission;        // radiance towards the incoming ray (0 when hit from the back)
     uint lightIndex;        // this triangle in the light list; kInvalidIndex when it does not emit
     BsdfMaterial material;
+    // A thin leaf's or grass blade's share of the sun's light that passes through it from behind, diffusely, in its
+    // base colour (MaterialData::translucency; the sky's light through it is left out).
+    float translucency;
 #if AIR_PT_SUBSURFACE
     // Subsurface scattering (MaterialData::subsurfaceRadius > 0): `material` is then its specular
     // lobes alone, the light beneath has this colour (baseColor), radius and anisotropy.
@@ -253,10 +257,13 @@ float3 TransformRow3(float4 r0, float4 r1, float4 r2, float3 p, float w)
     return float3(dot(r0, h), dot(r1, h), dot(r2, h));
 }
 
-// Offsets a ray origin off the surface along the normal of the side it leaves from.
+// Offsets a ray origin off the surface along the normal of the side it leaves from, past what a float's error at p
+// may reach: 1e-5 of its largest coordinate (80 - 170 units in its last place) and 0.1 mm. It grows with the distance
+// from the GPU's origin, which the render origin keeps near the camera (docs/architecture.md §8.29): 1e-4 of it lit
+// crevices 3 cm deep 300 m out, and changed their light where the origin moved.
 float3 OffsetRayOrigin(float3 p, float3 n)
 {
-    float scale = 1e-4f * (1.0f + MaxComponent(abs(p)));
+    float scale = 1e-4f + 1e-5f * MaxComponent(abs(p));
     return p + n * scale;
 }
 
@@ -470,8 +477,27 @@ float WidenRoughness(float roughness, float add)
     return saturate(sqrt(sqrt(alpha * alpha + add)));
 }
 
+// Grass blades of the rasterized first surface (GrassShared.h): not scene instances, made again from their ids.
+#ifndef AIR_PT_GRASS
+#define AIR_PT_GRASS 0
+#endif
+#if AIR_PT_GRASS
+#include "GrassSurface.hlsli"
+#endif
+
 Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, uint textures)
 {
+#if AIR_PT_GRASS
+    if (IsGrassHit(hit.instance))
+    {
+        Surface grass = LoadGrassSurface(hit, rayDirection);
+        if ((params.flags & kFlagFurnace) != 0u)
+        {
+            grass.material.baseColor = float3(1.0f, 1.0f, 1.0f); // as every material below (the blades lost 60%)
+        }
+        return grass;
+    }
+#endif
     InstanceData instance = LoadInstance(hit.instance);
     Vertex v0;
     Vertex v1;
@@ -497,6 +523,7 @@ Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, u
     s.shadingNormal = dot(ns, s.geometricNormal) < 0.0f ? -ns : ns;
 
     MaterialData m = LoadMaterial(materialIndex);
+    s.translucency = m.translucency;
     s.material.baseColor = m.baseColor;
     s.material.roughness = m.roughness;
     s.material.metallic = m.metallic;
@@ -513,6 +540,20 @@ Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, u
     s.material.coatSeed = Pcg(hit.instance * 0x9e3779b9u ^ Pcg(hit.primitive ^ Pcg(asuint(hit.barycentrics.x) ^
                                                                                 Pcg(asuint(hit.barycentrics.y) +
                                                                                     params.textureSeed))));
+    if ((instance.flags & kInstanceTerrain) != 0u && textures != kSurfaceGeometry)
+    {
+        // The terrain's layers, baked into its virtual texture (docs/architecture.md §8.30): at the camera's
+        // footprint for its first surface in real time (the finest level there when accumulating), coarse deeper.
+        float slant = max(abs(dot(rayDirection, s.geometricNormal)), 1.0f / 16.0f);
+        float footprint = textures == kSurfaceDetail ? hit.t * params.pixelSpread / sqrt(slant) : 0.0f;
+        float3 n = s.shadingNormal;
+        if (TerrainMaterialSample(instance, s.position, footprint, textures == kSurfaceCoarse, s.material.baseColor,
+                                  s.material.roughness, n) &&
+            dot(n, s.geometricNormal) > 0.0f)
+        {
+            s.shadingNormal = n;
+        }
+    }
     if (m.textureSet != kInvalidIndex && textures != kSurfaceGeometry)
     {
         // The textures at the hit's texture coordinates: at level 0 (a path has no footprint to filter by; the
@@ -522,6 +563,7 @@ Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, u
         float2 uv2 = float2(v2.u, v2.v) * m.uvScale;
         TextureSetData set = LoadTextureSet(params.textureSets, m.textureSet);
         float2 uv = uv0 * b0 + uv1 * b1 + uv2 * b2;
+        uv.x += frontFace ? 0.0f : m.undersideOffset; // a leaf's underside beside its upper side
         float2 d1 = uv1 - uv0;
         float2 d2 = uv2 - uv0;
         float det = d1.x * d2.y - d1.y * d2.x;
@@ -1502,15 +1544,31 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
         {
             float2 uSun = Rand2(seed);
             float3 wi = SampleSunDirection(params.sky, uSun);
-            if (dot(wi, ng) > 0.0f)
+            // Through a thin leaf from behind (Surface::translucency): diffuse transmission, which the BSDF never
+            // samples (its MIS weight is 1).
+            bool through = dot(wi, ng) <= 0.0f && s.translucency > 0.0f;
+            if (dot(wi, ng) > 0.0f || through)
             {
-                BsdfEval e = EvaluateSurfaceBsdf(s.material, woLocal, ngLocal, ToLocal(frame, wi));
-                float visible = any(e.fCos) ? SunVisibility(rayOrigin, wi, ng, bounce) : 0.0f;
+                BsdfEval e;
+                float3 sunOrigin = rayOrigin;
+                if (through)
+                {
+                    float mu = abs(dot(wi, s.shadingNormal));
+                    e.fCos = LeafTransmittance(s.material, s.translucency, mu) * (kInvPi * mu);
+                    e.fCosDiffuse = e.fCos;
+                    e.pdf = 0.0f;
+                    sunOrigin = OffsetRayOrigin(s.position, -ng);
+                }
+                else
+                {
+                    e = EvaluateSurfaceBsdf(s.material, woLocal, ngLocal, ToLocal(frame, wi));
+                }
+                float visible = any(e.fCos) ? SunVisibility(sunOrigin, wi, through ? -ng : ng, bounce) : 0.0f;
                 if (visible > 0.0f)
                 {
                     // One estimate after the other: the operands of * are unsequenced in C++.
-                    float transmittance = visible * CloudSunTransmittance(params, rayOrigin, wi, seed);
-                    transmittance *= SunTransmittance(params, rayOrigin, wi, seed);
+                    float transmittance = visible * CloudSunTransmittance(params, sunOrigin, wi, seed);
+                    transmittance *= SunTransmittance(params, sunOrigin, wi, seed);
                     float3 sunRadiance = params.sky.sunRadiance * transmittance;
                     float weight = PowerHeuristic(sunPdf, e.pdf);
                     float3 contribution = throughput * e.fCos * sunRadiance * (weight / sunPdf);

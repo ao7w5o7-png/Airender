@@ -11,9 +11,10 @@
 //                   [--vram-budget MIB]   (caps the video memory budget the memory kept for reuse follows)
 //                   [--no-tight-alignment]   (D3D12: pack small buffers, the fallback without driver support)
 //                   [--no-clustered-geometry]   (D3D12: no DXR clustered geometry: clustered scenes cannot load)
+//                   [--no-opacity-micromaps]   (D3D12: cutouts without opacity micromaps, to compare)
 //                   [--gpu-validation]   (D3D12 GPU-based validation, slow)
 //                   [--crash-dumps off|on|full]   (D3D12: what a GPU crash leaves in out/crashes, .dxdmp)
-//                   [--scene NAME] [--output image.pfm|image.ppm]   (aircli scenes lists them)
+//                   [--scene NAME] [--output image.pfm|image.ppm]   (aircli scenes lists them; test scenes by name)
 //                   [--output-frames N]   (also the N - 1 frames before the last: image.<frame>.pfm)
 //                   [--camera-motion RIGHT,UP,FORWARD[,YAW[,PITCH[,FRAMES[,START]]]]]   (every frame: metres,
 //                                    degrees; FRAMES: only so many, then still; START: still for so many first)
@@ -25,13 +26,29 @@
 //                   [--volume-at X,Y,Z[,SIZE]]...   (smoke or clouds of voxels among the surfaces)
 //                   [--neural-textures off|load|sample[,BPP[,STEPS]]] [--ntc-cache DIR]   (LibNTC)
 //                   [--model FILE[,X,Y,Z[,HEIGHT[,YAW]]]]...   (a glTF, FBX or OBJ model into the scene)
-//                   [--lod-error PIXELS[,SHADOW_PIXELS[,OFFSCREEN_SCALE]]] [--cluster-memory GEOMETRY_MIB[,CLAS_MIB]]
-//                   [--stream-frames N]   (clustered meshes: level of detail error in the view, in pixels of
-//                                    the render height; of the shadow maps' casters, of the output height;
-//                                    how much coarser out of view; pools; frames rendered first while their
-//                                    detail streams in, 0: none)
+//                   [--cluster-meshes [--cluster-cache FILE]]   (the scene's meshes as clustered meshes)
+//                   [--lod-error PIXELS[,SHADOW_PIXELS[,OFFSCREEN_SCALE[,MOTION]]]]
+//                   [--cluster-memory GEOMETRY_MIB[,CLAS_MIB]]
+//                   [--stream-frames N] [--detail-error METRES]   (clustered meshes: level of detail error in
+//                                    the view, in pixels of the render height; of the shadow maps' casters, of the
+//                                    output height; how much coarser out of view; the share of a frame's motion
+//                                    below which a moving camera streams nothing in, 0: off; pools; frames rendered
+//                                    first while their detail streams in, 0: none; the world error where leaves
+//                                    rest, 0: off)
+//                   [--partitioned-tlas]   (clustered meshes: a TLAS changed in place, not built anew)
+//                   [--no-direct-storage]   (clustered meshes: tasks read the cache file, not DirectStorage)
+//                   [--shared-levels N[,TRIANGLES[,PER_INSTANCE]]]   (clustered meshes: levels of detail instances
+//                                          share, per mesh: TRIANGLES at most, PER_INSTANCE per instance of the mesh)
+//                   [--world-size KM] [--world-fixed]   (worlds of cells: prop_world KM x KM kilometres; the cells
+//                                    near the camera as fixed instances, without streaming)
+//                   [--world-hlod on|off] [--world-drop PIXELS]   (prop_world: its cells' HLODs, off; instances
+//                                    smaller than PIXELS to twice that leave the TLAS, 1; 0: none)
+//                   [--world-offset X,Y,Z] [--origin-reach METRES]   (the scene X,Y,Z metres from the world's zero;
+//                                    the render origin follows the camera beyond METRES, 1024; 0: the world's zero)
+//                   [--terrain-memory NODES[,PAGES_MIB]]   (a terrain's pools: clusters resident, height pages; the
+//                                          clustered meshes' memory-driven scale is the terrain's too)
 //   aircli features                         list available features and their parameters (JSON)
-//   aircli scenes                           list built-in scenes and their sizes (JSON)
+//   aircli scenes                           list the scenes (not the test scenes) and their sizes (JSON)
 //   aircli reference --output image.pfm [--scene NAME] [--width W] [--height H] [--spp N] [--bounces N]
 //                    [--furnace] [--no-nee] [--light-tree-bounces N] [--sun E,A] [--aerosols D]
 //                    [--clouds C[,B,T]] [--clouds-exact] [--cirrus C[,A,D]] [--cloud-events N] [--camera ...]
@@ -88,6 +105,7 @@
 #include "air/renderer/SceneFiles.h"
 #include "air/renderer/Transfer.h"
 #include "air/renderer/Vdb.h"
+#include "air/renderer/World.h"
 #include "air/rhi/RHIDevice.h"
 
 #include <algorithm>
@@ -132,6 +150,7 @@ int Usage()
         "                [--html profile.html]\n"
         "                [--no-tight-alignment]   (D3D12: pack small buffers, the fallback without driver support)\n"
         "                [--no-clustered-geometry]   (D3D12: without DXR clustered geometry)\n"
+        "                [--no-opacity-micromaps]   (D3D12: cutouts without opacity micromaps, to compare)\n"
         "                [--gpu-validation]   (D3D12 GPU-based validation, slow)\n"
         "                [--crash-dumps off|on|full]   (D3D12: GPU crash dumps in out/crashes, .dxdmp)\n"
         "                [--scene NAME] [--output image.pfm|image.ppm] [--output-frames N]\n"
@@ -145,8 +164,24 @@ int Usage()
         "                [--volume-grid NAME] [--volume-at X,Y,Z[,SIZE]]...   (smoke or clouds of voxels)\n"
         "                [--neural-textures off|load|sample[,BPP[,STEPS]]] [--ntc-cache DIR]\n"
         "                [--model FILE[,X,Y,Z[,HEIGHT[,YAW]]]]...   (glTF, FBX, OBJ)\n"
-        "                [--lod-error PIXELS[,SHADOW_PIXELS[,OFFSCREEN_SCALE]]]\n"
+        "                [--cluster-meshes [--cluster-cache FILE]]   (the scene's meshes as clustered meshes)\n"
+        "                [--wind SPEED[,HEADING[,GUSTINESS[,TURBULENCE]]]]   (m/s at 2 m; degrees from +x to +z)\n"
+        "                [--leaves X,Y,Z,RADIUS,COUNT[,SEED]]...   (dry leaves dropped onto the scene) [--walker]\n"
+        "                [--balls N] [--throw X,Y,Z,VX,VY,VZ[,RADIUS[,FRAME]]]... [--sim-step SECONDS]\n"
+        "                [--walker-path X0,Y0,Z0,X1,Y1,Z1[,SPEED[,FRAME]]]   (the walker's eyes; m/s, 1.4)\n"
+        "                [--leaf-dump FILE.csv]   (every leaf's state after the last frame)\n"
+        "                [--lod-error PIXELS[,SHADOW_PIXELS[,OFFSCREEN_SCALE[,MOTION]]]]\n"
         "                [--cluster-memory GEOMETRY_MIB[,CLAS_MIB]] [--stream-frames N]\n"
+        "                [--detail-error METRES]   (clustered geometry where leaves rest; 0: off)\n"
+        "                [--partitioned-tlas]   (clustered geometry: a TLAS changed in place; traces slower)\n"
+        "                [--no-direct-storage]   (clustered geometry: tasks read the cache file, CPU decompression)\n"
+        "                [--shared-levels N[,TRIANGLES[,PER_INSTANCE]]]   (levels of detail a mesh's instances share)\n"
+        "                [--world-size KM] [--world-fixed]   (prop_world's size; the cells near the camera, fixed)\n"
+        "                [--world-hlod on|off] [--world-drop PIXELS]   (prop_world's HLODs, off; instances smaller\n"
+        "                                 than PIXELS to twice that out of the TLAS, 1; 0: none)\n"
+        "                [--world-offset X,Y,Z] [--origin-reach METRES]   (the scene's place in the world; the render\n"
+        "                                 origin follows the camera beyond METRES, 1024; 0: at the world's zero)\n"
+        "                [--terrain-memory NODES[,PAGES_MIB]]   (a terrain's resident clusters and height pages)\n"
         "  aircli reference --output image.pfm [--scene NAME] [--width W] [--height H] [--spp N]\n"
         "                [--bounces N] [--furnace] [--no-nee] [--light-tree-bounces N]\n"
         "                [--sun ELEVATION,AZIMUTH] [--aerosols DEPTH]\n"
@@ -238,6 +273,30 @@ int CommandFeatures()
 // scenes
 // ---------------------------------------------------------------------------
 // A scene's size and lights.
+// A world's streaming (renderer::WorldStats): its cells and instances, this frame's changes.
+json::Value WorldJson(const renderer::WorldStats& s)
+{
+    json::Value w = json::Value::MakeObject();
+    w["cellsLoaded"] = u64(s.cellsLoaded);
+    w["cellsPending"] = u64(s.cellsPending);
+    w["cellsMaking"] = u64(s.cellsMaking);
+    w["instances"] = u64(s.instances);
+    w["instanceCapacity"] = u64(s.instanceCapacity);
+    w["instancesAdded"] = u64(s.instancesAdded);
+    w["instancesRemoved"] = u64(s.instancesRemoved);
+    w["hlods"] = u64(s.hlods);
+    w["instancesHidden"] = u64(s.instancesHidden);
+    w["instancesDropped"] = u64(s.instancesDropped);
+    w["instancesTraced"] = u64(s.instancesTraced);
+    w["cellsStarted"] = u64(s.cellsStarted);
+    w["cellsDropped"] = u64(s.cellsDropped);
+    w["totalCellsMade"] = s.totalCellsMade;
+    w["totalCellsDropped"] = s.totalCellsDropped;
+    w["poolFull"] = s.poolFull;
+    w["cpuMs"] = s.cpuMilliseconds;
+    return w;
+}
+
 json::Value DescribeScene(const std::string& name, const renderer::SceneDesc& desc)
 {
     u64 triangles = 0;
@@ -275,16 +334,14 @@ json::Value DescribeScene(const std::string& name, const renderer::SceneDesc& de
 int CommandScenes()
 {
     json::Value out = json::Value::MakeArray();
-    for (const std::string& name : renderer::BuiltinSceneNames())
+    for (const std::string& name : renderer::SceneNames())
     {
-        const std::optional<renderer::SceneDesc> found = renderer::MakeBuiltinScene(name);
-        AIR_CHECK(found.has_value(), "scene '{}' is listed but cannot be made", name);
-        out.Push(DescribeScene(name, *found));
-    }
-    // The file scenes (SceneFiles.h): loaded when their assets are there (seconds each), else what is
-    // missing.
-    for (const std::string& name : renderer::FileSceneNames())
-    {
+        if (const std::optional<renderer::SceneDesc> builtin = renderer::MakeBuiltinScene(name))
+        {
+            out.Push(DescribeScene(name, *builtin));
+            continue;
+        }
+        // A file scene (SceneFiles.h): loaded when its assets are there (seconds), else what is missing.
         std::string problem;
         const std::optional<renderer::SceneDesc> found = renderer::MakeFileScene(name, &problem);
         json::Value item = found ? DescribeScene(name, *found) : json::Value::MakeObject();
@@ -320,7 +377,21 @@ int CommandScenes()
 //   directory in the temporary files; "" keeps none);
 //   --model FILE[,X,Y,Z[,HEIGHT[,YAW]]] adds a model file (glTF, FBX, OBJ; SceneFiles.h) standing on the
 //   point (the origin), HEIGHT metres tall (its own size: 0), turned YAW degrees about +y; repeated for
-//   several.
+//   several; --cluster-meshes (render) makes the scene's mesh instances, the models' among them, clustered meshes
+//   (ClusterSceneMeshes: textures, normal maps and cutouts included), kept in --cluster-cache FILE if given.
+// Its dynamics (Dynamics.h, docs/architecture.md §8.28; the GPU simulates them, render only):
+//   --wind SPEED[,HEADING[,GUSTINESS[,TURBULENCE]]] the wind (m/s at 2 m above the ground, degrees from +x
+//   towards +z, Wind.h); --leaves X,Y,Z,RADIUS,COUNT[,SEED] drops COUNT dry leaves from height Y onto what lies
+//   below a disc of RADIUS metres around (X, Z), repeated for several; --walker puts walking feet under the
+//   camera; --balls N adds balls to throw (render --throw); render --walker-path X0,Y0,Z0,X1,Y1,Z1[,SPEED[,FRAME]]
+//   walks them from under the first point to under the second at SPEED m/s of simulated time (1.4), from frame
+//   FRAME on (0), whatever the camera does: a still camera watches the feet.
+// A world of cells (World.h, docs/architecture.md §8.29): --world-size KM makes prop_world KM x KM kilometres;
+// --world-fixed makes the cells within reach of the camera fixed clustered instances (the world without streaming).
+// --world-hlod on makes it with its cells' HLODs (PropWorldOptions::hlod, off), --world-drop PIXELS sets the size under
+// which its instances leave the TLAS (WorldDesc::dropPixels; 0: never).
+// --world-offset X,Y,Z puts the scene that far from the world's zero (SceneDesc::origin): the GPU sees it relative to
+// the render origin near the camera (or, with --origin-reach 0, relative to the world's zero).
 struct SceneOptions
 {
     std::optional<std::pair<float, float>> sun;
@@ -338,11 +409,57 @@ struct SceneOptions
     };
     std::vector<VolumeOption> volumes;
     std::vector<std::vector<std::string>> models;
+    bool clusterMeshes = false;
+    std::string clusterCache;
     renderer::NeuralTextureOptions neural;
+    std::vector<std::string> wind;
+    std::vector<std::vector<std::string>> leaves;
+    u32 balls = 0;
+    bool walker = false;
+    std::optional<float> worldSize;
+    bool worldFixed = false;
+    std::optional<bool> worldHlod;
+    std::optional<float> worldDrop;
+    std::optional<renderer::WorldPosition> worldOffset;
 
     // True when `arg` was one of these options.
     bool Parse(std::string_view arg, Args& args)
     {
+        if (arg == "--world-offset")
+        {
+            const std::vector<std::string> v = Split(args.Next(), ',');
+            if (v.size() == 3)
+            {
+                worldOffset = renderer::WorldPosition{std::stod(v[0]), std::stod(v[1]), std::stod(v[2])};
+            }
+            else
+            {
+                args.error = true;
+            }
+            return true;
+        }
+        if (arg == "--world-size")
+        {
+            worldSize = std::stof(std::string(args.Next()));
+            return true;
+        }
+        if (arg == "--world-fixed")
+        {
+            worldFixed = true;
+            return true;
+        }
+        if (arg == "--world-hlod")
+        {
+            const std::string_view v = args.Next();
+            worldHlod = v != "off" && v != "0";
+            args.error = args.error || (v != "on" && v != "off" && v != "1" && v != "0");
+            return true;
+        }
+        if (arg == "--world-drop")
+        {
+            worldDrop = std::stof(std::string(args.Next()));
+            return true;
+        }
         if (arg == "--neural-textures")
         {
             const std::vector<std::string> spec = Split(args.Next(), ',');
@@ -415,6 +532,36 @@ struct SceneOptions
             models.push_back(Split(args.Next(), ','));
             return true;
         }
+        if (arg == "--cluster-meshes")
+        {
+            clusterMeshes = true;
+            return true;
+        }
+        if (arg == "--cluster-cache")
+        {
+            clusterCache = std::string(args.Next());
+            return true;
+        }
+        if (arg == "--wind")
+        {
+            wind = Split(args.Next(), ',');
+            return true;
+        }
+        if (arg == "--leaves")
+        {
+            leaves.push_back(Split(args.Next(), ','));
+            return true;
+        }
+        if (arg == "--balls")
+        {
+            balls = u32(std::stoul(std::string(args.Next())));
+            return true;
+        }
+        if (arg == "--walker")
+        {
+            walker = true;
+            return true;
+        }
         if (arg == "--volume")
         {
             if (volumes.empty() || !volumes.back().spec.empty())
@@ -443,6 +590,27 @@ struct SceneOptions
         return false;
     }
 
+    // The scene by name (--world-size, --world-hlod, --world-drop: prop_world so made; --world-fixed: without the
+    // HLODs, which only streamed cells show).
+    std::optional<renderer::SceneDesc> MakeScene(const std::string& name, std::string* error) const
+    {
+        const bool fixedPropWorld = worldFixed && name == "prop_world";
+        if (!worldSize && !worldHlod && !worldDrop && !fixedPropWorld)
+        {
+            return renderer::MakeScene(name, error);
+        }
+        if (name != "prop_world")
+        {
+            *error = "--world-size, --world-hlod, --world-drop: only prop_world is made with options";
+            return std::nullopt;
+        }
+        renderer::PropWorldOptions options;
+        options.sizeKm = worldSize.value_or(options.sizeKm);
+        options.hlod = worldHlod.value_or(options.hlod) && !fixedPropWorld;
+        options.dropPixels = worldDrop.value_or(options.dropPixels);
+        return renderer::MakePropWorld(options);
+    }
+
     // False (logged) when a model cannot be read.
     bool AddModels(renderer::SceneDesc& scene) const
     {
@@ -461,6 +629,24 @@ struct SceneOptions
             const float size = model->boundsMax.y - model->boundsMin.y;
             renderer::PlaceModel(scene, *model, height > 0.0f && size > 0.0f ? height / size : 1.0f, value(5, 0.0f),
                                  {value(1, 0.0f), value(2, 0.0f), value(3, 0.0f)});
+        }
+        return true;
+    }
+
+    // --cluster-meshes: the scene's mesh instances become clustered meshes. False (logged) when they cannot.
+    bool ClusterMeshes(renderer::SceneDesc& scene) const
+    {
+        if (!clusterMeshes)
+        {
+            return true;
+        }
+        renderer::ClusterMeshOptions options;
+        options.cache = clusterCache;
+        std::string problem;
+        if (!renderer::ClusterSceneMeshes(scene, options, &problem))
+        {
+            AIR_LOG(Error, "aircli", "--cluster-meshes: {}", problem);
+            return false;
         }
         return true;
     }
@@ -574,6 +760,65 @@ struct SceneOptions
             }
         }
         scene.volumes.resize(std::min<size_t>(scene.volumes.size(), gpu::kMaxVolumes));
+        if (worldFixed)
+        {
+            const hlsl::float3 eye = scene.camera.position;
+            renderer::FlattenWorld(scene, {eye.x, eye.y, eye.z});
+        }
+        if (worldOffset)
+        {
+            scene.origin = *worldOffset;
+        }
+    }
+
+    bool HasDynamics() const { return !wind.empty() || !leaves.empty() || balls > 0 || walker; }
+
+    // The dynamics' options: false (logged) when they cannot be applied.
+    bool ApplyDynamics(renderer::SceneDesc& scene) const
+    {
+        renderer::Dynamics& d = scene.dynamics;
+        if (!wind.empty())
+        {
+            d.wind.speed = std::stof(wind[0]);
+            if (wind.size() >= 2)
+            {
+                d.wind.heading = std::stof(wind[1]);
+            }
+            if (wind.size() >= 3)
+            {
+                d.wind.gustiness = std::stof(wind[2]);
+            }
+            if (wind.size() >= 4)
+            {
+                d.wind.turbulence = std::stof(wind[3]);
+            }
+        }
+        d.walker = d.walker || walker;
+        if (!leaves.empty())
+        {
+            if (d.leafCount > 0 && u64(d.firstLeaf) + d.leafCount != scene.instances.size())
+            {
+                AIR_LOG(Error, "aircli", "--leaves: the leaves of scene '{}' are not its last instances", scene.name);
+                return false;
+            }
+            const renderer::LeafKinds kinds = renderer::AddLeafKinds(scene);
+            for (const std::vector<std::string>& spec : leaves)
+            {
+                if (spec.size() < 5)
+                {
+                    AIR_LOG(Error, "aircli", "--leaves expects X,Y,Z,RADIUS,COUNT[,SEED]");
+                    return false;
+                }
+                renderer::ScatterLeaves(scene, kinds, {std::stof(spec[0]), std::stof(spec[1]), std::stof(spec[2])},
+                                        std::stof(spec[3]), u32(std::stoul(spec[4])),
+                                        spec.size() >= 6 ? u32(std::stoul(spec[5])) : 1u);
+            }
+        }
+        if (balls > 0)
+        {
+            renderer::AddBalls(scene, balls);
+        }
+        return true;
     }
 
     // Neural texture compression of the scene's texture sets (--neural-textures), its results in
@@ -730,11 +975,29 @@ int CommandReference(Args& args)
     {
         return Usage();
     }
+    if (scene->terrain)
+    {
+        // Its clusters are made on the GPU (docs/architecture.md §8.30): the reference renders a plain mesh of it.
+        AIR_LOG(
+            Error, "aircli",
+            "reference: scene '{}' has a terrain, which only the GPU draws (render terrain_patch_mesh, a plain mesh "
+            "of terrain_patch's samples)",
+            sceneName);
+        return kExitUsage;
+    }
     if (!sceneOptions.AddModels(*scene))
     {
         return kExitUsage;
     }
     sceneOptions.Apply(*scene);
+    if (sceneOptions.clusterMeshes)
+    {
+        AIR_LOG(Warning, "aircli", "reference: --cluster-meshes is left out (it reads no clustered meshes)");
+    }
+    if (sceneOptions.HasDynamics())
+    {
+        AIR_LOG(Warning, "aircli", "reference: the dynamics' options are left out (only the GPU simulates them)");
+    }
     if (!sceneOptions.ApplyNeuralTextures(*scene, nullptr))
     {
         return kExitUsage;
@@ -1050,6 +1313,47 @@ int CommandTriangleSizes(Args& args)
 // Per level of detail (group depth) of each of `meshes`: groups, triangles, the errors at which the groups give
 // way to their simplified versions, and how far the clusters' normals lean from their triangles' faces (area
 // weighted, degrees): a normal leaning far over a large triangle shades it as a dark or bright wedge.
+// The terrain's streaming and cut (docs/architecture.md §8.30): `frame` the counts of one frame, else the pools.
+json::Value TerrainJson(const renderer::TerrainStats& s, bool frame)
+{
+    json::Value t = json::Value::MakeObject();
+    t["nodes"] = u64(s.nodes);
+    t["triangles"] = s.triangles;
+    t["lodScale"] = double(s.lodScale);
+    t["neededFill"] = double(s.neededFill);
+    t["made"] = u64(s.madeThisFrame);
+    t["restitched"] = u64(s.restitched);
+    t["left"] = u64(s.leftThisFrame);
+    t["resting"] = u64(s.restingSlots);
+    t["built"] = s.built;
+    t["pagesUploaded"] = u64(s.pagesUploaded);
+    t["pagesEvicted"] = u64(s.pagesEvicted);
+    t["pagesWanted"] = u64(s.pagesWanted);
+    t["bakedTiles"] = u64(s.bakedTiles);
+    t["pendingTiles"] = u64(s.pendingTiles);
+    t["cpuMs"] = s.cpuMs;
+    if (!frame)
+    {
+        json::Value levels = json::Value::MakeArray();
+        for (u32 count : s.levels)
+        {
+            levels.Push(u64(count));
+        }
+        t["levels"] = std::move(levels);
+        t["visited"] = u64(s.visited);
+        t["forced"] = u64(s.forced);
+        t["slotFill"] = double(s.slotFill);
+        t["residentPages"] = u64(s.residentPages);
+        t["pageCapacity"] = u64(s.pageCapacity);
+        t["pagePoolBytes"] = s.pagePoolBytes;
+        t["vertexPoolBytes"] = s.vertexPoolBytes;
+        t["clasPoolBytes"] = s.clasPoolBytes;
+        t["blasBytes"] = s.blasBytes;
+        t["virtualTextureBytes"] = s.vtBytes;
+    }
+    return t;
+}
+
 json::Value ClusterLevelStats(const renderer::ClusterGeometry& geometry, std::span<const u32> meshes)
 {
     struct Level
@@ -1061,8 +1365,9 @@ json::Value ClusterLevelStats(const renderer::ClusterGeometry& geometry, std::sp
         std::vector<float> errors;
         double area = 0.0;
         double lean = 0.0;
-        double over[3] = {}; // area leaning over 30, 60, 90 degrees
-        double flat = 0.0;   // area of the corners that take their face's normal (across a crease)
+        double over[3] = {};           // area leaning over 30, 60, 90 degrees
+        double flat = 0.0;             // area of the corners that take their face's normal (across a crease)
+        std::vector<double> partAreas; // m^2 per part: leaf cards keep theirs from level to level
     };
     json::Value list = json::Value::MakeArray();
     for (const u32 index : meshes)
@@ -1108,6 +1413,8 @@ json::Value ClusterLevelStats(const renderer::ClusterGeometry& geometry, std::sp
                     {
                         continue;
                     }
+                    l.partAreas.resize(std::max<size_t>(l.partAreas.size(), r.part + 1));
+                    l.partAreas[r.part] += area;
                     const hlsl::float3 face = hlsl::normalize(n);
                     const u8 flags = bytes[r.indexOffset + r.triangleCount * 3u + t]; // corners taking the face's
                     for (u32 k = 0; k < 3; ++k)
@@ -1151,6 +1458,12 @@ json::Value ClusterLevelStats(const renderer::ClusterGeometry& geometry, std::sp
             item["areaLeaningOver60"] = l.over[1] / area;
             item["areaLeaningOver90"] = l.over[2] / area;
             item["areaFlat"] = l.flat / area;
+            json::Value parts = json::Value::MakeArray();
+            for (const double a : l.partAreas)
+            {
+                parts.Push(a);
+            }
+            item["partAreas"] = std::move(parts);
             depths.Push(std::move(item));
         }
         json::Value item = json::Value::MakeObject();
@@ -1235,10 +1548,12 @@ int CommandClusters(Args& args)
     u64 nodes = 0;
     u32 maxDepth = 0;
     u64 maxGroupBytes = 0;
+    u64 textured = 0;
     for (const renderer::ClusteredMesh& m : geometry.meshes)
     {
         original += m.originalTriangles;
         nodes += m.nodes.size();
+        textured += u64(std::ranges::count_if(m.clusters, [](const renderer::ClusterRecord& r) { return r.HasUvs(); }));
         for (const renderer::ClusterGroup& g : m.groups)
         {
             triangles += g.triangleCount;
@@ -1268,15 +1583,23 @@ int CommandClusters(Args& args)
     out["coarsestTriangles"] = coarsestTriangles;
     out["geometryBytes"] = geometry.GeometryBytes();
     out["largestGroupBytes"] = maxGroupBytes;
+    out["texturedClusters"] = textured; // with texture coordinates (gpu::kClusterUvs)
     if (imported->built)
     {
-        // Groups whose simplification moved the surface further than the simplifier estimated.
+        // Groups whose simplification moved the surface (or, of those, its texture) further than the simplifier
+        // estimated; the texture coordinates' largest quantization error.
         u64 raised = 0;
+        u64 textureRaised = 0;
+        float uvError = 0.0f;
         for (const renderer::ClusteredMesh& m : geometry.meshes)
         {
             raised += m.errorsRaised;
+            textureRaised += m.textureErrorsRaised;
+            uvError = std::max(uvError, m.uvError);
         }
         out["errorsRaised"] = raised;
+        out["textureErrorsRaised"] = textureRaised;
+        out["uvError"] = double(uvError);
     }
     if (checkGroups > 0)
     {
@@ -1691,6 +2014,7 @@ int CommandRender(Args& args)
     bool validation = true;
     bool tightAlignment = true;
     bool clusteredGeometry = true;
+    bool opacityMicromaps = true;
     bool gpuValidation = false;
     rhi::CrashDumps crashDumps = rhi::CrashDumps::On;
     u32 frames = 4;
@@ -1706,12 +2030,34 @@ int CommandRender(Args& args)
     // Per frame: metres right, up, forward; degrees of yaw, pitch; then the frames it moves for (0: all) and the
     // frames it stands still before (what a move does to a converged image, not to one still starting).
     std::vector<float> cameraMotion;
+    // Balls thrown (Scene::Throw) before a frame, and the seconds of simulation per frame.
+    struct Throw
+    {
+        hlsl::float3 position{};
+        hlsl::float3 velocity{};
+        float radius = 0.11f;
+        u32 frame = 0;
+    };
+    std::vector<Throw> throws;
+    float simStep = 1.0f / 60.0f;
+    // --walker-path: the walker's eyes from `from` to `to` at `speed` m/s, from frame `start` on.
+    struct WalkerPath
+    {
+        hlsl::float3 from{};
+        hlsl::float3 to{};
+        float speed = 1.4f;
+        u32 start = 0;
+    };
+    std::optional<WalkerPath> walkerPath;
+    std::filesystem::path leafDump; // --leaf-dump: every leaf's state after the last frame, as CSV
     SceneOptions sceneOptions;
     bool dumpCommands = false;
     u32 allocSites = 0;        // --alloc-sites: the last frame's busiest allocation call sites
     u64 videoMemoryBudget = 0; // --vram-budget
     renderer::ClusterSettings clusterSettings;
+    renderer::TerrainSettings terrainSettings;
     u32 streamFrames = 600; // --stream-frames: at most this many frames to let clustered meshes stream in
+    double originReach = renderer::Scene::kOriginStep; // --origin-reach: metres before the render origin follows
 
     while (!args.Done())
     {
@@ -1733,6 +2079,10 @@ int CommandRender(Args& args)
             {
                 clusterSettings.offscreenLodScale = std::stof(pixels[2]);
             }
+            if (pixels.size() > 3)
+            {
+                clusterSettings.motionLod = std::stof(pixels[3]); // 0: the requests ignore the camera's motion
+            }
         }
         else if (arg == "--cluster-memory")
         {
@@ -1745,9 +2095,86 @@ int CommandRender(Args& args)
         {
             streamFrames = u32(std::stoul(std::string(args.Next())));
         }
+        else if (arg == "--origin-reach")
+        {
+            originReach = std::stod(std::string(args.Next()));
+        }
+        else if (arg == "--terrain-memory")
+        {
+            const std::vector<std::string> sizes = Split(args.Next(), ',');
+            terrainSettings.maxNodes = std::max(u32(std::stoul(sizes[0])), 64u);
+            if (sizes.size() > 1)
+            {
+                terrainSettings.pagePoolBytes = std::max<u64>(std::stoull(sizes[1]), 1) << 20;
+            }
+        }
         else if (arg == "--cluster-validate")
         {
             clusterSettings.validate = true;
+        }
+        else if (arg == "--shared-levels")
+        {
+            const std::vector<std::string> v = Split(args.Next(), ',');
+            clusterSettings.sharedLevels = u32(std::stoul(v[0]));
+            if (v.size() > 1)
+            {
+                clusterSettings.sharedTriangles = u32(std::stoul(v[1]));
+            }
+            if (v.size() > 2)
+            {
+                clusterSettings.sharedTrianglesPerInstance = u32(std::stoul(v[2]));
+            }
+        }
+        else if (arg == "--partitioned-tlas")
+        {
+            clusterSettings.partitionedTlas = true;
+        }
+        else if (arg == "--no-direct-storage")
+        {
+            clusterSettings.fileReads = renderer::ClusterSettings::FileReads::Off;
+        }
+        else if (arg == "--detail-error")
+        {
+            clusterSettings.detailError = std::stof(std::string(args.Next()));
+        }
+        else if (arg == "--throw")
+        {
+            const std::vector<std::string> spec = Split(args.Next(), ',');
+            if (spec.size() < 6)
+            {
+                AIR_LOG(Error, "aircli", "--throw expects X,Y,Z,VX,VY,VZ[,RADIUS[,FRAME]]");
+                return kExitUsage;
+            }
+            Throw t;
+            t.position = {std::stof(spec[0]), std::stof(spec[1]), std::stof(spec[2])};
+            t.velocity = {std::stof(spec[3]), std::stof(spec[4]), std::stof(spec[5])};
+            t.radius = spec.size() >= 7 ? std::stof(spec[6]) : 0.11f;
+            t.frame = spec.size() >= 8 ? u32(std::stoul(spec[7])) : 0u;
+            throws.push_back(t);
+        }
+        else if (arg == "--sim-step")
+        {
+            simStep = std::stof(std::string(args.Next()));
+        }
+        else if (arg == "--leaf-dump")
+        {
+            leafDump = std::string(args.Next());
+        }
+        else if (arg == "--walker-path")
+        {
+            const std::vector<std::string> spec = Split(args.Next(), ',');
+            if (spec.size() < 6)
+            {
+                AIR_LOG(Error, "aircli", "--walker-path expects X0,Y0,Z0,X1,Y1,Z1[,SPEED[,FRAME]]");
+                return kExitUsage;
+            }
+            WalkerPath w;
+            w.from = {std::stof(spec[0]), std::stof(spec[1]), std::stof(spec[2])};
+            w.to = {std::stof(spec[3]), std::stof(spec[4]), std::stof(spec[5])};
+            w.speed = spec.size() >= 7 ? std::stof(spec[6]) : 1.4f;
+            w.start = spec.size() >= 8 ? u32(std::stoul(spec[7])) : 0u;
+            walkerPath = w;
+            sceneOptions.walker = true;
         }
         else if (arg == "--camera-motion")
         {
@@ -1817,6 +2244,10 @@ int CommandRender(Args& args)
         else if (arg == "--no-clustered-geometry")
         {
             clusteredGeometry = false; // D3D12: no DXR clustered geometry (nor its pipeline flags)
+        }
+        else if (arg == "--no-opacity-micromaps")
+        {
+            opacityMicromaps = false; // D3D12: every cutout triangle's candidates reach the alpha test
         }
         else if (arg == "--no-tight-alignment")
         {
@@ -1889,6 +2320,7 @@ int CommandRender(Args& args)
                                      .enableValidation = validation || gpuValidation,
                                      .enableGpuValidation = gpuValidation,
                                      .clusteredGeometry = clusteredGeometry,
+                                     .opacityMicromaps = opacityMicromaps,
                                      .tightAlignment = tightAlignment,
                                      .crashDumps = crashDumps,
                                      .crashDumpDirectory = kCrashDumpDirectory,
@@ -1920,7 +2352,7 @@ int CommandRender(Args& args)
         renderer::RegisterBuiltinFeatures(registry);
         renderer::FrameRunner runner(*device, tasks, desc);
         std::string sceneError;
-        std::optional<renderer::SceneDesc> sceneDesc = renderer::MakeScene(sceneName, &sceneError);
+        std::optional<renderer::SceneDesc> sceneDesc = sceneOptions.MakeScene(sceneName, &sceneError);
         if (!sceneDesc)
         {
             AIR_LOG(Error, "aircli", "{}", sceneError);
@@ -1931,20 +2363,33 @@ int CommandRender(Args& args)
             return kExitUsage;
         }
         sceneOptions.Apply(*sceneDesc);
+        if (!sceneOptions.ApplyDynamics(*sceneDesc) || !sceneOptions.ClusterMeshes(*sceneDesc))
+        {
+            return kExitUsage;
+        }
+        if (!throws.empty() && sceneDesc->dynamics.ballCount == 0)
+        {
+            renderer::AddBalls(*sceneDesc, u32(std::min<size_t>(throws.size(), gpu::kMaxBalls)));
+        }
         if (!sceneOptions.ApplyNeuralTextures(*sceneDesc, &report))
         {
             return kExitUsage;
         }
-        if (!sceneDesc->clusterInstances.empty() && !device->GetCapabilities().clusteredGeometry)
+        if ((!sceneDesc->clusterInstances.empty() || sceneDesc->world || sceneDesc->terrain) &&
+            !device->GetCapabilities().clusteredGeometry)
         {
             AIR_LOG(Error, "aircli",
-                    "scene '{}' has clustered meshes (docs/architecture.md §8.22): they need DXR clustered geometry "
-                    "(D3D12 with the preview Agility SDK, a driver that supports it; not --no-clustered-geometry)",
+                    "scene '{}' has clustered meshes or a terrain (docs/architecture.md §8.22, §8.30): they need DXR "
+                    "clustered geometry (D3D12 with the preview Agility SDK, a driver that supports it; not "
+                    "--no-clustered-geometry)",
                     sceneName);
             return kExitUsage;
         }
-        renderer::Scene scene(*device, std::move(*sceneDesc), clusterSettings);
+        renderer::Scene scene(*device, std::move(*sceneDesc), clusterSettings, terrainSettings);
         renderer::Camera camera = scene.Desc().camera;
+        scene.SetOriginReach(originReach);
+        u32 originMoves = 0;
+        scene.SetTimeStep(simStep);
         report["scene"] = sceneName;
 
         for (const std::string& name : featureNames)
@@ -1997,13 +2442,15 @@ int CommandRender(Args& args)
             return true;
         };
 
-        // Clustered meshes stream their detail in over the first frames: those are rendered before the
-        // measured ones, until nothing is coming in any more (or --stream-frames of them).
+        // Clustered meshes stream their detail in over the first frames (a terrain its pages and clusters): those
+        // are rendered before the measured ones, until nothing is coming in any more (or --stream-frames of them).
         u32 streamed = 0;
         const auto streamStart = std::chrono::steady_clock::now();
-        while (streamFrames > 0 && scene.Get().framePasses && streamed < streamFrames &&
-               (streamed < 4 || scene.IsStreamingClusters()))
+        const bool streams = scene.Get().clustered || scene.Desc().terrain;
+        while (streamFrames > 0 && streams && streamed < streamFrames &&
+               (streamed < 4 || scene.IsStreamingClusters() || scene.IsStreamingTerrain()))
         {
+            originMoves += scene.FollowCamera(camera) ? 1u : 0u;
             scene.Update();
             const renderer::FrameResult result = runner.RenderFrame(scene.Get(), camera);
             for (const std::string& e : result.validationErrors)
@@ -2023,13 +2470,13 @@ int CommandRender(Args& args)
                         s.uploading, s.sizing, s.building, s.requested, s.lodScale, s.neededFill * 100.0f);
             }
         }
-        if (scene.Get().framePasses)
+        if (streams)
         {
             json::Value streaming = json::Value::MakeObject();
             streaming["frames"] = u64(streamed);
             streaming["seconds"] =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - streamStart).count();
-            streaming["settled"] = !scene.IsStreamingClusters();
+            streaming["settled"] = !scene.IsStreamingClusters() && !scene.IsStreamingTerrain();
             report["clusterStreaming"] = std::move(streaming);
         }
 
@@ -2062,6 +2509,29 @@ int CommandRender(Args& args)
                 memory::TakeCallSites(0); // count this frame alone
                 memory::SetCallSiteTracking(true);
             }
+            // (Given in the scene's coordinates: the scene takes them relative to the render origin, like the camera.)
+            const auto local = [&](hlsl::float3 p)
+            { return (renderer::WorldPosition{} + p - scene.RenderOrigin()).ToFloat(); };
+            for (const Throw& t : throws)
+            {
+                if (t.frame == frame && !scene.Throw(local(t.position), t.velocity, t.radius))
+                {
+                    AIR_LOG(Warning, "aircli", "frame {}: the ball was not thrown (no ball free this frame)", frame);
+                }
+            }
+            if (walkerPath)
+            {
+                const hlsl::float3 way = walkerPath->to - walkerPath->from;
+                const float length = hlsl::length(way);
+                const float walked =
+                    std::min(length, float(frame > walkerPath->start ? frame - walkerPath->start : 0u) * simStep *
+                                         walkerPath->speed);
+                scene.SetWalker(true,
+                                local(length > 0.0f ? walkerPath->from + way * (walked / length) : walkerPath->from));
+            }
+            // The render origin follows the camera (docs/architecture.md §8.29): it may move it back by its step.
+            const bool originMoved = scene.FollowCamera(camera);
+            originMoves += originMoved ? 1u : 0u;
             scene.Update();
             renderer::FrameResult result = runner.RenderFrame(scene.Get(), camera);
             if (trackSites)
@@ -2126,24 +2596,131 @@ int CommandRender(Args& args)
                 failed = true;
             }
             json::Value frameJson = result.ToJson();
-            if (scene.Get().framePasses)
+            if (scene.Get().clustered)
             {
                 // Streaming frame by frame (a moving camera's cut catching up; the level of detail's scale).
                 const renderer::ClusterStats s = scene.GetClusterStats();
                 json::Value c = json::Value::MakeObject();
                 c["lodScale"] = double(s.lodScale);
                 c["neededFill"] = double(s.neededFill);
+                // What the requests leave out while the camera moves (ClusterSettings::motionLod): errors below
+                // motionError metres (its translation) and motionPixels pixels (its rotation).
+                c["motionError"] = double(s.motionError);
+                c["motionPixels"] = double(s.motionPixels);
                 c["requested"] = u64(s.requested);
                 c["loading"] = u64(s.loading);
                 c["loaded"] = u64(s.loadedThisFrame);
                 c["evicted"] = u64(s.evictedThisFrame);
+                c["built"] = s.builtThisFrame; // the cluster BLAS and TLAS (else last frame's were kept)
+                // The cluster BLAS of the last feedback: built again (of them in the arena), kept, clusters built.
+                c["blasRebuilt"] = u64(s.blasRebuilt);
+                c["blasArena"] = u64(s.blasArena);
+                c["blasKept"] = u64(s.blasKept);
+                c["blasClusters"] = u64(s.blasRebuiltClusters);
+                c["sharedInstances"] = u64(s.sharedInstances); // took a shared level's BLAS
+                // The partitioned TLAS's operations: instances written, BLAS addresses updated.
+                c["tlasWrites"] = u64(s.tlasWrites);
+                c["tlasUpdates"] = u64(s.tlasUpdates);
                 c["residentTriangles"] = s.residentTriangles;
+                // Streaming's costs: bytes read from the cache and put into the pool, its CPU time, and the loads made
+                // resident (their mean latency from the start of their loads); whether anything still streams.
+                c["readBytes"] = s.readBytesThisFrame;
+                c["uploadedBytes"] = s.uploadedBytesThisFrame;
+                c["streamCpuMs"] = double(s.streamCpuMilliseconds);
+                c["latencyMs"] = double(s.latencyMilliseconds);
+                c["latencyFrames"] = double(s.latencyFrames);
+                c["streaming"] = scene.IsStreamingClusters();
                 frameJson["clusters"] = std::move(c);
+            }
+            if (scene.Desc().world)
+            {
+                json::Value world = WorldJson(scene.GetWorldStats());
+                world["originMoved"] = originMoved;
+                frameJson["world"] = std::move(world);
+            }
+            if (scene.Desc().terrain)
+            {
+                json::Value terrain = TerrainJson(scene.GetTerrainStats(), true);
+                terrain["originMoved"] = originMoved; // the render origin moved before this frame
+                frameJson["terrain"] = std::move(terrain);
+            }
+            if (scene.Desc().dynamics.Any())
+            {
+                // What the simulation counted, read back a few frames late (`frame`: the frame it counted in).
+                const renderer::DynamicsStats s = scene.GetDynamicsStats();
+                json::Value d = json::Value::MakeObject();
+                d["frame"] = s.frame;
+                d["awakeLeaves"] = u64(s.awakeLeaves);
+                d["airborneLeaves"] = u64(s.airborneLeaves);
+                d["movedLeaves"] = u64(s.movedLeaves);
+                d["fastestLeaf"] = double(s.fastestLeaf);
+                frameJson["dynamics"] = std::move(d);
+            }
+            // The sun's virtual shadow pages (pathtracer.virtualShadows), read back a few frames late.
+            if (const renderer::RenderFeature* tracer = runner.FindFeature("pathtracer"))
+            {
+                const json::Value status = tracer->GetStatus();
+                if (const json::Value* pages = status.Find("virtualShadows"))
+                {
+                    frameJson["virtualShadows"] = *pages;
+                }
             }
             frameReports.Push(std::move(frameJson));
         }
         report["frames"] = std::move(frameReports);
-        if (scene.Get().framePasses)
+        if (scene.Desc().dynamics.Any())
+        {
+            const renderer::DynamicsStats s = scene.GetDynamicsStats();
+            json::Value d = json::Value::MakeObject();
+            d["simulated"] = s.simulated;
+            d["frame"] = s.frame;
+            d["simulatedSeconds"] = double(s.simulatedSeconds);
+            d["leaves"] = u64(s.leaves);
+            d["awakeLeaves"] = u64(s.awakeLeaves);
+            d["airborneLeaves"] = u64(s.airborneLeaves);
+            d["movedLeaves"] = u64(s.movedLeaves);
+            d["fastestLeaf"] = double(s.fastestLeaf);
+            // Positions in the scene's coordinates (the GPU's are relative to the render origin).
+            const renderer::WorldPosition origin = scene.RenderOrigin();
+            json::Value balls = json::Value::MakeArray();
+            for (const gpu::BallState& b : s.balls)
+            {
+                json::Value ball = json::Value::MakeObject();
+                ball["thrown"] = b.radius > 0.0f;
+                const renderer::WorldPosition p = origin + b.position;
+                ball["position"] = std::format("{},{},{}", p.x, p.y, p.z);
+                ball["velocity"] = std::format("{},{},{}", b.velocity.x, b.velocity.y, b.velocity.z);
+                ball["asleep"] = (b.flags & gpu::kBodyAsleep) != 0u;
+                ball["lost"] = (b.flags & gpu::kBodyLost) != 0u;
+                balls.Push(std::move(ball));
+            }
+            d["balls"] = std::move(balls);
+            const renderer::Wind& w = scene.Desc().dynamics.wind;
+            d["wind"] = std::format("{},{},{},{}", w.speed, w.heading, w.gustiness, w.turbulence);
+            d["walker"] = scene.Desc().dynamics.walker;
+            report["dynamics"] = std::move(d);
+            if (!leafDump.empty())
+            {
+                std::ofstream csv(leafDump);
+                csv << "leaf,x,y,z,vx,vy,vz,speed,still,asleep,contact,lost\n";
+                const std::vector<gpu::LeafState> leaves = scene.ReadLeaves();
+                for (size_t i = 0; i < leaves.size(); ++i)
+                {
+                    const gpu::LeafState& l = leaves[i];
+                    const renderer::WorldPosition p = origin + l.position;
+                    csv << std::format("{},{},{},{},{},{},{},{},{},{},{},{}\n", i, p.x, p.y, p.z, l.velocity.x,
+                                       l.velocity.y, l.velocity.z, hlsl::length(l.velocity), l.still,
+                                       (l.flags & gpu::kBodyAsleep) != 0, (l.flags & gpu::kBodyContact) != 0,
+                                       (l.flags & gpu::kBodyLost) != 0);
+                }
+                AIR_LOG(Info, "aircli", "wrote {} ({} leaves)", leafDump.string(), leaves.size());
+            }
+            if (!s.simulated)
+            {
+                AIR_LOG(Warning, "aircli", "the dynamics are not simulated here (they need ray tracing, D3D12)");
+            }
+        }
+        if (scene.Get().clustered)
         {
             const renderer::ClusterStats s = scene.GetClusterStats();
             json::Value c = json::Value::MakeObject();
@@ -2166,6 +2743,26 @@ int CommandRender(Args& args)
             c["lodScale"] = double(s.lodScale);
             c["neededFill"] = double(s.neededFill);
             c["coarseReady"] = s.coarseReady;
+            c["sharedLevels"] = u64(s.sharedLevels);
+            c["sharedGeometryBytes"] = s.sharedGeometryBytes;
+            c["sharedReady"] = s.sharedReady;
+            c["blasPoolBytes"] = s.blasPoolBytes;
+            c["blasPoolUsed"] = s.blasPoolUsed;
+            c["tlasPartitions"] = u64(s.tlasPartitions);
+            c["tlasGlobalInstances"] = u64(s.tlasGlobalInstances);
+            // How groups were read (docs/architecture.md §8.33), and over the run: loads made resident, their latency
+            // from the start of their loads, bytes read from the cache and put into the pool, streaming's CPU time.
+            using Reads = renderer::ClusterStats::Reads;
+            c["reads"] = s.reads == Reads::FileReader   ? "fileReader"
+                         : s.reads == Reads::MappedFile ? "mappedFile"
+                                                        : "memory";
+            c["loads"] = s.loads;
+            c["meanLatencyMs"] = s.loads > 0 ? s.latencyMillisecondsSum / double(s.loads) : 0.0;
+            c["meanLatencyFrames"] = s.loads > 0 ? s.latencyFramesSum / double(s.loads) : 0.0;
+            c["maxLatencyMs"] = double(s.latencyMillisecondsMax);
+            c["readBytes"] = s.readBytes;
+            c["streamedBytes"] = s.streamedBytes;
+            c["streamCpuMs"] = s.streamCpuMillisecondsSum;
             c["validationErrors"] = s.validationErrors;
             if (s.validationErrors > 0)
             {
@@ -2174,12 +2771,44 @@ int CommandRender(Args& args)
             }
             report["clusters"] = std::move(c);
         }
-        // Where the last frame's camera was, as --camera takes it: render a static camera there to compare
-        // with a moving one's last frame.
-        const hlsl::float3 target = camera.position + camera.Forward();
+        if (scene.Desc().world)
+        {
+            report["world"] = WorldJson(scene.GetWorldStats());
+            // Its cells' HLODs as built or read (renderer::AddWorldHlods).
+            const renderer::WorldHlodSummary& h = scene.Desc().world->hlodSummary;
+            json::Value hlod = json::Value::MakeObject();
+            hlod["meshes"] = u64(h.meshes);
+            hlod["instances"] = h.instances;
+            hlod["baseTriangles"] = h.baseTriangles;
+            hlod["triangles"] = h.triangles;
+            hlod["geometryBytes"] = h.geometryBytes;
+            hlod["built"] = h.built;
+            hlod["seconds"] = h.seconds;
+            report["world"]["hlod"] = std::move(hlod);
+        }
+        if (scene.Desc().terrain)
+        {
+            report["terrain"] = TerrainJson(scene.GetTerrainStats(), false);
+        }
+        // The render origin (the world position of the GPU's zero) and how often it moved.
+        {
+            const renderer::WorldPosition o = scene.Get().origin;
+            json::Value origin = json::Value::MakeObject();
+            origin["x"] = o.x;
+            origin["y"] = o.y;
+            origin["z"] = o.z;
+            origin["moves"] = u64(originMoves);
+            report["renderOrigin"] = std::move(origin);
+        }
+        // Where the last frame's camera was, as --camera takes it (the description's coordinates, not the GPU's):
+        // render a static camera there to compare with a moving one's last frame.
+        const renderer::WorldPosition eye = scene.RenderOrigin() + camera.position;
+        const renderer::WorldPosition target = scene.RenderOrigin() + (camera.position + camera.Forward());
+        auto number = [](double v) // a float's shortest digits where it is one
+        { return double(float(v)) == v ? std::format("{}", float(v)) : std::format("{}", v); };
         report["finalCamera"] =
-            std::format("{},{},{},{},{},{},{}", camera.position.x, camera.position.y, camera.position.z, target.x,
-                        target.y, target.z, camera.verticalFov * 180.0f / 3.14159265f);
+            std::format("{},{},{},{},{},{},{}", number(eye.x), number(eye.y), number(eye.z), number(target.x),
+                        number(target.y), number(target.z), camera.verticalFov * 180.0f / 3.14159265f);
         if (!outputPath.empty() && writeOutput(outputPath))
         {
             report["output"] = outputPath;

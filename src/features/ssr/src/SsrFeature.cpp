@@ -155,6 +155,11 @@ public:
         const float aspect = float(mWidth) / float(mHeight);
         gpu::SsrFrame frame{};
         frame.camera = ToGpu(context.camera, aspect);
+        if (mPreviousCamera) // where it is now: the render origin may have moved (docs/architecture.md §8.29)
+        {
+            renderer::FollowOrigin(*mPreviousCamera, mPreviousOrigin, context.scene.origin);
+        }
+        mPreviousOrigin = context.scene.origin;
         frame.previousCamera = ToGpu(mPreviousCamera.value_or(context.camera), aspect);
         mPreviousCamera = context.camera;
         frame.jitter = {float(bb.GetValue(slots::kJitterX)), float(bb.GetValue(slots::kJitterY))};
@@ -388,6 +393,7 @@ private:
     u32 mFrameIndex = 0;
     u32 mLastView = 0;
     std::optional<renderer::Camera> mPreviousCamera;
+    renderer::WorldPosition mPreviousOrigin;
     bool mHistoryValid = false;
     bool mActive = false;
     bool mFallback = false;

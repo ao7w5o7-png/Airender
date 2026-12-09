@@ -1,0 +1,715 @@
+// Terrain from heightfields on the CPU (Terrain.h, docs/architecture.md §8.30): the quadtree's errors and bounds, the
+// ground queries, the templates' triangles and a frame's cut.
+
+#include "air/renderer/Terrain.h"
+
+#include "air/core/Assert.h"
+#include "air/core/TaskSystem.h"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <limits>
+
+namespace air::renderer
+{
+namespace
+{
+
+using namespace air::hlsl;
+using namespace air::gpu;
+
+// ClusterLod.hlsli on the CPU: the clustered meshes' level of detail test, here without a detail grid.
+struct TerrainLod
+{
+    // NOLINTBEGIN(readability-identifier-naming)
+    static u32 DetailGridWord(u32 /*grid*/, u32 /*index*/) { return 0u; }
+#include "air/renderer/shader/ClusterLod.hlsli"
+    // NOLINTEND(readability-identifier-naming)
+};
+
+bool PowerOfTwo(float v)
+{
+    int exponent = 0;
+    return v > 0.0f && std::frexp(v, &exponent) == 0.5f;
+}
+
+// A template's vertex on side `side` (0 west, 1 east, 2 south, 3 north: the bit of kTerrainStitch*), `t` along it,
+// on its outer edge or on the inner one, one quad in.
+u8 SideVertex(u32 side, u32 t, bool outer)
+{
+    const bool low = side == 0 || side == 2;
+    const u32 across = outer ? (low ? 0u : kTerrainGrid) : (low ? 1u : kTerrainGrid - 1u);
+    const u32 i = side < 2 ? across : t;
+    const u32 j = side < 2 ? t : across;
+    return u8(i + (kTerrainGrid + 1) * j);
+}
+
+void AddTriangle(std::vector<u8>& out, u8 a, u8 b, u8 c)
+{
+    const int ax = a % 9;
+    const int az = a / 9;
+    const int bx = b % 9;
+    const int bz = b / 9;
+    const int cx = c % 9;
+    const int cz = c / 9;
+    // cross(b - a, c - a).y, x and z as a vertex's i and j.
+    const int up = (bz - az) * (cx - ax) - (bx - ax) * (cz - az);
+    AIR_CHECK(up != 0, "terrain template: degenerate triangle {} {} {}", a, b, c);
+    if (up < 0)
+    {
+        std::swap(b, c);
+    }
+    out.insert(out.end(), {a, b, c});
+}
+
+// The triangles any template has: template 0's and the stitched border strips of template 15's, as three vertex
+// indices each. A node's error covers them all, so that it holds whichever sides the cut stitches.
+const std::vector<u8>& ErrorTriangles()
+{
+    static const std::vector<u8> triangles = []
+    {
+        std::vector<u8> all = TerrainTemplateTriangles(0);
+        const std::vector<u8> stitched = TerrainTemplateTriangles(15);
+        constexpr size_t kInside = 6 * 6 * 2 * 3; // the inner quads come first in every template
+        all.insert(all.end(), stitched.begin() + kInside, stitched.end());
+        return all;
+    }();
+    return triangles;
+}
+
+} // namespace
+
+// --- Templates -------------------------------------------------------------------------------------------------------
+
+std::vector<u8> TerrainTemplateTriangles(u32 mask)
+{
+    AIR_CHECK(mask < kTerrainTemplates, "terrain template {} of {}", mask, kTerrainTemplates);
+    std::vector<u8> out;
+    out.reserve(size_t(kClusterMaxTriangles) * 3);
+    // Inside: the quads one in from the border, split along x = z.
+    for (u32 j = 1; j + 1 < kTerrainGrid; ++j)
+    {
+        for (u32 i = 1; i + 1 < kTerrainGrid; ++i)
+        {
+            const u8 v = u8(i + 9 * j);
+            AddTriangle(out, v, u8(v + 1), u8(v + 10));
+            AddTriangle(out, v, u8(v + 10), u8(v + 9));
+        }
+    }
+    // The border strips, each from its outer edge (every vertex, or every second one where stitched) to the inner edge
+    // (vertices 1 - 7), zipped by position along the side. On a tie the low sides (west, south) take the inner vertex
+    // first and the high sides the outer one: unstitched, their quads then split along x = z like the inside's, but for
+    // the corners', which split through the corner.
+    for (u32 side = 0; side < 4; ++side)
+    {
+        const u32 step = (mask >> side) & 1u ? 2u : 1u;
+        const bool outerFirst = side == 1 || side == 3;
+        u32 o = 0;
+        u32 in = 1;
+        while (o < kTerrainGrid || in + 1 < kTerrainGrid)
+        {
+            const bool canOuter = o < kTerrainGrid;
+            const bool canInner = in + 1 < kTerrainGrid;
+            const u32 nextOuter = o + step;
+            const u32 nextInner = in + 1;
+            const bool outer =
+                canOuter && (!canInner || nextOuter < nextInner || (nextOuter == nextInner && outerFirst));
+            if (outer)
+            {
+                AddTriangle(out, SideVertex(side, o, true), SideVertex(side, nextOuter, true),
+                            SideVertex(side, in, false));
+                o = nextOuter;
+            }
+            else
+            {
+                AddTriangle(out, SideVertex(side, o, true), SideVertex(side, nextInner, false),
+                            SideVertex(side, in, false));
+                in = nextInner;
+            }
+        }
+    }
+    AIR_CHECK(out.size() == size_t(kClusterMaxTriangles - 4 * std::popcount(mask)) * 3,
+              "terrain template {}: {} triangles", mask, out.size() / 3);
+    return out;
+}
+
+// --- The heightfield
+// ---------------------------------------------------------------------------------------------------
+
+Terrain::Terrain(const Desc& desc, std::vector<u16> heights, std::vector<TerrainLayer> layers, TerrainLook look)
+    : mDesc(desc), mLook(look), mQuads(kTerrainGrid << desc.levels), mHeights(std::move(heights)),
+      mLayers(std::move(layers))
+{
+    AIR_CHECK(desc.levels <= 13, "terrain: {} levels, at most 13", desc.levels);
+    AIR_CHECK(PowerOfTwo(desc.spacing) && PowerOfTwo(desc.heightStep),
+              "terrain: spacing {} and height step {} must be powers of two (vertices are exact)", desc.spacing,
+              desc.heightStep);
+    AIR_CHECK(mHeights.size() == size_t(Samples()) * Samples(), "terrain: {} heights for {} x {} samples",
+              mHeights.size(), Samples(), Samples());
+    for (const TerrainLayer& layer : mLayers)
+    {
+        AIR_CHECK(layer.size > 0 && std::has_single_bit(layer.size) && !layer.color.empty() &&
+                      layer.color.size() == layer.surface.size() &&
+                      layer.color[0].size() == size_t(layer.size) * layer.size,
+                  "terrain layer '{}': a power-of-two square of colour and surface texels with their mips", layer.name);
+    }
+    u16 lo = 0xFFFF;
+    u16 hi = 0;
+    for (const u16* h = mHeights.data(); h != mHeights.data() + mHeights.size(); ++h)
+    {
+        lo = std::min(lo, *h);
+        hi = std::max(hi, *h);
+    }
+    mMinHeight = desc.heightBase + float(lo) * desc.heightStep;
+    mMaxHeight = desc.heightBase + float(hi) * desc.heightStep;
+    ComputeNodes();
+}
+
+float3 Terrain::SamplePosition(u32 x, u32 z) const
+{
+    return TerrainSamplePosition(mDesc.originX, mDesc.originZ, mDesc.spacing, mDesc.heightBase, mDesc.heightStep, x, z,
+                                 Sample(x, z));
+}
+
+void Terrain::FillPage(u32 mip, u32 px, u32 pz, u16* out) const
+{
+    AIR_CHECK(mip < Mips() && px < PagesPerSide(mip) && pz < PagesPerSide(mip), "terrain page {} {} of mip {}", px, pz,
+              mip);
+    const i64 last = i64(mQuads >> mip); // the mip's last sample
+    const i64 x0 = i64(px) * kTerrainPageQuads - 1;
+    const i64 z0 = i64(pz) * kTerrainPageQuads - 1;
+    for (u32 j = 0; j < kTerrainPageSide; ++j)
+    {
+        const i64 z = std::clamp(z0 + j, i64(0), last) << mip;
+        const u16* row = mHeights.data() + size_t(z) * Samples();
+        u16* line = out + size_t(j) * kTerrainPagePitch;
+        u16 value = 0; // `out` may be write-combined upload memory: written once, never read
+        for (u32 i = 0; i < kTerrainPageSide; ++i)
+        {
+            value = row[size_t(std::clamp(x0 + i, i64(0), last) << mip)];
+            line[i] = value;
+        }
+        line[kTerrainPageSide] = value;
+    }
+}
+
+float3 Terrain::SampleNormal(u32 mip, u32 x, u32 z) const
+{
+    const u32 step = 1u << mip;
+    const u32 x0 = x >= step ? x - step : x;
+    const u32 x1 = std::min(x + step, mQuads);
+    const u32 z0 = z >= step ? z - step : z;
+    const u32 z1 = std::min(z + step, mQuads);
+    // Over two steps also where the heightfield ends (the pages' clamped apron): the GPU's formula.
+    const float scale = mDesc.heightStep / (2.0f * float(step) * mDesc.spacing);
+    const float dx = (float(Sample(x1, z)) - float(Sample(x0, z))) * scale;
+    const float dz = (float(Sample(x, z1)) - float(Sample(x, z0))) * scale;
+    return normalize(float3(-dx, 1.0f, -dz));
+}
+
+namespace
+{
+
+i64 FloorDivide(i64 a, i64 b)
+{
+    const i64 q = a / b;
+    return (a % b != 0 && (a < 0) != (b < 0)) ? q - 1 : q;
+}
+
+i64 CeilDivide(i64 a, i64 b)
+{
+    return -FloorDivide(-a, b);
+}
+
+// The largest distance of the heightfield's samples within the triangle (integer sample coordinates px, pz) from its
+// plane, in sample values: row by row, each row's samples within the triangle (its edges included) found exactly.
+float TriangleError(const u16* heights, u32 samples, const i64* px, const i64* pz)
+{
+    const double h0 = heights[size_t(pz[0]) * samples + size_t(px[0])];
+    const double h1 = heights[size_t(pz[1]) * samples + size_t(px[1])];
+    const double h2 = heights[size_t(pz[2]) * samples + size_t(px[2])];
+    const double area = double((px[1] - px[0]) * (pz[2] - pz[0]) - (px[2] - px[0]) * (pz[1] - pz[0]));
+    const double gx = ((h1 - h0) * double(pz[2] - pz[0]) - (h2 - h0) * double(pz[1] - pz[0])) / area;
+    const double gz = ((h2 - h0) * double(px[1] - px[0]) - (h1 - h0) * double(px[2] - px[0])) / area;
+    const i64 zLo = std::min({pz[0], pz[1], pz[2]});
+    const i64 zHi = std::max({pz[0], pz[1], pz[2]});
+    double error = 0.0;
+    for (i64 z = zLo; z <= zHi; ++z)
+    {
+        // The row's span: where it crosses the edges (x = x_a + (x_b - x_a) (z - z_a) / (z_b - z_a)).
+        i64 lo = std::numeric_limits<i64>::max();
+        i64 hi = std::numeric_limits<i64>::min();
+        for (int e = 0; e < 3; ++e)
+        {
+            const int f = (e + 1) % 3;
+            const i64 za = pz[e];
+            const i64 zb = pz[f];
+            if (za == zb)
+            {
+                if (za == z)
+                {
+                    lo = std::min({lo, px[e], px[f]});
+                    hi = std::max({hi, px[e], px[f]});
+                }
+                continue;
+            }
+            if (z < std::min(za, zb) || z > std::max(za, zb))
+            {
+                continue;
+            }
+            const i64 numerator = px[e] * (zb - za) + (px[f] - px[e]) * (z - za);
+            const i64 denominator = zb - za;
+            lo = std::min(lo, CeilDivide(numerator, denominator));
+            hi = std::max(hi, FloorDivide(numerator, denominator));
+        }
+        const u16* row = heights + size_t(z) * samples;
+        double plane = h0 + gx * double(lo - px[0]) + gz * double(z - pz[0]);
+        for (i64 x = lo; x <= hi; ++x)
+        {
+            error = std::max(error, std::abs(double(row[x]) - plane));
+            plane += gx;
+        }
+    }
+    return float(error);
+}
+
+} // namespace
+
+void Terrain::ComputeNodes()
+{
+    const u32 levels = mDesc.levels;
+    mErrors.assign(levels + 1, {});
+    mMinY.assign(levels + 1, {});
+    mMaxY.assign(levels + 1, {});
+    mRadius.assign(levels + 1, {});
+    TaskSystem& tasks = TaskSystem::Current();
+    const std::vector<u8>& triangleList = ErrorTriangles();
+    const u8* triangles = triangleList.data();
+    const u32 triangleCount = u32(triangleList.size() / 3);
+    const u32 samples = Samples();
+    const u16* heights = mHeights.data();
+    const float step = mDesc.heightStep;
+    for (u32 level = 0; level <= levels; ++level)
+    {
+        const u32 n = NodesPerSide(level);
+        const size_t count = size_t(n) * n;
+        mErrors[level].assign(count, 0.0f);
+        mMinY[level].assign(count, 0.0f);
+        mMaxY[level].assign(count, 0.0f);
+        mRadius[level].assign(count, 0.0f);
+        float* errors = mErrors[level].data();
+        float* minY = mMinY[level].data();
+        float* maxY = mMaxY[level].data();
+        if (level == 0)
+        {
+            tasks.ParallelFor(
+                n,
+                [&](u32 row)
+                {
+                    for (u32 x = 0; x < n; ++x)
+                    {
+                        u16 lo = 0xFFFF;
+                        u16 hi = 0;
+                        for (u32 j = 0; j <= kTerrainGrid; ++j)
+                        {
+                            const u16* line = heights + size_t(row * kTerrainGrid + j) * samples + x * kTerrainGrid;
+                            for (u32 k = 0; k <= kTerrainGrid; ++k)
+                            {
+                                lo = std::min(lo, line[k]);
+                                hi = std::max(hi, line[k]);
+                            }
+                        }
+                        minY[size_t(row) * n + x] = mDesc.heightBase + float(lo) * step;
+                        maxY[size_t(row) * n + x] = mDesc.heightBase + float(hi) * step;
+                    }
+                },
+                4);
+        }
+        else
+        {
+            // Every node's triangles in parallel, the few coarse nodes' split into chunks of triangles so that the
+            // root does not take one thread through all the samples.
+            const u32 chunks = u32(std::clamp<size_t>(8192 / count, 1, triangleCount));
+            const u32 perChunk = (triangleCount + chunks - 1) / chunks;
+            std::vector<float> partial(count * chunks, 0.0f);
+            float* partials = partial.data();
+            const i64 s = i64(1) << level;
+            tasks.ParallelFor(
+                u32(count * chunks),
+                [&](u32 item)
+                {
+                    const u32 node = item / chunks;
+                    const u32 chunk = item % chunks;
+                    const i64 x0 = i64(node % n) * kTerrainGrid * s;
+                    const i64 z0 = i64(node / n) * kTerrainGrid * s;
+                    float error = 0.0f;
+                    for (u32 t = chunk * perChunk; t < std::min(triangleCount, (chunk + 1) * perChunk); ++t)
+                    {
+                        i64 px[3];
+                        i64 pz[3];
+                        for (int c = 0; c < 3; ++c)
+                        {
+                            px[c] = x0 + i64(triangles[t * 3 + c] % 9) * s;
+                            pz[c] = z0 + i64(triangles[t * 3 + c] / 9) * s;
+                        }
+                        error = std::max(error, TriangleError(heights, samples, px, pz));
+                    }
+                    partials[item] = error;
+                },
+                level <= 2 ? 64 : 1);
+            const float* childErrors = mErrors[level - 1].data();
+            const float* childMin = mMinY[level - 1].data();
+            const float* childMax = mMaxY[level - 1].data();
+            for (size_t i = 0; i < count; ++i)
+            {
+                float error = 0.0f;
+                for (u32 c = 0; c < chunks; ++c)
+                {
+                    error = std::max(error, partials[i * chunks + c]);
+                }
+                error *= step;
+                // Never finer than the children: a node fine enough means its children are, so the cut is closed.
+                // Their heights bound the node's.
+                const size_t x = i % n;
+                const size_t z = i / n;
+                float lo = 3.4e38f;
+                float hi = -3.4e38f;
+                for (u32 c = 0; c < 4; ++c)
+                {
+                    const size_t ci = (z * 2 + (c >> 1)) * (n * 2) + x * 2 + (c & 1);
+                    error = std::max(error, childErrors[ci]);
+                    lo = std::min(lo, childMin[ci]);
+                    hi = std::max(hi, childMax[ci]);
+                }
+                errors[i] = error;
+                minY[i] = lo;
+                maxY[i] = hi;
+            }
+        }
+        // The sphere around the node's box, grown to hold its children's spheres: spheres nest, so a coarser node is
+        // never farther from the camera than a finer one within it.
+        const float side = float(kTerrainGrid << level) * mDesc.spacing;
+        float* radius = mRadius[level].data();
+        const float* childRadius = level > 0 ? mRadius[level - 1].data() : nullptr;
+        const float* childMin = level > 0 ? mMinY[level - 1].data() : nullptr;
+        const float* childMax = level > 0 ? mMaxY[level - 1].data() : nullptr;
+        for (size_t i = 0; i < count; ++i)
+        {
+            const float halfY = 0.5f * (maxY[i] - minY[i]);
+            float r = std::sqrt(0.5f * side * side + halfY * halfY);
+            if (level > 0)
+            {
+                const size_t x = i % n;
+                const size_t z = i / n;
+                const float centerY = 0.5f * (minY[i] + maxY[i]);
+                const float childSide = 0.5f * side;
+                for (u32 c = 0; c < 4; ++c)
+                {
+                    const size_t ci = (z * 2 + (c >> 1)) * (n * 2) + x * 2 + (c & 1);
+                    const float dx = (float(c & 1) - 0.5f) * childSide;
+                    const float dz = (float(c >> 1) - 0.5f) * childSide;
+                    const float dy = 0.5f * (childMin[ci] + childMax[ci]) - centerY;
+                    r = std::max(r, std::sqrt(dx * dx + dy * dy + dz * dz) + childRadius[ci]);
+                }
+            }
+            radius[i] = r;
+        }
+    }
+}
+
+TerrainNodeBounds Terrain::NodeBounds(u32 level, u32 x, u32 z) const
+{
+    const size_t i = size_t(z) * NodesPerSide(level) + x;
+    const float side = float(kTerrainGrid << level) * mDesc.spacing;
+    TerrainNodeBounds b;
+    b.minY = mMinY[level][i];
+    b.maxY = mMaxY[level][i];
+    b.center = float3(mDesc.originX + (float(x) + 0.5f) * side, 0.5f * (b.minY + b.maxY),
+                      mDesc.originZ + (float(z) + 0.5f) * side);
+    b.radius = mRadius[level][i];
+    return b;
+}
+
+// --- Queries ---------------------------------------------------------------------------------------------------------
+
+bool Terrain::Contains(float x, float z) const
+{
+    const float u = (x - mDesc.originX) / mDesc.spacing;
+    const float v = (z - mDesc.originZ) / mDesc.spacing;
+    return u >= 0.0f && v >= 0.0f && u <= float(mQuads) && v <= float(mQuads);
+}
+
+float Terrain::HeightAt(float x, float z) const
+{
+    const float u = std::clamp((x - mDesc.originX) / mDesc.spacing, 0.0f, float(mQuads));
+    const float v = std::clamp((z - mDesc.originZ) / mDesc.spacing, 0.0f, float(mQuads));
+    const u32 qx = std::min(u32(u), mQuads - 1);
+    const u32 qz = std::min(u32(v), mQuads - 1);
+    const float fu = u - float(qx);
+    const float fv = v - float(qz);
+    const float h00 = SampleHeight(qx, qz);
+    const float h10 = SampleHeight(qx + 1, qz);
+    const float h01 = SampleHeight(qx, qz + 1);
+    const float h11 = SampleHeight(qx + 1, qz + 1);
+    // The finest level's split (TerrainTemplateTriangles(0)): along x = z, but in its nodes' corner quads at
+    // (7, 0) and (0, 7), split through the node's corner.
+    const u32 lx = qx % kTerrainGrid;
+    const u32 lz = qz % kTerrainGrid;
+    if ((lx == kTerrainGrid - 1 && lz == 0) || (lx == 0 && lz == kTerrainGrid - 1))
+    {
+        return fu + fv <= 1.0f ? h00 + fu * (h10 - h00) + fv * (h01 - h00)
+                               : h11 + (1.0f - fu) * (h01 - h11) + (1.0f - fv) * (h10 - h11);
+    }
+    return fu >= fv ? h00 + fu * (h10 - h00) + fv * (h11 - h10) : h00 + fu * (h11 - h01) + fv * (h01 - h00);
+}
+
+float3 Terrain::NormalAt(float x, float z) const
+{
+    const float u = std::clamp((x - mDesc.originX) / mDesc.spacing, 0.0f, float(mQuads));
+    const float v = std::clamp((z - mDesc.originZ) / mDesc.spacing, 0.0f, float(mQuads));
+    const u32 qx = std::min(u32(u), mQuads - 1);
+    const u32 qz = std::min(u32(v), mQuads - 1);
+    const float fu = u - float(qx);
+    const float fv = v - float(qz);
+    const float3 n = SampleNormal(0, qx, qz) * ((1.0f - fu) * (1.0f - fv)) +
+                     SampleNormal(0, qx + 1, qz) * (fu * (1.0f - fv)) +
+                     SampleNormal(0, qx, qz + 1) * ((1.0f - fu) * fv) + SampleNormal(0, qx + 1, qz + 1) * (fu * fv);
+    return normalize(n);
+}
+
+float3 Terrain::Drop(float3 p, float lift) const
+{
+    return float3(p.x, HeightAt(p.x, p.z) + lift, p.z);
+}
+
+// --- The cut ---------------------------------------------------------------------------------------------------------
+
+bool TerrainCut::IsSplit(u32 level, u32 x, u32 z) const
+{
+    if (level == 0)
+    {
+        return false;
+    }
+    const u32 side = 1u << (u32(mSplit.size()) - 1 - level);
+    const size_t bit = size_t(z) * side + x;
+    return (mSplit[level][bit >> 6] >> (bit & 63)) & 1u;
+}
+
+bool TerrainCut::WasSplit(u32 level, u32 x, u32 z) const
+{
+    if (level == 0 || mWasSplit.size() != mSplit.size())
+    {
+        return false;
+    }
+    const u32 side = 1u << (u32(mWasSplit.size()) - 1 - level);
+    const size_t bit = size_t(z) * side + x;
+    return (mWasSplit[level][bit >> 6] >> (bit & 63)) & 1u;
+}
+
+void TerrainCut::Split(const Terrain& terrain, TerrainNode node, const RefineFn& refine)
+{
+    if (IsSplit(node.level, node.x, node.z))
+    {
+        return;
+    }
+    if (node.level < terrain.Levels())
+    {
+        Split(terrain, {node.level + 1, node.x >> 1, node.z >> 1}, refine);
+    }
+    refine(node, true);
+    const size_t bit = size_t(node.z) * terrain.NodesPerSide(node.level) + node.x;
+    mSplit[node.level][bit >> 6] |= u64(1) << (bit & 63);
+    ++mForced;
+    for (u32 c = 0; c < 4; ++c)
+    {
+        mWork.push_back({node.level - 1, node.x * 2 + (c & 1), node.z * 2 + (c >> 1)});
+    }
+}
+
+void TerrainCut::Select(const Terrain& terrain, const ClusterTraversalConstants& view, const RefineFn& refine)
+{
+    const u32 levels = terrain.Levels();
+    mWasSplit.swap(mSplit);
+    if (mSplit.size() != levels + 1)
+    {
+        mSplit.assign(levels + 1, {});
+        for (u32 level = 1; level <= levels; ++level)
+        {
+            const size_t nodes = size_t(terrain.NodesPerSide(level)) * terrain.NodesPerSide(level);
+            mSplit[level].assign((nodes + 63) / 64, 0);
+        }
+    }
+    else
+    {
+        for (std::vector<u64>& bits : mSplit)
+        {
+            std::fill(bits.begin(), bits.end(), 0);
+        }
+    }
+    mNodes.clear();
+    mStack.clear();
+    mWork.clear();
+    mVisited = 0;
+    mForced = 0;
+    TerrainLod lod;
+    ClusterInstanceData identity{};
+    identity.objectToWorld0 = float4(1.0f, 0.0f, 0.0f, 0.0f);
+    identity.objectToWorld1 = float4(0.0f, 1.0f, 0.0f, 0.0f);
+    identity.objectToWorld2 = float4(0.0f, 0.0f, 1.0f, 0.0f);
+    identity.scale = 1.0f;
+    const auto setSplit = [&](const TerrainNode& n)
+    {
+        const size_t bit = size_t(n.z) * terrain.NodesPerSide(n.level) + n.x;
+        mSplit[n.level][bit >> 6] |= u64(1) << (bit & 63);
+    };
+    // The coarsest nodes fine enough, top down.
+    mStack.push_back({levels, 0, 0});
+    while (!mStack.empty())
+    {
+        const TerrainNode n = mStack.back();
+        mStack.pop_back();
+        ++mVisited;
+        bool split = false;
+        if (n.level > 0)
+        {
+            const TerrainNodeBounds b = terrain.NodeBounds(n.level, n.x, n.z);
+            split = !lod.ClusterFineEnough(view, identity, b.center, b.radius, terrain.NodeError(n.level, n.x, n.z)) &&
+                    refine(n, false);
+        }
+        if (split)
+        {
+            setSplit(n);
+            for (u32 c = 0; c < 4; ++c)
+            {
+                mStack.push_back({n.level - 1, n.x * 2 + (c & 1), n.z * 2 + (c >> 1)});
+            }
+        }
+        else
+        {
+            mWork.push_back(n);
+        }
+    }
+    // The restriction: a node's neighbours at its level must lie in nodes at most a level coarser, so the node two
+    // levels up over each of them must be split.
+    while (!mWork.empty())
+    {
+        const TerrainNode n = mWork.back();
+        mWork.pop_back();
+        if (IsSplit(n.level, n.x, n.z) || n.level + 2 > levels)
+        {
+            continue;
+        }
+        const u32 side = terrain.NodesPerSide(n.level);
+        const int dx[4] = {-1, 1, 0, 0};
+        const int dz[4] = {0, 0, -1, 1};
+        for (u32 s = 0; s < 4; ++s)
+        {
+            const i64 mx = i64(n.x) + dx[s];
+            const i64 mz = i64(n.z) + dz[s];
+            if (mx < 0 || mz < 0 || mx >= i64(side) || mz >= i64(side))
+            {
+                continue;
+            }
+            const TerrainNode above{n.level + 2, u32(mx) >> 2, u32(mz) >> 2};
+            if (!IsSplit(above.level, above.x, above.z))
+            {
+                Split(terrain, above, refine);
+            }
+        }
+    }
+    // The cut, and each node's sides next to a coarser neighbour: those whose neighbour's parent is not split.
+    mStack.push_back({levels, 0, 0});
+    while (!mStack.empty())
+    {
+        TerrainNode n = mStack.back();
+        mStack.pop_back();
+        if (IsSplit(n.level, n.x, n.z))
+        {
+            for (u32 c = 0; c < 4; ++c)
+            {
+                mStack.push_back({n.level - 1, n.x * 2 + (c & 1), n.z * 2 + (c >> 1)});
+            }
+            continue;
+        }
+        n.mask = 0;
+        if (n.level < levels)
+        {
+            const u32 side = terrain.NodesPerSide(n.level);
+            const int dx[4] = {-1, 1, 0, 0};
+            const int dz[4] = {0, 0, -1, 1};
+            for (u32 s = 0; s < 4; ++s)
+            {
+                const i64 mx = i64(n.x) + dx[s];
+                const i64 mz = i64(n.z) + dz[s];
+                if (mx >= 0 && mz >= 0 && mx < i64(side) && mz < i64(side) &&
+                    !IsSplit(n.level + 1, u32(mx) >> 1, u32(mz) >> 1))
+                {
+                    n.mask |= 1u << s;
+                }
+            }
+        }
+        mNodes.push_back(n);
+    }
+}
+
+// --- The plain mesh
+// ----------------------------------------------------------------------------------------------------
+
+Mesh MakeTerrainMesh(const Terrain& terrain, u32 x0, u32 z0, u32 quads, float uvTile)
+{
+    AIR_CHECK(x0 + quads <= terrain.Quads() && z0 + quads <= terrain.Quads(), "terrain mesh outside the heightfield");
+    Mesh mesh;
+    mesh.name = "TerrainMesh";
+    const u32 side = quads + 1;
+    mesh.vertices.reserve(size_t(side) * side);
+    for (u32 j = 0; j < side; ++j)
+    {
+        for (u32 i = 0; i < side; ++i)
+        {
+            gpu::Vertex v{};
+            v.position = terrain.SamplePosition(x0 + i, z0 + j);
+            v.normal = terrain.SampleNormal(0, x0 + i, z0 + j);
+            v.u = v.position.x / uvTile;
+            v.v = v.position.z / uvTile;
+            mesh.vertices.push_back(v);
+        }
+    }
+    mesh.indices.reserve(size_t(quads) * quads * 6);
+    const auto add = [&](u32 a, u32 b, u32 c)
+    {
+        const float3 pa = mesh.vertices[a].position;
+        const float3 e1 = mesh.vertices[b].position - pa;
+        const float3 e2 = mesh.vertices[c].position - pa;
+        if (e1.z * e2.x - e1.x * e2.z < 0.0f)
+        {
+            std::swap(b, c);
+        }
+        mesh.indices.insert(mesh.indices.end(), {a, b, c});
+    };
+    for (u32 j = 0; j < quads; ++j)
+    {
+        for (u32 i = 0; i < quads; ++i)
+        {
+            const u32 v00 = j * side + i;
+            const u32 v10 = v00 + 1;
+            const u32 v01 = v00 + side;
+            const u32 v11 = v01 + 1;
+            const u32 lx = (x0 + i) % kTerrainGrid;
+            const u32 lz = (z0 + j) % kTerrainGrid;
+            if ((lx == kTerrainGrid - 1 && lz == 0) || (lx == 0 && lz == kTerrainGrid - 1))
+            {
+                add(v00, v10, v01);
+                add(v10, v11, v01);
+            }
+            else
+            {
+                add(v00, v10, v11);
+                add(v00, v11, v01);
+            }
+        }
+    }
+    return mesh;
+}
+
+} // namespace air::renderer

@@ -4,6 +4,7 @@
 
 #include "air/features/pathtracer/Bsdf.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 
@@ -71,6 +72,40 @@ TEST(Bsdf_NeverReflectsMoreThanItReceives)
             }
         }
     }
+}
+
+// A thin leaf (renderer::Material::translucency): the light arriving at it from behind is reflected (the BSDF's
+// directional albedo there, by reciprocity) or let through (LeafTransmittance), never more than arrives, at any
+// colour, roughness and angle; and a real leaf's transmission (a dark green let through as much as it reflects) is not
+// cut by the bound. Added to a full reflection, the transmission scattered baseColor (1 + translucency).
+TEST(Bsdf_LeafScattersNoMoreThanItReceives)
+{
+    for (float base : {0.1f, 0.5f, 0.9f, 1.0f})
+    {
+        for (float roughness : {0.2f, 0.5f, 0.9f})
+        {
+            for (float mu : kCosTheta)
+            {
+                const Material m{{base, 0.5f * base, 0.2f * base}, roughness, 0.0f};
+                const Rgb reflected = air::pt::EstimateAlbedo(m, mu, 1 << 14);
+                const Rgb through = air::pt::LeafTransmittance(m, 1.0f, mu);
+                for (int c = 0; c < 3; ++c)
+                {
+                    EXPECT(through[c] >= 0.0f);
+                    EXPECT(Near(std::min(reflected[c] + through[c], 1.0f), reflected[c] + through[c], 0.02f,
+                                "reflected + let through", m, mu));
+                }
+            }
+        }
+    }
+    const Material leaf{{0.06f, 0.12f, 0.03f}, 0.5f, 0.0f};
+    for (float mu : kCosTheta)
+    {
+        const Rgb through = air::pt::LeafTransmittance(leaf, 0.8f, mu);
+        EXPECT(Near(through[1], 0.8f * 0.12f, 1e-5f, "a leaf's transmission", leaf, mu));
+    }
+    const Material metal{{0.9f, 0.9f, 0.9f}, 0.5f, 1.0f};
+    EXPECT(air::pt::LeafTransmittance(metal, 1.0f, 0.5f)[0] == 0.0f);
 }
 
 // The sampler's weights must integrate to the same albedo as brute-force uniform sampling.

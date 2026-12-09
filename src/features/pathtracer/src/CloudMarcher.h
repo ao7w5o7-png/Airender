@@ -83,6 +83,7 @@ private:
     // The base density's offset last frame, and how far the wind carried it since.
     std::array<float, 2> mBaseOffset{};
     std::array<float, 2> mWindStep{};
+    renderer::WorldPosition mOrigin; // the render origin of mBaseOffset
 
     // This frame's, for DeclareReads.
     rdg::TextureRef mShadowRef;

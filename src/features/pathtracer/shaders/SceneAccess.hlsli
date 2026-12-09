@@ -7,6 +7,10 @@
 #ifndef AIR_PT_SCENE_ACCESS_HLSLI
 #define AIR_PT_SCENE_ACCESS_HLSLI
 
+#include "air/renderer/shader/ClusterAccess.hlsli"
+#include "air/renderer/shader/TerrainAccess.hlsli"
+#include "air/renderer/shader/TerrainSample.hlsli"
+
 // Static samplers of the bindless root signature.
 SamplerState gLinearClamp : register(s0);
 SamplerState gLinearWrap : register(s2);
@@ -53,24 +57,65 @@ Vertex LoadClusterVertex(ByteAddressBuffer pool, uint vertex)
     return v;
 }
 
+// A vertex of the terrain (TerrainAccess.hlsli), its texture coordinates the world's x and z.
+Vertex LoadTerrainVertex(ByteAddressBuffer pool, uint index)
+{
+    TerrainVertex t = TerrainLoadVertex(pool, index);
+    Vertex v;
+    v.position = t.position;
+    v.normal = TerrainDecodeNormal(t.normal);
+    v.u = t.position.x;
+    v.v = t.position.z;
+    return v;
+}
+
+// The terrain's material from its virtual texture (TerrainSample.hlsli), for LoadSurface: false where it has none.
+bool TerrainMaterialSample(InstanceData instance, float3 position, float footprint, bool coarse,
+                           inout float3 baseColor, inout float roughness, inout float3 normal)
+{
+    ByteAddressBuffer info = ResourceDescriptorHeap[NonUniformResourceIndex(instance.indexBuffer)];
+    float3 albedo;
+    float r;
+    float3 n;
+    float3 local = TerrainLocal(instance.objectToWorld0, instance.objectToWorld1, instance.objectToWorld2, position);
+    if (!TerrainVirtualTexture(info, gLinearWrap, local, footprint, coarse, albedo, r, n))
+    {
+        return false;
+    }
+    baseColor = albedo;
+    roughness = r;
+    normal = n;
+    return true;
+}
+
 // A hit's triangle and material: a mesh's from its buffers, a clustered mesh's from the hit cluster's
-// slot (ClusterShared.h): its three uint8 vertex indices in the geometry pool, then its vertices; the
-// corners its flags byte names (across a crease from their vertex's normal) take the face's normal.
+// slot (ClusterShared.h): its three uint8 vertex indices in the geometry pool, then its vertices and their
+// texture coordinates (ClusterAccess.hlsli); the corners its flags byte names (across a crease from their
+// vertex's normal) take the face's normal. The terrain's from its slot's template and vertices
+// (TerrainAccess.hlsli).
 void LoadTriangle(InstanceData instance, uint primitive, out Vertex v0, out Vertex v1, out Vertex v2, out uint material)
 {
+    if ((instance.flags & kInstanceTerrain) != 0u)
+    {
+        ByteAddressBuffer pool = ResourceDescriptorHeap[NonUniformResourceIndex(instance.vertexBuffer)];
+        ByteAddressBuffer info = ResourceDescriptorHeap[NonUniformResourceIndex(instance.indexBuffer)];
+        uint3 index = TerrainTriangleVertices(info, primitive);
+        v0 = LoadTerrainVertex(pool, index.x);
+        v1 = LoadTerrainVertex(pool, index.y);
+        v2 = LoadTerrainVertex(pool, index.z);
+        material = instance.materialIndex;
+        return;
+    }
     if ((instance.flags & kInstanceClustered) != 0u)
     {
         StructuredBuffer<ClusterSlotData> slots = ResourceDescriptorHeap[NonUniformResourceIndex(instance.vertexBuffer)];
         ByteAddressBuffer pool = ResourceDescriptorHeap[NonUniformResourceIndex(instance.indexBuffer)];
         ClusterSlotData s = slots[primitive >> kClusterTriangleBits];
         uint tri = primitive & 0xFFu;
-        uint at = s.indexOffset + tri * 3u;
-        uint2 words = pool.Load2(at & ~3u);
-        uint shift = (at & 3u) * 8u;
-        uint bits = shift == 0u ? words.x : (words.x >> shift) | (words.y << (32u - shift));
-        v0 = LoadClusterVertex(pool, s.vertexOffset + (bits & 0xFFu));
-        v1 = LoadClusterVertex(pool, s.vertexOffset + ((bits >> 8u) & 0xFFu));
-        v2 = LoadClusterVertex(pool, s.vertexOffset + ((bits >> 16u) & 0xFFu));
+        uint3 corners = ClusterTriangleVertices(pool, s, tri);
+        v0 = LoadClusterVertex(pool, s.vertexOffset + corners.x);
+        v1 = LoadClusterVertex(pool, s.vertexOffset + corners.y);
+        v2 = LoadClusterVertex(pool, s.vertexOffset + corners.z);
         uint flagsAt = s.indexOffset + ClusterTriangleCount(s.counts) * 3u + tri;
         uint flags = (pool.Load(flagsAt & ~3u) >> ((flagsAt & 3u) * 8u)) & 7u;
         float3 face = cross(v1.position - v0.position, v2.position - v0.position);
@@ -81,6 +126,14 @@ void LoadTriangle(InstanceData instance, uint primitive, out Vertex v0, out Vert
             v1.normal = (flags & 2u) != 0u ? face : v1.normal;
             v2.normal = (flags & 4u) != 0u ? face : v2.normal;
         }
+        float2 uv[3];
+        ClusterTriangleUvs(pool, s, corners, uv);
+        v0.u = uv[0].x;
+        v0.v = uv[0].y;
+        v1.u = uv[1].x;
+        v1.v = uv[1].y;
+        v2.u = uv[2].x;
+        v2.v = uv[2].y;
         material = s.material;
         return;
     }
@@ -273,7 +326,8 @@ bool CandidateIsSolid(uint candidateType, uint instance, uint primitive, float2 
            !AlphaCutsOut(gTextureSets, instance, primitive, barycentrics);
 }
 
-bool TraceVisible(float3 origin, float3 direction, float tMax)
+// Whether nothing among the instances of `mask` (TLAS instance masks, SceneShared.h) lies on the ray before tMax.
+bool TraceVisibleMasked(float3 origin, float3 direction, float tMax, uint mask)
 {
     RaytracingAccelerationStructure scene = ResourceDescriptorHeap[g.tlas];
     RayDesc ray;
@@ -282,16 +336,22 @@ bool TraceVisible(float3 origin, float3 direction, float tMax)
     ray.TMin = 0.0f;
     ray.TMax = tMax;
     AIR_RAYQUERY(RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES) query;
-    query.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, ray);
+    query.TraceRayInline(scene, RAY_FLAG_NONE, mask, ray);
     while (query.Proceed())
     {
-        if (CandidateIsSolid(query.CandidateType(), query.CandidateInstanceID(), query.CandidatePrimitiveIndex(),
+        if (CandidateIsSolid(query.CandidateType(), query.CandidateInstanceID(),
+                             ClusterHitPrimitive(query.CandidatePrimitiveIndex(), query.CandidateGeometryIndex()),
                              query.CandidateTriangleBarycentrics()))
         {
             query.CommitNonOpaqueTriangleHit();
         }
     }
     return query.CommittedStatus() == COMMITTED_NOTHING;
+}
+
+bool TraceVisible(float3 origin, float3 direction, float tMax)
+{
+    return TraceVisibleMasked(origin, direction, tMax, 0xFFu);
 }
 
 // How much of the sun's disc a surface point sees towards `direction`: a shadow ray. The trace kernel

@@ -166,6 +166,25 @@ void VolumeMarcher::BeginFrame(rdg::RenderGraph& graph, const renderer::GpuScene
         mShadowVersion = scene.version;
         mShadowSettings = shadowKey;
     }
+    else if (!(scene.origin == mShadowOrigin))
+    {
+        // The render origin moved (docs/architecture.md §8.29): the maps move with the volumes, lights and surfaces
+        // they show, which all moved by as much (what they hold stays the same).
+        const renderer::float3 moved = (mShadowOrigin - scene.origin).ToFloat();
+        for (air::gpu::MomentShadowMap& map : mMapData)
+        {
+            map.origin = map.origin + moved;
+        }
+        Destroy(mDevice, mMaps);
+        const air::gpu::MomentShadowMap noMap{};
+        mMaps = renderer::CreateBufferWithData(mDevice,
+                                               {.stride = sizeof(air::gpu::MomentShadowMap),
+                                                .usage = rhi::BufferUsage::ShaderResource,
+                                                .debugName = "VolumeMarch.Maps"},
+                                               mMapData.empty() ? &noMap : mMapData.data(),
+                                               std::max<size_t>(mMapData.size(), 1) * sizeof(noMap));
+    }
+    mShadowOrigin = scene.origin;
 
     const Access start = mMapsAccess;
     mB0Ref = graph.ImportTexture(mB0, start, kRest);

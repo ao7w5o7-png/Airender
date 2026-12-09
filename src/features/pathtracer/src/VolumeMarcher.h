@@ -112,7 +112,8 @@ private:
     std::vector<air::gpu::MomentShadowMap> mMapData;
     std::vector<u32> mLights; // the light groups with maps
     u32 mSunMap = air::gpu::kInvalidIndex;
-    u64 mShadowVersion = ~0ull; // the scene version the maps show
+    u64 mShadowVersion = ~0ull;            // the scene version the maps show
+    renderer::WorldPosition mShadowOrigin; // the render origin they were placed at
     VolumeMarchSettings mShadowSettings;
     u32 mShadowRenders = 0;
 

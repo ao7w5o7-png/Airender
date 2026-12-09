@@ -6,6 +6,10 @@ function(air_target_defaults target)
         target_compile_definitions(${target} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
     else()
         target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-parameter -Wno-missing-field-initializers)
+        # No fused multiply-adds the source does not write (GCC fuses across statements by default, Clang within one,
+        # wherever the target has them; MSVC does not without /fp:contract): the procedural terrain must come out to
+        # the same bits on every platform (docs/architecture.md §8.30).
+        target_compile_options(${target} PRIVATE -ffp-contract=off)
     endif()
 
     if(AIR_ENABLE_ASAN AND NOT MSVC)

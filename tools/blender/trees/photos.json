@@ -1,0 +1,103 @@
+{
+  "about": [
+    "The photos the forest's oaks, hazels and meadow are made from (build_trees.py, treephoto.py, treegrow.py,",
+    "species.py; docs/architecture.md section 8.31). `python3 tools/air.py fetch-scenes vegetation` downloads them into",
+    ".deps/scenes/vegetation/photos and checks their sha256; they and what is made of them are never committed. Points",
+    "are pixels of a photo, x right and y down. A leaf: its photo, a box round it on a plain background (`rim`: the box's",
+    "sides that show only background), its blade's base and tip, the blade's length (metres), which side of the leaf the",
+    "photo shows, and what treephoto.make_leaf takes besides (cuts and erased boxes keep neighbours out, `mirror` makes",
+    "the side of the midrib that runs off the photo from the other). `looks`: its colours (each an entry of its",
+    "species' atlas). A surface: a square box of a photo taken square on, the metres it spans, and its colour."
+  ],
+  "photos": {
+    "oak_leaf": {
+      "url": "https://upload.wikimedia.org/wikipedia/commons/1/14/Quercus_robur_179727189.jpg",
+      "sha256": "8d0d2a1e864fa7aff1834db251bb41b1fbd949e9ea90b823dc88342fea600be3",
+      "page": "https://commons.wikimedia.org/wiki/File:Quercus_robur_179727189.jpg",
+      "author": "Manuel R Popp",
+      "license": "CC BY 4.0"
+    },
+    "oak_twig": {
+      "url": "https://upload.wikimedia.org/wikipedia/commons/8/81/Quercus_robur_%2836337690652%29.jpg",
+      "sha256": "5b5a2b2f1aaeef3cd984fba25ca2a338e9159ec1622e031c09852b224ade820d",
+      "page": "https://commons.wikimedia.org/wiki/File:Quercus_robur_(36337690652).jpg",
+      "author": "Donald Hobern from Copenhagen, Denmark",
+      "license": "CC BY 2.0"
+    },
+    "hazel": {
+      "url": "https://upload.wikimedia.org/wikipedia/commons/3/30/Corylus_avellana_%2835697344033%29.jpg",
+      "sha256": "a5e53fbb14f489d8851fff8cdc01d2503e4092a74775e45820a7f4ef6517847f",
+      "page": "https://commons.wikimedia.org/wiki/File:Corylus_avellana_(35697344033).jpg",
+      "author": "Donald Hobern from Copenhagen, Denmark",
+      "license": "CC BY 2.0"
+    },
+    "oak_bark2": {
+      "url": "https://upload.wikimedia.org/wikipedia/commons/0/00/Efremov_Grove_-_2026_-_Oak_bark.jpg",
+      "sha256": "d77853ae283d9d0bd4fa27619049958c630e2c407e0aece8377f0881e13ccda2",
+      "page": "https://commons.wikimedia.org/wiki/File:Efremov_Grove_-_2026_-_Oak_bark.jpg",
+      "author": "Юрий Д.К.",
+      "license": "CC BY 4.0"
+    },
+    "oak_bark": {
+      "url": "https://upload.wikimedia.org/wikipedia/commons/1/13/Stieleiche_Stamm_mit_Austrieb.jpg",
+      "sha256": "3c152e8d87b1e6e2f771b3e4dea1447da0e0d9beaacd1f0ed7962d1250c5ce4a",
+      "page": "https://commons.wikimedia.org/wiki/File:Stieleiche_Stamm_mit_Austrieb.jpg",
+      "author": "Pedalito",
+      "license": "CC0"
+    },
+    "meadow": {
+      "url": "https://upload.wikimedia.org/wikipedia/commons/5/53/Grass_and_clovers.JPG",
+      "sha256": "ed2fda546ab2574ad1f83eab73a36b6bc53282ca7823856252723c3553a3c0fe",
+      "page": "https://commons.wikimedia.org/wiki/File:Grass_and_clovers.JPG",
+      "author": "Apoyon",
+      "license": "Public domain"
+    }
+  },
+  "leaves": {
+    "OakUpper": {
+      "photo": "oak_leaf", "species": "oak", "side": "upper", "box": [130, 28, 1265, 1850], "inside": [700, 900],
+      "base": [800, 1735], "tip": [658, 40], "length": 0.09, "threshold": 2.6, "green": 0.05, "holes": 400,
+      "glints": 4.0, "erase": [[858, 1384, 935, 1462]],
+      "looks": {
+        "summer": {"tint": [0.26, 0.34, 0.12], "luminance": 0.06, "under_tint": [0.47, 0.53, 0.36], "other": 0.13},
+        "pale": {"tint": [0.33, 0.41, 0.15], "luminance": 0.075, "under_tint": [0.5, 0.56, 0.38], "other": 0.15}
+      }
+    },
+    "OakUnder": {
+      "photo": "oak_twig", "species": "oak", "side": "under", "box": [440, 2370, 3060, 3460], "inside": [1500, 2850],
+      "base": [2880, 2745], "tip": [520, 2815], "length": 0.10,
+      "cuts": [[3060, 2850, 2950, 3100], [2900, 2380, 2990, 2735]],
+      "looks": {
+        "summer": {"tint": [0.26, 0.34, 0.12], "luminance": 0.13, "under_tint": [0.47, 0.53, 0.36], "other": 0.06},
+        "dark": {"tint": [0.21, 0.29, 0.1], "luminance": 0.11, "under_tint": [0.44, 0.5, 0.34], "other": 0.048}
+      }
+    },
+    "Hazel": {
+      "photo": "hazel", "species": "hazel", "side": "upper", "box": [600, 0, 3700, 2450], "rim": "lt",
+      "inside": [2000, 1100], "base": [1150, 1810], "tip": [3400, 470], "length": 0.105, "mirror": "pos",
+      "glints": 3.0, "cuts": [[1480, 2350, 950, 2040], [3600, 1330, 2550, 2380]],
+      "looks": {
+        "summer": {"tint": [0.22, 0.32, 0.1], "luminance": 0.05, "under_tint": [0.42, 0.5, 0.33], "other": 0.12},
+        "pale": {"tint": [0.28, 0.37, 0.13], "luminance": 0.065, "under_tint": [0.46, 0.53, 0.35], "other": 0.14}
+      }
+    }
+  },
+  "surfaces": {
+    "OakBark": {
+      "photo": "oak_bark2", "box": [200, 1500, 2300, 3600], "extent": 0.3, "luminance": 0.07, "saturation": 1.0,
+      "bump": 4.0, "fine": 0.0015, "broad": 0.03, "roughness": 0.8, "rough_dark": 0.15, "size": 1024
+    },
+    "OakBarkYoung": {
+      "photo": "oak_bark", "box": [1900, 3150, 3650, 4900], "extent": 0.2, "luminance": 0.12, "saturation": 0.9,
+      "bump": 3.0, "fine": 0.001, "broad": 0.02, "roughness": 0.75, "size": 1024
+    },
+    "HazelBark": {
+      "photo": "oak_bark", "box": [200, 3150, 1950, 4900], "extent": 0.12, "luminance": 0.1, "saturation": 0.7,
+      "tint": [0.38, 0.31, 0.26], "bump": 1.5, "fine": 0.0008, "broad": 0.01, "roughness": 0.6, "size": 1024
+    },
+    "Meadow": {
+      "photo": "meadow", "box": [0, 300, 2000, 2300], "extent": 0.6, "luminance": 0.07, "keep": 0.0, "bump": 2.0,
+      "fine": 0.0008, "broad": 0.01, "roughness": 0.7, "rough_dark": 0.2, "size": 2048
+    }
+  }
+}

@@ -1,6 +1,7 @@
 add_library(air_rhi
     src/RHI.cpp
     src/CrashContext.cpp
+    src/FileReads.cpp
     src/GpuMemoryAllocator.cpp
     src/null/NullDevice.cpp
 )
@@ -13,6 +14,8 @@ if(AIR_RHI_D3D12)
         src/d3d12/D3D12Device.cpp
         src/d3d12/D3D12CommandList.cpp
         src/d3d12/D3D12CrashDumps.cpp
+        src/d3d12/D3D12FileReads.cpp
+        src/d3d12/D3D12OpacityMicromaps.cpp
         src/d3d12/D3D12RayTracing.cpp
         src/d3d12/D3D12Swapchain.cpp
     )
@@ -20,6 +23,9 @@ if(AIR_RHI_D3D12)
     target_link_libraries(air_rhi PRIVATE air_agility_sdk d3d12 dxgi dxguid)
     if(TARGET air_pix)
         target_link_libraries(air_rhi PRIVATE air_pix)
+    endif()
+    if(TARGET air_directstorage)
+        target_link_libraries(air_rhi PRIVATE air_directstorage)
     endif()
 endif()
 

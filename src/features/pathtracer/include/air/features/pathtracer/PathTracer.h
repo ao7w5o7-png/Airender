@@ -15,6 +15,7 @@
 // GGX) is shared with the CPU ReferenceRenderer. The output is scene-linear and exposed
 // (radiance * ExposureScale(EV100)); the `tonemap` feature turns it into a display image.
 
+#include "air/features/pathtracer/VirtualShadows.h"
 #include "air/rdg/RenderGraph.h"
 #include "air/renderer/RenderFeature.h"
 #include "air/renderer/Scene.h"
@@ -158,6 +159,9 @@ struct RasterSettings
     // The clusters hidden behind the depth of the clusters drawn first are not drawn (two passes against a
     // depth pyramid: last frame's guess, then this frame's for what it missed); the image does not change.
     bool occlusionCulling = true;
+    // With mesh shaders: the mesh instances drawn as meshlets, culled with the clusters on the GPU (frustum and depth
+    // pyramid; RasterMeshlets.h); the image does not change. Off: by vertex pulling, culled on the CPU by their boxes.
+    bool meshlets = true;
     bool sunShadowMaps = true; // false: the sun's shadows at the first surface are traced
     u32 cascades = 4;          // 1 .. gpu::kRasterMaxCascades
     u32 shadowResolution = 2048;
@@ -166,7 +170,29 @@ struct RasterSettings
     // The points the maps' filter finds partly lit (a shadow's edge) are traced: the maps' texels, several
     // pixels wide near the camera, otherwise show as steps along every shadow. Off: the filter's value.
     bool traceShadowEdges = true;
+    // The sun's maps as virtual shadow maps (docs/architecture.md §8.32): clipmap levels of pages around the
+    // camera, rendered where the receivers need them and the casters changed, cached otherwise. Off: the cascades.
+    bool virtualShadows = true;
+    u32 virtualShadowPages = 2048;          // the pool's physical pages (128 x 128 texels each)
+    u32 virtualShadowBudget = 384;          // pages a frame renders at most; the others in the next frames
+    float virtualShadowLodBias = 0.0f;      // log2 of the texels per pixel footprint: positive is coarser
+    float virtualShadowCutTolerance = 6.0f; // texels of a level a changed cluster must move to make its pages dirty
     bool operator==(const RasterSettings&) const = default;
+};
+
+// Raster grass (docs/architecture.md §8.31): blades made every frame around the camera into the rasterized first
+// surface (RasterSettings) on the materials that grow it (renderer::Material::grass); rays see the ground under them.
+struct GrassSettings
+{
+    bool enabled = true;
+    float density = 600.0f;    // blades per square metre, all within fullDistance (at most 1020)
+    float height = 0.3f;       // metres: the mean blade's
+    float width = 0.006f;      // metres: the mean blade's at its base
+    float radius = 45.0f;      // metres around the camera (at most the ground map's reach, some 49 m)
+    float fullDistance = 7.0f; // metres: beyond, fewer blades by the square of the distance, each wider
+    float translucency = 0.8f; // the sun's light through a blade from behind (a leaf's: near what it reflects)
+    float stiffness = 0.04f;   // metres of tip per metre of blade per m/s of wind
+    bool operator==(const GrassSettings&) const = default;
 };
 
 struct PathTracerSettings
@@ -236,6 +262,7 @@ struct PathTracerSettings
     VolumeMarchSettings volumeMarch;
     CloudMarchSettings cloudMarch;
     RasterSettings raster;
+    GrassSettings grass;
     bool furnace = false;     // white materials, emitters off, auto exposure on the environment
     u32 debugView = 0;        // gpu::kDebug*
     float debugScale = 10.0f; // metres for the depth view, intersections for the heatmap
@@ -256,6 +283,7 @@ class RadianceCache;
 class VolumeMarcher;
 class CloudMarcher;
 class PrimaryRaster;
+class Grass;
 
 class PathTracer
 {
@@ -306,6 +334,8 @@ public:
     bool UsesVolumeMarch() const { return mUsedVolumeMarch; }
     bool UsesCloudMarch() const { return mUsedCloudMarch; }
     u32 GetVolumeMarchLights() const;
+    // The sun's virtual shadow maps' pages (VirtualShadowStats::active: the last frame used them).
+    VirtualShadowStats GetVirtualShadowStats() const;
     bool RadianceCacheUsesLinearAlgebra() const;
     u32 GetRadianceCacheSteps() const;
     const PathTracerSettings& GetSettings() const { return mSettings; }
@@ -320,8 +350,10 @@ private:
     PathTracerSettings mSettings;
     PathTracerSettings mLastSettings;
     std::optional<renderer::Camera> mLastCamera;
+    renderer::WorldPosition mLastOrigin; // the render origin mLastCamera is relative to (renderer::FollowOrigin)
     u64 mLastSceneVersion = ~0ull;
     u64 mLastGeometryVersion = ~0ull;
+    u64 mLastMotionVersion = ~0ull;
 
     rhi::PipelineHandle mTracePipeline;
     rhi::PipelineHandle mTracePipelineSer; // PathTracerSer.lib (SM 6.9), when the device reorders
@@ -362,6 +394,7 @@ private:
     std::unique_ptr<VolumeMarcher> mVolumeMarcher;
     std::unique_ptr<CloudMarcher> mCloudMarcher;
     std::unique_ptr<PrimaryRaster> mRaster;
+    std::unique_ptr<Grass> mGrass;
     bool mUsedVolumeMarch = false;
     bool mUsedCloudMarch = false;
     bool mUsedReSTIRDI = false;

@@ -3,6 +3,7 @@
 #ifndef AIR_PT_RASTER_ACCESS_HLSLI
 #define AIR_PT_RASTER_ACCESS_HLSLI
 
+#include "air/renderer/shader/ClusterAccess.hlsli"
 #include "air/renderer/shader/SceneShared.h"
 #include "RasterShared.h"
 
@@ -27,6 +28,17 @@ Vertex LoadVertex(InstanceData instance, uint index)
 {
     StructuredBuffer<Vertex> vertices = ResourceDescriptorHeap[NonUniformResourceIndex(instance.vertexBuffer)];
     return vertices[index];
+}
+
+// A mesh's triangle and its material, from its buffers (Cutout.hlsli's hook). Clustered instances' cutout tests take
+// their texture coordinates and material from the mesh shader (RasterClusters.hlsl, MaterialCutsOut): no pixel shader
+// reads cluster data, whose geometry pool stays in the state of non-pixel shaders while DirectStorage writes into it.
+void LoadTriangle(InstanceData instance, uint primitive, out Vertex v0, out Vertex v1, out Vertex v2, out uint material)
+{
+    v0 = LoadVertex(instance, LoadIndex(instance, primitive * 3u));
+    v1 = LoadVertex(instance, LoadIndex(instance, primitive * 3u + 1u));
+    v2 = LoadVertex(instance, LoadIndex(instance, primitive * 3u + 2u));
+    material = instance.materialIndex;
 }
 
 MaterialData LoadMaterial(uint material)

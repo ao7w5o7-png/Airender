@@ -298,6 +298,15 @@ public:
         Matrix worldToView{};
         Matrix viewToClip{};
         ViewMatrices(context.camera, float(mWidth) / float(mHeight), worldToView, viewToClip);
+        // Last frame's view where it is now: the render origin may have moved (docs/architecture.md §8.29), its
+        // positions adding the old origin less the new one (the translation row: -dot(axis, position)).
+        const renderer::float3 moved = (mPreviousOrigin - context.scene.origin).ToFloat();
+        mPreviousOrigin = context.scene.origin;
+        for (int j = 0; j < 3; ++j)
+        {
+            mPreviousWorldToView[12 + j] -= mPreviousWorldToView[j] * moved.x + mPreviousWorldToView[4 + j] * moved.y +
+                                            mPreviousWorldToView[8 + j] * moved.z;
+        }
         const bool reset = mFirstFrame || context.blackboard.GetValue(slots::kHistoryReset) != 0.0;
         mFirstFrame = false;
         if (reset)
@@ -820,6 +829,7 @@ private:
     bool mFirstFrame = true;
     Matrix mPreviousWorldToView{};
     Matrix mPreviousViewToClip{};
+    renderer::WorldPosition mPreviousOrigin; // the render origin of mPreviousWorldToView
     float mPreviousJitter[2] = {};
     bool mDenoised = false;
     bool mWarnedOtherDenoiser = false;

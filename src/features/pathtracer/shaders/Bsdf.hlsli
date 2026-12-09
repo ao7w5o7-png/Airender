@@ -893,6 +893,18 @@ BsdfSample SampleSurfaceBsdf(BsdfMaterial m, float3 wo, float3 ng, float uLobe, 
     return SampleSurfaceBsdf(PrepareBsdf(m, wo), ng, uLobe, u);
 }
 
+// What a thin leaf lets through of the light arriving from its back side at cos `mu` (renderer::Material::translucency,
+// docs/architecture.md §8.31): diffuse transmission of T / pi, T = baseColor * translucency, bounded by what its
+// reflection leaves of that light (1 less the dielectric's directional albedo there, Es + baseColor (1 - Es)), so that
+// the two never scatter more than arrives (T added to a full reflection scattered baseColor (1 + translucency)); none
+// through metal. Real leaves (baseColor a fifth, translucency about one) stay well within the bound.
+float3 LeafTransmittance(BsdfMaterial m, float translucency, float mu)
+{
+    float es = LutBilinear(kLutEs, saturate(mu), max(m.roughness, kMinRoughness));
+    float3 left = (1.0f - es) * (float3(1.0f, 1.0f, 1.0f) - saturate(m.baseColor));
+    return min(m.baseColor * saturate(translucency), left) * (1.0f - saturate(m.metallic));
+}
+
 // The directional albedos towards wo of the light the BSDF splits off as diffuse (fCosDiffuse) and
 // of the rest, for the denoisers' guides (they divide each lobe's light by its albedo and multiply
 // the filtered result by it again) and debug views. They must follow the lobes as the BSDF weighs

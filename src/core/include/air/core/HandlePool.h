@@ -137,6 +137,19 @@ public:
 
     u32 LiveCount() const { return mLiveCount.load(std::memory_order_relaxed); }
 
+    // The live element's handle at `index`, invalid if there is none (a debug device resolving the made-up GPU
+    // addresses it hands out). Lock-free.
+    HandleType Find(u32 index) const
+    {
+        if (index >= mNext.load(std::memory_order_acquire))
+        {
+            return {};
+        }
+        const Slot* chunk = mChunks[index / kChunkSize].load(std::memory_order_acquire);
+        const u32 word = chunk ? chunk[index % kChunkSize].word.load(std::memory_order_acquire) : 0u;
+        return IsLive(word) ? HandleType{index, word >> 1} : HandleType{};
+    }
+
 private:
     static constexpr u32 kChunkSize = 1024;
     static constexpr u32 kMaxChunks = 4096;

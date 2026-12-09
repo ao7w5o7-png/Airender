@@ -81,4 +81,8 @@ BsdfDraw SampleSurfaceBsdf(const Material& material, const Direction& wo, const 
 Rgb EstimateSurfaceAlbedo(const Material& material, const Direction& wo, const Direction& ng, u32 sampleCount);
 Rgb EstimateSurfaceAlbedoUniform(const Material& material, const Direction& wo, const Direction& ng, u32 sampleCount);
 
+// What a thin leaf of `translucency` lets through of the light arriving from behind at cos `mu` (Bsdf.hlsli
+// LeafTransmittance): the transmission's albedo, bounded by what its reflection leaves.
+Rgb LeafTransmittance(const Material& material, float translucency, float mu);
+
 } // namespace air::pt

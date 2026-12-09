@@ -153,19 +153,24 @@ inline constexpr std::string_view kFrameIsView = "frame.isView";
 // exposed like sceneColor) instead of the frame: 1 the diffuse, 2 the specular; absent or 0 the frame.
 inline constexpr std::string_view kSignalView = "signal.view";
 // Buffers.
-// A scene that builds its TLAS on the GPU every frame (clustered meshes, GpuScene::framePasses) sets this:
-// a token its building pass writes. Passes that trace the scene on the compute queue (PassFlags::AsyncCompute)
-// declare reading it (Access::SRVCompute), so that the graph makes them wait for this frame's TLAS; the
-// graphics queue's passes come after the build anyway.
+// A scene that builds its TLAS on the GPU in a frame (clustered meshes every frame, dynamics in the frames things
+// move; GpuScene::framePasses) sets this: a token its building pass writes. Passes that trace the scene on the compute
+// queue (PassFlags::AsyncCompute) declare reading it (Access::SRVCompute), so that the graph makes them wait for this
+// frame's TLAS; the graphics queue's passes come after the build anyway.
 inline constexpr std::string_view kSceneTlasBuilt = "scene.tlasBuilt";
+// Buffer, set by a scene's dynamics in the frames they step (docs/architecture.md §8.28): StructuredBuffer<
+// gpu::Collider> of gpu::kMaxColliders, the walker's feet then the balls (radius 0: none), as this frame left them.
+// The raster grass bends away from them (§8.31).
+inline constexpr std::string_view kDynamicsColliders = "dynamics.colliders";
 // Buffers, of a scene with clustered meshes (docs/architecture.md §8.22): the frame's clusters, the same
 // as its TLAS's, for raster views (StructuredBuffer<uint2>: scene instance, slot of the instance's slot
 // table, InstanceData::vertexBuffer), and their count (StructuredBuffer<uint>: [0], clamp it to the list's
 // elements); without a reader they are not made. Readers of the clusters' data declare the tables the
 // scene updates this frame: the groups (StructuredBuffer<gpu::ClusterGroupData>, indexed by
 // ClusterSlotData::group; their spheres bound their clusters in object space), the slots
-// (StructuredBuffer<gpu::ClusterSlotData>) and the geometry pool (ByteAddressBuffer of ClusterVertex and
-// 8-bit triangles), all read as Access::SRVCompute (mesh and compute shaders).
+// (StructuredBuffer<gpu::ClusterSlotData>) and the geometry pool (ByteAddressBuffer of ClusterVertex, texture
+// coordinates and 8-bit triangles, ClusterShared.h), all read as Access::SRVCompute (mesh and compute shaders;
+// Access::SRVGraphics where a pixel shader reads them too, as the raster's alpha test of cutouts does).
 inline constexpr std::string_view kClusterDrawList = "clusters.drawList";
 inline constexpr std::string_view kClusterDrawCount = "clusters.drawCount";
 inline constexpr std::string_view kClusterDrawCapacity = "clusters.drawCapacity"; // value: the list's elements
@@ -178,6 +183,27 @@ inline constexpr std::string_view kClusterShadowError = "clusters.shadowError";
 inline constexpr std::string_view kClusterGroups = "clusters.groups";
 inline constexpr std::string_view kClusterSlots = "clusters.slots";
 inline constexpr std::string_view kClusterGeometry = "clusters.geometry";
+inline constexpr std::string_view kClusterSlotCapacity = "clusters.slotCapacity"; // value: the slot table's elements
+// The streamed clustered instances (docs/architecture.md §8.29) that began or stopped casting this frame: given a slot
+// or giving it back, dropped or shown again (a cell's instances coming and going, an HLOD taking their place or
+// leaving it), for caches of what the geometry casts (shadow pages) to make the places they covered dirty: a box each
+// (StructuredBuffer<float4>: its lowest corner, then its highest, relative to the render origin, over every level of
+// detail; Access::SRVCompute), and their count (value). Only set in frames with such instances.
+inline constexpr std::string_view kClusterCasterChanges = "clusters.casterChanges";
+inline constexpr std::string_view kClusterCasterChangeCount = "clusters.casterChangeCount";
+// Buffers, of a scene with a terrain (docs/architecture.md §8.30): its cut's clusters for raster views, as the
+// clustered meshes' (StructuredBuffer<uint2>: the terrain's instance, slot; StructuredBuffer<uint>: [0] the count, at
+// most the capacity value), and what they read, as Access::SRVCompute: the info buffer (InstanceData::indexBuffer:
+// TerrainHeader, templates, slot words, the slots' spheres from TerrainHeader::boundsOffset) and the vertex pool
+// (InstanceData::vertexBuffer). The same cut serves the shadow maps.
+inline constexpr std::string_view kTerrainDrawList = "terrain.drawList";
+inline constexpr std::string_view kTerrainDrawCount = "terrain.drawCount";
+inline constexpr std::string_view kTerrainDrawCapacity = "terrain.drawCapacity"; // value: the list's elements
+inline constexpr std::string_view kTerrainInfo = "terrain.info";
+inline constexpr std::string_view kTerrainVertices = "terrain.vertices";
+// Value: how far the terrain's surface in a page drawn from an earlier cut and this cut's receivers may lie apart at a
+// metre from the camera, in metres (the sum of both cuts' errors; the shadow maps' bias, as kClusterShadowError).
+inline constexpr std::string_view kTerrainShadowError = "terrain.shadowError";
 } // namespace slots
 
 // Per-frame named exchange between features: what is set holds for one RenderFrame(). FrameRunner keeps

@@ -50,7 +50,8 @@ void Main(uint3 id : SV_DispatchThreadID)
     case kDebugGiIrradiance:
     case kDebugGiSpecular:
     case kDebugNrcCache: value *= f.exposure; break; // radiance -> scene-linear
-    case kDebugBaseColor: break;                           // already linear reflectance
+    case kDebugBaseColor:                                  // already linear reflectance
+    case kDebugAlphaTests: break;                          // counts, to measure
     case kDebugIntersections:
     case kDebugBounces:
     case kDebugVolumeSteps:

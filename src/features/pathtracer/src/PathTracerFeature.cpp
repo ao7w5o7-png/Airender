@@ -14,6 +14,34 @@ namespace air::pt
 namespace
 {
 
+// The virtual shadow maps' pages of a frame (read back a few frames late: `frame` is the cache's frame).
+json::Value DescribeVirtualShadows(const VirtualShadowStats& s)
+{
+    json::Value v = json::Value::MakeObject();
+    v["frame"] = s.frame;
+    v["idle"] = s.idle;
+    v["needed"] = s.needed;
+    v["cached"] = s.cached;
+    v["rendered"] = s.rendered;
+    v["deferred"] = s.deferred;
+    v["invalidated"] = s.invalidated;
+    v["changedClusters"] = s.changedClusters;
+    v["allocated"] = s.allocated;
+    v["evicted"] = s.evicted;
+    v["released"] = s.released;
+    v["overflow"] = s.overflow;
+    v["poolUsed"] = s.poolUsed;
+    v["poolPages"] = s.poolPages;
+    v["pairs"] = s.pairs;
+    v["pairOverflow"] = s.pairOverflow;
+    v["wide"] = s.wide;
+    v["budget"] = s.budget;
+    v["renderedTotal"] = s.renderedTotal;
+    v["resets"] = s.resets;
+    v["memoryBytes"] = s.memoryBytes;
+    return v;
+}
+
 class PathTracerFeature final : public renderer::RenderFeature
 {
 public:
@@ -40,8 +68,23 @@ public:
         mParameters.Add("raster", &mSettings.raster.enabled,
                         "Rasterize the first surface (a visibility buffer; clustered meshes by mesh shaders) and "
                         "light it by the sun through cascaded shadow maps; the rest of each path is traced");
+        mParameters.Add("grass", &mSettings.grass.enabled,
+                        "With raster: grass blades around the camera on the materials that grow it");
+        mParameters.Add("grassDensity", &mSettings.grass.density, "Grass blades per square metre", 0.0f, 1020.0f);
+        mParameters.Add("grassHeight", &mSettings.grass.height, "Metres: the mean grass blade's height", 0.02f, 2.0f);
+        mParameters.Add("grassWidth", &mSettings.grass.width, "Metres: the mean grass blade's width", 0.001f, 0.05f);
+        mParameters.Add("grassRadius", &mSettings.grass.radius, "Metres of grass around the camera", 1.0f, 49.0f);
+        mParameters.Add("grassFullDistance", &mSettings.grass.fullDistance,
+                        "Metres: all grass blades within, beyond fewer and wider ones", 0.5f, 49.0f);
+        mParameters.Add("grassTranslucency", &mSettings.grass.translucency,
+                        "The share of the sun's light through a grass blade", 0.0f, 1.0f);
+        mParameters.Add("grassStiffness", &mSettings.grass.stiffness,
+                        "Metres of a grass blade's tip per metre of blade per m/s of wind", 0.0f, 0.5f);
         mParameters.Add("rasterOcclusion", &mSettings.raster.occlusionCulling,
                         "With raster: skip the clusters behind the depth of those drawn first (same image)");
+        mParameters.Add("rasterMeshlets", &mSettings.raster.meshlets,
+                        "With raster: draw the mesh instances as meshlets culled on the GPU like the clusters (same "
+                        "image); off: by vertex pulling, culled on the CPU");
         mParameters.Add("rasterShadows", &mSettings.raster.sunShadowMaps,
                         "With raster: the sun's shadows at the first surface from shadow maps (off: traced)");
         mParameters.Add("shadowCascades", &mSettings.raster.cascades, "Shadow map cascades over the view distance", 1,
@@ -56,6 +99,22 @@ public:
         mParameters.Add("shadowEdges", &mSettings.raster.traceShadowEdges,
                         "With raster shadows: trace the points the maps' filter finds partly lit (a shadow's edges, "
                         "else steps of the maps' texels); off: the filter's value");
+        mParameters.Add("virtualShadows", &mSettings.raster.virtualShadows,
+                        "With raster shadows: virtual shadow maps (clipmap levels of pages around the camera, "
+                        "rendered where the receivers need them and the casters changed, cached otherwise) instead "
+                        "of the cascades");
+        mParameters.Add("virtualShadowPages", &mSettings.raster.virtualShadowPages,
+                        "Physical pages of the virtual shadow maps' pool (128 x 128 texels, 66 KB each)", 64, 8064);
+        mParameters.Add("virtualShadowBudget", &mSettings.raster.virtualShadowBudget,
+                        "Virtual shadow pages a frame renders at most (the others in the next frames)", 16, 8064);
+        mParameters.Add("virtualShadowLodBias", &mSettings.raster.virtualShadowLodBias,
+                        "Virtual shadow maps' resolution: log2 of the texels per pixel's footprint (positive is "
+                        "coarser)",
+                        -2.0f, 4.0f);
+        mParameters.Add("virtualShadowCutTolerance", &mSettings.raster.virtualShadowCutTolerance,
+                        "Texels of a level a cluster new in the shadow cut must move to make the level's pages under "
+                        "it dirty (0: every change; large: cut changes never do, the bias covers them)",
+                        0.0f, 1e6f);
         mParameters.Add("auxResolution", &mSettings.auxResolution,
                         "Texels on a side of the auxiliary views (a cube face a frame around the camera, for a GI "
                         "that builds its scene from what it sees: probe_gi.source=1)",
@@ -226,7 +285,10 @@ public:
                         "first surface's reflection of the sky and of other surfaces' light; probe_gi's reference), "
                         "16 / 17 that light's diffuse irradiance / pi and specular light, as if the surfaces were "
                         "white (probe_gi.view=2 / 3's references), 18 clustered meshes' clusters, 19 their level of "
-                        "detail (blue the original triangles, to red 8 levels coarser), 20 triangles",
+                        "detail (blue the original triangles, to red 8 levels coarser), 20 triangles, 21 the sun's "
+                        "virtual shadow pages (the level read, blue the finest; rendered this frame bright, missing "
+                        "magenta), 22 alpha tests of the camera ray and its ray to the sun / debugScale (raw: opacity "
+                        "micromaps' gain)",
                         0, gpu::kDebugViewCount - 1);
         mParameters.Add("debugScale", &mSettings.debugScale,
                         "Full scale of the depth (metres) and intersection heatmap views", 1e-3f, 1e6f);
@@ -292,6 +354,10 @@ public:
         status["nrcSteps"] = mTracer ? mTracer->GetRadianceCacheSteps() : 0u;
         status["volumeMarch"] = mTracer && mTracer->UsesVolumeMarch();
         status["volumeMarchLights"] = mTracer ? mTracer->GetVolumeMarchLights() : 0u;
+        if (mTracer && mTracer->GetVirtualShadowStats().active)
+        {
+            status["virtualShadows"] = DescribeVirtualShadows(mTracer->GetVirtualShadowStats());
+        }
         return status;
     }
 

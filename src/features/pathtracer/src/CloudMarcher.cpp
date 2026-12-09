@@ -128,8 +128,13 @@ void CloudMarcher::BeginFrame(const renderer::GpuScene& scene, u32 width, u32 he
         mShadowDrift = drift;
         mShadowFlowPhase = c.flowPhase;
     }
-    mWindStep = {wrap(c.baseOffsetX - mBaseOffset[0], c.tileSize), wrap(c.baseOffsetZ - mBaseOffset[1], c.tileSize)};
+    // The wind's step: the render origin's, also in the offsets (PathTracer.cpp), moves no cloud.
+    const float originX = float(scene.origin.x - mOrigin.x);
+    const float originZ = float(scene.origin.z - mOrigin.z);
+    mWindStep = {wrap(c.baseOffsetX - mBaseOffset[0] + originX, c.tileSize),
+                 wrap(c.baseOffsetZ - mBaseOffset[1] + originZ, c.tileSize)};
     mBaseOffset = {c.baseOffsetX, c.baseOffsetZ};
+    mOrigin = scene.origin;
     mUseHistory = mHistory && historyValid;
     frame.clouds.shadowMap = mDevice.GetBindlessSRV(mShadowMap);
     frame.clouds.skyMap = mDevice.GetBindlessSRV(mSkyMap);

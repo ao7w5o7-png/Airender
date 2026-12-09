@@ -13,8 +13,7 @@ unambiguous answer (every step prints `ok` / `FAIL`, the exit code is non-zero o
     python3 tools/air.py golden-update      # rewrite tests/golden/* after an intended change
     python3 tools/air.py new-feature bloom  # scaffold src/features/bloom from the example feature
     python3 tools/air.py format [--check] | tidy | layers
-    python3 tools/air.py fetch-scenes [picapica sponza zorah ...]  # download the assets of file scenes
-    python3 tools/air.py blender-scene harbor   # build a scene in Blender (tools/blender/scenes/harbor.py)
+    python3 tools/air.py fetch-scenes [picapica sponza zorah lilies leaves ...]  # assets of file scenes
     python3 tools/air.py blender-export x.blend x.glb | blender-install   # Blender's side (§8.25)
     python3 tools/air.py dxdmp [out/crashes/x.dxdmp]          # read a GPU crash dump (PIX's DxDmp)
 """
@@ -154,7 +153,10 @@ def configure(preset: str) -> bool:
 
 
 def build(preset: str) -> bool:
-    return configure(preset) and run_step(f"build[{preset}]", ["cmake", "--build", str(build_dir(preset)), "--parallel"])
+    # A bare --parallel takes every core; CMAKE_BUILD_PARALLEL_LEVEL, when set, caps the projects built at once instead
+    # (several working copies building side by side).
+    jobs = [] if os.environ.get("CMAKE_BUILD_PARALLEL_LEVEL") else ["--parallel"]
+    return configure(preset) and run_step(f"build[{preset}]", ["cmake", "--build", str(build_dir(preset)), *jobs])
 
 
 def test(preset: str, test_filter: str | None, env: dict | None = None) -> bool:
@@ -348,17 +350,30 @@ SCENE_ASSETS = {
     "picapica": [("zip", "https://github.com/SEED-EA/pica-pica-assets/archive/b433c2edc0c3120b6d61a9c64daa2d24ebc677a9.zip",
                   "def7bd10a185d5695be0a7c58315e5f78c00883feb8e5b7f2e0099e85cee1722")],
     "sponza": [("gltf", f"{KHRONOS_ASSETS}/Models/Sponza/glTF/Sponza.gltf", "Sponza")],
-    "helmets": [("gltf", f"{KHRONOS_ASSETS}/Models/{name}/glTF/{name}.gltf", name)
-                for name in ("FlightHelmet", "DamagedHelmet", "SciFiHelmet")],
     # The geometry export of NVIDIA's RTX Kit Zorah sample (MIT, its LICENSE inside; §8.22): a 7.8 GB
     # archive, 10 GB unpacked, and the cache of its clusters another 61 GB.
     "zorah": [("7z", "https://developer.download.nvidia.com/ProGraphics/nvpro-samples/zorah_main_public.v2.gltf.7z",
                "22ab65828038b24c6f94796f8f0080eb2508beca502729484b3fd9c9f44c6bc8")],
-    # Built in Blender by its script (docs/architecture.md §8.25) rather than downloaded.
-    "harbor": [("blender", "tools/blender/scenes/harbor.py", None)],
+    # Zorah's water lilies (§8.22): the photos tools/blender/lilies/photos.json names, made into templates by
+    # build_lilies.py in Blender. Built again when those sources change.
+    "lilies": [("blender", "tools/blender/lilies", "build_lilies.py")],
+    # The fallen leaves the wind blows about (§8.28): tools/blender/leaves/photos.json's photos made into templates by
+    # build_leaves.py, which uses the lilies' filters too.
+    "leaves": [("blender", "tools/blender/leaves", "build_leaves.py")],
+    # The forest's trees, shrubs and ground (§8.31): tools/blender/trees/photos.json's photos made into oaks, hazels
+    # and textures by build_trees.py, with the lilies' and the fallen leaves' filters.
+    "vegetation": [("blender", "tools/blender/trees", "build_trees.py")],
 }
-# Fetched only when named: too large to come with the others, or built by Blender.
-ONLY_WHEN_NAMED = {"zorah", "harbor"}
+# What a scene built in Blender uses from outside its folder: a change to it builds the scene again too.
+BLENDER_SHARED = {"leaves": ["tools/blender/lilies/lilyphoto.py"],
+                  "vegetation": ["tools/blender/lilies/lilyphoto.py", "tools/blender/leaves/leafphoto.py"]}
+# Fetched only when named: too large to come with the others, or needing Blender.
+ONLY_WHEN_NAMED = {"zorah", "lilies", "leaves", "vegetation"}
+# What a scene uses of another, fetched with it where it can be: without Blender, zorah makes its lily pads and its
+# leaves itself.
+COMPANIONS = {"zorah": ["lilies", "leaves"]}
+# Wikimedia asks automated clients to name themselves.
+PHOTO_AGENT = "asset-fetch/1.0 (photos for building models)"
 # The models whose clusters a fetch builds (aircli clusters), when an aircli is built: else the first
 # load does, for minutes.
 CLUSTERED_MODELS = {"zorah": "zorah_main_public.v2.gltf"}
@@ -374,9 +389,9 @@ def sha256_of(path: Path) -> str:
     return digest.hexdigest()
 
 
-def download(url: str, dest: Path, sha256: str | None = None) -> bool:
+def download(url: str, dest: Path, sha256: str | None = None, headers: dict[str, str] | None = None) -> bool:
     """Downloads `url` into `dest` through `dest`.part, resuming where a broken connection (or an
-    earlier run) left it when the server takes ranges."""
+    earlier run) left it when the server takes ranges, and waiting where it asks to (429)."""
     import urllib.error
     import urllib.request
 
@@ -387,7 +402,8 @@ def download(url: str, dest: Path, sha256: str | None = None) -> bool:
     attempts = 0
     while True:
         offset = part.stat().st_size if part.exists() else 0
-        request = urllib.request.Request(url, headers={"Range": f"bytes={offset}-"} if offset else {})
+        request = urllib.request.Request(url, headers={**(headers or {}),
+                                                       **({"Range": f"bytes={offset}-"} if offset else {})})
         try:
             with urllib.request.urlopen(request, timeout=120) as response:
                 resumed = offset > 0 and response.status == 206
@@ -405,6 +421,13 @@ def download(url: str, dest: Path, sha256: str | None = None) -> bool:
         except urllib.error.HTTPError as error:
             if error.code == 416 and offset > 0:
                 break  # nothing left after the offset: it had all arrived
+            if error.code in (429, 503) and attempts < 8:
+                attempts += 1
+                retry = error.headers.get("Retry-After", "")
+                wait = min(int(retry) if retry.isdigit() else 5 * attempts, 120)
+                log(f"{url}: {error.code}, trying again in {wait} s")
+                time.sleep(wait)
+                continue
             return record("fetch", False, f"{url}: {error}")
         except OSError as error:
             attempts += 1
@@ -450,12 +473,31 @@ def build_clusters(name: str, gltf: Path) -> bool:
     return run_step(f"clusters {name}", [str(aircli), "clusters", str(gltf)], tail=20)
 
 
+def scene_stamp(name: str) -> str:
+    """What a fetched scene's .complete holds: nothing for downloads, the sources' digest for a scene built
+    here (a change to them builds it again)."""
+    import hashlib
+
+    digest = hashlib.sha256()
+    for kind, url, _ in SCENE_ASSETS[name]:
+        if kind == "blender":
+            for source in sorted((ROOT / url).glob("*")):
+                if source.suffix in (".py", ".json"):
+                    digest.update(source.name.encode() + b"\0" + source.read_bytes())
+            for shared in BLENDER_SHARED.get(name, []):
+                digest.update(shared.encode() + b"\0" + (ROOT / shared).read_bytes())
+            return digest.hexdigest()
+    return ""
+
+
 def fetch_scene(name: str, root: Path) -> bool:
     target = root / name
-    if (target / ".complete").exists():
+    marker = target / ".complete"
+    stamp = scene_stamp(name)
+    if marker.exists() and marker.read_text(encoding="utf-8").strip() == stamp:
         record(f"fetch {name}", True, "already there")
     elif fetch_files(name, root, target):
-        (target / ".complete").touch()
+        marker.write_text(stamp, encoding="utf-8")
         record(f"fetch {name}", True, str(target.relative_to(ROOT)) if target.is_relative_to(ROOT) else str(target))
     else:
         return False
@@ -482,9 +524,6 @@ def fetch_files(name: str, root: Path, target: Path) -> bool:
                     out.parent.mkdir(parents=True, exist_ok=True)
                     out.write_bytes(zf.read(member))
             archive.unlink()
-        elif kind == "blender":  # built by a script in Blender
-            if not blender_run(f"build {name}", ["--python", str(ROOT / url), "--", str(target)], tail=30):
-                return False
         elif kind == "7z":  # an archive of the scene's files, unpacked into its folder
             seven = find_7z()
             if not seven:
@@ -495,6 +534,18 @@ def fetch_files(name: str, root: Path, target: Path) -> bool:
             if not run_step(f"unpack {name}", [seven, "x", "-y", f"-o{target}", str(archive)], tail=20):
                 return False
             archive.unlink()
+        elif kind == "blender":  # photos a manifest names, made into models by a script in Blender (§8.22)
+            source = ROOT / url
+            manifest = json.loads((source / "photos.json").read_text(encoding="utf-8"))
+            photos = target / "photos"
+            for key, photo in manifest["photos"].items():
+                if not download(photo["url"], photos / f"{key}.jpg", photo["sha256"], {"User-Agent": PHOTO_AGENT}):
+                    return False
+            log(f"building {name} from {len(manifest['photos'])} photos in Blender (a minute)")
+            if not blender_run(f"build {name}", ["--python", str(source / extra), "--", "--photos", str(photos),
+                                                 "--output", str(target / f"{name}.glb"),
+                                                 "--blend", str(target / f"{name}.blend")], tail=20):
+                return False
         else:  # a glTF file and the buffers and images it names, next to it
             folder = target / extra
             gltf = folder / Path(urllib.parse.urlparse(url).path).name
@@ -521,26 +572,22 @@ def fetch_scenes(names: list[str]) -> bool:
     root = Path(os.environ.get("AIR_SCENE_ASSETS", ROOT / ".deps" / "scenes"))
     if not names:
         names = [n for n in SCENE_ASSETS if n not in ONLY_WHEN_NAMED]
-        log(f"fetching {', '.join(names)}; {', '.join(sorted(ONLY_WHEN_NAMED))} only when named (large, or built "
-            "by Blender)")
+        log(f"fetching {', '.join(names)}; {', '.join(sorted(ONLY_WHEN_NAMED))} only when named (large, or built in Blender)")
     ok = True
     for name in names:
         ok = fetch_scene(name, root) and ok
+        for companion in COMPANIONS.get(name, []):
+            if companion in names:
+                continue
+            if any(kind == "blender" for kind, _, _ in SCENE_ASSETS[companion]) and not find_blender():
+                record(f"fetch {companion}", True, f"skipped: no Blender ({name} goes without it)")
+            else:
+                ok = fetch_scene(companion, root) and ok
     return ok
 
 
-def blender_scene(name: str) -> bool:
-    """Builds (again) a scene that a script makes in Blender."""
-    if SCENE_ASSETS.get(name, [("", "", "")])[0][0] != "blender":
-        built = [n for n, items in SCENE_ASSETS.items() if items[0][0] == "blender"]
-        return record("blender-scene", False, f"unknown scene {name}; Blender builds {', '.join(built)}")
-    root = Path(os.environ.get("AIR_SCENE_ASSETS", ROOT / ".deps" / "scenes"))
-    (root / name / ".complete").unlink(missing_ok=True)
-    return fetch_scene(name, root)
-
-
 # ---------------------------------------------------------------------------------------------
-# Blender (docs/architecture.md §8.25): the add-on in tools/blender/airender, scenes built by scripts
+# Blender (docs/architecture.md §8.25): the add-on in tools/blender/airender and the headless export
 # ---------------------------------------------------------------------------------------------
 def find_blender() -> str | None:
     """AIR_BLENDER, the PATH, else (Windows) the newest Blender its installer registered."""
@@ -739,10 +786,9 @@ def main() -> int:
     p = sub.add_parser("new-feature")
     p.add_argument("name")
     p = sub.add_parser("fetch-scenes", help="download the assets of scenes made from files (without names: all "
-                                            "but the large ones, zorah)")
+                                            "but zorah, large, and lilies and leaves, built in Blender, which zorah "
+                                            "fetches)")
     p.add_argument("names", nargs="*")
-    p = sub.add_parser("blender-scene", help="build a scene in Blender from its script (tools/blender/scenes)")
-    p.add_argument("name")
     p = sub.add_parser("blender-export", help="export a .blend for the renderer (glTF with the add-on's extras)")
     p.add_argument("blend")
     p.add_argument("output")
@@ -779,8 +825,6 @@ def main() -> int:
         ok = fetch_scenes(args.names)
     elif args.command == "dxdmp":
         ok = dxdmp(args.dump, args.full)
-    elif args.command == "blender-scene":
-        ok = blender_scene(args.name)
     elif args.command == "blender-export":
         ok = blender_export(args.blend, args.output)
     elif args.command == "blender-install":

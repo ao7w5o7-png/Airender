@@ -15,6 +15,9 @@
 #   NVIDIA RTXNTC (LibNTC)      0.10.0 beta                            neural texture compression (loaded at run time)
 #   Microsoft WebView2 SDK      1.0.4314.35     AIR_WEBVIEW2_SDK_DIR   editor's HTML profiler panel (Windows)
 #   WinPixEventRuntime (pix3.h) 1.0.240308001   AIR_PIX_RUNTIME_DIR    D3D12 backend: PIX events, captures
+#   Microsoft DirectStorage     1.4.0           AIR_DIRECTSTORAGE_DIR  D3D12 backend: files read into buffers, GDeflate
+#     (headers MIT; dstorage.dll and dstoragecore.dll redistributable under the DirectStorage SDK license, both in
+#     the package; loaded at run time: without them clustered geometry streams from mapped files)
 #   ufbx, cgltf, stb_image      0.23.1, 1.15                           scenes made from model files (FBX, OBJ, glTF)
 #   mimalloc                    3.5.3                                  the engine's general allocator (AIR_MIMALLOC)
 #   meshoptimizer               1.3                                    clustered geometry (cluster LOD), glTF meshopt decoding
@@ -26,8 +29,9 @@
 #   air_dlss                      INTERFACE: NGX headers + import library
 #   air_webview2                  INTERFACE: WebView2 headers + static loader (the runtime ships with Windows)
 #   air_pix                       INTERFACE: pix3.h (USE_PIX) + WinPixEventRuntime import library
+#   air_directstorage             INTERFACE: DirectStorage headers (AIR_WITH_DIRECTSTORAGE=1; no import library)
 #   air_target_d3d12_runtime(t)   exports the Agility SDK version from executable t and copies the runtime DLLs
-#                                 (Agility SDK into D3D12\, WinPixEventRuntime.dll next to it)
+#                                 (Agility SDK into D3D12\, WinPixEventRuntime.dll and DirectStorage's next to it)
 #   air_target_dlss_runtime(t)    copies the DLSS DLLs next to executable t
 #   air_mimalloc                  STATIC: mimalloc (AIR_MIMALLOC), linked by air_core
 #   air_meshoptimizer             STATIC: meshoptimizer and its cluster LOD builder (AIR_WITH_MESHOPTIMIZER=1)
@@ -59,6 +63,8 @@ set(AIR_WEBVIEW2_VERSION 1.0.4314.35)
 set(AIR_WEBVIEW2_SHA256 90778deb1b77e36292828b4b5833c9255c27533f40e0ddd55891ae718944edc4)
 set(AIR_PIX_RUNTIME_VERSION 1.0.240308001)
 set(AIR_PIX_RUNTIME_SHA256 726acc93d6968e2146261a1e415521747d50ad69894c2b42b5d0d4c29fd66ec4)
+set(AIR_DIRECTSTORAGE_VERSION 1.4.0)
+set(AIR_DIRECTSTORAGE_SHA256 0838e7f71b14acfbd1ac7ecc5e943f6c95e4f4e679e8a67f8ff6e7c102414321)
 set(AIR_MIMALLOC_TAG v3.5.3)
 set(AIR_MESHOPTIMIZER_TAG v1.3)
 
@@ -188,6 +194,26 @@ __declspec(dllexport) extern const char* D3D12SDKPath = ".\\D3D12\\";
         message(WARNING "Airender: WinPixEventRuntime not available; D3D12 events without PIX's format, no captures")
     endif()
 
+    # DirectStorage: clustered geometry's groups read from their cache straight into the geometry pool, GDeflate
+    # decompressed on the GPU (docs/architecture.md §8.33). Its runtime is loaded when first used: without the
+    # package or its DLLs the groups stream from the mapped cache as before.
+    set(AIR_DIRECTSTORAGE_DIR "" CACHE PATH "Local DirectStorage (unpacked Microsoft.Direct3D.DirectStorage package)")
+    if(NOT AIR_DIRECTSTORAGE_DIR)
+        air_fetch_nuget(Microsoft.Direct3D.DirectStorage ${AIR_DIRECTSTORAGE_VERSION} ${AIR_DIRECTSTORAGE_SHA256}
+                        directStorageDir)
+        if(directStorageDir)
+            set(AIR_DIRECTSTORAGE_DIR "${directStorageDir}" CACHE PATH "" FORCE)
+        endif()
+    endif()
+    if(AIR_DIRECTSTORAGE_DIR AND EXISTS "${AIR_DIRECTSTORAGE_DIR}/native/include/dstorage.h")
+        add_library(air_directstorage INTERFACE)
+        target_include_directories(air_directstorage SYSTEM INTERFACE "${AIR_DIRECTSTORAGE_DIR}/native/include")
+        target_compile_definitions(air_directstorage INTERFACE AIR_WITH_DIRECTSTORAGE=1)
+        message(STATUS "Airender: DirectStorage ${AIR_DIRECTSTORAGE_DIR}")
+    else()
+        message(WARNING "Airender: DirectStorage not available; clustered geometry streams from mapped files")
+    endif()
+
     function(air_target_d3d12_runtime target)
         target_sources(${target} PRIVATE "${AIR_AGILITY_EXPORTS}")
         target_link_libraries(${target} PRIVATE air_agility_sdk)
@@ -201,6 +227,12 @@ __declspec(dllexport) extern const char* D3D12SDKPath = ".\\D3D12\\";
             add_custom_command(TARGET ${target} POST_BUILD
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different
                         "${AIR_PIX_RUNTIME_DIR}/bin/x64/WinPixEventRuntime.dll" "$<TARGET_FILE_DIR:${target}>/"
+                VERBATIM)
+        endif()
+        if(TARGET air_directstorage)
+            add_custom_command(TARGET ${target} POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different "${AIR_DIRECTSTORAGE_DIR}/native/bin/x64/dstorage.dll"
+                        "${AIR_DIRECTSTORAGE_DIR}/native/bin/x64/dstoragecore.dll" "$<TARGET_FILE_DIR:${target}>/"
                 VERBATIM)
         endif()
     endfunction()

@@ -16,6 +16,7 @@
 
 #include "air/core/Json.h"
 #include "air/rhi/GpuMemoryAllocator.h"
+#include "air/rhi/RHIFileReads.h"
 #include "air/rhi/RHITypes.h"
 
 #include <filesystem>
@@ -61,6 +62,13 @@ public:
     virtual void DispatchRays(u32 width, u32 height, u32 depth) = 0;
 
     virtual void BuildBlas(AccelStructHandle blas, BufferHandle scratch) = 0;
+    // DeviceCaps::opacityMicromaps: builds an array of micromaps (Device::CreateOpacityMicromapArray) from its data and
+    // descriptions, before the BLAS that use it; it ends with a UAV barrier like BuildBlas.
+    virtual void BuildOpacityMicromapArray(AccelStructHandle array, BufferHandle scratch)
+    {
+        (void)array;
+        (void)scratch;
+    }
     virtual void BuildTlas(AccelStructHandle tlas, std::span<const TlasInstance> instances, BufferHandle scratch) = 0;
     // Builds `tlas` from `count` instances the GPU wrote (kTlasInstanceBytes each, in Access::SRVCompute)
     // at byte `offset` of `instances`.
@@ -69,6 +77,12 @@ public:
     // Clustered geometry (DeviceCaps::clusteredGeometry; ClusterOperation). Each result and scratch buffer
     // gets a UAV barrier afterwards, so the next command of the pass may use them.
     virtual void ExecuteClusterOperations(std::span<const ClusterOperation> operations) = 0;
+    // Applies the operations the GPU wrote to a partitioned TLAS (PartitionedTlasDesc) in place; `initial`: its first
+    // build, every instance inactive before the operations. `ops` holds the PtlasOp entries, `opCount` a u32 that
+    // says how many: both in Access::SRVCompute, like the arguments the entries point at (which the pass declares
+    // reading); `scratch` in UAVCompute.
+    virtual void BuildPartitionedTlas(AccelStructHandle tlas, BufferSpan ops, BufferSpan opCount, BufferHandle scratch,
+                                      bool initial) = 0;
 
     // Copies matrices into other layouts / types (DeviceCaps::linearAlgebra; see MatrixConversion).
     virtual void ConvertMatrices(std::span<const MatrixConversion> conversions) = 0;
@@ -167,6 +181,9 @@ struct DeviceDesc
     // Clustered geometry (DeviceCaps::clusteredGeometry) where the device has it. Ray queries and ray
     // tracing pipelines then allow clustered BLAS everywhere, which may cost a little traversal speed.
     bool clusteredGeometry = true;
+    // Opacity micromaps (DeviceCaps::opacityMicromaps) where the device has them (DXR 1.2); false leaves them out
+    // (aircli --no-opacity-micromaps), to compare.
+    bool opacityMicromaps = true;
     // D3D12: load PIX's GPU capturer (WinPixGpuCapturer.dll of the newest PIX under Program Files)
     // before the device is created, so that PIX can attach to the running process and capture it.
     bool loadPixCapturer = false;
@@ -337,6 +354,15 @@ public:
     // Ray tracing
     virtual AccelStructHandle CreateBlas(const BlasDesc& desc) = 0;
     virtual AccelStructHandle CreateTlas(const TlasDesc& desc) = 0;
+    // DeviceCaps::clusteredGeometry. Traced like a TLAS (GetBindlessSRV); built by CommandList::BuildPartitionedTlas.
+    virtual AccelStructHandle CreatePartitionedTlas(const PartitionedTlasDesc& desc) = 0;
+    // DeviceCaps::opacityMicromaps (none elsewhere): the storage of an array of opacity micromaps, built by
+    // CommandList::BuildOpacityMicromapArray; GetAccelStructScratchSize and DestroyAccelStruct take it too.
+    virtual AccelStructHandle CreateOpacityMicromapArray(const OpacityMicromapArrayDesc& desc)
+    {
+        (void)desc;
+        return {};
+    }
     virtual void DestroyAccelStruct(AccelStructHandle as) = 0;
     virtual u64 GetAccelStructScratchSize(AccelStructHandle as) = 0;
     // The memory operations within `limits` need (DeviceCaps::clusteredGeometry).
@@ -360,6 +386,10 @@ public:
 
     // Presentation
     virtual std::unique_ptr<Swapchain> CreateSwapchain(const SwapchainDesc& desc) = 0;
+
+    // Files read straight into buffers (RHIFileReads.h; D3D12: DirectStorage): nullptr where the device has no
+    // reader. The reader must go before the buffers it writes.
+    virtual std::unique_ptr<FileReader> CreateFileReader() { return nullptr; }
 
     // Interop with third-party SDKs (see NativeObject). The pointers are not AddRef'd.
     virtual void* GetNativeObject(NativeObject object) = 0;

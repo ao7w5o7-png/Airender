@@ -6,6 +6,7 @@
 
 #include "air/core/Assert.h"
 #include "air/core/Log.h"
+#include "air/rhi/RHIFileReads.h"
 
 #include "ParallelFor.h"
 
@@ -20,11 +21,15 @@
 #include <limits>
 #include <mutex>
 
+#ifdef _WIN32
+#include <share.h> // _SH_DENYRW
+#endif
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
 #include <xmmintrin.h>
 #endif
 
 #if AIR_WITH_MESHOPTIMIZER
+#include "ClusterLeafCards.h"
 #include "clusterlod.h"
 #include "meshoptimizer.h"
 #endif
@@ -55,6 +60,12 @@ i32 ToSnorm16(float v)
 // position (by position: across clusters, groups and the source's seams) within kCreaseCosine of its own face,
 // weighted by their angle there. A crease stays sharp, and a corner's normal leans from its face by less than the
 // crease (and the little kShareCosine allows).
+
+// The weight of texture coordinates in the simplification (BuildClusteredMesh): 1 counts a texture moved by a source
+// triangle's size as a surface moved that far. Of 0, 0.25, 0.5, 0.75, 1, 2 and 4, 0.5 gave about the smallest cuts at
+// fixed errors (the measured ones, texture included) of sponza and the flight helmet: sponza's at 10 units 175k
+// triangles against 186k with 1 and 225k with 0, the helmet's at 1 cm 55k against 53k with 1 and 63k with 0.
+constexpr float kTextureWeight = 0.5f;
 
 constexpr float kCreaseCosine = 0.70710678f;     // 45 degrees
 constexpr float kHalfCreaseCosine = 0.92387953f; // 22.5 degrees
@@ -291,9 +302,38 @@ struct ClusterWriteScratch
     std::vector<u32> nextCandidate;
 };
 
-void WriteCluster(ClusterWriteScratch& s, std::span<const float3> positions, std::span<const u32> corners,
-                  std::span<const u32> normals, std::vector<u8>& geometry, size_t groupStart, ClusterRecord& record,
-                  const std::string& meshName)
+// A cluster's texture coordinates (gpu::ClusterUvRange, then a uint per local vertex) at `out`: unorm16 over the
+// cluster's own range. Returns the largest error the quantization made.
+float WriteClusterUvs(std::span<const hlsl::float2> uvs, std::span<const u32> localVertices, u8* out)
+{
+    hlsl::float2 lo(std::numeric_limits<float>::max());
+    hlsl::float2 hi(-std::numeric_limits<float>::max());
+    for (const u32 v : localVertices)
+    {
+        lo = hlsl::float2(std::min(lo.x, uvs[v].x), std::min(lo.y, uvs[v].y));
+        hi = hlsl::float2(std::max(hi.x, uvs[v].x), std::max(hi.y, uvs[v].y));
+    }
+    gpu::ClusterUvRange range;
+    range.offset = lo;
+    range.scale = (hi - lo) / 65535.0f;
+    std::memcpy(out, &range, sizeof(range));
+    auto quantize = [](float value, float low, float scale)
+    { return scale > 0.0f ? u32(std::clamp(std::lround((value - low) / scale), 0l, 65535l)) : 0u; };
+    float error = 0.0f;
+    for (size_t i = 0; i < localVertices.size(); ++i)
+    {
+        const hlsl::float2 uv = uvs[localVertices[i]];
+        const u32 packed = quantize(uv.x, lo.x, range.scale.x) | quantize(uv.y, lo.y, range.scale.y) << 16;
+        std::memcpy(out + sizeof(range) + i * 4, &packed, 4);
+        const hlsl::float2 decoded = gpu::ClusterDecodeUv(range, packed);
+        error = std::max({error, std::abs(decoded.x - uv.x), std::abs(decoded.y - uv.y)});
+    }
+    return error;
+}
+
+void WriteCluster(ClusterWriteScratch& s, std::span<const float3> positions, std::span<const hlsl::float2> uvs,
+                  std::span<const u32> corners, std::span<const u32> normals, std::vector<u8>& geometry,
+                  size_t groupStart, ClusterRecord& record, float& uvError, const std::string& meshName)
 {
     constexpr u32 kNone = ~0u;
     const size_t cornerCount = corners.size();
@@ -339,11 +379,12 @@ void WriteCluster(ClusterWriteScratch& s, std::span<const float3> positions, std
     }
     const size_t at = geometry.size();
     const size_t vertexBytes = localCount * sizeof(gpu::ClusterVertex);
+    const size_t uvBytes = uvs.empty() ? 0 : sizeof(gpu::ClusterUvRange) + localCount * 4;
     record.vertexOffset = u32(at - groupStart);
     record.vertexCount = u16(localCount);
     record.triangleCount = u16(triangleCount);
-    record.indexOffset = u32(at + vertexBytes - groupStart);
-    geometry.resize(at + vertexBytes + cornerCount + triangleCount);
+    record.indexOffset = u32(at + vertexBytes + uvBytes - groupStart);
+    geometry.resize(at + vertexBytes + uvBytes + cornerCount + triangleCount);
     u8* out = geometry.data() + at;
     for (size_t v = 0; v < localCount; ++v)
     {
@@ -351,6 +392,12 @@ void WriteCluster(ClusterWriteScratch& s, std::span<const float3> positions, std
         vertex.position = positions[s.localVertices[v]];
         vertex.normal = s.vertexNormal[v];
         std::memcpy(out + v * sizeof(vertex), &vertex, sizeof(vertex));
+    }
+    if (!uvs.empty())
+    {
+        uvError = std::max(
+            uvError, WriteClusterUvs(uvs, std::span<const u32>(s.localVertices).first(localCount), out + vertexBytes));
+        out += uvBytes; // the triangles follow the texture coordinates
     }
     for (size_t i = 0; i < cornerCount; ++i)
     {
@@ -465,6 +512,83 @@ float TriangleDistanceSquared(float3 p, float3 a, float3 b, float3 c)
         closest = a + ab * (vb * scale) + ac * (vc * scale);
     }
     const float3 d = p - closest;
+    return hlsl::dot(d, d);
+}
+
+// The point of triangle abc nearest p, as the barycentrics of b and c (as TriangleDistanceSquared; a degenerate
+// triangle by its edges); returns its squared distance.
+float TriangleClosest(float3 p, float3 a, float3 b, float3 c, hlsl::float2& bary)
+{
+    const float3 ab = b - a;
+    const float3 ac = c - a;
+    const float3 n = hlsl::cross(ab, ac);
+    auto onSegment = [&](float3 from, float3 to)
+    {
+        const float3 d = to - from;
+        const float length2 = hlsl::dot(d, d);
+        return length2 > 0.0f ? std::clamp(hlsl::dot(p - from, d) / length2, 0.0f, 1.0f) : 0.0f;
+    };
+    if (hlsl::dot(n, n) <= 1e-30f)
+    {
+        const float tab = onSegment(a, b);
+        const float tbc = onSegment(b, c);
+        const float tca = onSegment(c, a);
+        const hlsl::float2 candidates[3] = {{tab, 0.0f}, {1.0f - tbc, tbc}, {0.0f, 1.0f - tca}};
+        float best = std::numeric_limits<float>::max();
+        for (const hlsl::float2& candidate : candidates)
+        {
+            const float3 d = p - (a + ab * candidate.x + ac * candidate.y);
+            if (hlsl::dot(d, d) < best)
+            {
+                best = hlsl::dot(d, d);
+                bary = candidate;
+            }
+        }
+        return best;
+    }
+    const float3 ap = p - a;
+    const float d1 = hlsl::dot(ab, ap);
+    const float d2 = hlsl::dot(ac, ap);
+    const float3 bp = p - b;
+    const float d3 = hlsl::dot(ab, bp);
+    const float d4 = hlsl::dot(ac, bp);
+    const float3 cp = p - c;
+    const float d5 = hlsl::dot(ab, cp);
+    const float d6 = hlsl::dot(ac, cp);
+    const float vc = d1 * d4 - d3 * d2;
+    const float vb = d5 * d2 - d1 * d6;
+    const float va = d3 * d6 - d5 * d4;
+    if (d1 <= 0.0f && d2 <= 0.0f)
+    {
+        bary = {0.0f, 0.0f};
+    }
+    else if (d3 >= 0.0f && d4 <= d3)
+    {
+        bary = {1.0f, 0.0f};
+    }
+    else if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f)
+    {
+        bary = {d1 / (d1 - d3), 0.0f};
+    }
+    else if (d6 >= 0.0f && d5 <= d6)
+    {
+        bary = {0.0f, 1.0f};
+    }
+    else if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f)
+    {
+        bary = {0.0f, d2 / (d2 - d6)};
+    }
+    else if (va <= 0.0f && d4 - d3 >= 0.0f && d5 - d6 >= 0.0f)
+    {
+        const float t = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        bary = {1.0f - t, t};
+    }
+    else
+    {
+        const float scale = 1.0f / (va + vb + vc);
+        bary = {vb * scale, vc * scale};
+    }
+    const float3 d = p - (a + ab * bary.x + ac * bary.y);
     return hlsl::dot(d, d);
 }
 
@@ -653,6 +777,40 @@ public:
         return std::sqrt(best);
     }
 
+    // Calls f(triangle) for the triangles whose boxes lie within `radius` of p, until f returns false.
+    template <typename F> void Near(float3 p, float radius, const F& f) const
+    {
+        if (mNodes.empty())
+        {
+            return;
+        }
+        const float radius2 = radius * radius;
+        u32 stack[64];
+        u32 size = 0;
+        stack[size++] = 0;
+        while (size > 0)
+        {
+            const Node& node = mNodes[stack[--size]];
+            if (BoxDistanceSquared(p, node.lo, node.hi) > radius2)
+            {
+                continue;
+            }
+            for (u32 i = node.first; node.count > 0 && i < node.first + node.count; ++i)
+            {
+                if (!f(mOrder[i]))
+                {
+                    return;
+                }
+            }
+            if (node.count == 0)
+            {
+                AIR_DCHECK(size + 2 <= std::size(stack), "triangle tree deeper than its stack");
+                stack[size++] = node.first;
+                stack[size++] = node.first + 1;
+            }
+        }
+    }
+
 private:
     static constexpr u32 kLeafTriangles = 4;
     struct Node
@@ -687,6 +845,11 @@ struct MeasureScratch
     std::vector<float3> bPoints;
     TriangleDistance toA;
     TriangleDistance toB;
+    // The texture's displacement (textured parts): A's and B's corners' texture coordinates, B's points' (bPoints).
+    std::vector<hlsl::float2> aUvs;
+    std::vector<hlsl::float2> bUvs;
+    std::vector<hlsl::float2> bPointUvs;
+    bool textureRaised = false; // the last group's texture moved further than its surface
 
     u32 Find(u32 v)
     {
@@ -709,6 +872,150 @@ float3 ClusterPosition(const ClusterRecord& r, std::span<const u8> bytes, u32 v)
     gpu::ClusterVertex vertex;
     std::memcpy(&vertex, bytes.data() + r.vertexOffset + v * sizeof(vertex), sizeof(vertex));
     return vertex.position;
+}
+
+hlsl::float2 ClusterUv(const ClusterRecord& r, std::span<const u8> bytes, u32 v)
+{
+    gpu::ClusterUvRange range;
+    std::memcpy(&range, bytes.data() + r.UvOffset(), sizeof(range));
+    u32 packed = 0;
+    std::memcpy(&packed, bytes.data() + r.UvOffset() + sizeof(range) + v * 4, 4);
+    return gpu::ClusterDecodeUv(range, packed);
+}
+
+// Half a texel of a 4096-texel texture, in texture coordinates: closer coordinates show the same texel.
+constexpr float kTexelCoordinate = 0.5f / 4096.0f;
+
+// Where on triangle (corners p[3], texture coordinates t[3]) the texture coordinates `delta` away from those of a point
+// of it lie, relative to that point (its texture mapping's Jacobian times delta); false for a triangle whose texture
+// coordinates span next to no area, on which no texel lies alone.
+bool TextureOffset(const float3* p, const hlsl::float2* t, hlsl::float2 delta, float3& offset)
+{
+    const hlsl::float2 d1 = t[1] - t[0];
+    const hlsl::float2 d2 = t[2] - t[0];
+    const float det = d1.x * d2.y - d1.y * d2.x;
+    if (!(std::abs(det) > 1e-4f * (hlsl::dot(d1, d1) + hlsl::dot(d2, d2))))
+    {
+        return false;
+    }
+    const float alpha = (d2.y * delta.x - d2.x * delta.y) / det;
+    const float beta = (d1.x * delta.y - d1.y * delta.x) / det;
+    offset = (p[1] - p[0]) * alpha + (p[2] - p[0]) * beta;
+    return true;
+}
+
+// The texture's displacement between a group's clusters (A) and the clusters simplified from them (B). At a corner of
+// A, B shows the texture coordinates of its nearest point (of the triangles about as near, the closest coordinates:
+// on a seam, the side that has them); the texel with those coordinates lies on A that far from the corner, along A's
+// triangle there. The same from B's triangle centres and longest edges' midpoints to A, along B's triangle. The
+// correspondence is the surfaces' own, so charts that share coordinates (mirrored or repeated parts) stay apart, and
+// coordinates further apart than both triangles span are another chart's (what lies nearest changed, the surface's
+// deviation: a detail sunk into the wall behind it shows the wall's texture), not a displacement. Coordinates within
+// half a texel of a 4096-texel texture (kTexelCoordinate) count as the same: a part mapped to a few texels (a colour of
+// an atlas) does not move. A displacement is at most the size of B's triangle there (whose corners' coordinates its
+// texels interpolate) and, for A's corners, of their piece, as for the surface (MeasureGroup, whose scratch holds both
+// surfaces' corners and trees). At least `measured`, which also ends most searches early.
+template <typename BytesOf>
+float MeasureTexture(MeasureScratch& s, const ClusteredMesh& mesh, const ClusterGroup& group, std::span<const u8> bytes,
+                     std::span<const u32> simplified, const BytesOf& bytesOf, float measured)
+{
+    s.aUvs.clear();
+    for (u32 c = group.firstCluster; c < group.firstCluster + group.clusterCount; ++c)
+    {
+        const ClusterRecord& r = mesh.clusters[c];
+        for (u32 t = 0; t < r.triangleCount * 3u; ++t)
+        {
+            s.aUvs.push_back(ClusterUv(r, bytes, bytes[r.indexOffset + t]));
+        }
+    }
+    s.bUvs.clear();
+    s.bPointUvs.clear();
+    for (u32 c : simplified)
+    {
+        const ClusterRecord& r = mesh.clusters[c];
+        const std::span<const u8> other = bytesOf(c);
+        for (u32 t = 0; t < r.triangleCount; ++t)
+        {
+            const u8* i = other.data() + r.indexOffset + t * 3;
+            const hlsl::float2 uv[3] = {ClusterUv(r, other, i[0]), ClusterUv(r, other, i[1]),
+                                        ClusterUv(r, other, i[2])};
+            s.bUvs.insert(s.bUvs.end(), {uv[0], uv[1], uv[2]});
+            // As MeasureGroup's bPoints: the centre, then the longest edge's midpoint.
+            const float3 a = ClusterPosition(r, other, i[0]);
+            const float3 b = ClusterPosition(r, other, i[1]);
+            const float3 c3 = ClusterPosition(r, other, i[2]);
+            const float ab = hlsl::dot(b - a, b - a);
+            const float bc = hlsl::dot(c3 - b, c3 - b);
+            const float ca = hlsl::dot(a - c3, a - c3);
+            const hlsl::float2 longest = ab >= bc && ab >= ca
+                                             ? (uv[0] + uv[1]) * 0.5f
+                                             : (bc >= ca ? (uv[1] + uv[2]) * 0.5f : (uv[2] + uv[0]) * 0.5f);
+            s.bPointUvs.insert(s.bPointUvs.end(), {(uv[0] + uv[1] + uv[2]) * (1.0f / 3.0f), longest});
+        }
+    }
+    // How far from point `at` (on triangle `own` of `ownCorners` / `ownUvs`, texture coordinates `uv`) the texel lies
+    // that the other surface shows there: the other surface's triangles about as near as its nearest.
+    auto displacement = [&](const TriangleDistance& other, std::span<const float3> otherCorners,
+                            std::span<const hlsl::float2> otherUvs, float3 at, hlsl::float2 uv,
+                            std::span<const float3> ownCorners, std::span<const hlsl::float2> ownUvs, u32 own)
+    {
+        const float3* p = ownCorners.data() + size_t(own) * 3;
+        const hlsl::float2* t = ownUvs.data() + size_t(own) * 3;
+        auto longest = [](const float3* c)
+        { return std::max({hlsl::length(c[1] - c[0]), hlsl::length(c[2] - c[1]), hlsl::length(c[0] - c[2])}); };
+        const float edge = longest(p);
+        auto longestUv = [](const hlsl::float2* c)
+        { return std::max({hlsl::length(c[1] - c[0]), hlsl::length(c[2] - c[1]), hlsl::length(c[0] - c[2])}); };
+        const float uvEdge = longestUv(t);
+        const float radius = other.Query(at, 0.0f) * 1.001f + 1e-3f * edge + 1e-9f;
+        float best = std::numeric_limits<float>::max();
+        other.Near(at, radius,
+                   [&](u32 candidate)
+                   {
+                       const float3* q = otherCorners.data() + size_t(candidate) * 3;
+                       hlsl::float2 bary;
+                       if (TriangleClosest(at, q[0], q[1], q[2], bary) > radius * radius)
+                       {
+                           return true;
+                       }
+                       const hlsl::float2* u = otherUvs.data() + size_t(candidate) * 3;
+                       const hlsl::float2 delta = u[0] * (1.0f - bary.x - bary.y) + u[1] * bary.x + u[2] * bary.y - uv;
+                       float3 offset;
+                       if (std::abs(delta.x) <= kTexelCoordinate && std::abs(delta.y) <= kTexelCoordinate)
+                       {
+                           best = 0.0f;
+                       }
+                       else if (hlsl::length(delta) <= uvEdge + longestUv(u) && TextureOffset(p, t, delta, offset))
+                       {
+                           best = std::min({best, hlsl::length(offset), std::max(edge, longest(q))});
+                       }
+                       return best > measured; // within what was measured: it cannot raise it
+                   });
+        return best;
+    };
+    for (size_t i = 0; i < s.aCorners.size(); ++i)
+    {
+        if (s.kept[s.aVertexIds[i]] != 0)
+        {
+            continue; // a vertex of B too, with the same coordinates on the same side of a seam
+        }
+        const float d =
+            displacement(s.toB, s.bCorners, s.bUvs, s.aCorners[i], s.aUvs[i], s.aCorners, s.aUvs, u32(i / 3));
+        if (d > measured && d != std::numeric_limits<float>::max())
+        {
+            measured = std::min(d, std::max(measured, s.PieceSize(s.aVertexIds[i])));
+        }
+    }
+    for (size_t i = 0; i < s.bPoints.size(); ++i)
+    {
+        const float d =
+            displacement(s.toA, s.aCorners, s.aUvs, s.bPoints[i], s.bPointUvs[i], s.bCorners, s.bUvs, u32(i / 2));
+        if (d > measured && d != std::numeric_limits<float>::max())
+        {
+            measured = d;
+        }
+    }
+    return measured;
 }
 
 // The deviation between a group's clusters (A, in `bytes`) and the clusters simplified from them (B, each in
@@ -813,6 +1120,12 @@ float MeasureGroup(MeasureScratch& s, const ClusteredMesh& mesh, const ClusterGr
     {
         measured = std::max(measured, s.toA.Query(p, measured));
     }
+    if (mesh.clusters[group.firstCluster].HasUvs()) // a part's clusters all have texture coordinates or none
+    {
+        const float surface = measured;
+        measured = MeasureTexture(s, mesh, group, bytes, simplified, bytesOf, measured);
+        s.textureRaised = measured > surface;
+    }
     return measured;
 }
 
@@ -850,16 +1163,19 @@ void MeasureSimplificationErrors(ClusteredMesh& mesh, u32 groupBase, std::span<c
     auto clusterBytes = [&](u32 c) { return groupBytes(groupOf[c - clusterBase]); };
 
     std::vector<float> measured(groupEnd - groupBase, 0.0f);
+    std::vector<u8> textureRaised(groupEnd - groupBase, 0);
     std::vector<MeasureScratch> scratch;
     TaskSystem::Current().ParallelForWithContext(
         groupEnd - groupBase, scratch,
         [&](MeasureScratch& s, u32 i)
         {
             const ClusterGroup& group = mesh.groups[groupBase + i];
+            s.textureRaised = false;
             measured[i] = group.IsCoarsest() || simplifiedFrom[i].empty()
                               ? group.simplified.error
                               : MeasureGroup(s, mesh, group, groupBytes(groupBase + i), simplifiedFrom[i], clusterBytes,
                                              group.simplified.error);
+            textureRaised[i] = s.textureRaised ? 1 : 0;
         },
         4);
     for (u32 g = groupBase; g < groupEnd; ++g)
@@ -868,6 +1184,7 @@ void MeasureSimplificationErrors(ClusteredMesh& mesh, u32 groupBase, std::span<c
         {
             mesh.groups[g].simplified.error = measured[g - groupBase];
             ++mesh.errorsRaised;
+            mesh.textureErrorsRaised += textureRaised[g - groupBase];
         }
     }
     // What replaces a group is never finer than it: a group's clusters were simplified from groups before it.
@@ -1060,7 +1377,7 @@ ClusteredMesh BuildClusteredMesh(std::string name, std::span<const ClusterMeshPa
     geometry.reserve(geometry.size() + size_t(sourceTriangles * 48));
     for (u32 p = 0; p < parts.size(); ++p)
     {
-        const ClusterMeshPart& part = parts[p];
+        ClusterMeshPart part = parts[p];
         mesh.partMaterials.push_back(part.material);
         const size_t indexCount = part.indices.size() / 3 * 3;
         if (indexCount == 0 || part.positions.empty())
@@ -1068,6 +1385,14 @@ ClusteredMesh BuildClusteredMesh(std::string name, std::span<const ClusterMeshPa
             continue;
         }
         mesh.originalTriangles += indexCount / 3;
+        // Leaf cards aggregate instead of simplifying (ClusterLeafCards.h): the part's vertices, then their levels'.
+        LeafCardLevels cards;
+        if (part.leafCards && cards.Build(part.positions, part.normals, part.uvs, part.indices.first(indexCount)))
+        {
+            part.positions = cards.Positions();
+            part.normals = cards.Normals();
+            part.uvs = cards.Uvs();
+        }
         for (const float3& v : part.positions)
         {
             mesh.boundsMin = hlsl::min(mesh.boundsMin, v);
@@ -1082,6 +1407,8 @@ ClusteredMesh BuildClusteredMesh(std::string name, std::span<const ClusterMeshPa
         std::vector<u32> canonical(part.positions.size());
         meshopt_generatePositionRemap(canonical.data(), &part.positions[0].x, part.positions.size(), sizeof(float3));
         const bool authored = part.normals.size() == part.positions.size();
+        const std::span<const hlsl::float2> uvs =
+            part.uvs.size() == part.positions.size() ? part.uvs : std::span<const hlsl::float2>();
         std::vector<u32> levelCorners;   // the level's clusters' corners, cluster after cluster
         std::vector<u32> contextCorners; // the coarsest clusters' of the levels done
         std::vector<u32> normals;        // per corner of the level, encoded
@@ -1091,7 +1418,7 @@ ClusteredMesh BuildClusteredMesh(std::string name, std::span<const ClusterMeshPa
         {
             const auto levelStart = std::chrono::steady_clock::now();
             normals.resize(levelCorners.size());
-            if (levelDepth == 0 && authored)
+            if ((levelDepth == 0 || cards.Built()) && authored) // an aggregate keeps its card's normals
             {
                 for (size_t i = 0; i < levelCorners.size(); ++i)
                 {
@@ -1112,10 +1439,10 @@ ClusteredMesh BuildClusteredMesh(std::string name, std::span<const ClusterMeshPa
                 for (u32 c = group.firstCluster; c < group.firstCluster + group.clusterCount; ++c)
                 {
                     const size_t count = size_t(mesh.clusters[c].triangleCount) * 3;
-                    WriteCluster(writeScratch, part.positions,
+                    WriteCluster(writeScratch, part.positions, uvs,
                                  std::span<const u32>(levelCorners).subspan(corner, count),
                                  std::span<const u32>(normals).subspan(corner, count), geometry, groupStart,
-                                 mesh.clusters[c], mesh.name);
+                                 mesh.clusters[c], mesh.uvError, mesh.name);
                     corner += count;
                 }
                 group.geometryBytes = u32(geometry.size() - groupStart);
@@ -1136,7 +1463,46 @@ ClusteredMesh BuildClusteredMesh(std::string name, std::span<const ClusterMeshPa
         input.vertex_count = part.positions.size();
         input.vertex_positions = &part.positions[0].x;
         input.vertex_positions_stride = sizeof(float3);
-        clodBuild(config, input,
+        // Texture coordinates steer the simplification and keep their seams: permissive simplification (the default
+        // here, which merges the sides of the source's seams) keeps those of the protected attributes, and their
+        // quadrics make the collapses that move the texture dearer. They are given in metres along the surface (the
+        // part's mean metres per texture unit), weighted by kTextureWeight. Strict seams (neither permissive nor
+        // sloppy simplification) gave the same errors on sponza with a coarsest level three times as large: where
+        // simplification gets stuck its fallbacks do move textures, and the error a group records is raised to the
+        // texture's measured displacement (MeasureTexture), as to the surface's.
+        std::vector<float> attributes;
+        float attributeWeights[2] = {};
+        if (!uvs.empty())
+        {
+            double area = 0.0;
+            double uvArea = 0.0;
+            for (size_t i = 0; i < indexCount; i += 3)
+            {
+                const u32 a = part.indices[i];
+                const u32 b = part.indices[i + 1];
+                const u32 c = part.indices[i + 2];
+                area += 0.5 * double(hlsl::length(hlsl::cross(part.positions[b] - part.positions[a],
+                                                              part.positions[c] - part.positions[a])));
+                const hlsl::float2 d1 = uvs[b] - uvs[a];
+                const hlsl::float2 d2 = uvs[c] - uvs[a];
+                uvArea += 0.5 * std::abs(double(d1.x) * d2.y - double(d1.y) * d2.x);
+            }
+            const float metres = uvArea > 0.0 && area > 0.0 ? float(std::sqrt(area / uvArea)) : 1.0f;
+            const float edge = area > 0.0 ? float(std::sqrt(area / double(indexCount / 3))) : 1.0f;
+            attributes.resize(uvs.size() * 2);
+            for (size_t v = 0; v < uvs.size(); ++v)
+            {
+                attributes[v * 2] = uvs[v].x * metres;
+                attributes[v * 2 + 1] = uvs[v].y * metres;
+            }
+            attributeWeights[0] = attributeWeights[1] = kTextureWeight / edge;
+            input.vertex_attributes = attributes.data();
+            input.vertex_attributes_stride = 2 * sizeof(float);
+            input.attribute_weights = attributeWeights;
+            input.attribute_count = 2;
+            input.attribute_protect_mask = 3; // both: a seam in either is a seam
+        }
+        BuildLods(cards, config, input,
                   [&](clodGroup group, const clodCluster* clusters, size_t clusterCount) -> int
                   {
                       if (u32(group.depth) != levelDepth)
@@ -1195,7 +1561,13 @@ ClusteredMesh BuildClusteredMesh(std::string name, std::span<const ClusterMeshPa
         mesh.measureSeconds += std::chrono::duration<float>(std::chrono::steady_clock::now() - measureStart).count();
         for (u32 g = groupBase; g < mesh.groups.size(); ++g)
         {
-            partGroups[g - groupBase].simplified.error = mesh.groups[g].simplified.error;
+            // Weighed alike (ClusterMeshPart::errorWeight), a group's error stays at least its sources'.
+            float& error = mesh.groups[g].simplified.error;
+            if (part.errorWeight != 1.0f && error < kTerminalError)
+            {
+                error *= std::max(part.errorWeight, 0.0f);
+            }
+            partGroups[g - groupBase].simplified.error = error;
         }
 
         // The trees over the part's groups: one per level, roots first.
@@ -1258,6 +1630,136 @@ ClusteredMesh BuildClusteredMesh(std::string name, std::span<const ClusterMeshPa
         mesh.boundsMin = mesh.boundsMax = float3(0.0f);
     }
     return mesh;
+}
+
+std::vector<ClusterSharedLevel> ChooseSharedLevels(const ClusteredMesh& mesh, u32 maxLevels, u32 maxTriangles)
+{
+    std::vector<ClusterSharedLevel> levels;
+    if (maxLevels == 0 || !(mesh.fine.error > 0.0f))
+    {
+        return levels; // no finer groups: the coarsest are the original triangles
+    }
+    // The errors where the cut changes, largest first: every finer group's simplified error, and 0.
+    std::vector<float> errors{0.0f};
+    for (const ClusterGroup& g : mesh.groups)
+    {
+        if (!g.IsCoarsest())
+        {
+            errors.push_back(g.simplified.error);
+        }
+    }
+    std::sort(errors.begin(), errors.end(), std::greater<>());
+    errors.erase(std::unique(errors.begin(), errors.end()), errors.end());
+    const auto ownError = [&](const ClusterRecord& c)
+    { return c.refined == gpu::kInvalidIndex ? 0.0f : mesh.groups[c.refined].simplified.error; };
+    // A cluster is in the cuts at the errors from its own (included) to its group's: indices [first, end) of `errors`.
+    const auto range = [&](const ClusterGroup& g, const ClusterRecord& c)
+    {
+        const auto first = std::upper_bound(errors.begin(), errors.end(), g.simplified.error, std::greater<>());
+        const auto end = std::upper_bound(errors.begin(), errors.end(), ownError(c), std::greater<>());
+        return std::pair<size_t, size_t>(size_t(first - errors.begin()), size_t(end - errors.begin()));
+    };
+    std::vector<i64> steps(errors.size() + 1, 0); // the triangles' differences from one cut to the next
+    for (const ClusterGroup& g : mesh.groups)
+    {
+        for (u32 c = 0; c < g.clusterCount; ++c)
+        {
+            const ClusterRecord& cluster = mesh.clusters[g.firstCluster + c];
+            const auto [first, end] = range(g, cluster);
+            if (first < end)
+            {
+                steps[first] += cluster.triangleCount;
+                steps[end] -= cluster.triangleCount;
+            }
+        }
+    }
+    i64 triangles = steps[0]; // errors[0] is fine.error: the coarsest groups' cut
+    i64 last = triangles;
+    std::vector<size_t> chosen;
+    for (size_t i = 1; i < errors.size() && chosen.size() < maxLevels; ++i)
+    {
+        triangles += steps[i];
+        if (triangles > i64(maxTriangles))
+        {
+            break;
+        }
+        if (triangles >= 2 * last)
+        {
+            chosen.push_back(i);
+            last = triangles;
+        }
+    }
+    for (const size_t i : chosen)
+    {
+        ClusterSharedLevel& level = levels.emplace_back();
+        level.error = errors[i];
+        for (u32 g = 0; g < mesh.groups.size(); ++g)
+        {
+            const ClusterGroup& group = mesh.groups[g];
+            for (u32 c = 0; c < group.clusterCount; ++c)
+            {
+                const ClusterRecord& cluster = mesh.clusters[group.firstCluster + c];
+                const auto [first, end] = range(group, cluster);
+                if (first <= i && i < end)
+                {
+                    level.clusters.emplace_back(g, c);
+                    level.triangles += cluster.triangleCount;
+                }
+            }
+        }
+    }
+    return levels;
+}
+
+std::span<const u8> ClusterGeometry::GroupGeometry(const ClusterGroup& group, std::vector<u8>& scratch) const
+{
+    const std::span<const u8> stored = StoredGeometry(group);
+    if (!group.IsCompressed())
+    {
+        return stored;
+    }
+    scratch.resize(group.geometryBytes);
+    if (!rhi::GDeflateDecompress(stored, scratch))
+    {
+        // A damaged file: the group reads as zeros (degenerate triangles: a hole), said in the log a few times.
+        static std::atomic<u32> reported{0};
+        if (reported.fetch_add(1, std::memory_order_relaxed) < 8)
+        {
+            AIR_LOG(Error, "Clusters",
+                    "{}: the geometry of a group ({} bytes at {}) does not decompress: the cache is damaged (delete it "
+                    "to build it again)",
+                    cachePath.string(), group.storedBytes, group.geometryOffset);
+        }
+        std::fill(scratch.begin(), scratch.end(), u8(0));
+    }
+    return scratch;
+}
+
+std::span<const u8> ClusterGeometry::GroupGeometry(const ClusterGroup& group) const
+{
+    thread_local std::vector<u8> scratch;
+    return GroupGeometry(group, scratch);
+}
+
+void StoreClusterGroups(ClusteredMesh& mesh, std::vector<u8>& geometry)
+{
+    std::vector<u8> stored;
+    stored.reserve(geometry.size());
+    for (ClusterGroup& g : mesh.groups)
+    {
+        AIR_CHECK(g.storedBytes == 0 && g.geometryOffset + g.geometryBytes <= geometry.size(),
+                  "StoreClusterGroups: mesh '{}' has a group stored already or out of its geometry", mesh.name);
+        const std::span<const u8> bytes(geometry.data() + g.geometryOffset, g.geometryBytes);
+        const u64 offset = stored.size();
+        g.compressed = rhi::GDeflateCompress(bytes, stored) ? 1 : 0;
+        if (g.compressed == 0)
+        {
+            stored.insert(stored.end(), bytes.begin(), bytes.end()); // as it is: no codec
+        }
+        g.geometryOffset = offset;
+        g.storedBytes = u32(stored.size() - offset);
+    }
+    geometry = std::move(stored);
 }
 
 u64 ClusterGeometry::GroupCount() const
@@ -1346,7 +1848,9 @@ bool ClusterCacheWriter::Open(const std::filesystem::path& path, u32 meshCount, 
     partial += ".partial";
     mPath = partial;
 #ifdef _WIN32
-    mFile = _wfopen(partial.c_str(), L"wb");
+    // Shared with nobody: a second build of the same cache (another process meeting it stale) fails here instead of
+    // truncating this one's file and interleaving its writes, which the footer's checks would not notice.
+    mFile = _wfsopen(partial.c_str(), L"wb", _SH_DENYRW);
 #else
     mFile = std::fopen(partial.c_str(), "wb");
 #endif
@@ -1354,7 +1858,7 @@ bool ClusterCacheWriter::Open(const std::filesystem::path& path, u32 meshCount, 
     {
         if (error)
         {
-            *error = std::format("{}: cannot write it", partial.string());
+            *error = std::format("{}: cannot write it (is another build of this cache running?)", partial.string());
         }
         return false;
     }
@@ -1368,6 +1872,13 @@ bool ClusterCacheWriter::Add(u32 index, ClusteredMesh mesh, std::span<const u8> 
 {
     AIR_CHECK(index < mMeshes.size() && !mAdded[index], "ClusterCacheWriter::Add: mesh {} twice or out of range",
               index);
+    std::vector<u8> stored;
+    if (std::any_of(mesh.groups.begin(), mesh.groups.end(), [](const ClusterGroup& g) { return g.storedBytes == 0; }))
+    {
+        stored.assign(geometry.begin(), geometry.end());
+        StoreClusterGroups(mesh, stored);
+        geometry = stored;
+    }
     for (ClusterGroup& g : mesh.groups)
     {
         g.geometryOffset += mOffset;
@@ -1470,17 +1981,26 @@ std::shared_ptr<ClusterGeometry> LoadClusterCache(const std::filesystem::path& p
     {
         return fail("damaged metadata");
     }
+    bool compressed = false;
     for (const ClusteredMesh& m : geometry->meshes)
     {
         for (const ClusterGroup& g : m.groups)
         {
-            if (g.geometryOffset + g.geometryBytes > footer.metadataOffset)
+            if (g.storedBytes == 0 || g.compressed > 1 || (g.compressed == 0 && g.storedBytes != g.geometryBytes) ||
+                g.geometryOffset + g.StoredBytes() > footer.metadataOffset)
             {
                 return fail("damaged: a group's geometry is out of range");
             }
+            compressed = compressed || g.IsCompressed();
         }
     }
+    if (compressed && !rhi::GDeflateAvailable())
+    {
+        return fail("its groups are compressed (GDeflate) and DirectStorage's runtime, whose codec reads them, is "
+                    "missing");
+    }
     geometry->SetGeometry(std::move(file));
+    geometry->cachePath = path;
     return geometry;
 }
 

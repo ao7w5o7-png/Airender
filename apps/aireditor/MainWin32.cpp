@@ -3,7 +3,7 @@
 //   aireditor [--scene NAME] [--shaders DIR] [--features a,b,...] [--no-vsync] [--no-dlss]
 //             [--dlss-mode auto|dlaa|quality|balanced|performance|ultra] [--gpu-validation] [--no-validation]
 //             [--focus WINDOW] [--neural-textures off|load|sample] [--pix] [--crash-dumps off|on|full]
-//             [--lod-error PIXELS[,SHADOW_PIXELS[,OFFSCREEN_SCALE]]]   (clustered meshes, as aircli's)
+//             [--lod-error PIXELS[,SHADOW_PIXELS[,OFFSCREEN_SCALE[,MOTION]]]]   (clustered meshes, as aircli's)
 //             [--camera EX,EY,EZ,TX,TY,TZ[,FOV]]   (eye, target, degrees: the view the scene opens with)
 //
 // --pix loads PIX's GPU capturer before the device is created, so PIX (Attach) can capture the running
@@ -11,7 +11,7 @@
 // it PIX can only capture an editor it launched itself.
 // --crash-dumps: what a GPU crash leaves in out/crashes (DirectX dump files, docs/architecture.md §9.3);
 // on by default, full adds the driver's costly tracking, DRED and PIX's events in the dump.
-// --features replaces the feature chain (default pathtracer,nrd,taa,tonemap). DLSS Ray Reconstruction is the
+// --features replaces the feature chain (default pathtracer,nrd,taa,exposure,tonemap). DLSS Ray Reconstruction is the
 // default denoiser: it is inserted after the path tracer in place of nrd and taa (--no-dlss keeps them; where
 // it cannot run, not an RTX GPU, the editor falls back to them). --focus brings a window to front at startup (selects
 // its dock tab), e.g. --focus "Profiler (HTML)".
@@ -255,11 +255,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
             }
             else if (arg == "--lod-error" && i + 1 < argc)
             {
-                // PIXELS[,SHADOW_PIXELS[,OFFSCREEN_SCALE]], as aircli's; a value that is not a positive number
-                // keeps its default.
+                // PIXELS[,SHADOW_PIXELS[,OFFSCREEN_SCALE[,MOTION]]], as aircli's; a value that is not a positive
+                // number keeps its default (MOTION may be 0: off).
                 const std::string values = Narrow(argv[++i]);
                 float* targets[] = {&options.clusters.lodPixels, &options.clusters.shadowLodPixels,
-                                    &options.clusters.offscreenLodScale};
+                                    &options.clusters.offscreenLodScale, &options.clusters.motionLod};
                 size_t begin = 0;
                 for (float* target : targets)
                 {
@@ -271,7 +271,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
                     float value = 0.0f;
                     const std::from_chars_result parsed =
                         std::from_chars(values.data() + begin, values.data() + end, value);
-                    if (parsed.ec == std::errc{} && value > 0.0f)
+                    if (parsed.ec == std::errc{} && (value > 0.0f || (value == 0.0f && target == targets[3])))
                     {
                         *target = value;
                     }

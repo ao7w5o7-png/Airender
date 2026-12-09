@@ -569,6 +569,44 @@ void VoxelScene::UpdateSceneData(const renderer::GpuScene& scene)
             desc->textureSets.size());
 }
 
+void VoxelScene::FollowOrigin(const renderer::WorldPosition& origin)
+{
+    // The render origin moved (docs/architecture.md §8.29): every position is the old less the step. A cascade whose
+    // voxels divide the step into whole multiples of its resolution keeps them, its origins moving by as many voxels
+    // (stored toroidally, world voxel v at v mod kResolution, the cache's probes likewise: the same texels hold the
+    // same places; 1024 m steps and the default 5 cm voxels keep all six cascades). Another one starts again.
+    if (origin == mOrigin)
+    {
+        return;
+    }
+    const renderer::WorldPosition step = origin - mOrigin;
+    mOrigin = origin;
+    const double steps[3] = {step.x, step.y, step.z};
+    for (Cascade& c : mCascades)
+    {
+        std::array<int, 3> voxels{};
+        bool kept = c.built && c.voxelSize > 0.0f;
+        for (int a = 0; a < 3 && kept; ++a)
+        {
+            const double v = steps[a] / double(c.voxelSize);
+            const double whole = std::round(v);
+            kept = std::abs(v - whole) < 1e-3 && std::abs(whole) < 1e9 && std::fmod(whole, double(kResolution)) == 0.0;
+            voxels[a] = int(whole);
+        }
+        if (!kept)
+        {
+            c.rebuild = true;
+            c.full = true;
+            continue;
+        }
+        for (int a = 0; a < 3; ++a)
+        {
+            c.origin[a] -= voxels[a];
+            c.builtOrigin[a] -= voxels[a];
+        }
+    }
+}
+
 void VoxelScene::BeginFrame(const renderer::GpuScene& scene, const renderer::Camera& camera,
                             const VoxelSettings& settings, bool furnace, gpu::GiFrame& frame)
 {
@@ -614,6 +652,7 @@ void VoxelScene::BeginFrame(const renderer::GpuScene& scene, const renderer::Cam
             c.rebuild = true;
         }
     }
+    FollowOrigin(scene.origin);
     GrowFromReadback();
     // The lights: a change of the sun, the sky or the emitters lights every voxel and cache probe again at once (their
     // light would otherwise follow over many frames, at the blends' rates).
@@ -741,12 +780,15 @@ void VoxelScene::AddRebuild(rdg::RenderGraph& graph, const renderer::GpuScene& s
     float hi[3];
     float keepLo[3];
     float keepHi[3];
+    // (In the description's coordinates, as the instances' boxes: the GPU's are relative to the render origin.)
+    const hlsl::float3 toGpu = scene.DescriptionToGpu();
+    const float shift[3] = {toGpu.x, toGpu.y, toGpu.z};
     for (int a = 0; a < 3; ++a)
     {
-        lo[a] = float(c.origin[a]) * c.voxelSize - margin;
-        hi[a] = float(c.origin[a] + kResolution) * c.voxelSize + margin;
-        keepLo[a] = float(c.builtOrigin[a]) * c.voxelSize + margin;
-        keepHi[a] = float(c.builtOrigin[a] + kResolution) * c.voxelSize - margin;
+        lo[a] = float(c.origin[a]) * c.voxelSize - margin - shift[a];
+        hi[a] = float(c.origin[a] + kResolution) * c.voxelSize + margin - shift[a];
+        keepLo[a] = float(c.builtOrigin[a]) * c.voxelSize + margin - shift[a];
+        keepHi[a] = float(c.builtOrigin[a] + kResolution) * c.voxelSize - margin - shift[a];
     }
     std::vector<gpu::VoxelizeRange> ranges;
     u32 triangles = 0;

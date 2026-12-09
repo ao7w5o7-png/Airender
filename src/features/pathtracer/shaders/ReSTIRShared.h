@@ -59,8 +59,15 @@ struct GiReservoir
     float3 radianceMis;
     float weight; // W
     float3 radianceFixed;
-    uint strategyAndConfidence; // strategy (0 NEE at x2, 1 BSDF continuation) in bit 0, M in bits 8-15
+    // Strategy (0 NEE at x2, 1 BSDF continuation) in bit 0, M in bits 8-15, kGiSeenBefore in the temporal
+    // pass's output.
+    uint strategyAndConfidence;
 };
+
+// GiReservoir::strategyAndConfidence of the GI temporal pass's output: a fresh sample (M 1) at a surface
+// last frame's image showed too, in a pixel next to the reprojected one (ReSTIRGI.hlsli, FindPreviousPixel).
+// Not a disocclusion: the spatial pass takes spatialSamples neighbours there, not disocclusionSamples.
+AIR_CONST uint kGiSeenBefore = 1u << 16;
 
 // Root constants of the ReSTIR passes: the trace pass's scene indices and the pass's buffers.
 struct ReSTIRConstants

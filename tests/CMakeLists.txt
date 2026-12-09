@@ -17,17 +17,24 @@ add_executable(air_tests
     SceneTests.cpp
     SceneFilesTests.cpp
     ClusterTests.cpp
+    WorldTests.cpp
     ClusterLodTests.cpp
+    ClusterUvTests.cpp
+    ClusterLeafCardTests.cpp
     RasterTests.cpp
     MaterialTexturesTests.cpp
     NeuralTexturesTests.cpp
     SkyTests.cpp
     CloudTests.cpp
+    DynamicsTests.cpp
+    VegetationTests.cpp
+    OpacityMicromapTests.cpp
     VolumeTests.cpp
     VdbTests.cpp
     MomentTests.cpp
     VolumeBricksTests.cpp
     MlpTests.cpp
+    TerrainTests.cpp
     ${feature_tests}
 )
 target_include_directories(air_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

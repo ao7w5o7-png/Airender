@@ -8,6 +8,7 @@
 #include "air/renderer/Transfer.h"
 
 #include "CloudMarcher.h"
+#include "Grass.h"
 #include "PathTracerShared.h"
 #include "PrimaryRaster.h"
 #include "RadianceCache.h"
@@ -205,6 +206,8 @@ bool PathTracer::Initialize(const std::filesystem::path& shaderDir)
     mCloudMarcher->Initialize(shaderDir);
     mRaster = std::make_unique<PrimaryRaster>(mDevice);
     mRaster->Initialize(shaderDir);
+    mGrass = std::make_unique<Grass>(mDevice);
+    mGrass->Initialize(shaderDir);
 
     mFrameRingSize = mDevice.GetFramesInFlight() + 1;
     // Per frame in flight the frame's data, then the auxiliary view's (slots::kAuxView).
@@ -231,6 +234,11 @@ u32 PathTracer::GetRadianceCacheSteps() const
 u32 PathTracer::GetVolumeMarchLights() const
 {
     return mVolumeMarcher ? mVolumeMarcher->GetLightCount() : 0u;
+}
+
+VirtualShadowStats PathTracer::GetVirtualShadowStats() const
+{
+    return mRaster ? mRaster->GetVirtualShadowStats() : VirtualShadowStats{};
 }
 
 void PathTracer::UpdateNeuralCoat(const renderer::GpuScene& scene)
@@ -285,13 +293,20 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     AIR_CHECK(mAccumulation.IsValid(), "PathTracer::AddPasses before Initialize()");
     namespace slots = renderer::slots;
 
+    if (mLastCamera)
+    {
+        renderer::FollowOrigin(*mLastCamera, mLastOrigin, scene.origin);
+    }
+    mLastOrigin = scene.origin;
     const bool cameraChanged = !mLastCamera || !(*mLastCamera == camera);
     const bool historyInvalid =
         !mLastCamera || scene.version != mLastSceneVersion || !SameImage(mSettings, mLastSettings);
-    // Clustered meshes streaming (their level of detail) restart an accumulated image, not the reuse of earlier
-    // frames (GpuScene::geometryVersion).
-    const bool geometryChanged = scene.geometryVersion != mLastGeometryVersion;
+    // Clustered meshes streaming (their level of detail) and the dynamics moving instances restart an accumulated
+    // image, not the reuse of earlier frames (GpuScene::geometryVersion, motionVersion: motion vectors follow them).
+    const bool geometryChanged =
+        scene.geometryVersion != mLastGeometryVersion || scene.motionVersion != mLastMotionVersion;
     mLastGeometryVersion = scene.geometryVersion;
+    mLastMotionVersion = scene.motionVersion;
     if (cameraChanged || historyInvalid || geometryChanged || !mSettings.accumulate)
     {
         ResetAccumulation();
@@ -455,16 +470,19 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
         const double time = double(mSettings.cloudMarch.time);
         auto wrap = [](double x, float period) { return float(x - double(period) * std::round(x / double(period))); };
         const float speed = std::hypot(frame.clouds.windX, frame.clouds.windZ);
-        frame.clouds.baseOffsetX = wrap(double(frame.clouds.windX) * time, frame.clouds.tileSize);
-        frame.clouds.baseOffsetZ = wrap(double(frame.clouds.windZ) * time, frame.clouds.tileSize);
-        frame.clouds.detailOffsetX = wrap(1.5 * double(frame.clouds.windX) * time, frame.clouds.detailPeriod);
+        // The clouds lie where they are in the world: the render origin (GpuScene::origin) is part of their offsets.
+        const double ox = scene.origin.x;
+        const double oz = scene.origin.z;
+        frame.clouds.baseOffsetX = wrap(double(frame.clouds.windX) * time - ox, frame.clouds.tileSize);
+        frame.clouds.baseOffsetZ = wrap(double(frame.clouds.windZ) * time - oz, frame.clouds.tileSize);
+        frame.clouds.detailOffsetX = wrap(1.5 * double(frame.clouds.windX) * time - ox, frame.clouds.detailPeriod);
         frame.clouds.detailOffsetY = wrap(0.25 * double(speed) * time, frame.clouds.detailPeriod);
-        frame.clouds.detailOffsetZ = wrap(1.5 * double(frame.clouds.windZ) * time, frame.clouds.detailPeriod);
+        frame.clouds.detailOffsetZ = wrap(1.5 * double(frame.clouds.windZ) * time - oz, frame.clouds.detailPeriod);
         frame.clouds.flowPhase =
             float(time / double(frame.clouds.flowPeriod) - std::floor(time / double(frame.clouds.flowPeriod)));
         // The cirrus is not periodic: its offsets wrap every 1000 km (once in 11 hours at 24 m/s).
-        frame.clouds.cirrusOffsetX = wrap(2.0 * double(frame.clouds.windX) * time, 1.0e6f);
-        frame.clouds.cirrusOffsetZ = wrap(2.0 * double(frame.clouds.windZ) * time, 1.0e6f);
+        frame.clouds.cirrusOffsetX = wrap(2.0 * double(frame.clouds.windX) * time - ox, 1.0e6f);
+        frame.clouds.cirrusOffsetZ = wrap(2.0 * double(frame.clouds.windZ) * time - oz, 1.0e6f);
     }
     frame.cloudEvents = mSettings.cloudEvents;
     frame.volumeEvents = mSettings.volumeEvents;
@@ -516,6 +534,7 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
                   (cloudMarch ? gpu::kFlagCloudMaps : 0u) | (externalGi ? gpu::kFlagExternalGi : 0u) |
                   (mSettings.mirrorElsewhere ? gpu::kFlagMirrorElsewhere : 0u) |
                   (raster ? gpu::kFlagRaster | gpu::kFlagGlobalJitter : 0u) |
+                  (raster && scene.movers ? gpu::kFlagRasterMovers : 0u) |
                   (mSettings.textureFilter == kReSTIRAlways ||
                            (mSettings.textureFilter == kReSTIRRealTime && !mSettings.accumulate)
                        ? gpu::kFlagTextureFilter
@@ -550,13 +569,19 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     }
 
     PrimaryRaster::Output rasterOutput;
+    Grass::Output grassOutput;
+    const u32 slot = frame.frameIndex % mFrameRingSize;
+    frame.grass = {};
     if (raster)
     {
         rasterOutput = mRaster->AddPasses(graph, scene, blackboard, frame.camera, frame.jitter, mSettings.width,
                                           mSettings.height, frame.sky, mSettings.raster, frame.raster);
+        grassOutput = mGrass->AddPasses(graph, scene, blackboard, mSettings.grass,
+                                        {frame.camera.position.x, frame.camera.position.y, frame.camera.position.z},
+                                        rasterOutput.clip, rasterOutput.visibility, rasterOutput.depth,
+                                        mDevice.GetBindlessSRV(mFrameRing), slot, frame.grass);
     }
 
-    const u32 slot = frame.frameIndex % mFrameRingSize;
     auto* ring = static_cast<gpu::FrameData*>(mDevice.GetMappedPointer(mFrameRing));
     AIR_CHECK(ring, "PathTracer.FrameData is not host visible");
     std::memcpy(&ring[slot], &frame, sizeof(frame));
@@ -582,6 +607,9 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     constants.emission = air::gpu::kInvalidIndex;
     constants.rasterVisibility = air::gpu::kInvalidIndex;
     constants.rasterShadows = air::gpu::kInvalidIndex;
+    constants.virtualShadows =
+        rasterOutput.virtualShadows.IsValid() ? rasterOutput.virtualShadows.data : air::gpu::kInvalidIndex;
+    constants.virtualShadowOffset = rasterOutput.virtualShadows.dataOffset;
 
     // Under real-time volumes with a denoiser: the trace's samples and the frame resolved without the
     // volumes (slots::kColorBeforeTransparency).
@@ -722,6 +750,7 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
                 if (raster)
                 {
                     PrimaryRaster::DeclareReads(b, rasterOutput);
+                    Grass::DeclareReads(b, grassOutput);
                 }
             },
             [=](rdg::PassContext& ctx) mutable
@@ -798,10 +827,13 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
                 const float texel = 2.0f * mSettings.auxSunExtent / float(side);
                 const hlsl::float3 right = auxCamera.Right();
                 const hlsl::float3 up = auxCamera.Up();
-                const float r = dot(camera.position, right);
-                const float u = dot(camera.position, up);
-                const hlsl::float3 centre = camera.position + right * (std::round(r / texel) * texel - r) +
-                                            up * (std::round(u / texel) * texel - u);
+                // Whole texels of the world, not of the GPU's coordinates (the render origin's steps are no whole
+                // number of texels).
+                const renderer::WorldPosition eye = scene.origin + camera.position;
+                const double r = eye.x * double(right.x) + eye.y * double(right.y) + eye.z * double(right.z);
+                const double u = eye.x * double(up.x) + eye.y * double(up.y) + eye.z * double(up.z);
+                const hlsl::float3 centre = camera.position + right * float(std::round(r / texel) * texel - r) +
+                                            up * float(std::round(u / texel) * texel - u);
                 auxCamera.position = centre + sun * kAuxSunDistance;
             }
             gpu::FrameData aux = frame;

@@ -224,8 +224,10 @@ struct GiFrame
     // resolve), and how thick what it finds is taken to be, of that reach in metres at the pixel.
     float occlusionRadius;
     float occlusionThickness;
-    uint pad0;
-    uint pad1;
+    // What last frame's positions (its screen probes') add to be this frame's: the render origin moved horizontally
+    // (docs/architecture.md §8.29), metres.
+    float pastOffsetX;
+    float pastOffsetZ;
 };
 
 // The instances a cascade's voxelization reads: their triangles numbered one after the other.

@@ -15,9 +15,11 @@
 //   Temporal  generalized balance heuristic between the initial reservoir and last frame's at the
 //             reprojected pixel, whose confidence is capped at maxConfidence: the GI history
 //             (ReSTIRSettings::giMaxConfidence), shorter than DI's, as a sample kept for many frames is
-//             correlated noise a denoiser keeps.
-//   Spatial   defensive pairwise MIS with neighbours; shades every candidate by its resampling
-//             weight and keeps the chosen one as next frame's history.
+//             correlated noise a denoiser keeps. Where last frame showed the surface only in a pixel next to
+//             that one (another facet of geometry finer than a pixel), the pixel starts over, but is no
+//             disocclusion (FindPreviousPixel).
+//   Spatial   defensive pairwise MIS with neighbours (more of them at disocclusions); shades every
+//             candidate by its resampling weight and keeps the chosen one as next frame's history.
 // Visibility works as in ReSTIR DI: a reservoir only holds samples whose x2 its own surface sees
 // (the initial one by construction), reused samples get this pixel's visibility in the target, and
 // with kReSTIRUnbiased the MIS weights trace the other surfaces' visibility.
@@ -271,6 +273,59 @@ GiSample FinishGi(GiChoice c, GiSample chosen, float confidence)
     return r;
 }
 
+// What the temporal pass finds of a pixel's surface in last frame's image (FindPreviousPixel).
+AIR_CONST uint kPreviousNone = 0u;   // nothing similar around where the camera saw it: a disocclusion
+AIR_CONST uint kPreviousSame = 1u;   // the pixel last frame's camera saw it in: its history is reused
+AIR_CONST uint kPreviousNearby = 2u; // only a pixel next to that one: seen before, but no history to reuse
+
+// Around the reprojected pixel, the pixels FindPreviousPixel looks at when that one does not match.
+static const int2 kPreviousAround[8] = {int2(1, 0),  int2(-1, 0), int2(0, 1),  int2(0, -1),
+                                        int2(1, 1),  int2(-1, 1), int2(1, -1), int2(-1, -1)};
+
+// Last frame's pixel whose first surface continues this pixel's (`hit`, at `position`), both rough enough to
+// shift: the pixel last frame's camera saw the point in when its surface there is similar (SimilarSurface);
+// else whether a pixel around it is. Surfaces finer than a pixel (Zorah's carvings, foliage) put another
+// facet into that pixel every frame as the camera's jitter moves, often one whose normal turns away more than
+// SimilarSurface allows. Such a pixel is no disocclusion: it starts over with a fresh sample (kGiSeenBefore),
+// but takes the spatial pass's spatialSamples neighbours, not disocclusionSamples. Counted as disoccluded, a
+// seventh of Zorah's rough pixels in a still view took 8 neighbours, scattered so that nearly every wave of
+// the spatial pass waited for them: 6.1 of its 23.9 ms at 2576 x 1683 (Performance; 3.6 ms with this). Reusing
+// the history found around it instead left the raw frames as noisy as this, but flickered 4 - 11% more under
+// DLSS Ray Reconstruction: another facet's sample kept for frames is correlated noise the denoiser holds.
+uint FindPreviousPixel(PrimaryHit hit, float3 position, FrameData f, out uint previousIndex,
+                       out PrimaryHit previousHit)
+{
+    float2 size = float2(float(f.width), float(f.height));
+    int2 centre = int2(floor(CameraProject(f.previousCamera, position, 1.0f, size)));
+    float expectedDistance = length(position - f.previousCamera.position.xyz);
+    int2 last = int2(f.width, f.height) - 1;
+    previousIndex = 0u;
+    previousHit = (PrimaryHit)0;
+    previousHit.instance = kInvalidIndex;
+    if (all(centre >= 0) && all(centre <= last))
+    {
+        previousIndex = uint(centre.y) * f.width + uint(centre.x);
+        previousHit = LoadPrimaryHit(g.previousPrimaryHits, previousIndex);
+        if (SimilarSurface(hit, previousHit, expectedDistance) && RoughPrimaryHit(previousHit))
+        {
+            return kPreviousSame;
+        }
+    }
+    for (uint i = 0u; i < 8u; ++i)
+    {
+        int2 q = centre + kPreviousAround[i];
+        if (all(q >= 0) && all(q <= last))
+        {
+            PrimaryHit around = LoadPrimaryHit(g.previousPrimaryHits, uint(q.y) * f.width + uint(q.x));
+            if (SimilarSurface(hit, around, expectedDistance) && RoughPrimaryHit(around))
+            {
+                return kPreviousNearby;
+            }
+        }
+    }
+    return kPreviousNone;
+}
+
 // --- Passes --------------------------------------------------------------------------------------
 
 void GiTemporalPass(uint2 pixel)
@@ -292,27 +347,32 @@ void GiTemporalPass(uint2 pixel)
     }
     IntegratorParams params = MakeParams(f);
     Receiver r = LoadReceiver(hit, f.camera.position.xyz, params);
-    // The pixel last frame's camera saw this point in, if its surface there is this one.
-    float2 size = float2(float(f.width), float(f.height));
+    // The pixel last frame's camera saw this surface in (FindPreviousPixel), both rough enough to shift.
     float3 previousEye = f.previousCamera.position.xyz;
-    float2 previousPixel = floor(CameraProject(f.previousCamera, r.position, 1.0f, size));
-    if (!all(previousPixel >= 0.0f) || !all(previousPixel < size))
+    uint previousIndex;
+    PrimaryHit previousHit;
+    uint found = RoughPrimaryHit(hit) ? FindPreviousPixel(hit, r.position, f, previousIndex, previousHit)
+                                      : kPreviousNone;
+    if (found != kPreviousSame)
     {
-        output[index] = PackGi(canonical);
-        return;
-    }
-    uint previousIndex = uint(previousPixel.y) * f.width + uint(previousPixel.x);
-    PrimaryHit previousHit = LoadPrimaryHit(g.previousPrimaryHits, previousIndex);
-    if (!SimilarSurface(hit, previousHit, length(r.position - previousEye)) || !RoughPrimaryHit(hit) ||
-        !RoughPrimaryHit(previousHit))
-    {
-        output[index] = PackGi(canonical);
+        GiReservoir fresh = PackGi(canonical);
+        if (found == kPreviousNearby)
+        {
+            fresh.strategyAndConfidence |= kGiSeenBefore;
+        }
+        output[index] = fresh;
         return;
     }
     Receiver rt = LoadReceiver(previousHit, previousEye, params);
     StructuredBuffer<GiReservoir> previous = ResourceDescriptorHeap[g.previous];
     GiSample t = UnpackGi(previous[previousIndex]);
     t.M = min(t.M, g.maxConfidence);
+    // x2 on an instance gone from the scene (hidden: a world's slot given back, or dropped; docs/architecture.md §8.29)
+    // goes with it, before the slot may hold another instance, however long the sample would have lived on.
+    if (t.W > 0.0f && (LoadInstance(t.instance).flags & kInstanceHidden) != 0u)
+    {
+        t.W = 0.0f;
+    }
     bool unbiased = (g.flags & kReSTIRUnbiased) != 0u;
     uint seed = StreamSeed(pixel, f.frameIndex, 5u);
     GiChoice c = MakeGiChoice();
@@ -345,8 +405,8 @@ void GiTemporalPass(uint2 pixel)
         chosen = t;
     }
     GiSample result = FinishGi(c, chosen, canonical.M + t.M);
-    // Last frame's sample needs a ray from here (visibility reuse).
-    if (result.W > 0.0f && c.source == 1u && !VisibleGi(r, LoadSecondaryVertex(result, params)))
+    // Last frame's sample needs a ray from here (visibility reuse); its x2 is vt (FinishGi keeps the point).
+    if (result.W > 0.0f && c.source == 1u && !VisibleGi(r, vt))
     {
         result.W = 0.0f;
     }
@@ -363,7 +423,8 @@ void GiSpatialPass(uint2 pixel)
     uint index = pixel.y * f.width + pixel.x;
     StructuredBuffer<GiReservoir> temporal = ResourceDescriptorHeap[g.input];
     RWStructuredBuffer<GiReservoir> history = ResourceDescriptorHeap[g.output];
-    GiSample canonical = UnpackGi(temporal[index]);
+    GiReservoir packed = temporal[index];
+    GiSample canonical = UnpackGi(packed);
     PrimaryHit hit = LoadPrimaryHit(g.primaryHits, index);
     if (hit.instance == kInvalidIndex)
     {
@@ -375,8 +436,10 @@ void GiSpatialPass(uint2 pixel)
     Receiver r = LoadReceiver(hit, eye, params);
     bool unbiased = (g.flags & kReSTIRUnbiased) != 0u;
 
-    // Neighbours and the sum of their confidences (the MIS weights need it before any of them).
-    uint draws = min(canonical.M <= 1.0f ? g.disocclusionSamples : g.spatialSamples, kReSTIRMaxSpatialSamples);
+    // Neighbours and the sum of their confidences (the MIS weights need it before any of them). A pixel without
+    // history takes more of them where its surface was not on screen (FindPreviousPixel).
+    bool disoccluded = canonical.M <= 1.0f && (packed.strategyAndConfidence & kGiSeenBefore) == 0u;
+    uint draws = min(disoccluded ? g.disocclusionSamples : g.spatialSamples, kReSTIRMaxSpatialSamples);
     if (!RoughPrimaryHit(hit))
     {
         draws = 0u; // a smooth first surface keeps its own sample

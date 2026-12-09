@@ -1,10 +1,16 @@
 add_library(air_renderer
     src/BlueNoise.cpp
+    src/ClusterBlasPool.cpp
     src/ClusterGeometry.cpp
     src/ClusterImport.cpp
+    src/ClusterMeshes.cpp
+    src/ClusterLeafCards.cpp
     src/ClusterScene.cpp
+    src/ClusterSceneStreaming.cpp
     src/Clouds.cpp
     src/Diagnostics.cpp
+    src/Dynamics.cpp
+    src/DynamicScene.cpp
     src/FeatureRegistry.cpp
     src/FrameRunner.cpp
     src/LightTree.cpp
@@ -13,6 +19,7 @@ add_library(air_renderer
     src/NeuralTextureCheck.cpp
     src/NeuralTextures.cpp
     src/NeuralNetwork.cpp
+    src/OpacityMicromaps.cpp
     src/Parameters.cpp
     src/ProfileReport.cpp
     src/Transfer.cpp
@@ -20,14 +27,29 @@ add_library(air_renderer
     src/Scene.cpp
     src/SceneFiles.cpp
     src/FileScenes.cpp
+    src/LilyPads.cpp
     src/SceneLibrary.cpp
     src/Sky.cpp
     src/TestScenes.cpp
+    src/Terrain.cpp
+    src/TerrainErosion.cpp
+    src/TerrainGenerate.cpp
+    src/TerrainLayers.cpp
+    src/TerrainScene.cpp
+    src/TerrainScenes.cpp
+    src/TlasPartitions.cpp
     src/TextureSampling.cpp
     src/MaterialTextures.cpp
+    src/PropWorld.cpp
     src/Vdb.cpp
     src/Volume.cpp
     src/VolumeBricks.cpp
+    src/Wind.cpp
+    src/World.cpp
+    src/WorldHlod.cpp
+    src/WorldStreamer.cpp
+    src/Vegetation.cpp
+    src/VegetationScene.cpp
     src/ShaderHotReload.cpp
     src/ShaderLoader.cpp
 )
@@ -49,7 +71,8 @@ air_target_defaults(air_renderer)
 air_embed_text(TARGET air_renderer SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/report/ProfileReport.html
                NAME ProfileReportHtml)
 # The renderer's own shaders (the fallback upscale, the neural networks' optimizer, the checks of the
-# network kernels and of neural texture decoding), loaded from <shader root>/renderer.
+# network kernels and of neural texture decoding, clustered meshes, the scene's dynamics, the terrain), loaded from
+# <shader root>/renderer.
 air_compile_shaders(TARGET air_renderer NAME renderer
                     SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/shaders/Upscale.hlsl ${CMAKE_CURRENT_SOURCE_DIR}/shaders/MlpOptimize.hlsl
                             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/MlpCheck.hlsl ${CMAKE_CURRENT_SOURCE_DIR}/shaders/MlpCheckPortable.hlsl
@@ -57,6 +80,14 @@ air_compile_shaders(TARGET air_renderer NAME renderer
                             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/ClusterClear.hlsl ${CMAKE_CURRENT_SOURCE_DIR}/shaders/ClusterUpdate.hlsl
                             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/ClusterSeed.hlsl ${CMAKE_CURRENT_SOURCE_DIR}/shaders/ClusterTraverse.hlsl
                             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/ClusterScan.hlsl ${CMAKE_CURRENT_SOURCE_DIR}/shaders/ClusterFill.hlsl
+                            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/ClusterHash.hlsl
                             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/ClusterInstances.hlsl
+                            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/ClusterTlasOps.hlsl
                             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/ClusterDrawList.hlsl
+                            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/ClusterInstanceUpdate.hlsl
+                            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/DynamicsBodies.hlsl
+                            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/DynamicsLeaves.hlsl
+                            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/DynamicsShift.hlsl
+                            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/TerrainVertices.hlsl
+                            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/TerrainBake.hlsl
                     INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/shaders ${AIR_NTC_SHADER_INCLUDE})

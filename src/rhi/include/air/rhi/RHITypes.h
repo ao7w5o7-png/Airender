@@ -211,6 +211,56 @@ struct AllocationInfo
     u64 alignment = 0;
 };
 
+// Opacity micromaps (DXR 1.2, DeviceCaps::opacityMicromaps): per triangle of a cut out geometry, the opacity of each
+// of its 4^level micro-triangles (the OC1 formats: 1 or 2 bits per micro-triangle along the space-filling curve the
+// API defines, the first in the lowest bits of the first byte), so that traversal skips the transparent ones and
+// takes the opaque ones without a candidate: only the unknown ones reach the alpha test. An array of micromaps is
+// built like an acceleration structure (Device::CreateOpacityMicromapArray, CommandList::BuildOpacityMicromapArray)
+// and linked to a BLAS geometry by an index per triangle (RayTracingGeometryTriangles::opacityMicromaps).
+enum class OpacityMicromapFormat : u16
+{
+    TwoState = 1,  // transparent, opaque
+    FourState = 2, // transparent, opaque, unknown-transparent, unknown-opaque
+};
+// The micro-triangle states of the four-state format.
+inline constexpr u32 kOpacityMicromapTransparent = 0;
+inline constexpr u32 kOpacityMicromapOpaque = 1;
+inline constexpr u32 kOpacityMicromapUnknownTransparent = 2;
+inline constexpr u32 kOpacityMicromapUnknownOpaque = 3;
+// Indices a triangle may take instead of a micromap's: all of it in one state.
+inline constexpr i32 kOpacityMicromapFullyTransparent = -1;
+inline constexpr i32 kOpacityMicromapFullyOpaque = -2;
+inline constexpr i32 kOpacityMicromapFullyUnknownTransparent = -3;
+inline constexpr i32 kOpacityMicromapFullyUnknownOpaque = -4;
+inline constexpr u32 kOpacityMicromapMaxLevel = 12;
+
+// One micromap of an array (D3D12_RAYTRACING_OPACITY_MICROMAP_DESC).
+struct OpacityMicromapDesc
+{
+    u32 byteOffset = 0; // of its states in OpacityMicromapArrayDesc::data
+    u16 level = 0;      // 4^level micro-triangles
+    u16 format = u16(OpacityMicromapFormat::FourState);
+};
+static_assert(sizeof(OpacityMicromapDesc) == 8);
+
+// How many micromaps of an array have a level and format (the API's histogram).
+struct OpacityMicromapUsage
+{
+    u32 count = 0;
+    u32 level = 0;
+    OpacityMicromapFormat format = OpacityMicromapFormat::FourState;
+};
+
+struct OpacityMicromapArrayDesc
+{
+    BufferHandle data;  // the micromaps' states (BufferUsage::AccelStructBuildInput)
+    u64 dataBytes = 0;  // of `data` they take
+    BufferHandle descs; // OpacityMicromapDesc per micromap (BufferUsage::AccelStructBuildInput)
+    u32 count = 0;      // micromaps
+    std::vector<OpacityMicromapUsage> usage;
+    std::string debugName;
+};
+
 // Acceleration structures (hardware ray tracing).
 struct RayTracingGeometryTriangles
 {
@@ -223,6 +273,13 @@ struct RayTracingGeometryTriangles
     u64 indexOffset = 0;
     u32 indexCount = 0;
     bool opaque = true;
+    // Its opacity micromaps (DeviceCaps::opacityMicromaps): an array built before the BLAS, which must outlive the
+    // BLAS, and per triangle a 32-bit index into it or a kOpacityMicromapFully* index. The micromaps then decide each
+    // triangle's opacity in place of `opaque`, where the instances force neither (TlasInstance::forceNonOpaque false:
+    // forcing them non-opaque makes the opaque micro-triangles candidates again).
+    AccelStructHandle opacityMicromaps;
+    BufferHandle opacityMicromapIndices;
+    u64 opacityMicromapIndexOffset = 0;
 };
 
 struct BlasDesc
@@ -242,6 +299,9 @@ struct TlasInstance
     // true: every triangle is opaque (no any-hit, no candidates in ray queries); false: every
     // triangle is a candidate the shader decides on (alpha cutouts).
     bool opaque = true;
+    // With opaque false, false forces nothing: the BLAS's opacity micromaps (RayTracingGeometryTriangles) then take
+    // the opaque micro-triangles without a candidate and skip the transparent ones.
+    bool forceNonOpaque = true;
     AccelStructHandle blas;
 };
 
@@ -258,6 +318,40 @@ struct TlasDesc
 inline constexpr u32 kTlasInstanceBytes = 64;
 inline constexpr u32 kTlasInstanceFlagCullDisable = 0x1;
 inline constexpr u32 kTlasInstanceFlagForceOpaque = 0x4;
+inline constexpr u32 kTlasInstanceFlagForceNonOpaque = 0x8;
+
+// A partitioned TLAS (DeviceCaps::clusteredGeometry: DXR's PTLAS), a TLAS that persists from build to build. Its
+// instances lie in partitions (a structure each, over its instances) or in the global partition (each instance on
+// its own in the top level: for few, large or moving instances). A build applies operations the GPU wrote, in place,
+// and builds again only the partitions they touched and the top level over the partitions. Instances never written
+// are inactive; one written with a null BLAS is disabled. The operations, in the D3D12 layouts:
+//   PtlasOp (24 bytes):         the type (kPtlasOp*), the argument count, the arguments' GPU address and stride
+//                               (0: their size); one per type and build, in any order
+//   WriteInstance (104 bytes):  a row-major 3x4 transform, InstanceID (32 bits), mask (8 bits), hit group offset (24
+//                               bits), flags (kTlasInstanceFlag*, kPtlasInstanceFlagExplicitBounds), the BLAS's GPU
+//                               address, the instance's index (below maxInstances) and partition (below
+//                               partitionCount, or kPtlasGlobalPartition), its world-space bounds (min xyz, max xyz)
+//   UpdateInstance (16 bytes):  the instance's index, hit group offset, the BLAS's GPU address
+// An instance takes at most one argument per build. A BLAS that changed needs an update of its instances, also where
+// it stays at its address (a cluster BLAS built again over other clusters). Without explicit bounds the update refits
+// the instance's partition, and only instances last written with a BLAS take one; with them (which every BLAS the
+// instance takes must stay within) it changes the BLAS alone, and may give one to an instance written without.
+struct PartitionedTlasDesc
+{
+    u32 maxInstances = 0;
+    u32 partitionCount = 0;
+    u32 maxInstancesPerPartition = 0;
+    u32 maxGlobalInstances = 0;
+    bool fastTrace = true; // else fast build
+    std::string debugName;
+};
+inline constexpr u32 kPtlasOpBytes = 24;
+inline constexpr u32 kPtlasWriteInstanceBytes = 104;
+inline constexpr u32 kPtlasUpdateInstanceBytes = 16;
+inline constexpr u32 kPtlasOpWriteInstance = 0;
+inline constexpr u32 kPtlasOpUpdateInstance = 1;
+inline constexpr u32 kPtlasGlobalPartition = 0xFFFFFFFFu;
+inline constexpr u32 kPtlasInstanceFlagExplicitBounds = 0x40;
 
 // Clustered geometry (DeviceCaps::clusteredGeometry; DXR's cluster level acceleration structures):
 // acceleration structures of clusters of at most 256 triangles and 256 vertices (a CLAS each), and
@@ -268,6 +362,15 @@ inline constexpr u32 kTlasInstanceFlagForceOpaque = 0x4;
 //                       index buffers' GPU addresses (Device::GetGpuAddress)
 //   BuildBlasFromClas:  D3D12_RTAS_OPERATION_BUILD_BLAS_FROM_CLAS_ARGS (16 bytes): CLAS count, stride, the
 //                       GPU address of an array of CLAS addresses
+// Cluster templates hold a cluster's triangles without its positions: built once from the triangles' indices,
+// then made into CLAS from any vertices in a fraction of a BuildClas's time (a grid of heights, say):
+//   BuildClusterTemplates:       D3D12_RTAS_OPERATION_BUILD_CLUSTER_TEMPLATES_FROM_TRIANGLES_ARGS (96 bytes): a
+//                                BuildClas argument whose vertex buffer may be 0 (positions only hint where the
+//                                instances' will lie), then the GPU address of a box every instance's positions
+//                                lie in (0: none) and 8 bytes of 0
+//   InstantiateClusterTemplates: D3D12_RTAS_OPERATION_INSTANTIATE_CLUSTER_TEMPLATES_ARGS (32 bytes): an offset
+//                                added to the template's geometry index (int) and one to its ClusterID, the
+//                                template's GPU address, then the vertices' GPU address and stride (8 bytes)
 // Results are placed by the device in one buffer (ImplicitDestinations: each result's address is written
 // to `addresses`), at the addresses the caller gives (ExplicitDestinations, read from `addresses`), or not
 // built at all (GetSizes: each result's size is written to `sizes`, for explicit placement).
@@ -275,7 +378,21 @@ enum class ClusterOpType : u8
 {
     BuildClas,
     BuildBlasFromClas,
+    BuildClusterTemplates,
+    InstantiateClusterTemplates,
 };
+
+inline const char* ClusterOpName(ClusterOpType type)
+{
+    switch (type)
+    {
+    case ClusterOpType::BuildClas: return "BuildClas";
+    case ClusterOpType::BuildBlasFromClas: return "BuildBlasFromClas";
+    case ClusterOpType::BuildClusterTemplates: return "BuildClusterTemplates";
+    case ClusterOpType::InstantiateClusterTemplates: return "InstantiateClusterTemplates";
+    }
+    return "?";
+}
 
 enum class ClusterOpMode : u8
 {
@@ -291,7 +408,7 @@ struct ClusterOpLimits
     ClusterOpType type = ClusterOpType::BuildClas;
     ClusterOpMode mode = ClusterOpMode::ImplicitDestinations;
     u32 maxArgs = 0;
-    // BuildClas (float3 positions, uint8 indices):
+    // BuildClas, BuildClusterTemplates and InstantiateClusterTemplates (float3 positions, uint8 indices):
     u32 maxTrianglesPerCluster = 0;
     u32 maxVerticesPerCluster = 0;
     u32 maxTotalTriangles = 0;
@@ -302,6 +419,10 @@ struct ClusterOpLimits
     u32 maxTotalClas = 0;
     u32 maxClasPerBlas = 0;
     bool fastTrace = true; // else fast build
+    // Opacity micromaps (DeviceCaps::opacityMicromaps): BuildClas arguments may link them (an array and an index per
+    // triangle, 32 bits, the kOpacityMicromapFully* special indices among them; an argument without an array links
+    // none), and the operations on such CLAS (BuildBlasFromClas) set it too.
+    bool opacityMicromaps = false;
 };
 
 struct ClusterOpSizes
@@ -320,8 +441,9 @@ struct BufferSpan
 
 // One batch. The buffers' states (a render graph pass declares them so): `args` and `argCount`
 // SRVCompute; `result` AccelStructWrite (BufferUsage::AccelStructStorage, alignment 128 for CLAS, 256 for
-// BLAS); `addresses` UAVCompute (implicit) or SRVCompute (explicit); `sizes` and `scratch` UAVCompute. The
-// operations of one call may run in any order: they must not share scratch memory.
+// BLAS, 32 for templates); `addresses` UAVCompute (implicit) or SRVCompute (explicit); `sizes` and `scratch`
+// UAVCompute. What the arguments point at (vertices, indices, CLAS, templates) is read as SRVCompute, CLAS and
+// templates as AccelStructRead. The operations of one call may run in any order: they must not share scratch memory.
 struct ClusterOperation
 {
     ClusterOpLimits limits;
@@ -336,8 +458,61 @@ struct ClusterOperation
 // D3D12 layouts of the argument structs (rhi::ClusterOperation::args).
 inline constexpr u32 kClusterBuildArgsBytes = 80;
 inline constexpr u32 kBlasFromClasArgsBytes = 16;
+inline constexpr u32 kClusterTemplateArgsBytes = 96;
+inline constexpr u32 kInstantiateTemplateArgsBytes = 32;
 inline constexpr u32 kClasAlignment = 128;
 inline constexpr u32 kClusterBlasAlignment = 256;
+inline constexpr u32 kClusterTemplateAlignment = 32;
+
+// An operation's argument size: the natural stride of ClusterOperation::args.
+inline u32 ClusterOpArgsBytes(ClusterOpType type)
+{
+    switch (type)
+    {
+    case ClusterOpType::BuildClas: return kClusterBuildArgsBytes;
+    case ClusterOpType::BuildBlasFromClas: return kBlasFromClasArgsBytes;
+    case ClusterOpType::BuildClusterTemplates: return kClusterTemplateArgsBytes;
+    case ClusterOpType::InstantiateClusterTemplates: return kInstantiateTemplateArgsBytes;
+    }
+    return 0;
+}
+
+// The template operations' arguments as the CPU writes them, in the D3D12 layouts above.
+struct ClusterTemplateArgs
+{
+    u32 clusterId = 0;
+    u32 clusterFlags = 0;
+    u16 triangleCount = 0;
+    u16 vertexCount = 0;           // the distinct vertex indices its triangles use
+    u32 geometryIndexAndFlags = 0; // kClusterGeometryOpaque | the geometry index
+    u32 opacityMicromapBase = 0;
+    u16 vertexStride = 0;
+    u16 indexStride = 0; // uint8 indices: 1 (or 0)
+    u16 opacityMicromapIndexStride = 0;
+    u16 geometryIndexStride = 0;
+    u16 positionTruncateBits = 0;
+    u16 reserved = 0;
+    u64 vertexBuffer = 0; // positions as a hint, or 0
+    u64 indexBuffer = 0;
+    u64 geometryIndexArray = 0;
+    u64 geometryIndexIndexBuffer = 0;
+    u64 opacityMicromapArray = 0;
+    u64 opacityMicromapIndexBuffer = 0;
+    u64 boundsLimit = 0; // the box (6 floats, alignment 32) every instance's positions lie in, or 0
+    u32 compressedHeader = 0;
+    u32 compressedReserved = 0;
+};
+static_assert(sizeof(ClusterTemplateArgs) == kClusterTemplateArgsBytes);
+
+struct InstantiateTemplateArgs
+{
+    i32 geometryIndexOffset = 0;
+    u32 clusterIdOffset = 0;
+    u64 clusterTemplate = 0; // the template's GPU address
+    u64 vertexBuffer = 0;    // float3 positions, the template's vertex indices into them
+    u64 vertexStride = 0;    // 0: 12
+};
+static_assert(sizeof(InstantiateTemplateArgs) == kInstantiateTemplateArgsBytes);
 // BuildClas argument flags (the top byte of the geometry index word).
 inline constexpr u32 kClusterGeometryOpaque = 0x80000000u;
 
@@ -549,6 +724,9 @@ struct DeviceCaps
     // query and ray tracing pipeline may meet clustered BLAS where this is set; a hit's GeometryIndex()
     // is the CLAS's geometry index there.
     bool clusteredGeometry = false;
+    // Opacity micromaps (DXR 1.2, OpacityMicromapArrayDesc; DeviceDesc::opacityMicromaps): ray queries and ray tracing
+    // pipelines then allow them everywhere.
+    bool opacityMicromaps = false;
     // GPU crash dumps (D3D12 DirectX dump files, DeviceDesc::crashDumps): the OS writes one when the
     // device fails; the driver adds its own data at tier 1 (only at a cost) or 2 (also at no cost), at
     // tier 0 the dump holds the runtime's data only.
