@@ -87,6 +87,11 @@ void Main(uint2 pixel : SV_DispatchThreadID)
     Receiver r = LoadReceiver(h, f.camera.position.xyz, params);
     float4 result = float4(0.0f, 0.0f, 0.0f, 0.0f);
     uint source = kSourceNone;
+    // The hit's continuation (HitShade::continues), traced last, when little else is live: traced right after its hit,
+    // it kept the receiver's values in registers through its ray and its hit's shading, and fewer waves were in flight
+    // through the whole pass (zorah's reflections took 1.03 ms instead of 0.81, docs/architecture.md §8.35).
+    bool traces = false;
+    IndirectContinuation pending = (IndirectContinuation)0;
     if (r.valid)
     {
         uint seed = StreamSeed(pixel, f.frameIndex, kStreamReflect);
@@ -169,6 +174,25 @@ void Main(uint2 pixel : SV_DispatchThreadID)
                     HitShade s = ShadeHit(params, q, f.camera.position.xyz, f.exposure, r.origin, wi,
                                           f.regularization * roughness, flags, 1.0f, seed); // every hit trains
                     light += s.radiance * (1.0f - screen);
+                    if (s.continues)
+                    {
+                        // Its light reaches the output through the lobe's weight (exposed, with a firefly clamp of its
+                        // own; IndirectCommon.hlsli's ContinuationLight, below).
+                        IndirectContinuation c;
+                        c.position = s.continuePosition;
+                        c.texel = pixel.x | (pixel.y << 16);
+                        c.normal = s.continueNormal;
+                        c.continued = s.continued;
+                        c.direction = IndirectPackUnit(s.continueDirection);
+                        c.geometricNormal = IndirectPackUnit(s.continueGeometricNormal);
+                        c.slot = s.continueSlot;
+                        float3 factor = weight * ((1.0f - screen) * s.continueWeight);
+                        IndirectPackFactors(c, float3(0.0f, 0.0f, 0.0f), factor,
+                                            float3(0.2126f, 0.7152f, 0.0722f) * specularAlbedo * factor,
+                                            s.continueBeyond ? kContinueBeyond : 0u);
+                        pending = c;
+                        traces = true;
+                    }
                     if (mis && any(s.emission > 0.0f)) // (a traced ray alone: screen is 0)
                     {
                         emitted = s.emission * ReflectionEmitterWeight(params, r, mirror ? kReflectionMirror
@@ -192,6 +216,13 @@ void Main(uint2 pixel : SV_DispatchThreadID)
                 }
             }
         }
+    }
+    if (traces)
+    {
+        float3 unused; // the diffuse factor is zero
+        float3 continuation;
+        ContinuationLight(f, q, params, pending, kStreamReflectContinue, unused, continuation);
+        result.rgb += continuation;
     }
     if (q.view == kIndirectViewSources)
     {

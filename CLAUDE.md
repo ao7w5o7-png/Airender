@@ -162,8 +162,10 @@ docs/architecture.md. Do not name or reference other game engines anywhere in th
   them), `--balls N --throw X,Y,Z,VX,VY,VZ[,RADIUS[,FRAME]]`, `--sim-step SECONDS`, `--leaf-dump FILE.csv` (every
   leaf's state: how many are lost and where); the report's `dynamics` (awake, airborne, moved). Zorah's leaves
   (some 30000) replace its modelled patches and strewn leaves where they lay. In calm air (`--wind 0`) the counts
-  must fall to zero, and a moving camera's frames show no trails. Clustered geometry under the leaves stays fine
-  wherever the camera looks (`--detail-error METRES`, 0: off): leaves falling through to the valley are a coarse cut.
+  must fall to zero, and a moving camera's frames show no trails. Leaves that move restart an accumulated image every
+  frame (the pathtracer status' `accumulatedSamples` stays 1, and Zorah's wind keeps some moving): render references
+  of such scenes with `--wind 0`. Clustered geometry under the leaves stays fine wherever the camera looks
+  (`--detail-error METRES`, 0: off): leaves falling through to the valley are a coarse cut.
 - Clustered geometry (docs/architecture.md §8.22; D3D12 with DXR clusters only): meshes built offline
   into a cluster LOD DAG (`aircli clusters FILE` builds or opens a model's cache; textured parts keep 16-bit texture
   coordinates, so textures, normal maps and cutouts work on clusters, and the texture's displacement counts in the

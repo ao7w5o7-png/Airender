@@ -15,9 +15,11 @@
 // continuation reaches make its direct light, what the continuation finds beyond them, the cache's `total` where it
 // lands or the sky, its `beyond` sample), and where the cell does not know its light yet the continuation's light
 // shades the hit instead. With kHitDeep every hit continues and the cache is read one bounce later, at the
-// continuation's hit. With kHitDefer the hit returns its continuation instead of tracing it (the GI queues it for
-// IndirectContinue.hlsl: a few lanes continuing held up whole waves), and with kIndirectCoarseFallback a hit that does
-// not train, in a cell that does not know its light yet, takes a coarser cell's light instead of continuing.
+// continuation's hit. The hit returns its continuation instead of tracing it (HitShade::continues): the GI queues it
+// for IndirectContinue.hlsl (a few lanes continuing held up whole waves) and traces it itself past the queue's capacity
+// and with indirectDefer=0, the reflections at their pass's end (IndirectCommon.hlsli's ContinuationLight). With
+// kIndirectCoarseFallback a hit that does not train, in a cell that does not know its light yet, takes a coarser cell's
+// light instead of continuing.
 //
 // The hit's direct light weighs next event estimation against the continuation by the power heuristic, as TracePath
 // weighs it against the BSDF's sample, with the continuation's density times the probability that the hit traces one
@@ -34,7 +36,6 @@
 
 AIR_CONST uint kHitEmission = 1u; // add the hit's own emission
 AIR_CONST uint kHitDeep = 2u;     // continue from every hit, read the cache at the continuation's hit
-AIR_CONST uint kHitDefer = 4u;    // return the continuation instead of tracing it (IndirectContinuation)
 
 struct HitShade
 {
@@ -54,11 +55,11 @@ struct HitShade
     float3 emission;
     uint lightIndex;
     float lightCos;
-    // With kHitDefer, the continuation the hit asks for instead of tracing it (radiance leaves out what it brings):
-    // TraceContinuation's arguments (its origin is the hit's point moved off the surface along the geometric normal),
-    // the BSDF's cosine-weighted value in its direction, the probability that the hit continued (its weight against
-    // next event estimation), whether the light beyond comes from it (the cell does not know its own) and the cell it
-    // trains (kInvalidIndex: none).
+    // The continuation the hit asks for instead of tracing it (radiance leaves out what it brings; the caller makes it
+    // an IndirectContinuation): TraceContinuation's arguments (its origin is the hit's point moved off the surface
+    // along the geometric normal), the BSDF's cosine-weighted value in its direction, the probability that the hit
+    // continued (its weight against next event estimation), whether the light beyond comes from it (the cell does not
+    // know its own) and the cell it trains (kInvalidIndex: none).
     bool continues;
     float3 continuePosition;
     float3 continueGeometricNormal;
@@ -354,7 +355,7 @@ HitShade ShadeHit(IntegratorParams params, IndirectFrame q, float3 eye, float ex
         float3 wcLocal = SampleCosineHemisphere(Rand2(seed));
         float pdf = wcLocal.z * kInvPi;
         float3 wc = ToWorld(frame, wcLocal);
-        if (pdf > 0.0f && dot(wc, ng) > 0.0f && (flags & kHitDefer) != 0u)
+        if (pdf > 0.0f && dot(wc, ng) > 0.0f)
         {
             r.continues = true;
             r.continuePosition = s.position;
@@ -365,25 +366,6 @@ HitShade ShadeHit(IntegratorParams params, IndirectFrame q, float3 eye, float ex
             r.continued = continued;
             r.continueBeyond = always;
             r.continueSlot = train ? slot : kInvalidIndex;
-        }
-        else if (pdf > 0.0f && dot(wc, ng) > 0.0f)
-        {
-            HitContinuation c =
-                TraceContinuation(params, q, eye, rayOrigin, wc, pdf * continued, s.position, ns, seed);
-            BsdfEval e = EvaluateSurfaceBsdf(s.material, woLocal, ngLocal, wcLocal);
-            // The emitters and the sun it reached, as often as a hit continues; the light beyond where the cell does
-            // not give it.
-            r.radiance += e.fCos * (c.emitted / (pdf * continued));
-            if (always)
-            {
-                r.radiance += e.fCos * (c.beyond / pdf);
-            }
-            // The cell's direct light takes the emitters it reached as the mean over the frame's continuations
-            // (irradiance / pi of a cosine sample: its radiance).
-            if (train && CacheAddSample(q, slot, kCacheBeyond, c.beyond, exposure, seed) && any(c.emitted > 0.0f))
-            {
-                CacheAddLight(slot, kCacheEmitted, c.emitted, exposure, seed);
-            }
         }
         else if (train)
         {

@@ -2,12 +2,12 @@
 // rays that continue from the GI's hits, to train their cells and, where a cell does not know its light yet, to bring
 // the light beyond the hit, traced together after the GI. Inline in the GI, the few lanes of a wave that continued
 // (11% of terrain_forest's hits with a still camera, 33% moving) held up the whole wave: nearly every wave had one.
-// Each adds the light it brings to its traced texel's outputs (the GI wrote the rest) as HitShading.hlsli's ShadeHit
-// adds it inline, with the firefly clamp on its own, and its samples to its cell (IndirectCommon.hlsli's
-// ContinuationLight, which the GI runs itself for the lanes past the queue's capacity). One thread per queued
-// continuation: the dispatch the GI counted. IndirectContinueSamples.hlsl (AIR_PT_INDIRECT_SAMPLES), after
-// IndirectGiSamples.hlsl: the light goes into the texel's sample instead, through the hit's BSDF (the continuation's
-// first factor there): the light the hit sends towards the pixel's surface.
+// Each adds the light it brings to its traced texel's outputs (the GI wrote the rest), with the firefly clamp on its
+// own, and its samples to its cell (IndirectCommon.hlsli's ContinuationLight, which the GI runs itself for the lanes
+// past the queue's capacity and with indirectDefer=0). One thread per queued continuation: the dispatch the GI counted.
+// IndirectContinueSamples.hlsl (AIR_PT_INDIRECT_SAMPLES), after IndirectGiSamples.hlsl: the light goes into the
+// texel's sample instead, through the hit's BSDF (the continuation's first factor there): the light the hit sends
+// towards the pixel's surface.
 //   IndirectConstants: input0 the queue (ByteAddressBuffer: its count, then the entries from kContinueHeader, at most
 //   IndirectFrame::continueCapacity), the cache's buffers, output0 / output1 the traced diffuse and specular light
 //   (RWTexture2D<float4>, the GI's outputs); with AIR_PT_INDIRECT_SAMPLES output0 the samples (RWStructuredBuffer<
@@ -33,7 +33,7 @@ void Main(uint id : SV_DispatchThreadID)
     IntegratorParams params = MakeParams(f);
     float3 diffuse;
     float3 specular;
-    ContinuationLight(f, q, params, c, diffuse, specular);
+    ContinuationLight(f, q, params, c, kStreamContinue, diffuse, specular);
     if (any(diffuse + specular > 0.0f))
     {
         uint2 texel = uint2(c.texel & 0xFFFFu, c.texel >> 16);

@@ -39,6 +39,7 @@ static const uint kStreamGi = 0x48474931u;
 static const uint kStreamReflect = 0x48524631u;
 static const uint kStreamUpsample = 0x48555031u;
 static const uint kStreamContinue = 0x48434E31u;
+static const uint kStreamReflectContinue = 0x48524331u;
 static const uint kStreamLight = 0x484C5331u;
 static const uint kStreamReuse = 0x48525531u;
 
@@ -176,19 +177,20 @@ void IndirectPackFactors(inout IndirectContinuation c, float3 diffuse, float3 sp
     c.luminanceZFlags = f32tof16(luminance.z) | (flags << 16);
 }
 
-// What a queued continuation adds to its traced texel's light (IndirectContinue.hlsl, or the GI itself where the queue
-// is full), exposed as the GI writes the texel's: traced from its hit (ShadeHit's inline continuation), its samples
-// added to the cell it trains, its light through its factors with a firefly clamp of its own. The cosine's density is
-// the traced direction's (its weight against next event estimation); its seed the texel's continuation stream. For a
+// What a continuation adds to its traced texel's light (queued: IndirectContinue.hlsl; the GI itself past the queue's
+// capacity and with indirectDefer=0; the reflections at their pass's end), exposed as its pass writes the texel's:
+// traced from its hit, its samples added to the cell it trains, its light through its factors with a firefly clamp of
+// its own. The cosine's density is the traced direction's (its weight against next event estimation); its seed the
+// texel's `stream` (kStreamContinue: the GI's continuations, kStreamReflectContinue: the reflections'). For a
 // sample (AIR_PT_INDIRECT_SAMPLES) the first factor is the hit's BSDF in the continuation's direction and the
 // luminance zero: `diffuse` is the light the hit sends towards the pixel's surface, unclamped.
-void ContinuationLight(FrameData f, IndirectFrame q, IntegratorParams params, IndirectContinuation c,
+void ContinuationLight(FrameData f, IndirectFrame q, IntegratorParams params, IndirectContinuation c, uint stream,
                        out float3 diffuse, out float3 specular)
 {
     diffuse = float3(0.0f, 0.0f, 0.0f);
     specular = float3(0.0f, 0.0f, 0.0f);
     uint2 texel = uint2(c.texel & 0xFFFFu, c.texel >> 16);
-    uint seed = StreamSeed(texel, f.frameIndex, kStreamContinue);
+    uint seed = StreamSeed(texel, f.frameIndex, stream);
     float3 direction = IndirectUnpackUnit(c.direction);
     float3 ng = IndirectUnpackUnit(c.geometricNormal);
     float pdf = dot(direction, c.normal) * kInvPi;

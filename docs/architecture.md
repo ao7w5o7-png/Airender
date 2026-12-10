@@ -5793,6 +5793,28 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
   (accumulated), the flicker about the same (terrain_forest 35.2% against 37.3%, zorah 1.11% against 0.96%), but the
   cells keep neither the light through a leaf from behind nor where on a cell the sun falls: sponza's GI came out 1.2%
   darker (8 x 8 blocks 5.3% off against 3.7%), many_lights' lit frame 1.9% brighter. Not taken.
+- **The hits' continuations and the registers** (zorah in the maximized editor, 2794 x 1479 at render scale 0.5: 1397 x
+  740 rendered; mode B, a still camera): the hit shading returns a hit's continuation (`HitShade::continues`) instead of
+  tracing it. The GI queues it (`indirectDefer`, on) and traces it itself (`IndirectCommon.hlsli`'s
+  `ContinuationLight`) only past the queue's capacity (a start's frames) and with `indirectDefer=0`; the reflections
+  trace theirs at the end of their pass. Traced inside the hit shading, the continuation (a ray, its surface, the
+  cache's lookup and training at its end) kept the hit's values in registers through it, and the registers it needed
+  limited the waves in flight through the whole pass: the GI took 3.5 ms with it in its shader (273 KB of DXIL against
+  200), 2.6 - 2.8 without, its continuations the same 0.25 ms, with the same light (the same frame of `debugView=26`
+  with `hybridIndirect=2`, its random numbers the same: the mean the same to six digits, 0.02% of the pixels a little
+  off, the order of the cache's atomics). The reflections, whose every traced hit trains its cell (a quarter of those
+  in known cells continue), took 1.03 ms with the continuation in the hit shading, and as much traced right after the
+  hit's shading, where the receiver's values (its BSDF, the lobe's weight, the screen's share) were still live; traced
+  last, when little else is live, 0.81 ms (the frame 10.6 ms instead of 10.9), with the same light (1000 frames of
+  `debugView=27` accumulated with the leaves at rest, `--wind 0`, as moving leaves restart the accumulation: the mean
+  0.01% off, 16 x 16 blocks 0.11% at p90, as two runs of the old shader differ, 0.13%; the mean of 32 real-time frames
+  0.02% brighter, the continuations' light clamped as fireflies apart from the hit's). Queued for a pass of their own
+  as the GI's are, the reflections took 0.72 ms and their continuations 0.12 more: no faster a frame, for a pass and a
+  queue more. Of the GI's 2.6 ms: the receivers, their setup and outputs 0.17 ms, the rays 1.3 (alike with every
+  instance opaque, and without the leaves), loading their surfaces 0.3, the hit's direct light 0.56 (its sun's shadow
+  ray 0.48 of it), the cache's lookup and training 0.29. The sun's shadow ray traced last in the hit shading, or the
+  guides' albedos taken before the GI's ray (fewer values live through it), gained nothing; neither did leaving out
+  the GI's own continuations past the queue's capacity (2.75 ms).
 - **Automatic rate** (`indirectRate` 0, the default): a ray per pixel while the camera stands still, one of each two
   (interleaved) while it moves. At the maximized editor's 2576 x 1683 (render scale 0.5, DLSS Performance: 1288 x 842
   rendered) terrain_forest took 16.8 ms a moving frame at rate 1 (p95 18.2, its GI and continuations 6.75 ms) and 15.6

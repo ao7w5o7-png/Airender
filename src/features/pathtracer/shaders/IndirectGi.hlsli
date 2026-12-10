@@ -111,8 +111,7 @@ void Main(uint2 id : SV_DispatchThreadID)
         {
             // A share of the hits trains the cache, as many a frame at every rate (all of them at rate 4): where every
             // pixel traces, the training's atomics on the cells cost more than the rays.
-            uint flags = ((q.flags & kIndirectCacheDeep) != 0u ? kHitDeep : 0u) |
-                         ((q.flags & kIndirectDefer) != 0u ? kHitDefer : 0u);
+            uint flags = (q.flags & kIndirectCacheDeep) != 0u ? kHitDeep : 0u;
             HitShade s = ShadeHit(params, q, f.camera.position.xyz, f.exposure, r.origin, wi, pathRoughness, flags,
                                   float(q.rate) * 0.25f, seed);
 #ifdef AIR_PT_INDIRECT_SAMPLES
@@ -127,7 +126,7 @@ void Main(uint2 id : SV_DispatchThreadID)
             if (s.continues)
             {
                 // The continuation's light joins the sample's through the hit's BSDF (IndirectContinueSamples.hlsl);
-                // where the queue is full, the lane continues here.
+                // where the queue is full, and with indirectDefer=0, the lane continues here.
                 IndirectContinuation c;
                 c.position = s.continuePosition;
                 c.texel = id.x | (id.y << 16);
@@ -138,11 +137,11 @@ void Main(uint2 id : SV_DispatchThreadID)
                 c.slot = s.continueSlot;
                 IndirectPackFactors(c, s.continueWeight, float3(0.0f, 0.0f, 0.0f), float3(0.0f, 0.0f, 0.0f),
                                     s.continueBeyond ? kContinueBeyond : 0u);
-                if (!QueueContinuation(c, q.continueCapacity))
+                if ((q.flags & kIndirectDefer) == 0u || !QueueContinuation(c, q.continueCapacity))
                 {
                     float3 light;
                     float3 unused; // the specular factor is zero
-                    ContinuationLight(f, q, params, c, light, unused);
+                    ContinuationLight(f, q, params, c, kStreamContinue, light, unused);
                     sample.radiance += light;
                 }
             }
@@ -160,7 +159,7 @@ void Main(uint2 id : SV_DispatchThreadID)
             {
                 // The continuation's light reaches the outputs as the hit's own does: through the lobes' weights,
                 // demodulated (with a firefly clamp of its own). Where the queue is full (a start, a camera that
-                // jumped: every hit continues), the lane continues here.
+                // jumped: every hit continues), and with indirectDefer=0, the lane continues here.
                 IndirectContinuation c;
                 c.position = s.continuePosition;
                 c.texel = id.x | (id.y << 16);
@@ -174,11 +173,11 @@ void Main(uint2 id : SV_DispatchThreadID)
                                     float3(0.2126f, 0.7152f, 0.0722f) * (diffuseWeight + specularWeight) *
                                         s.continueWeight,
                                     s.continueBeyond ? kContinueBeyond : 0u);
-                if (!QueueContinuation(c, q.continueCapacity))
+                if ((q.flags & kIndirectDefer) == 0u || !QueueContinuation(c, q.continueCapacity))
                 {
                     float3 moreDiffuse;
                     float3 moreSpecular;
-                    ContinuationLight(f, q, params, c, moreDiffuse, moreSpecular);
+                    ContinuationLight(f, q, params, c, kStreamContinue, moreDiffuse, moreSpecular);
                     diffuse.rgb += moreDiffuse;
                     specular.rgb += moreSpecular;
                 }
