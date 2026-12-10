@@ -556,6 +556,27 @@ over the budget (`rhi::MemoryPressure`). Memory kept for reuse, the spare empty 
   `RenderGraph_TransientPoolKeepsIdleHeapsResidentWhileTheBudgetIsRelaxed`,
   `RenderGraph_TransientPoolEvictsIdleHeapsUnderPressure`, `RenderGraph_TransientPoolReleasesIdleHeapsOverTheBudget`.
 
+**The budget beside the other processes (D3D12).** The OS's budget (`QueryVideoMemoryInfo`) stays near the adapter's
+size whatever the other processes hold, and does not foresee what happens once the memory they and we use exceeds the
+adapter: the OS pages it in and out every frame. On a 12 GB RTX 5070 (11943 MiB local) the budget said 11175 MiB while
+a desktop's compositor, browsers and launchers held 2800 - 3700 MiB of the card; Zorah in the maximized editor
+(2576 x 1683 at render scale 0.5) used 7130 MiB, cluster pools of 2514 MiB each from 45% of that budget (§8.22), at a
+pressure of 0.64, and its ray traced passes ran 8 - 50 times slower (its GI 137 - 177 ms instead of 3.4, the frame
+180 - 230 ms). With pools of 2300 MiB each (6700 MiB in all) it did not, nor below, in the same desktop. Reproduced
+with a process that holds 2 GiB and touches all of it every 16 ms, as a compositor its surfaces (memory held but not
+used the OS pages out once, and nothing slows down): beside it and a desktop of 2.5 GiB, Zorah with those pools took
+238 ms a frame (its GI 189 ms). So the D3D12 device caps the budget by the adapter's local memory less what the other
+processes hold resident in it (`MemoryBudget::BesideOtherProcesses`): the bytes resident in the adapter's local
+segments, every process's, from the kernel's statistics (`D3DKMTQueryStatistics`, what Task Manager shows as dedicated
+GPU memory; a microsecond or two a segment, read with the budget once a frame; `D3D12AdapterMemory.cpp`), less the
+process's own use. Beside the 2 GiB process Zorah's pools take 1632 MiB each and it uses 5360 MiB: 11.6 ms a frame
+(its GI 2.9 ms), at the same level of detail (`lodScale` 1; it needs some 600 - 700 MiB of each pool at the editor's
+view); beside a desktop of 3400 MiB they take 1922 MiB each. Memory the others hold but do not use counts as theirs
+too (the statistics cannot tell it apart): it costs the pools room they seldom need. Alone on the adapter the budget
+is the OS's, as on an adapter sharing system memory (UMA). The pools are sized when a scene is made: a desktop that
+takes more later raises the pressure on what is kept for reuse (above), not on the pools. Test:
+`GpuMemory_BudgetBesideOtherProcesses`.
+
 - The unit is a heap: with bindless resources a command list does not know what its shaders will
   read, so residency is decided per heap by the code that knows a heap is idle, not per command
   list. Who evicts what:
@@ -3479,7 +3500,8 @@ cluster's triangles in shaders).
   loading group depends on; loads no feedback needed lately are dropped before their upload or CLAS build.
   Limits (`ClusterSettings`, `--cluster-memory G[,C]` in MiB): the pools from the process's video memory
   budget (`ClusterPoolBytes`: 45% of it split evenly between geometry and CLAS, 2 - 6 GiB in all: 2.5 GiB
-  each of a 12 GB GPU's 11.7 GB budget; a group's CLAS take 1.0-1.2 times its geometry), but no more than the
+  each of a 12 GB GPU's 11.7 GB budget, 1.9 GiB beside a desktop holding 3400 MiB of the card, §4.5; a
+  group's CLAS take 1.0-1.2 times its geometry), but no more than the
   whole geometry takes with room to spare (1.6 times every group's bytes, CLAS by 64 bytes a triangle: the
   vegetation's forms, 77 MiB of geometry and 66 of CLAS many thousand times instanced, took 4.9 GiB of pools,
   and the terrain forest paged at a lower budget, every pass several times slower), 2 million resident
@@ -5728,7 +5750,7 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
 - **Speed** (RTX 5070; 1920 x 1080 output at render scale 0.667, so 1280 x 720 rendered, through
   `pathtracer,dlss,exposure,tonemap` with the rasterized first surface and one sample per pixel; 100 frames' warm-up,
   then 120 timed; from runs where the desktop's processes left the GPU and its memory alone: beside them the same run
-  took up to 50% longer, and zorah paged where they held 3 GB of video memory). A frame of the path tracer (its ReSTIR
+  took up to 50% longer; zorah paged beside 3 GB of theirs until §4.5). A frame of the path tracer (its ReSTIR
   GI on) against the hybrid at rate 1, still camera: sponza 12.6 against 7.6 ms, forest 23.4 against 17.6,
   terrain_forest 34.1 against 24.8, zorah 28.9 against 21.1, prop_world 8.2 against 5.6, terrain_vista 9.1 against 5.3
   (in flight at 240 m/s 10.1 against 5.9); prop_world 16 x 16 km (`--world-size 16`), the hybrid's moving frame 6.7 ms

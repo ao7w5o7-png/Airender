@@ -388,6 +388,15 @@ bool D3D12Device::Initialize()
     {
         mAdapter3 = nullptr;
     }
+    DXGI_ADAPTER_DESC1 adapterDesc = {};
+    D3D12_FEATURE_DATA_ARCHITECTURE architecture = {};
+    if (SUCCEEDED(mAdapter->GetDesc1(&adapterDesc)) &&
+        SUCCEEDED(mDevice->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &architecture, sizeof(architecture))) &&
+        !architecture.UMA)
+    {
+        mAdapterLuid = adapterDesc.AdapterLuid;
+        mLocalSegments = FindLocalSegments(mAdapterLuid);
+    }
     const MemoryBudget vram = QueryVideoMemory();
     mVideoMemoryBudget.store(vram.budgetBytes, std::memory_order_relaxed);
     mVideoMemoryUsage.store(vram.usageBytes, std::memory_order_relaxed);
@@ -1476,6 +1485,12 @@ MemoryBudget D3D12Device::QueryVideoMemory(MemoryBudget* nonLocal) const
     if (mAdapter3 && SUCCEEDED(mAdapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)))
     {
         local = {info.Budget, info.CurrentUsage};
+        // The OS's budget does not shrink for what the other processes hold (a desktop's compositor, browsers), yet the
+        // OS demotes our memory once the adapter is full (docs/architecture.md §4.5).
+        if (mLocalSegments.count != 0)
+        {
+            local = local.BesideOtherProcesses(mLocalSegments.bytes, ResidentBytes(mAdapterLuid, mLocalSegments));
+        }
         if (mDesc.videoMemoryBudget != 0)
         {
             local.budgetBytes = std::min<u64>(local.budgetBytes, mDesc.videoMemoryBudget);

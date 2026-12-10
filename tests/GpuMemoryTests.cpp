@@ -1,6 +1,7 @@
 #include "TestFramework.h"
 
 #include "air/rhi/GpuMemoryAllocator.h"
+#include "air/rhi/RHIDevice.h"
 
 #include <algorithm>
 #include <atomic>
@@ -309,6 +310,23 @@ TEST(GpuAllocator_EmptyBlocksFollowTheBudget)
     EXPECT(over.IsOverBudget() && over.Scale(10) == 0);
     allocator.Tick(over); // the empty block left goes at once
     EXPECT(provider.destroyed == provider.created && allocator.GetResidentBytes(MemoryLocation::DeviceLocal) == 0);
+}
+
+// The budget beside the other processes (D3D12, docs/architecture.md §4.5): the OS's, capped by the adapter's video
+// memory less what the others hold resident in it; the process's own memory counts against the budget, not as theirs.
+TEST(GpuMemory_BudgetBesideOtherProcesses)
+{
+    constexpr u64 kGiB = 1ull << 30;
+    const MemoryBudget os{.budgetBytes = 11 * kGiB, .usageBytes = 2 * kGiB};
+    const MemoryBudget alone = os.BesideOtherProcesses(12 * kGiB, 2 * kGiB + kGiB / 2); // others: 0.5 GiB
+    EXPECT(alone.budgetBytes == 11 * kGiB && alone.usageBytes == 2 * kGiB);             // the OS's
+    const MemoryBudget shared = os.BesideOtherProcesses(12 * kGiB, 6 * kGiB);           // others: 4 GiB
+    EXPECT(shared.budgetBytes == 8 * kGiB && shared.usageBytes == 2 * kGiB);
+    EXPECT(shared.Pressure().ratio == 0.25);
+    EXPECT(os.BesideOtherProcesses(12 * kGiB, 15 * kGiB).budgetBytes == 0); // the others fill it
+    EXPECT(os.BesideOtherProcesses(0, 6 * kGiB).budgetBytes == 11 * kGiB);  // not known: the OS's
+    EXPECT(os.BesideOtherProcesses(12 * kGiB, 0).budgetBytes == 11 * kGiB);
+    EXPECT(MemoryBudget{}.BesideOtherProcesses(12 * kGiB, 6 * kGiB).budgetBytes == 0); // no budget stays none
 }
 
 TEST(GpuAllocator_PoolsDedicatedAndMapping)

@@ -1164,7 +1164,10 @@ ClusterPoolSizes ClusterPoolBytes(const ClusterSettings& settings, u64 budgetByt
         return sizes;
     }
     // A 12 GB GPU's process budget of 11.7 GB gives 2.6 GB each: Zorah close up at 2576 x 1683 needed 2.68 times
-    // the error set with 1.75 and 2 GiB (its geometry and CLAS take about as much since every level's normals).
+    // the error set with 1.75 and 2 GiB (its geometry and CLAS take about as much since every level's normals). The
+    // budget is the OS's beside what the other processes hold (MemoryBudget::BesideOtherProcesses): beside a desktop
+    // holding 3400 of the GPU's 11943 MiB it gives 1922 MiB each, where 2514 MiB each had the OS page Zorah's memory in
+    // and out every frame (its ray traced passes 8 - 50 times slower; docs/architecture.md §4.5).
     const u64 total =
         budgetBytes > 0 ? std::clamp<u64>(budgetBytes / 100 * 45, 2ull << 30, 6ull << 30) : (1792ull + 2048ull) << 20;
     const u64 half = total / 2 / (1ull << 20) * (1ull << 20); // whole MiB

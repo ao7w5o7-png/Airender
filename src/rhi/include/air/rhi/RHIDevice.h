@@ -217,13 +217,30 @@ struct DeviceLost
     std::filesystem::path crashDump; // empty when none was written
 };
 
-// What the OS says about video memory (DXGI QueryVideoMemoryInfo / VK_EXT_memory_budget).
+// What the OS says about video memory (DXGI QueryVideoMemoryInfo / VK_EXT_memory_budget), on D3D12 capped by what the
+// other processes hold of the adapter's (BesideOtherProcesses; docs/architecture.md §4.5).
 struct MemoryBudget
 {
     u64 budgetBytes = 0; // how much the process may use before the OS starts demoting
     u64 usageBytes = 0;  // what the process uses right now (all allocations, not just ours)
 
     MemoryPressure Pressure() const { return MemoryPressure::Of(usageBytes, budgetBytes); }
+
+    // This budget capped by the adapter's video memory (localBytes) less what the other processes hold resident in it
+    // (residentBytes: every process's, this one's usageBytes among them). The OS's budget stays near the adapter's
+    // size whatever the others hold, yet once what they and we use exceeds the adapter the OS pages it in and out every
+    // frame: beside a desktop holding 3400 of a 12 GB GPU's 11943 MiB, with a budget of 11175 MiB, Zorah using 7130 MiB
+    // ran its ray traced passes 8 - 50 times slower. Unchanged where either is not known (0).
+    MemoryBudget BesideOtherProcesses(u64 localBytes, u64 residentBytes) const
+    {
+        if (budgetBytes == 0 || localBytes == 0 || residentBytes == 0)
+        {
+            return *this;
+        }
+        const u64 others = residentBytes > usageBytes ? residentBytes - usageBytes : 0;
+        const u64 room = localBytes > others ? localBytes - others : 0;
+        return {room < budgetBytes ? room : budgetBytes, usageBytes};
+    }
 };
 
 // Which heaps the OS should page out first when it must page out some of the process's video memory

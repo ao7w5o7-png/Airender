@@ -311,6 +311,19 @@ struct Queue
     ObjectPool<NativeCommandList> lists;
 };
 
+// The adapter's video memory as the kernel's statistics see it (D3D12AdapterMemory.cpp, D3DKMTQueryStatistics: what
+// Task Manager shows as dedicated GPU memory): its local segments (not the apertures into system memory) and their
+// size. None on an adapter that shares system memory (UMA): its budget is the OS's alone.
+struct LocalSegments
+{
+    u32 ids[8] = {};
+    u32 count = 0;
+    u64 bytes = 0;
+};
+LocalSegments FindLocalSegments(LUID adapter);
+// What every process holds resident in them right now (0 where the query fails).
+u64 ResidentBytes(LUID adapter, const LocalSegments& segments);
+
 class D3D12Device;
 
 class D3D12CommandList final : public CommandList
@@ -660,7 +673,8 @@ private:
     void FlushDeferredDeletes(u64 completedFrame);
     void RetireCompletedFrames(bool waitForOldest);
     void ReadTimestamps(u64 frame);
-    // QueryVideoMemoryInfo (local and non-local), the local budget capped by DeviceDesc::videoMemoryBudget.
+    // QueryVideoMemoryInfo (local and non-local), the local budget capped by what the other processes hold of the
+    // adapter's video memory and by DeviceDesc::videoMemoryBudget.
     MemoryBudget QueryVideoMemory(MemoryBudget* nonLocal = nullptr) const;
 
     DeviceDesc mDesc;
@@ -668,6 +682,10 @@ private:
     ComPtr<IDXGIFactory6> mFactory;
     ComPtr<IDXGIAdapter1> mAdapter;
     ComPtr<IDXGIAdapter3> mAdapter3; // QueryVideoMemoryInfo; null where the OS has no budgets
+    // The adapter's local segments (none on a UMA adapter): what the other processes hold resident in them caps the
+    // OS's budget (QueryVideoMemory, MemoryBudget::BesideOtherProcesses).
+    LUID mAdapterLuid = {};
+    LocalSegments mLocalSegments;
     // As of the last EndFrame() (GetVideoMemoryBudget).
     std::atomic<u64> mVideoMemoryBudget{0};
     std::atomic<u64> mVideoMemoryUsage{0};
