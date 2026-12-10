@@ -321,17 +321,19 @@ TEST(SceneFiles_ImportsObj)
     EXPECT(m.name == "Kept" && std::abs(m.roughness - 0.9f) < 1e-6f);
 }
 
-// One scene list: cornell_box and the file scenes; the test scenes are made by name but not listed; a file
-// scene without its assets says how to fetch them.
+// One scene list: cornell_box, the showcases of the large worlds and the sea, and the file scenes; the test scenes are
+// made by name but not listed; a file scene without its assets says how to fetch them.
 TEST(SceneFiles_NamesAndMissingAssets)
 {
     const std::vector<std::string> names = renderer::SceneNames();
     auto listed = [&](const char* name) { return std::find(names.begin(), names.end(), name) != names.end(); };
-    for (const char* name : {"cornell_box", "picapica", "sponza", "zorah", "zorah_courtyard"})
+    for (const char* name : {"cornell_box", "terrain_forest", "ocean", "coast", "prop_world", "picapica", "sponza",
+                             "zorah", "zorah_courtyard"})
     {
         EXPECT(listed(name));
     }
-    EXPECT(names.size() == 5);
+    EXPECT(names.size() == 16);
+    EXPECT(names.front() == "cornell_box" && names.back() == "zorah_courtyard"); // the built-in scenes first
     EXPECT(!listed("coated") && renderer::MakeScene("coated").has_value());
     EXPECT(renderer::MakeScene("cornell_box").has_value());
     std::string error;

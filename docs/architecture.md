@@ -962,8 +962,11 @@ Files: `src/features/pathtracer/` (shaders in `shaders/`, tests in `tests/`). Re
   (for its MIS light pdf) as `instanceLights[instance] + primitive`. Making a material emissive in
   the editor rebuilds both in the next ring slot.
 - Built-in scenes (`MakeBuiltinScene`, `--scene NAME`), all procedural and deterministic (fixed-seed PCG, no
-  assets). The scene lists (`SceneNames`: the editor's, `aircli scenes`) offer `cornell_box` of them; the
-  others are test scenes (`IsTestScene`), the fixtures of tests and checks, loaded by name only:
+  assets). The scene lists (`SceneNames`: the editor's, `aircli scenes`) offer `cornell_box` of them and the
+  showcases of the large worlds and the sea: `prop_world` (§8.29), `terrain_vista` (§8.30), `forest`,
+  `terrain_forest`, `terrain_forest_edge`, `terrain_forest_vista` (§8.31), `ocean`, `ocean_vista`, `coast`,
+  `coast_cliff`, `coast_vista` (§8.36); the others are test scenes (`IsTestScene`), the fixtures of tests and
+  checks, loaded by name only:
 
   | Scene | Content | What it tests |
   |---|---|---|

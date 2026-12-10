@@ -261,7 +261,9 @@ void SetTransform(Instance& instance, float3 translation, float yawRadians = 0.0
 // Built-in scenes (all procedural and deterministic, so their images match across platforms):
 //   cornell_box    the default: a 2 m box with a ceiling light, a tall box and a gold sphere
 // and the test scenes, the fixtures of tests and checks: made by name (MakeBuiltinScene, --scene NAME) but
-// left out of the scene lists (SceneNames: the editor's, aircli scenes):
+// left out of the scene lists (SceneNames: the editor's, aircli scenes), but for the showcases of the large worlds
+// and the sea, which the lists hold with cornell_box: prop_world, terrain_vista, forest, terrain_forest,
+// terrain_forest_edge, terrain_forest_vista, ocean, ocean_vista, coast, coast_cliff and coast_vista:
 //   furnace        spheres of increasing roughness in a uniform environment: with
 //                  energy-conserving white materials they become invisible
 //   veach_mis      4 glossy plates reflecting 4 spherical lights of equal power and very different
@@ -324,7 +326,7 @@ struct MaterialTextureMips
 MaterialTextureMips BuildMaterialTextureMips(const MaterialTextures& set);
 // Every built-in scene, the test scenes included.
 std::vector<std::string> BuiltinSceneNames();
-// Whether `name` is one of the test scenes (above), which the scene lists leave out.
+// Whether `name` is one of the test scenes (above) that the scene lists leave out (not cornell_box, not a showcase).
 bool IsTestScene(std::string_view name);
 std::optional<SceneDesc> MakeBuiltinScene(std::string_view name);
 // Checks indices, references and values. Returns the first problem or an empty string.

@@ -8,6 +8,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <set>
 #include <thread>
 
 using namespace air;
@@ -76,10 +77,14 @@ TEST(Scene_TestScenesContainWhatTheyTest)
     const auto& a = again.instances.back().transform;
     const auto& b = hall.instances.back().transform;
     EXPECT(std::equal(&a[0][0], &a[0][0] + 12, &b[0][0]));
-    // Only cornell_box of the built-in scenes is listed: the others are test scenes, made by name.
+    // Of the built-in scenes cornell_box and the showcases of the large worlds and the sea are listed: the others are
+    // test scenes, made by name.
+    const std::set<std::string> listed = {
+        "cornell_box",          "prop_world", "terrain_vista", "forest", "terrain_forest", "terrain_forest_edge",
+        "terrain_forest_vista", "ocean",      "ocean_vista",   "coast",  "coast_cliff",    "coast_vista"};
     for (const std::string& name : renderer::BuiltinSceneNames())
     {
-        EXPECT(renderer::IsTestScene(name) == (name != "cornell_box"));
+        EXPECT(renderer::IsTestScene(name) == !listed.contains(name));
     }
 }
 

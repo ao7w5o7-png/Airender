@@ -349,12 +349,12 @@ struct BuiltinScene
 {
     const char* name;
     SceneDesc (*make)();
-    bool test; // a test scene: made by name, left out of the scene lists
+    bool test; // a test scene: made by name, left out of the scene lists (the others are listed: Scene.h)
 };
 
 constexpr BuiltinScene kBuiltinScenes[] = {
     {"cornell_box", MakeCornellBox, false},
-    // The test scenes (Scene.h).
+    // The others (Scene.h): the test scenes (true) and the showcases of the large worlds and the sea (false: listed).
     {"furnace", MakeFurnaceScene, true},
     {"veach_mis", detail::MakeVeachMis, true},
     {"many_lights", detail::MakeManyLights, true},
@@ -367,23 +367,23 @@ constexpr BuiltinScene kBuiltinScenes[] = {
     {"subsurface", detail::MakeSubsurface, true},
     {"pool", detail::MakePool, true},
     {"still_sea", detail::MakeStillSea, true},
-    {"prop_world", [] { return MakePropWorld(); }, true},
+    {"prop_world", [] { return MakePropWorld(); }, false},
     {"terrain", detail::MakeTerrain, true},
     {"terrain_ridge", detail::MakeTerrainRidge, true},
-    {"terrain_vista", detail::MakeTerrainVista, true},
+    {"terrain_vista", detail::MakeTerrainVista, false},
     {"terrain_boulders", detail::MakeTerrainBoulders, true},
     {"terrain_patch", detail::MakeTerrainPatch, true},
     {"terrain_patch_mesh", detail::MakeTerrainPatchMesh, true},
-    {"forest", detail::MakeForest, true},
+    {"forest", detail::MakeForest, false},
     {"forest_mesh", detail::MakeForestMesh, true},
-    {"terrain_forest", detail::MakeTerrainForest, true},
-    {"terrain_forest_edge", detail::MakeTerrainForestEdge, true},
-    {"terrain_forest_vista", detail::MakeTerrainForestVista, true},
-    {"ocean", detail::MakeOcean, true},
-    {"ocean_vista", detail::MakeOceanVista, true},
-    {"coast", detail::MakeCoast, true},
-    {"coast_cliff", detail::MakeCoastCliff, true},
-    {"coast_vista", detail::MakeCoastVista, true},
+    {"terrain_forest", detail::MakeTerrainForest, false},
+    {"terrain_forest_edge", detail::MakeTerrainForestEdge, false},
+    {"terrain_forest_vista", detail::MakeTerrainForestVista, false},
+    {"ocean", detail::MakeOcean, false},
+    {"ocean_vista", detail::MakeOceanVista, false},
+    {"coast", detail::MakeCoast, false},
+    {"coast_cliff", detail::MakeCoastCliff, false},
+    {"coast_vista", detail::MakeCoastVista, false},
 };
 
 } // namespace

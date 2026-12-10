@@ -437,10 +437,12 @@ TEST(Vegetation_ForestSceneRenders)
     const std::optional<renderer::SceneDesc> forest = renderer::MakeBuiltinScene("forest");
     EXPECT(forest && renderer::Validate(*forest).empty());
     EXPECT(forest->sky.physical && forest->sky.sunElevation > 0.0f);
-    for (const char* name : {"forest", "forest_mesh", "terrain_forest", "terrain_forest_edge", "terrain_forest_vista"})
+    // The forest and its views over the terrain are listed (Scene.h); its plain-instance twin is a test scene.
+    for (const char* name : {"forest", "terrain_forest", "terrain_forest_edge", "terrain_forest_vista"})
     {
-        EXPECT(renderer::IsTestScene(name));
+        EXPECT(!renderer::IsTestScene(name));
     }
+    EXPECT(renderer::IsTestScene("forest_mesh"));
     // With the assets (fetch-scenes vegetation) every plant is a clustered instance of its form (forest_mesh: its
     // parts instances of the forms' meshes); without them, the meadow alone.
     renderer::VegetationLibrary library;

@@ -67,8 +67,9 @@ docs/architecture.md. Do not name or reference other game engines anywhere in th
   (Shader Model 6.10 linear algebra, docs/architecture.md §3.4) kernels against the CPU's.
   `--set pathtracer.nrcLinearAlgebra=0` runs the float32 kernels for an A/B comparison.
 - Test scenes (docs/architecture.md §8.1; loaded by name, `--scene NAME`, but left out of the scene lists,
-  the editor's and `aircli scenes`, which hold `cornell_box` and the file scenes): pick the one that
-  stresses the change, e.g. `veach_mis` for MIS / light sampling, `many_lights` for light
+  the editor's and `aircli scenes`, which hold `cornell_box`, the showcases of the large worlds and the sea
+  (`prop_world`, `terrain_vista`, `forest`, `terrain_forest*`, `ocean*`, `coast*`) and the file scenes):
+  pick the one that stresses the change, e.g. `veach_mis` for MIS / light sampling, `many_lights` for light
   selection (light tree: `--set pathtracer.lightTreeBounces=N`, docs/architecture.md §8.6),
   `sunset` for the physical sky (`--sun ELEVATION,AZIMUTH` gives any scene that sky, §8.9),
   `cumulus` for volumetric clouds (`--clouds COVERAGE[,BOTTOM,TOP[,WIND[,HEADING]]]` adds them to
