@@ -137,11 +137,6 @@ private:
     rhi::BufferHandle mArgs;
     rhi::Access mArgsAccess = rhi::Access::None;
 
-    // The clusters' own spheres per slot of their slot table (kVsmChangesBounds).
-    rhi::BufferHandle mBounds;
-    rhi::Access mBoundsAccess = rhi::Access::None;
-    u32 mBoundsCapacity = 0;
-
     // The mesh instances' chunks (their casters), made again when the scene's instances change.
     std::vector<gpu::VirtualShadowChunk> mChunks;
     rhi::BufferHandle mChunkBuffer;
@@ -175,6 +170,8 @@ private:
     // with the same as a frame whose counters found nothing to do adds no passes (VirtualShadowStats::idle).
     std::vector<u32> mFrameKey;
     u32 mSteadyFrom = 0; // the first of the cache's frames with that key
+    // A frame's keys are made here, then swapped with the kept ones: their storage goes round, no allocation a frame.
+    std::vector<u32> mScratchKey;
 
     // The counters, read back a few frames late.
     struct Readback

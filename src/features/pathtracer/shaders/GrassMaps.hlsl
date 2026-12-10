@@ -117,7 +117,7 @@ void GroundTexel(uint2 texel, GrassData d)
         ray.Direction = float3(0.0f, -1.0f, 0.0f);
         ray.TMin = 0.0f;
         ray.TMax = 1e5f;
-        query.TraceRayInline(tlas, RAY_FLAG_NONE, kInstanceMaskStatic, ray);
+        query.TraceRayInline(tlas, RAY_FLAG_NONE, kInstanceMaskStatic | kInstanceMaskWater, ray); // water: no grass
         query.Proceed();
         if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
         {

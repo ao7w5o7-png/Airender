@@ -25,8 +25,9 @@
 //   LightTreeNode LoadLightNode(uint node)
 //   float         BsdfLutLoad(uint index)
 //   float3        SkyTableLoad(uint texel)            the sky radiance table (SkyLookup.hlsli)
-//   float4        AerialInscatterSample(SkyData sky, float3 uvw), AerialTransmittanceSample(...)
-//                                                     the aerial perspective tables (SkyLookup.hlsli)
+//   float4        AerialInscatterSample(SkyData sky, float3 uvw), AerialTransmittanceSample(...),
+//                 AerialMultipleSample(...)          the aerial perspective tables (SkyLookup.hlsli; defining
+//                                                     AIR_SKY_AERIAL_PARTS before it is included)
 //   float         CloudBaseSample(CloudData c, float3 uvw), CloudDetailSample(...),
 //   float         CloudMajorantLoad(CloudData c, uint cell)   the clouds (CloudLookup.hlsli)
 //   float         CloudShadowSample(CloudData c, float2 uv), float4 CloudSkySample(CloudData c, float2 uv)
@@ -84,6 +85,15 @@
 // of a wave then queries together). A training path (kFlagNrcTrain) defers its render query, goes on
 // for a suffix that ends the same way (self-training; never with kFlagNrcUnbiased), and records every
 // vertex as a training sample of what it reflected.
+// Water (AIR_PT_WATER: PathTracerWater.hlsl, PathTracerGiWater.hlsl, the CPU reference; Water.hlsli,
+// WaterTransport.hlsli; docs/architecture.md §8.37): a water surface is a rough dielectric interface over a medium
+// that absorbs and scatters. The path keeps the water it is in (`medium`: the camera's from
+// IntegratorParams::waterCamera, then that of each surface it passes into); segments in water are dimmed or end in
+// a scattering event (a vertex, counted like the volumes' events), and vertices in water take the light through
+// WaterTransport.hlsli's straight lines. Pixels whose first vertex is water, and all of them while the camera is in
+// water, are the path's alone (PathSample::water): ReSTIR and an external GI leave them. With kFlagWaterSplit the
+// camera's water surface sends the path on through it and leaves its reflection to a second path
+// (PathSample::branch, TracePathFrom), which takes the Fresnel noise of choosing one away.
 #ifndef AIR_PT_INTEGRATOR_HLSLI
 #define AIR_PT_INTEGRATOR_HLSLI
 
@@ -92,6 +102,7 @@
 #include "Sampling.hlsli"
 #include "air/renderer/shader/CloudLookup.hlsli"
 #include "CloudMaps.hlsli"
+#include "air/renderer/shader/OceanFacets.hlsli"
 #include "air/renderer/shader/SkyLookup.hlsli"
 #include "air/renderer/shader/TerrainShared.h"
 #include "air/renderer/shader/VolumeLookup.hlsli"
@@ -132,6 +143,11 @@
 #ifndef AIR_PT_SUBSURFACE
 #define AIR_PT_SUBSURFACE 0
 #endif
+// Water (Water.hlsli): compiled only into the kernels of scenes with water. Elsewhere a water material is the
+// dielectric its MaterialData describes (its body colour under a glossy reflection).
+#ifndef AIR_PT_WATER
+#define AIR_PT_WATER 0
+#endif
 
 struct IntegratorParams
 {
@@ -158,6 +174,17 @@ struct IntegratorParams
     // kFlagTextureFilter: the camera rays' angle per pixel (radians), for the first surface's footprint; 0: the
     // textures at level 0.
     float pixelSpread;
+    // The share of the sea's slope variance under a footprint that its GGX lobe takes as alpha^2 (pathtracer.seaLobe).
+    float seaLobe;
+#if AIR_PT_WATER
+    uint waterCamera; // the water the camera is in (its material), kInvalidIndex: the air
+    // After a scattering event in water a path goes on with probability min(1, this times its throughput's largest
+    // component) (Russian roulette: unbiased; lower ends the long walks of deep water sooner, noisier).
+    float waterRoulette;
+    // Metres; 0: none. Where the camera's ray met a water surface farther than this, the light the water sends back up
+    // to it is the body's term (WaterBodyLight) instead of the paths through the water (biased, cheap).
+    float waterBody;
+#endif
 };
 
 // Path regularization: light that only a narrow lobe leads to after a rough bounce (the low sun mirrored by
@@ -183,6 +210,12 @@ struct Surface
     // A thin leaf's or grass blade's share of the sun's light that passes through it from behind, diffusely, in its
     // base colour (MaterialData::translucency; the sky's light through it is left out).
     float translucency;
+    // A water surface's index of refraction (MaterialData::waterIor; the interface's roughness is material.roughness),
+    // 0 elsewhere. Its pixel is the water kernel's: the hybrid frame leaves its light to it (HybridSurfaces.hlsli).
+    float waterIor;
+    // The sea's facet weight (OceanFacetWeight, docs/architecture.md §8.36): the share in which the ray sees the facet
+    // it met, by which a path multiplies its throughput there (0: none, the path ends); 1 elsewhere.
+    float seaWeight;
 #if AIR_PT_SUBSURFACE
     // Subsurface scattering (MaterialData::subsurfaceRadius > 0): `material` is then its specular
     // lobes alone, the light beneath has this colour (baseColor), radius and anisotropy.
@@ -191,6 +224,14 @@ struct Surface
     float3 subsurfaceRadius;
     float subsurfaceAnisotropy;
     bool frontFace; // the ray met the side its triangle winds towards (the outside of a closed mesh)
+#endif
+#if AIR_PT_WATER
+    // A water surface (waterIor > 0): its material (the water behind it; kInvalidIndex: not water), whether the ray
+    // came from the air, and the foam.
+    uint water;
+    bool waterFront;
+    float waterFoam;
+    float3 waterFoamColor;
 #endif
 };
 
@@ -249,6 +290,45 @@ struct PathSample
     // (kDebugGiIrradiance, kDebugGiSpecular). With neither ReSTIR GI nor the radiance cache.
     float3 giDiffuse;
     float3 giSpecular;
+#if AIR_PT_WATER
+    // The first vertex was a water surface, or the camera is in water: the path gathered all of the pixel's light
+    // itself (ReSTIR and an external GI leave the pixel alone). waterTransmittance: what the water let through from
+    // the camera, or from that surface, to the next vertex (kDebugWaterTransmittance).
+    bool water;
+    float3 waterTransmittance;
+    // Behind a water surface first (kFlagWaterSplit, the path went through it): the surface the path met there, for
+    // the guides: its shading normal, roughness, albedos, the share of its light that reaches the camera (the
+    // interface's transmission and the water's transmittance) and how far it lies behind the water's surface.
+    bool through;
+    float throughShare; // of the camera's view through the water's surface and the water (Fresnel, transmittance)
+    float3 throughNormal;
+    float throughRoughness;
+    float3 throughDiffuseAlbedo;
+    float3 throughSpecularAlbedo;
+    float3 throughWeight;
+    float throughDistance;
+    // kFlagWaterSplit: the reflection the first water surface left to a second path, TracePathFrom(branchOrigin,
+    // branchDirection, ...), whose light counts times branchWeight (branchWeight 0: none).
+    float3 branchOrigin;
+    float3 branchDirection;
+    float3 branchWeight;
+    float branchPdf;    // of the sample that chose its direction, for MIS at its first vertex
+    float3 branchVertex; // the surface's point (the light tree's view of it)
+    bool branchTree;     // the vertex chose its lights with the light tree
+    uint branchMedium;   // the water it starts in
+    // kFlagWaterRefract: the camera's path ended at its first vertex in the water, which PathTracer.WaterRefract shades
+    // (WaterShared.h's WaterRefraction): the throughput there (0: none), the ray that reached it, and the point of the
+    // medium where it scattered or the surface it hit (refractScatters: the former); refractFirst: the camera is in
+    // the water and that vertex is its first (else the second, behind the water surface the path went through).
+    float3 refractWeight;
+    float3 refractDirection;
+    float3 refractPosition;
+    bool refractScatters;
+    HitInfo refractHit;
+    uint refractMedium;
+    float refractRoughness; // the regularization the path gave x2 (pathRoughness)
+    bool refractFirst;
+#endif
 };
 
 float3 TransformRow3(float4 r0, float4 r1, float4 r2, float3 p, float w)
@@ -469,6 +549,9 @@ float LightTreePmf(uint light, float3 p, float3 n)
 AIR_CONST uint kSurfaceGeometry = 0u; // none: the material's constants and the interpolated normal
 AIR_CONST uint kSurfaceDetail = 1u;
 AIR_CONST uint kSurfaceCoarse = 2u;
+// kSurfaceDetail, but a water surface as kSurfaceGeometry: a pixel the water kernel shades, where the hybrid's surfaces
+// (docs/architecture.md §8.34) need its geometry alone (the sea's waves are costly to read).
+AIR_CONST uint kSurfaceDetailDry = 3u;
 
 // A perceptual roughness whose GGX alpha^2 grows by `add`.
 float WidenRoughness(float roughness, float add)
@@ -495,6 +578,10 @@ Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, u
         {
             grass.material.baseColor = float3(1.0f, 1.0f, 1.0f); // as every material below (the blades lost 60%)
         }
+        grass.seaWeight = 1.0f;
+#if AIR_PT_WATER
+        grass.water = kInvalidIndex; // no water ((Surface)0 made it material 0's)
+#endif
         return grass;
     }
 #endif
@@ -515,6 +602,7 @@ Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, u
 
     Surface s;
     s.position = p0 * b0 + p1 * b1 + p2 * b2;
+    s.seaWeight = 1.0f;
     float3 ng = normalize(cross(p1 - p0, p2 - p0)); // the emitting side of a light triangle
     bool frontFace = dot(ng, rayDirection) < 0.0f;
     s.geometricNormal = frontFace ? ng : -ng;
@@ -523,6 +611,10 @@ Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, u
     s.shadingNormal = dot(ns, s.geometricNormal) < 0.0f ? -ns : ns;
 
     MaterialData m = LoadMaterial(materialIndex);
+    if (textures == kSurfaceDetailDry)
+    {
+        textures = m.waterIor > 0.0f ? kSurfaceGeometry : kSurfaceDetail;
+    }
     s.translucency = m.translucency;
     s.material.baseColor = m.baseColor;
     s.material.roughness = m.roughness;
@@ -540,7 +632,60 @@ Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, u
     s.material.coatSeed = Pcg(hit.instance * 0x9e3779b9u ^ Pcg(hit.primitive ^ Pcg(asuint(hit.barycentrics.x) ^
                                                                                 Pcg(asuint(hit.barycentrics.y) +
                                                                                     params.textureSeed))));
-    if ((instance.flags & kInstanceTerrain) != 0u && textures != kSurfaceGeometry)
+    float seaFoam = 0.0f;       // the sea's foam at the hit: its coverage
+    float seaFoamAlbedo = 1.0f; // and its albedo
+    if ((instance.flags & kInstanceOcean) != 0u && textures != kSurfaceGeometry)
+    {
+        // The sea's waves and foam at the hit's rest point (docs/architecture.md §8.36): at the camera's footprint
+        // for its first surface in real time, a path's further hits over a footprint of 1/32 of their distance (a
+        // spread its scattering lobes exceed; the coarse mips are cheap to read), the finest detail when accumulating.
+        float slant = max(abs(dot(rayDirection, s.geometricNormal)), 1.0f / 16.0f);
+        float footprint = textures == kSurfaceDetail ? hit.t * params.pixelSpread / sqrt(slant)
+                                                     : (params.pixelSpread > 0.0f ? hit.t / 32.0f : 0.0f);
+        float2 rest = float2(v0.u, v0.v) * b0 + float2(v1.u, v1.v) * b1 + float2(v2.u, v2.v) * b2;
+        float3 n;
+        float slopes;
+        OceanMaterialSample(instance, rest, footprint, n, slopes, seaFoam, seaFoamAlbedo);
+        // The slopes the footprint averages away widen the lobe as the textures' normals do (below), by the share of
+        // their variance that makes GGX reflect what Gaussian slopes do (IntegratorParams::seaLobe).
+        s.material.roughness = WidenRoughness(s.material.roughness, params.seaLobe * slopes);
+#if AIR_PT_WATER
+        if (m.waterIor <= 0.0f)
+#endif
+        {
+            // Where no water's foam layer takes it (the kernels without water, a sea of another material), the foam
+            // mixed into the surface's colour, rough.
+            s.material.baseColor = lerp(s.material.baseColor, float3(seaFoamAlbedo, seaFoamAlbedo, seaFoamAlbedo),
+                                        seaFoam);
+            s.material.roughness = lerp(s.material.roughness, 0.6f, seaFoam);
+        }
+        n = frontFace ? n : -n; // from under the water
+        if (dot(n, s.geometricNormal) > 0.0f)
+        {
+            s.shadingNormal = n;
+        }
+        // The facet met as the ray sees it (OceanFacetWeight) at every hit when accumulating. In real time not: at the
+        // camera's hit it changed with the jitter's (under DLSS the open sea flickered 1.4 times as much), and the
+        // wider lobe (IntegratorParams::seaLobe) darkens the far sea as it does (docs/architecture.md §8.36); a path's
+        // further hits see the sea from steep angles, where it is about 1. Facing away, the normal bends either way.
+        if ((textures == kSurfaceDetail || params.pixelSpread == 0.0f) && dot(rayDirection, rayDirection) > 0.0f)
+        {
+            float3 wo = -rayDirection;
+            if (params.pixelSpread == 0.0f)
+            {
+                float unresolved = OceanTriangleSlopeVariance(instance, hit.primitive, rest);
+                s.seaWeight =
+                    OceanFacetWeight(wo, s.geometricNormal, s.shadingNormal, unresolved, min(slopes, unresolved));
+            }
+            float cosM = dot(wo, s.shadingNormal);
+            if (cosM < 0.02f && s.seaWeight > 0.0f)
+            {
+                // Facing away (or nearly), its lobe's facets that still face wo: the lobe about a normal bent to wo.
+                s.shadingNormal = normalize(s.shadingNormal + (0.02f - cosM) * wo);
+            }
+        }
+    }
+    else if ((instance.flags & kInstanceTerrain) != 0u && textures != kSurfaceGeometry)
     {
         // The terrain's layers, baked into its virtual texture (docs/architecture.md §8.30): at the camera's
         // footprint for its first surface in real time (the finest level there when accumulating), coarse deeper.
@@ -554,6 +699,9 @@ Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, u
             s.shadingNormal = n;
         }
     }
+#if AIR_PT_WATER
+    float4 waterTexel = float4(1.0f, 1.0f, 1.0f, 1.0f); // a water surface's: the foam's colour and coverage
+#endif
     if (m.textureSet != kInvalidIndex && textures != kSurfaceGeometry)
     {
         // The textures at the hit's texture coordinates: at level 0 (a path has no footprint to filter by; the
@@ -621,6 +769,9 @@ Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, u
             surface = MaterialTextureSample(set.surface, uv);
         }
         s.material.baseColor *= float3(color.x, color.y, color.z);
+#if AIR_PT_WATER
+        waterTexel = color;
+#endif
         s.material.roughness = saturate(s.material.roughness * surface.z);
         s.material.metallic = saturate(s.material.metallic * surface.w);
         if (spread > 0.0f)
@@ -638,6 +789,10 @@ Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, u
         // The normal map in the triangle's tangent frame (along increasing u and v), around the
         // shading normal.
         float2 bend = float2(surface.x, surface.y) * 2.0f - 1.0f;
+#if AIR_PT_WATER
+        // Seen from below, a water surface's normal map bends the other way: the same waves from either side.
+        bend = m.waterIor > 0.0f && !frontFace ? -bend : bend;
+#endif
         if (abs(det) > 1e-12f && (bend.x != 0.0f || bend.y != 0.0f))
         {
             float3 tangent = ((p1 - p0) * d2.y - (p2 - p0) * d1.y) / det;
@@ -665,6 +820,15 @@ Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, u
         s.material.flakeColor = float3(1.0f, 1.0f, 1.0f);
         s.emission = float3(0.0f, 0.0f, 0.0f);
     }
+    s.waterIor = m.waterIor;
+#if AIR_PT_WATER
+    s.water = m.waterIor > 0.0f ? materialIndex : kInvalidIndex;
+    s.waterFront = frontFace;
+    s.waterFoam = saturate(m.foam * waterTexel.w + seaFoam); // (the sea's material has no foam of its own)
+    s.waterFoamColor = (params.flags & kFlagFurnace) != 0u
+                           ? float3(1.0f, 1.0f, 1.0f)
+                           : saturate(m.foamColor * float3(waterTexel.x, waterTexel.y, waterTexel.z) * seaFoamAlbedo);
+#endif
     s.lightIndex = any(s.emission) ? LoadInstanceLight(hit.instance) + hit.primitive : kInvalidIndex;
     s.material.subsurfaceExit = 0u;
 #if AIR_PT_SUBSURFACE
@@ -854,22 +1018,6 @@ Escape EscapeRadiance(IntegratorParams params, float3 origin, float3 direction, 
     return escape;
 }
 
-// The air between the camera and the surface its ray hit: what it adds and what it lets through of
-// the path's light. ReSTIR's light at that surface goes through the same air (ReSTIRCommon.hlsli).
-void AddAerialPerspective(IntegratorParams params, float3 direction, AIR_INOUT(PathSample) s)
-{
-    if (s.hit)
-    {
-        Aerial air = AerialPerspective(params.sky, direction, s.hitDistance);
-        s.radiance = air.inscatter + air.transmittance * s.radiance;
-        s.directRadiance = air.inscatter + air.transmittance * s.directRadiance;
-        s.diffuseRadiance *= air.transmittance;
-        s.specularRadiance *= air.transmittance;
-        s.emission *= air.transmittance;
-        s.skyRadiance *= air.transmittance;
-    }
-}
-
 // --- Neural radiance cache -----------------------------------------------------------------------
 
 #if AIR_PT_NRC
@@ -962,9 +1110,176 @@ float SunTransmittance(IntegratorParams params, float3 origin, float3 direction,
 #endif
 }
 
+// --- The air's light where the air is lit (kFlagAirShadows, docs/architecture.md §8.9) -------------------------------
+
+// What reaches a point of the air of the sun's light: a ray towards a point of its disc (u), against the scene, and the
+// clouds and volumes on the way, as a surface's sun.
+float AirSunVisibility(IntegratorParams params, float3 p, float2 u, AIR_INOUT(uint) seed)
+{
+    float3 wi = SampleSunDirection(params.sky, u);
+    if (!TraceVisible(p, wi, 1e30f))
+    {
+        return 0.0f;
+    }
+    // One estimate after the other: the operands of * are unsequenced in C++.
+    float t = CloudSunTransmittance(params, p, wi, seed);
+    t *= SunTransmittance(params, p, wi, seed);
+    return t;
+}
+
+// Whether a point of the air sees the sky towards a direction drawn by its cosine about the zenith (u). The light the
+// air scatters more than once comes from the whole sky (and the planet's ground below, which the scene's ground stands
+// in for); the zenith's directions weigh most, so that far ridges low over the horizon change an open view's air little
+// while a roof or a canopy above takes its light.
+float AirSkyVisibility(float3 p, float2 u)
+{
+    float3 local = SampleCosineHemisphere(u);
+    return TraceVisible(p, float3(local.x, local.z, local.y), 1e30f) ? 1.0f : 0.0f;
+}
+
+// The air between `origin` and the surface its ray along `direction` hit `distance` away (AerialPerspective) with its
+// light counted where the air is lit (kFlagAirShadows): at a point drawn along the ray (AirSamplePoint), the sun's part
+// of it (the sun's light scattered once) times what reaches that point of the sun, the sky's part (scattered more than
+// once) times whether it sees the sky about the zenith; one ray each. Unbiased where the air's light per metre falls as
+// its transmittance does (nearly so within a scene: the air's density and the sun's light through it barely change
+// over its height); exact, without noise, where both see the same all along the ray: open air keeps the tables' light,
+// a sealed room has none. Without the flag (or a physical sky) the tables' light as it is.
+Aerial LitAerialPerspective(IntegratorParams params, float3 origin, float3 direction, float distance,
+                            AIR_INOUT(uint) seed)
+{
+    AerialParts parts = AerialPerspectiveParts(params.sky, direction, distance);
+    Aerial air;
+    air.inscatter = parts.sun + parts.sky;
+    air.transmittance = parts.transmittance;
+    if ((params.flags & kFlagAirShadows) == 0u || !(MaxComponent(air.inscatter) > 0.0f))
+    {
+        return air;
+    }
+    float u = Rand(seed);
+    float2 uSun = Rand2(seed);
+    float2 uSky = Rand2(seed);
+    float3 p = origin + direction * AirSamplePoint(parts.transmittance, distance, u);
+    float sun = MaxComponent(parts.sun) > 0.0f ? AirSunVisibility(params, p, uSun, seed) : 0.0f;
+    float sky = MaxComponent(parts.sky) > 0.0f ? AirSkyVisibility(p, uSky) : 0.0f;
+    air.inscatter = parts.sun * sun + parts.sky * sky;
+    return air;
+}
+
+// The air between the camera at `origin` and the surface its ray hit: what it adds (where it is lit,
+// LitAerialPerspective; returned) and what it lets through of the path's light. ReSTIR's light at that surface goes
+// through the same air (ReSTIRCommon.hlsli).
+float3 AddAerialPerspective(IntegratorParams params, float3 origin, float3 direction, AIR_INOUT(PathSample) s,
+                            AIR_INOUT(uint) seed)
+{
+#if AIR_PT_WATER
+    if (params.waterCamera != kInvalidIndex)
+    {
+        return float3(0.0f, 0.0f, 0.0f); // the camera's ray crosses water, which dimmed it already
+    }
+#endif
+    if (!s.hit)
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+    Aerial air = LitAerialPerspective(params, origin, direction, s.hitDistance, seed);
+    s.radiance = air.inscatter + air.transmittance * s.radiance;
+    s.directRadiance = air.inscatter + air.transmittance * s.directRadiance;
+    s.diffuseRadiance *= air.transmittance;
+    s.specularRadiance *= air.transmittance;
+    s.emission *= air.transmittance;
+    s.skyRadiance *= air.transmittance;
+#if AIR_PT_WATER
+    s.branchWeight *= air.transmittance; // a reflection path traced later (PathTracerKernel.hlsli)
+    s.refractWeight *= air.transmittance; // a vertex in the water shaded later (WaterRefract.hlsl)
+#endif
+    return air.inscatter;
+}
+
+#if AIR_PT_WATER
+#include "WaterTransport.hlsli"
+
+// Where a path starts: at the camera (TracePath), or as the second continuation of another path's vertex (the
+// reflection of the camera's water surface, PathSample::branch*): its first bounce, the pdf of the sample that left
+// that vertex and the vertex as its next event estimation saw it (MIS), and the water it starts in.
+struct PathStart
+{
+    uint bounce;
+    float bsdfPdf;
+    float3 vertex;
+    bool tree;
+    uint medium;
+};
+
+// The surface a path met behind the water surface it went through first, for the denoisers' guides
+// (PathSample::through): `weight` what reaches the camera of its light, `distance` how far its image lies behind
+// the water's surface.
+void RecordThrough(AIR_INOUT(PathSample) result, Surface s, float3 direction, float3 weight, float distance)
+{
+    result.through = true;
+    result.throughNormal = s.shadingNormal;
+    result.throughRoughness = s.material.roughness;
+    GuideAlbedos(s.material, dot(s.shadingNormal, -direction), result.throughDiffuseAlbedo,
+                 result.throughSpecularAlbedo);
+    result.throughWeight = weight;
+    result.throughDistance = distance;
+}
+
+// The light a water body sends back up just below its surface at `surface` (IntegratorParams::waterBody), radiance
+// per unit of the light arriving from above: the body's irradiance reflectance over the bed under it (Gordon's
+// 0.33 b_b / (a + b_b) of the deep water, the bed's albedo shining through 2 x 1.2 times its depth; WaterBodyColor,
+// Water.h, with the light lost and returned at the surface) times the sun's and the sky's irradiance there (the sun
+// through the surface as WaterSun sees it from `below`, the sky by one cosine-weighted direction, shadowed by what
+// lies over the water), over pi: the body as a diffuse reflector. `depth`: the bed's depth under the surface (1e30:
+// none), `bed` its albedo.
+float3 WaterBodyLight(IntegratorParams params, uint medium, WaterMedium water, float3 surface, float3 below,
+                      float depth, float3 bed, AIR_INOUT(uint) seed)
+{
+    float g = water.anisotropy;
+    float backward = abs(g) < 1e-3f ? 0.5f : (1.0f - g) / (2.0f * g) * ((1.0f + g) / sqrt(1.0f + g * g) - 1.0f);
+    float3 bb = backward * water.scattering;
+    float3 k = water.absorption + bb;
+    float3 deep = 0.33f * bb / max(k, float3(1e-30f, 1e-30f, 1e-30f));
+    float3 reflectance = deep + (bed - deep) * exp(-2.4f * k * min(depth, 1e4f));
+    reflectance = reflectance / (1.0f - 0.46f * reflectance);
+    float3 wi;
+    float3 sun = WaterSun(params, medium, below, seed, wi);
+    float3 up = float3(0.0f, 1.0f, 0.0f);
+    float3 skyDirection = ToWorld(MakeFrame(up), SampleCosineHemisphere(Rand2(seed)));
+    float3 air = OffsetRayOrigin(surface, up);
+    float3 sky = float3(0.0f, 0.0f, 0.0f);
+    if (TraceVisible(air, skyDirection, 1e30f))
+    {
+        sky = EscapeRadiance(params, air, skyDirection, 1e30f, false, seed).rest;
+    }
+    // (1 - 0.066: the Fresnel transmittance of diffuse light into water.)
+    return reflectance * (sun * max(wi.y, 0.0f) + 0.934f * kPi * sky) / kPi;
+}
+
+// Whether kFlagWaterRefract ends the camera's paths at their first vertex in this water: where its light scatters
+// little within kWaterRefractFreePath (clear water: pools, mountain lakes), the walks PathTracer.WaterRefract continues
+// them with reach the bed and the walls, whose cells give the light beyond them. In waters that scatter more (the sea,
+// coastal and murky waters) they end in the water or across its surface, where the cache knows nothing that would
+// shorten them: the pass only added its own cost (the still sea's frame 0.3 ms longer from above, 0.5 ms under it, and
+// 1.5 ms under it with its surfaces alone), and the kernel keeps the paths. (PathTracer.cpp sets the flag only for
+// scenes with clear water, by the same test.)
+bool WaterRefracts(WaterMedium water)
+{
+    return max(water.scattering.x, max(water.scattering.y, water.scattering.z)) * kWaterRefractFreePath < 1.0f;
+}
+#endif
+
 // --- Path ----------------------------------------------------------------------------------------
 
+#if AIR_PT_WATER
+// The bits TracePathFrom keeps with the water of the event that takes a walk's look at the sun (kFlagWaterSunOnce).
+AIR_CONST uint kSunOnceDirect = 0x80000000u; // the path's first vertex from the camera: its light is direct light too
+AIR_CONST uint kSunOnceFirst = 0x40000000u;  // the vertex the denoisers' split starts after (`reflectedFrom`)
+
+PathSample TracePathFrom(float3 origin, float3 direction, IntegratorParams params, PathStart start,
+                         AIR_INOUT(uint) seed)
+#else
 PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, AIR_INOUT(uint) seed)
+#endif
 {
     PathSample result;
     result.radiance = float3(0.0f, 0.0f, 0.0f);
@@ -999,6 +1314,37 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
     result.reflectionDistance = 0.0f;
     result.giDiffuse = float3(0.0f, 0.0f, 0.0f);
     result.giSpecular = float3(0.0f, 0.0f, 0.0f);
+#if AIR_PT_WATER
+    result.water = false;
+    result.waterTransmittance = float3(1.0f, 1.0f, 1.0f);
+    result.through = false;
+    result.throughShare = 0.0f;
+    result.throughNormal = float3(0.0f, 0.0f, 1.0f);
+    result.throughRoughness = 1.0f;
+    result.throughDiffuseAlbedo = float3(0.0f, 0.0f, 0.0f);
+    result.throughSpecularAlbedo = float3(0.0f, 0.0f, 0.0f);
+    result.throughWeight = float3(0.0f, 0.0f, 0.0f);
+    result.throughDistance = 0.0f;
+    result.branchOrigin = float3(0.0f, 0.0f, 0.0f);
+    result.branchDirection = float3(0.0f, 0.0f, 1.0f);
+    result.branchWeight = float3(0.0f, 0.0f, 0.0f);
+    result.branchPdf = 0.0f;
+    result.branchVertex = float3(0.0f, 0.0f, 0.0f);
+    result.branchTree = false;
+    result.branchMedium = kInvalidIndex;
+    result.refractWeight = float3(0.0f, 0.0f, 0.0f);
+    result.refractDirection = float3(0.0f, 0.0f, 1.0f);
+    result.refractPosition = float3(0.0f, 0.0f, 0.0f);
+    result.refractScatters = false;
+    result.refractHit.hit = false;
+    result.refractHit.t = 0.0f;
+    result.refractHit.instance = kInvalidIndex;
+    result.refractHit.primitive = 0u;
+    result.refractHit.barycentrics = float2(0.0f, 0.0f);
+    result.refractMedium = kInvalidIndex;
+    result.refractRoughness = 0.0f;
+    result.refractFirst = false;
+#endif
     // The split: the path beyond the first vertex (from `reflectedFrom` on) by the parts of the BSDF
     // sample it continued with. The first vertex's next event estimation is in neither: the direct
     // light passes the denoiser (docs/architecture.md §8.14).
@@ -1019,6 +1365,9 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
     // ReSTIR DI estimates the whole direct light at the first surface (from emissive triangles): the
     // path neither samples a light there nor counts the emission its BSDF sample reaches.
     bool restir = useNee && (params.flags & kFlagReSTIR) != 0u;
+    // The hybrid frame's direct light holds the sun's at the first surface (kFlagHybridDirect): likewise for the sun.
+    // Not where the camera sees water or is in it: HybridSurfaces leaves those pixels' light to the paths (below).
+    bool hybridSun = sunNee && (params.flags & kFlagHybridDirect) != 0u;
     // ReSTIR GI estimates the light of every path with two or more bounces, so none of it goes into
     // `radiance`. The sample that records it (kFlagRecordGi) gathers it as candidates at x2: NEE
     // there (a triangle and the sun, streamed into one by weighted reservoir sampling), and the BSDF
@@ -1081,16 +1430,272 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
     bool beneath = false;
     float lobeProbability = 1.0f; // of the first vertex's lobes the path took (ReSTIR GI's pdf)
     float pathRoughness = 0.0f;   // the least roughness of the vertices to come (params.regularization)
-
-    for (uint bounce = 0u; bounce <= params.maxBounces + events; ++bounce)
+    uint firstBounce = 0u;
+#if AIR_PT_WATER
+    // Water (WaterTransport.hlsli): the water the ray goes through (kInvalidIndex: the air); whether the vertex the
+    // ray left took the light across the water's surface in straight lines, and the share of the emitters and the sun
+    // the ray may still count (waterKeep: 0 where that light was taken, the foam's share after crossing by it).
+    uint medium = start.medium;
+    bool straight = (params.flags & kFlagWaterBlocked) == 0u;
+    bool waterNee = false; // (a path's start, the camera or a water surface, takes no light in straight lines)
+    float3 waterKeep = float3(1.0f, 1.0f, 1.0f);
+    bool waterFirst = false;                        // the path went through the water surface first
+    // kFlagWaterRefract: a camera's path ends at its first vertex in the water (PathSample::refract*), behind the water
+    // surface it went through first (bounce 1) or, the camera in water, its first (bounce 0); in clear water only
+    // (WaterRefracts).
+    bool refract = (params.flags & kFlagWaterRefract) != 0u && start.bounce == 0u;
+    float3 waterThrough = float3(1.0f, 1.0f, 1.0f); // what reached the camera from beyond it, per unit
+    float throughScale = 1.0f;                      // an image's distance behind that surface per unit
+    // kFlagWaterSunOnce (real time): the walk's scattering events in water take the sun in straight lines at one of
+    // them, chosen by weighted reservoir sampling by what each would take unshadowed, its light over the probability of
+    // that choice (after the loop): one shadow test of three rays a walk instead of one at every event, unbiased.
+    bool sunOnce = (params.flags & kFlagWaterSunOnce) != 0u;
+    float sunOnceSum = 0.0f;                         // the events' weights so far
+    uint sunOnceSeed = 0u;                           // the random state the chosen one drew its direction from
+    float3 sunOncePosition = float3(0.0f, 0.0f, 0.0f);
+    float3 sunOnceScale = float3(0.0f, 0.0f, 0.0f);  // its throughput times its phase function, over its weight
+    uint sunOnceMedium = kInvalidIndex;              // its water, and kSunOnce* bits
+    firstBounce = start.bounce;
+    previousBsdfPdf = start.bsdfPdf;
+    previousPosition = start.vertex;
+    previousTree = start.tree;
+    if (medium != kInvalidIndex && start.bounce == 0u)
     {
+        // The camera is in water: the pixel is the path's alone.
+        result.water = true;
+        restir = false;
+        gi = false;
+        recordGi = false;
+        externalGi = false;
+        hybridSun = false;
+    }
+#endif
+
+    for (uint bounce = firstBounce; bounce <= params.maxBounces + events; ++bounce)
+    {
+#if AIR_PT_WATER
+        // In water, past the segments whose hits the guides describe (below), the free flight is drawn first and the
+        // ray traced only that far: the same flights and hits (a hit before the flight's end is the closest one),
+        // shorter rays.
+        bool flightFirst = medium != kInvalidIndex && bounce > 2u;
+        float flightU = 0.0f;
+        HitInfo hit;
+        if (flightFirst)
+        {
+            flightU = Rand(seed);
+            float tFlight;
+            float3 unused;
+            WaterFreeFlight(LoadWaterMedium(medium, (params.flags & kFlagFurnace) != 0u), 1e30f, flightU, tFlight,
+                            unused);
+            hit = TraceClosestMasked(origin, direction, tFlight, 0xFFu);
+        }
+        else
+        {
+            hit = TraceClosest(origin, direction, bounce);
+        }
+#else
         HitInfo hit = TraceClosest(origin, direction, bounce);
+#endif
         bool direct = bounce <= 1u;
         if (bounce == 1u && reflected)
         {
             result.reflectionDistance = hit.hit ? hit.t : kMissReflectionDistance;
         }
+#if AIR_PT_WATER
+        if (bounce == 2u && waterFirst && reflected)
+        {
+            result.reflectionDistance = hit.hit ? hit.t : kMissReflectionDistance;
+        }
+#endif
         bool beyondX2 = gi && bounce >= 2u; // light found here is the continuation candidate's
+#if AIR_PT_WATER
+        if (medium != kInvalidIndex)
+        {
+            // In water: the segment is dimmed, or the path scatters in the water before its end.
+            WaterMedium water = LoadWaterMedium(medium, (params.flags & kFlagFurnace) != 0u);
+            if (bounce == 1u && waterFirst && params.waterBody > 0.0f && result.hitDistance > params.waterBody &&
+                (params.flags & kFlagFurnace) == 0u)
+            {
+                // Far water seen from the air: the body's term instead of the paths through it (biased), the guides
+                // as the paths would leave them.
+                result.waterTransmittance = WaterTransmittance(water, hit.hit ? hit.t : 1e30f);
+                waterThrough *= result.waterTransmittance;
+                result.throughShare *= Luminance(result.waterTransmittance);
+                float depth = 1e30f;
+                float3 bed = float3(0.0f, 0.0f, 0.0f);
+                if (hit.hit)
+                {
+                    Surface floor = LoadSurface(hit, direction, params, kSurfaceCoarse);
+                    RecordThrough(result, floor, direction, waterThrough, hit.t * throughScale);
+                    if (floor.water == kInvalidIndex) // (else a wave's underside: no bed found)
+                    {
+                        depth = hit.t * abs(direction.y);
+                        bed = floor.material.baseColor * (1.0f - floor.material.metallic);
+                    }
+                }
+                result.radiance +=
+                    throughput * WaterBodyLight(params, medium, water, previousPosition, origin, depth, bed, seed);
+                break;
+            }
+            float tWater;
+            float3 flight;
+            bool scatters =
+                WaterFreeFlight(water, hit.hit ? hit.t : 1e30f, flightFirst ? flightU : Rand(seed), tWater, flight);
+            throughput *= flight;
+            if (beyondX2)
+            {
+                restThroughput *= flight;
+            }
+            if (bounce == 0u || (bounce == 1u && waterFirst))
+            {
+                result.waterTransmittance = WaterTransmittance(water, hit.hit ? hit.t : 1e30f);
+                waterThrough *= result.waterTransmittance;
+                result.throughShare *= Luminance(result.waterTransmittance);
+            }
+            if (scatters && bounce == 1u && waterFirst && hit.hit)
+            {
+                // The guides' surface behind the water all the same (they must not change with the flights).
+                RecordThrough(result, LoadSurface(hit, direction, params, kSurfaceCoarse), direction, waterThrough,
+                              hit.t * throughScale);
+            }
+            if (scatters)
+            {
+                float3 p = origin + direction * tWater;
+                if (bounce == 0u && hit.hit)
+                {
+                    // The camera's ray scattered before the surface it would have met: the guides describe that
+                    // surface all the same (they must not change with the flights).
+                    Surface first = LoadSurface(hit, direction, params, kSurfaceDetail);
+                    result.hit = true;
+                    result.hitDistance = hit.t;
+                    result.position = first.position;
+                    result.normal = first.shadingNormal;
+                    result.material = first.material;
+                    GuideAlbedos(first.material, dot(first.shadingNormal, -direction), result.diffuseAlbedo,
+                                 result.specularAlbedo);
+                    result.instance = hit.instance;
+                    result.primitive = hit.primitive;
+                    result.barycentrics = hit.barycentrics;
+                }
+                else if (bounce == 0u)
+                {
+                    // Nothing behind: the guides see the medium, as the volumes' (below), a free path away.
+                    result.hit = true;
+                    result.hitDistance = 1.0f / max(WaterMajorant(water), 1e-6f);
+                    result.position = origin + direction * result.hitDistance;
+                    result.normal = -direction;
+                    result.material.baseColor =
+                        water.scattering / max(water.absorption + water.scattering, float3(1e-30f, 1e-30f, 1e-30f));
+                    result.material.roughness = 1.0f;
+                    result.material.metallic = 0.0f;
+                    result.diffuseAlbedo = result.material.baseColor;
+                }
+                if (refract && (bounce == 0u || (bounce == 1u && waterFirst)) && events < params.volumeEvents &&
+                    WaterRefracts(water))
+                {
+                    // The path's first vertex in the water, a point of the medium: PathTracer.WaterRefract's.
+                    result.refractWeight = throughput;
+                    result.refractDirection = direction;
+                    result.refractPosition = p;
+                    result.refractScatters = true;
+                    result.refractMedium = medium;
+                    result.refractFirst = bounce == 0u;
+                    break;
+                }
+                if (events == params.volumeEvents)
+                {
+                    break; // the walk is too long: its light is lost
+                }
+                ++events;
+                result.bounces = bounce + 1u;
+                bool lightTree = bounce < params.lightTreeBounces;
+                float3 light = float3(0.0f, 0.0f, 0.0f);
+                float3 wi;
+                float dist;
+                float lightPdf;
+                if (useNee)
+                {
+                    EmitterPoint emitter = SampleEmitter(params, p, float3(0.0f, 0.0f, 0.0f), lightTree, seed);
+                    if (EmitterSeenFrom(emitter, p, wi, dist, lightPdf))
+                    {
+                        bool crossed;
+                        float3 pass = WaterShadow(params, medium, p, wi, wi, dist * (1.0f - 1e-4f), true, crossed);
+                        float phase = WaterPhase(water, dot(direction, wi));
+                        float weight = crossed ? 1.0f : PowerHeuristic(lightPdf, phase);
+                        light += emitter.radiance * pass * (phase * weight / lightPdf);
+                    }
+                }
+                if (sunNee && sunOnce && !beyondX2)
+                {
+                    // kFlagWaterSunOnce: this event takes the walk's one look at the sun (after the loop) with the
+                    // share of its weight in the events' so far, what it would take unshadowed (weighted reservoir
+                    // sampling; its light then over that share).
+                    uint drawn = seed;
+                    float3 wiAir;
+                    float factor;
+                    float3 wiSun = WaterSunDirection(params, medium, seed, wiAir, factor);
+                    float3 scale = throughput * WaterPhase(water, dot(direction, wiSun));
+                    float weight = Luminance(scale) * factor;
+                    sunOnceSum += weight;
+                    if (weight > 0.0f && Rand(seed) * sunOnceSum < weight)
+                    {
+                        sunOnceSeed = drawn;
+                        sunOncePosition = p;
+                        sunOnceScale = scale / weight;
+                        sunOnceMedium = medium | (bounce == 0u ? kSunOnceDirect : 0u) |
+                                        (bounce == 0u || (bounce == 1u && waterFirst) ? kSunOnceFirst : 0u);
+                    }
+                }
+                else if (sunNee)
+                {
+                    float3 sun = WaterSun(params, medium, p, seed, wi);
+                    light += sun * WaterPhase(water, dot(direction, wi));
+                }
+                if (beyondX2)
+                {
+                    continuationRest += restThroughput * light;
+                }
+                else
+                {
+                    result.radiance += throughput * light;
+                    if (bounce == 0u)
+                    {
+                        result.directRadiance += throughput * light;
+                    }
+                }
+                float3 next = SampleWaterPhase(water, direction, Rand2(seed));
+                if (bounce == 0u || (bounce == 1u && waterFirst))
+                {
+                    reflected = true; // a medium reflects like a diffuse surface
+                    reflectedFrom = result.radiance;
+                    reflectedDirectFrom = result.directRadiance;
+                    diffuseShare = float3(1.0f, 1.0f, 1.0f);
+                }
+                previousBsdfPdf = WaterPhase(water, dot(direction, next));
+                previousPosition = p;
+                previousNormal = float3(0.0f, 0.0f, 0.0f);
+                previousTree = lightTree;
+                waterNee = straight && (useNee || sunNee);
+                waterKeep = float3(1.0f, 1.0f, 1.0f);
+                origin = p;
+                direction = next;
+                float survive = MaxComponent(throughput) * params.waterRoulette;
+                if (survive < 1.0f)
+                {
+                    if (Rand(seed) >= survive)
+                    {
+                        break;
+                    }
+                    throughput /= survive;
+                    if (beyondX2)
+                    {
+                        restThroughput /= survive;
+                    }
+                }
+                continue;
+            }
+        }
+#endif
 
 #if AIR_PT_VOLUME
         // The volumes: a real collision before the surface (or before the ray leaves the scene)
@@ -1234,6 +1839,13 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
             else
             {
                 float sunWeight = bounce > 0u ? PowerHeuristic(previousBsdfPdf, sunPdf) : 1.0f;
+#if AIR_PT_WATER
+                sun *= waterKeep;
+#endif
+                if (hybridSun && bounce == 1u && !beneath)
+                {
+                    sunWeight = 0.0f; // the hybrid frame's direct light has the whole disc
+                }
 #if AIR_PT_PROBE
                 if (bounce == 0u && (params.flags & kFlagProbe) != 0u)
                 {
@@ -1291,6 +1903,43 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
             result.instance = hit.instance;
             result.primitive = hit.primitive;
             result.barycentrics = hit.barycentrics;
+#if AIR_PT_WATER
+            if (s.water != kInvalidIndex)
+            {
+                // A water surface first: the pixel is the path's alone.
+                result.water = true;
+                restir = false;
+                gi = false;
+                recordGi = false;
+                externalGi = false;
+                hybridSun = false;
+            }
+#endif
+        }
+#if AIR_PT_WATER
+        if (bounce == 1u && waterFirst)
+        {
+            RecordThrough(result, s, direction, waterThrough, hit.t * throughScale);
+        }
+        if (bounce == 1u && gi && s.water != kInvalidIndex)
+        {
+            // ReSTIR GI does not reuse paths through water: the path gathers the light beyond this x2 itself.
+            gi = false;
+            recordGi = false;
+        }
+#endif
+        if (s.seaWeight != 1.0f)
+        {
+            // The sea's facet in the share the ray sees it (LoadSurface): one it does not see ends the path.
+            if (!(s.seaWeight > 0.0f))
+            {
+                break;
+            }
+            throughput *= s.seaWeight;
+            if (beyondX2)
+            {
+                restThroughput *= s.seaWeight;
+            }
         }
         if (bounce == 1u && recordGi)
         {
@@ -1302,6 +1951,9 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
         }
 
         // Emission found by the BSDF sample, weighted against NEE having found it.
+#if AIR_PT_WATER
+        s.emission *= waterKeep;
+#endif
         bool emits = any(s.emission) && !(restir && bounce == 1u && !beneath);
 #if AIR_PT_PROBE
         if (emits && bounce == 0u && (params.flags & kFlagProbe) != 0u)
@@ -1390,8 +2042,8 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
                 break;
             }
             // What this vertex reflects is a training sample (at the first vertex only when its
-            // direct light is part of the path, not ReSTIR DI's).
-            if (nrcTrain && nrcRecordCount < params.nrcRecords && (bounce > 0u || !restir))
+            // direct light is part of the path, not ReSTIR DI's nor the hybrid frame's sun).
+            if (nrcTrain && nrcRecordCount < params.nrcRecords && (bounce > 0u || (!restir && !hybridSun)))
             {
                 NrcTrainingRecord record;
                 record.query = NrcMakeQuery(s, wo);
@@ -1408,7 +2060,213 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
         {
             break;
         }
+#if AIR_PT_WATER
+        if (refract && (bounce == 0u || (bounce == 1u && waterFirst)) && medium != kInvalidIndex &&
+            s.water == kInvalidIndex && WaterRefracts(LoadWaterMedium(medium, false)))
+        {
+            // The path's first vertex in the water, a surface (its emission counted above, the guides recorded):
+            // PathTracer.WaterRefract's.
+            result.refractWeight = throughput;
+            result.refractDirection = direction;
+            result.refractScatters = false;
+            result.refractHit = hit;
+            result.refractMedium = medium;
+            result.refractRoughness = pathRoughness;
+            result.refractFirst = bounce == 0u;
+            break;
+        }
+#endif
         result.bounces = bounce + 1u;
+
+#if AIR_PT_WATER
+        if (s.water != kInvalidIndex)
+        {
+            // A water surface (Water.hlsli): its frame's z points out of the water, along the shading normal unless
+            // that sees wo from the other side than the triangle does; which side a direction lies on (and the water
+            // the path goes on in) is the triangle's. Lights on both sides, the light tree without a receiver normal.
+            float3 up = s.waterFront ? s.shadingNormal : -s.shadingNormal;
+            float3 upGeometric = s.waterFront ? s.geometricNormal : -s.geometricNormal;
+            float3 wo = -direction;
+            if (dot(up, wo) * dot(upGeometric, wo) <= 0.0f)
+            {
+                up = upGeometric;
+            }
+            Frame frame = MakeFrame(up);
+            float3 woLocal = ToLocal(frame, wo);
+            WaterSurface w;
+            w.ior = s.waterIor;
+            w.alpha = RoughnessToAlpha(s.material.roughness);
+            w.foam = s.waterFoam;
+            w.foamColor = s.waterFoamColor;
+            float3 pAir = OffsetRayOrigin(s.position, upGeometric);
+            float3 pWater = OffsetRayOrigin(s.position, -upGeometric);
+            bool lightTree = bounce < params.lightTreeBounces;
+            // kFlagWaterSplit at the camera's surface: this path goes across, a second one takes the reflection. Not
+            // seen from below: there the reflection is total outside Snell's window and the dim water's inside it
+            // (the split cost 2.6 ms of coast's frame under the sea for as little flicker under DLSS).
+            bool split = bounce == 0u && s.waterFront && (params.flags & kFlagWaterSplit) != 0u;
+            // The vertex the ray left (in this water) took the light from the air across this surface in straight
+            // lines: of that light only what the foam lets through is left here (taken).
+            bool taken = waterNee && !s.waterFront;
+            float3 light = float3(0.0f, 0.0f, 0.0f); // next event estimation's, per unit of throughput
+            float3 wi;
+            float dist;
+            float lightPdf;
+            if (useNee)
+            {
+                // The light tree without a receiver normal (the surface passes light both ways), as previousNormal.
+                EmitterPoint emitter = SampleEmitter(params, s.position, float3(0.0f, 0.0f, 0.0f), lightTree, seed);
+                bool air = dot(emitter.position - s.position, upGeometric) > 0.0f;
+                float3 wiLocal = float3(0.0f, 0.0f, 0.0f);
+                BsdfEval e;
+                e.fCos = float3(0.0f, 0.0f, 0.0f);
+                e.fCosDiffuse = float3(0.0f, 0.0f, 0.0f);
+                e.pdf = 0.0f;
+                if (EmitterSeenFrom(emitter, air ? pAir : pWater, wi, dist, lightPdf))
+                {
+                    wiLocal = ToLocal(frame, wi);
+                    e = EvaluateWater(w, woLocal, wiLocal);
+                }
+                float3 fCos = taken && air ? e.fCosDiffuse : e.fCos;
+                if (wiLocal.z * dot(wi, upGeometric) > 0.0f && any(fCos))
+                {
+                    // A light on the water's side counts only in this water, dimmed along the way: one beyond another
+                    // water surface is the next vertex's, where the ray across this water meets that surface. (Straight
+                    // lines from a surface would meet its sharp lobes at random, without MIS, and take light the next
+                    // surface's vertex counts again.)
+                    float shadow = dist * (1.0f - 1e-4f);
+                    float3 pass = float3(0.0f, 0.0f, 0.0f);
+                    if (air)
+                    {
+                        float t = TraceVisible(pAir, wi, shadow)
+                                      ? LightTransmittance(params, LoadLight(0u), pAir, wi, dist, seed)
+                                      : 0.0f;
+                        pass = float3(t, t, t);
+                    }
+                    else if (TraceVisible(pWater, wi, shadow))
+                    {
+                        pass = WaterTransmittance(LoadWaterMedium(s.water, false), shadow); // (no NEE in a furnace)
+                    }
+                    bool sameSide = air == s.waterFront;
+                    float bsdfPdf = split ? WaterSidePdf(w, woLocal, wiLocal, sameSide) : e.pdf;
+                    light += fCos * emitter.radiance * pass * (PowerHeuristic(lightPdf, bsdfPdf) / lightPdf);
+                }
+            }
+            if (sunNee)
+            {
+                float3 wiSun = SampleSunDirection(params.sky, Rand2(seed));
+                float3 wiLocal = ToLocal(frame, wiSun);
+                BsdfEval e = EvaluateWater(w, woLocal, wiLocal);
+                float3 fCos = taken ? e.fCosDiffuse : e.fCos;
+                if (dot(wiSun, upGeometric) > 0.0f && wiLocal.z > 0.0f && any(fCos))
+                {
+                    float visible = SunVisibility(pAir, wiSun, upGeometric, bounce);
+                    if (visible > 0.0f)
+                    {
+                        // One estimate after the other: the operands of * are unsequenced in C++.
+                        float t = visible * CloudSunTransmittance(params, pAir, wiSun, seed);
+                        t *= SunTransmittance(params, pAir, wiSun, seed);
+                        float bsdfPdf = split ? WaterSidePdf(w, woLocal, wiLocal, s.waterFront) : e.pdf;
+                        light += fCos * params.sky.sunRadiance * (t * PowerHeuristic(sunPdf, bsdfPdf) / sunPdf);
+                    }
+                }
+            }
+            if (beyondX2)
+            {
+                continuationRest += restThroughput * light;
+            }
+            else
+            {
+                result.radiance += throughput * light;
+                if (bounce == 0u)
+                {
+                    result.directRadiance += throughput * light;
+                }
+            }
+
+            if (split)
+            {
+                // The reflection's path: run by the kernel (TracePathFrom), from wo's side of the surface.
+                float uBranch = Rand(seed);
+                BsdfSample r = SampleWaterSide(w, woLocal, uBranch, Rand2(seed), true);
+                float3 wiBranch = ToWorld(frame, r.wi);
+                if (r.valid && dot(wiBranch, upGeometric) * dot(wo, upGeometric) > 0.0f)
+                {
+                    result.branchOrigin = s.waterFront ? pAir : pWater;
+                    result.branchDirection = wiBranch;
+                    result.branchWeight = throughput * r.weight;
+                    result.branchPdf = r.pdf;
+                    result.branchVertex = s.position;
+                    result.branchTree = lightTree;
+                    result.branchMedium = s.waterFront ? kInvalidIndex : s.water;
+                }
+            }
+            float uLobe = Rand(seed);
+            float2 u = Rand2(seed);
+            BsdfSample bs;
+            if (split) // (HLSL has no conditional operator on structs)
+            {
+                bs = SampleWaterSide(w, woLocal, uLobe, u, false);
+            }
+            else
+            {
+                bs = SampleWater(w, woLocal, uLobe, u);
+            }
+            float3 wiWorld = ToWorld(frame, bs.wi);
+            bool across = dot(wiWorld, upGeometric) * dot(wo, upGeometric) < 0.0f;
+            if (!bs.valid || (bs.wi.z * woLocal.z < 0.0f) != across)
+            {
+                break; // the shading normal sent the ray to the other side than the triangle does
+            }
+            bool intoWater = across == s.waterFront;
+            if (bounce == 0u)
+            {
+                // Across, the surface behind (what the guides describe there) takes the first vertex's part in the
+                // signals; the reflection passes them as the direct light does.
+                reflected = !across;
+                reflectedFrom = result.radiance;
+                reflectedDirectFrom = result.directRadiance;
+                diffuseShare = bs.diffuseWeight / max(bs.weight, float3(1e-30f, 1e-30f, 1e-30f));
+                waterFirst = across;
+                waterThrough *= bs.weight;
+                throughScale = s.waterFront ? 1.0f / w.ior : w.ior;
+                result.throughShare = (1.0f - w.foam) * (1.0f - FrDielectric(woLocal.z, w.ior));
+            }
+            throughput *= bs.weight;
+            if (beyondX2)
+            {
+                restThroughput *= bs.weight;
+            }
+            if (params.regularization > 0.0f)
+            {
+                float diffuse = saturate(Luminance(bs.diffuseWeight) / max(Luminance(bs.weight), 1e-30f));
+                pathRoughness = max(pathRoughness, params.regularization * lerp(s.material.roughness, 1.0f, diffuse));
+            }
+            // Across into the air after the straight lines took the interface's part: the foam's share of what
+            // this sample reaches of the emitters and the sun is left.
+            waterKeep = taken && across ? bs.diffuseWeight / max(bs.weight, float3(1e-30f, 1e-30f, 1e-30f))
+                                        : float3(1.0f, 1.0f, 1.0f);
+            waterNee = false; // (this vertex took nothing beyond another water surface)
+            medium = intoWater ? s.water : kInvalidIndex;
+            previousBsdfPdf = bs.pdf;
+            previousPosition = s.position;
+            previousNormal = float3(0.0f, 0.0f, 0.0f);
+            previousTree = lightTree;
+            origin = intoWater ? pWater : pAir;
+            direction = wiWorld;
+            if (bounce >= 3u)
+            {
+                float survive = min(MaxComponent(throughput), 0.95f);
+                if (Rand(seed) >= survive)
+                {
+                    break;
+                }
+                throughput /= survive;
+                restThroughput /= survive;
+            }
+            continue;
+        }
+#endif
 
 #if AIR_PT_SUBSURFACE
         // A subsurface material: its specular lobes here (s.material), or the light that enters, carried
@@ -1467,9 +2325,68 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
         float3 ngLocal = ToLocal(frame, ng);
         float3 rayOrigin = OffsetRayOrigin(s.position, ng);
         bool lightTree = bounce < params.lightTreeBounces;
+        bool airNee = true;
+#if AIR_PT_WATER
+        airNee = medium == kInvalidIndex;
+        if (!airNee)
+        {
+            // In water (WaterTransport.hlsli): shadow rays through the water and across its surface in straight
+            // lines, the sun refracted by a level surface.
+            float3 light = float3(0.0f, 0.0f, 0.0f);
+            float3 lightDiffuse = float3(0.0f, 0.0f, 0.0f);
+            float3 wi;
+            float dist;
+            float lightPdf;
+            if (useNee)
+            {
+                EmitterPoint emitter = SampleEmitter(params, s.position, ns, lightTree, seed);
+                BsdfEval e;
+                e.fCos = float3(0.0f, 0.0f, 0.0f);
+                e.fCosDiffuse = float3(0.0f, 0.0f, 0.0f);
+                e.pdf = 0.0f;
+                if (EmitterSeenFrom(emitter, rayOrigin, wi, dist, lightPdf) && dot(wi, ng) > 0.0f)
+                {
+                    e = EvaluateSurfaceBsdf(s.material, woLocal, ngLocal, ToLocal(frame, wi));
+                }
+                if (any(e.fCos))
+                {
+                    bool crossed;
+                    float3 pass = WaterShadow(params, medium, rayOrigin, wi, wi, dist * (1.0f - 1e-4f), true, crossed);
+                    float weight = crossed ? 1.0f : PowerHeuristic(lightPdf, e.pdf);
+                    float3 c = emitter.radiance * pass * (weight / lightPdf);
+                    light += e.fCos * c;
+                    lightDiffuse += e.fCosDiffuse * c;
+                }
+            }
+            if (sunNee)
+            {
+                float3 sun = WaterSun(params, medium, rayOrigin, seed, wi);
+                if (any(sun) && dot(wi, ng) > 0.0f)
+                {
+                    light += EvaluateSurfaceBsdf(s.material, woLocal, ngLocal, ToLocal(frame, wi)).fCos * sun;
+                }
+            }
+            if (beyondX2)
+            {
+                continuationRest += restThroughput * light;
+            }
+            else
+            {
+                result.radiance += throughput * light;
+                if (bounce == 0u)
+                {
+                    result.directRadiance += throughput * light;
+                }
+                if (directSignals && (bounce == 0u || (bounce == 1u && waterFirst)))
+                {
+                    result.diffuseRadiance += throughput * lightDiffuse;
+                }
+            }
+        }
+#endif
 
         // Next event estimation: one point on one emissive triangle.
-        if (useNee && !(restir && bounce == 0u && !beneath))
+        if (airNee && useNee && !(restir && bounce == 0u && !beneath))
         {
             float uLight = Rand(seed);
             float uAlias = Rand(seed); // drawn in both modes: the random sequence stays the same
@@ -1540,7 +2457,7 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
 
         // The sun: one direction within its disc, through the clouds. (ReSTIR DI only takes over
         // the triangles.)
-        if (sunNee)
+        if (airNee && sunNee && !(hybridSun && bounce == 0u && !beneath))
         {
             float2 uSun = Rand2(seed);
             float3 wi = SampleSunDirection(params.sky, uSun);
@@ -1620,7 +2537,11 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
             float diffuse = saturate(Luminance(bs.diffuseWeight) / max(Luminance(bs.weight), 1e-30f));
             pathRoughness = max(pathRoughness, params.regularization * lerp(s.material.roughness, 1.0f, diffuse));
         }
-        if (bounce == 0u && !beneath)
+        bool signalVertex = bounce == 0u;
+#if AIR_PT_WATER
+        signalVertex = signalVertex || (bounce == 1u && waterFirst && !reflected); // behind the camera's water
+#endif
+        if (signalVertex && !beneath)
         {
             reflected = true;
             reflectedFrom = result.radiance;
@@ -1649,6 +2570,10 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
         previousTree = lightTree;
         origin = rayOrigin;
         direction = wiWorld;
+#if AIR_PT_WATER
+        waterNee = !airNee && straight && (useNee || sunNee);
+        waterKeep = float3(1.0f, 1.0f, 1.0f);
+#endif
 
         if (bounce >= 3u)
         {
@@ -1661,6 +2586,28 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
             restThroughput /= survive;
         }
     }
+#if AIR_PT_WATER
+    if (sunOnceSum > 0.0f)
+    {
+        // The walk's look at the sun (kFlagWaterSunOnce) from the event chosen, its direction drawn again.
+        uint sunWater = sunOnceMedium & ~(kSunOnceDirect | kSunOnceFirst);
+        float3 wiAir;
+        float factor;
+        float3 wiSun = WaterSunDirection(params, sunWater, sunOnceSeed, wiAir, factor);
+        float3 light = sunOnceScale * sunOnceSum *
+                       WaterSunAlong(params, sunWater, sunOncePosition, wiSun, wiAir, factor, seed);
+        result.radiance += light;
+        if ((sunOnceMedium & kSunOnceDirect) != 0u)
+        {
+            result.directRadiance += light;
+            reflectedDirectFrom += light;
+        }
+        if ((sunOnceMedium & kSunOnceFirst) != 0u)
+        {
+            reflectedFrom += light; // (the first vertex's light stays out of the denoisers' signals)
+        }
+    }
+#endif
 
     // ReSTIR GI: RIS between the candidates at x2 by the luminance of what each contributes (the NEE
     // ones were already streamed into one, with their weight sum).
@@ -1749,5 +2696,19 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
     }
     return result;
 }
+
+#if AIR_PT_WATER
+// A path from the camera, which may be in water (IntegratorParams::waterCamera).
+PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, AIR_INOUT(uint) seed)
+{
+    PathStart start;
+    start.bounce = 0u;
+    start.bsdfPdf = 0.0f;
+    start.vertex = origin;
+    start.tree = false;
+    start.medium = params.waterCamera;
+    return TracePathFrom(origin, direction, params, start, seed);
+}
+#endif
 
 #endif

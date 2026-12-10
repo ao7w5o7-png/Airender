@@ -12,6 +12,7 @@
 #include "air/renderer/Sky.h"
 #include "air/renderer/TextureSampling.h"
 #include "air/renderer/Volume.h"
+#include "air/renderer/shader/OceanShared.h"
 #include "air/renderer/shader/SceneShared.h"
 #include "air/renderer/shader/SkyShared.h"
 #include "air/renderer/shader/TerrainShared.h"
@@ -39,6 +40,7 @@ struct Triangle
     u32 instance;
     u32 primitive;
     bool cutout; // its material is a cutout: hits go through the alpha test (Cutout.hlsli)
+    u32 mask;    // its instance's TLAS mask (SceneShared.h): kInstanceMaskWater for water, else kInstanceMaskStatic
 };
 
 // The alpha test of a cutout's triangle: true where the ray passes (AlphaCutsOut).
@@ -68,9 +70,10 @@ public:
     explicit Bvh(std::vector<Triangle> triangles);
 
     // The closest hit with t in (tMin, tMax), past the triangles of instance `skip` and, with `cutout`,
-    // past the holes of cutouts. anyHit: stop at the first hit.
+    // past the holes of cutouts, among the triangles whose mask shares a bit with `mask`. anyHit: stop at the first
+    // hit.
     bool Intersect(float3 origin, float3 direction, float tMax, bool anyHit, HitInfo& hit, float tMin = 0.0f,
-                   u32 skip = kInvalidIndex, const CutoutTest* cutout = nullptr) const;
+                   u32 skip = kInvalidIndex, const CutoutTest* cutout = nullptr, u32 mask = 0xFFu) const;
 
 private:
     void Build(u32 nodeIndex, u32 begin, u32 end);
@@ -146,13 +149,22 @@ Params MakeParams(const SceneTables& tables, const ReferenceSettings& settings, 
     params.volumeEvents = settings.volumeEvents;
     params.lightCount = tables.lightPower > 0.0 ? u32(tables.lights.size()) : 0u;
     params.maxBounces = settings.maxBounces;
-    params.flags = flags | (settings.furnace ? kFlagFurnace : 0u) | (settings.nextEventEstimation ? 0u : kFlagNoNee);
+    params.flags = flags | (settings.furnace ? kFlagFurnace : 0u) | (settings.nextEventEstimation ? 0u : kFlagNoNee) |
+                   (settings.waterShadows ? 0u : kFlagWaterBlocked) | (settings.hybridDirect ? kFlagHybridDirect : 0u) |
+                   (settings.airShadows ? kFlagAirShadows : 0u) | (settings.waterSunOnce ? kFlagWaterSunOnce : 0u);
     params.lightTreeBounces = settings.lightTreeBounces;
     params.nrcSpread = 0.0f; // the CPU renderers have no radiance cache
     params.nrcSlot = 0;
     params.nrcRecords = 0;
     params.regularization = settings.regularization;
     params.pixelSpread = 0.0f; // the textures at level 0, as accumulating
+    params.seaLobe = 0.0f;     // (no footprint: no lobe)
+    if constexpr (requires { params.waterCamera; })
+    {
+        params.waterCamera = kInvalidIndex; // the air (water kernels: set from the camera by the caller)
+        params.waterRoulette = settings.waterRoulette;
+        params.waterBody = 0.0f; // (real time only)
+    }
     return params;
 }
 
@@ -184,6 +196,19 @@ struct SceneHooks
                                float3& /*baseColor*/, float& /*roughness*/, float3& /*normal*/) const
     {
         return false;
+    }
+    // The sea likewise (docs/architecture.md §8.36): the reference renders no sea (aircli reference refuses one).
+    void OceanMaterialSample(InstanceData /*instance*/, float2 /*rest*/, float /*footprint*/, float3& normal,
+                             float& slopeVariance, float& foam, float& foamAlbedo) const
+    {
+        normal = float3(0.0f, 1.0f, 0.0f);
+        slopeVariance = 0.0f;
+        foam = 0.0f;
+        foamAlbedo = 1.0f;
+    }
+    float OceanTriangleSlopeVariance(InstanceData /*instance*/, uint /*primitive*/, float2 /*rest*/) const
+    {
+        return 0.0f;
     }
     MaterialData LoadMaterial(uint material) const { return tables.materials[material]; }
     TextureSetData LoadTextureSet(uint /*table*/, uint set) const
@@ -218,6 +243,12 @@ struct SceneHooks
     float4 AerialTransmittanceSample(SkyData s, float3 uvw) const
     {
         return renderer::SampleTexture3DClamped(tables.sky.aerialTransmittance.data(), tables.sky.aerialWidth,
+                                                tables.sky.aerialHeight, s.aerialSlices, uvw.x, uvw.y, uvw.z);
+    }
+#define AIR_SKY_AERIAL_PARTS 1 // NOLINT(cppcoreguidelines-macro-usage): the air's light by where it comes from
+    float4 AerialMultipleSample(SkyData s, float3 uvw) const
+    {
+        return renderer::SampleTexture3DClamped(tables.sky.aerialMultiple.data(), tables.sky.aerialWidth,
                                                 tables.sky.aerialHeight, s.aerialSlices, uvw.x, uvw.y, uvw.z);
     }
     float CloudBaseSample(CloudData c, float3 uvw) const
@@ -255,6 +286,23 @@ struct SceneHooks
         HitInfo hit{};
         const CutoutTest cutout = [this](u32 i, u32 p, float2 b) { return AlphaCutsOut(0, i, p, b); };
         return !tables.bvh->Intersect(origin, direction, tMax, true, hit, 0.0f, kInvalidIndex, &cutout);
+    }
+    bool TraceVisibleMasked(float3 origin, float3 direction, float tMax, uint mask)
+    {
+        HitInfo hit{};
+        const CutoutTest cutout = [this](u32 i, u32 p, float2 b) { return AlphaCutsOut(0, i, p, b); };
+        return !tables.bvh->Intersect(origin, direction, tMax, true, hit, 0.0f, kInvalidIndex, &cutout, mask);
+    }
+    HitInfo TraceClosestMasked(float3 origin, float3 direction, float tMax, uint mask)
+    {
+        HitInfo hit{};
+        const CutoutTest cutout = [this](u32 i, u32 p, float2 b) { return AlphaCutsOut(0, i, p, b); };
+        tables.bvh->Intersect(origin, direction, tMax, false, hit, 0.0f, kInvalidIndex, &cutout, mask);
+        if (!hit.hit)
+        {
+            hit.t = -1.0f;
+        }
+        return hit;
     }
     // The shadow maps of the rasterized first surface are the GPU's: the reference traces the sun's shadow.
     float SunVisibility(float3 origin, float3 direction, float3 /*normal*/, uint /*bounce*/)

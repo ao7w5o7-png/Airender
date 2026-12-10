@@ -111,7 +111,8 @@ AIR_INLINE uint ClusterTriangleCount(uint counts)
     return counts & 0xFFu;
 }
 // ClusterSlotData::counts' flags: texture coordinates follow the cluster's vertices; its material is a cutout
-// (renderer::Material::IsCutout: its CLAS is built non-opaque, and the raster draws it with the alpha test).
+// (renderer::Material::IsCutout: its CLAS is built non-opaque, and the raster draws it with the alpha test); it splits
+// in halves (kClusterHalves, below).
 AIR_CONST uint kClusterUvs = 1u << 8u;
 AIR_CONST uint kClusterCutout = 1u << 9u;
 AIR_INLINE bool ClusterHasUvs(uint counts)
@@ -121,6 +122,32 @@ AIR_INLINE bool ClusterHasUvs(uint counts)
 AIR_INLINE bool ClusterIsCutout(uint counts)
 {
     return (counts & kClusterCutout) != 0u;
+}
+// A flag the GPU adds (ClusterUpdate.hlsl): the cluster splits in halves, each of at most kClusterHalfTriangles
+// triangles and kClusterHalfVertices vertices, which two mesh shader thread groups of half the outputs draw
+// (RasterClusterHalves.hlsl, docs/architecture.md §8.23): the first half its first triangles and first vertices, the
+// second its other triangles and last vertices (both all of them where it has no more), every triangle's corners within
+// its half's vertices (ClusterTriangleInHalf). Clusters of at most 128 vertices split so, and leaf cards (§8.31) in the
+// order of their vertices' first use: a card's triangles use its own 4 vertices.
+AIR_CONST uint kClusterHalves = 1u << 10u;
+AIR_CONST uint kClusterHalfTriangles = 64u;
+AIR_CONST uint kClusterHalfVertices = 128u;
+AIR_INLINE bool ClusterSplitsInHalves(uint counts)
+{
+    return (counts & kClusterHalves) != 0u;
+}
+// The first of the vertices that half `half` (0 or 1) of a cluster of `vertexCount` vertices draws.
+AIR_INLINE uint ClusterHalfFirstVertex(uint vertexCount, uint half)
+{
+    return half != 0u && vertexCount > kClusterHalfVertices ? vertexCount - kClusterHalfVertices : 0u;
+}
+// Whether triangle `index` of a cluster of `vertexCount` vertices, of corners a, b and c, lies within the vertices its
+// half draws.
+AIR_INLINE bool ClusterTriangleInHalf(uint index, uint a, uint b, uint c, uint vertexCount)
+{
+    uint first = ClusterHalfFirstVertex(vertexCount, index < kClusterHalfTriangles ? 0u : 1u);
+    uint end = first + min(vertexCount, kClusterHalfVertices);
+    return min(a, min(b, c)) >= first && max(a, max(b, c)) < end;
 }
 AIR_INLINE uint ClusterVertexCount(uint counts)
 {
@@ -323,6 +350,9 @@ struct ClusterClearConstants // writes `value` into `words` elements of a RWStru
     uint pad0;
 };
 
+// ClusterUpdate.hlsl: a thread group per record, in rows of this many groups.
+AIR_CONST uint kClusterUpdateRowGroups = 32768u;
+
 struct ClusterUpdateConstants // records into the group, slot and BLAS record tables
 {
     uint records; // ByteAddressBuffer: per record its table (0 groups, 1 slots, 2 BLAS records), its index, 8 words
@@ -331,8 +361,8 @@ struct ClusterUpdateConstants // records into the group, slot and BLAS record ta
     uint groups;
     uint slots;
     uint blasRecords; // RWStructuredBuffer<ClusterBlasRecord> (its first 4 words)
-    uint pad1;
-    uint pad2;
+    uint pool;        // ByteAddressBuffer: the geometry pool, whose vertices a slot's sphere bounds
+    uint spheres;     // RWStructuredBuffer<float4>: per slot its cluster's sphere (slots::kClusterSlotSpheres)
 };
 
 struct ClusterSeedConstants

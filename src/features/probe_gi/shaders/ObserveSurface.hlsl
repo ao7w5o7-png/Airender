@@ -126,6 +126,12 @@ void Main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
                 Texture2D<float> surface = ResourceDescriptorHeap[ov.transmittance];
                 transmittance = surface.Load(int3(pixel, 0));
             }
+            if (ov.airLight != kInvalidIndex)
+            {
+                Texture2D<float4> airLight = ResourceDescriptorHeap[ov.airLight];
+                float4 lit = airLight.Load(int3(pixel, 0));
+                air.inscatter = lit.a > 0.0f ? lit.rgb / ov.exposure : air.inscatter;
+            }
             float3 t = max(air.transmittance * transmittance, 1e-4f);
             direct = (color.Load(int3(pixel, 0)).xyz / ov.exposure - air.inscatter) / t;
             if (ov.emission != kInvalidIndex)

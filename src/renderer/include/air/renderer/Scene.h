@@ -14,6 +14,7 @@
 #include "air/core/TaskSystem.h"
 #include "air/renderer/Clouds.h"
 #include "air/renderer/Dynamics.h"
+#include "air/renderer/OceanSettings.h"
 #include "air/renderer/Sky.h"
 #include "air/renderer/TerrainSettings.h"
 #include "air/renderer/UploadQueue.h"
@@ -117,6 +118,20 @@ struct Material
     float translucency = 0.0f;
     // Raster grass (pathtracer.grass, docs/architecture.md §8.31) grows on it at this share of its density; 0: none.
     float grass = 0.0f;
+    // Water (docs/architecture.md §8.37; renderer/Water.h makes them): a rough dielectric interface of roughness and
+    // relative index waterIor over the water behind the surface's front face, which absorbs and scatters per channel
+    // by these coefficients (1/m) with Henyey-Greenstein's anisotropy, under foam of this coverage and colour (a
+    // texture set's normal map ripples the surface, its colour's alpha scales the foam's coverage and its rgb the
+    // foam's colour). A water body is its surface, the triangles winding towards the air: a closed mesh, or a sheet
+    // over its bed spanning the water (a ray inside meets it before anything above). baseColor is the colour the
+    // kernels without water draw it with; metallic, coats, subsurface scattering, cutouts and mirrors do not apply.
+    bool water = false;
+    float waterIor = 1.33f;
+    float3 waterAbsorption = {0.0f, 0.0f, 0.0f};
+    float3 waterScattering = {0.0f, 0.0f, 0.0f};
+    float waterAnisotropy = 0.0f;
+    float foam = 0.0f;
+    float3 foamColor = {0.9f, 0.9f, 0.9f};
 
     gpu::MaterialData ToGpu() const;
     bool operator==(const Material&) const = default;
@@ -231,6 +246,10 @@ struct SceneDesc
     // clustered geometry.
     std::shared_ptr<const Terrain> terrain;
     u32 terrainMaterial = 0;
+    // A sea to the horizon (OceanSettings.h, docs/architecture.md §8.36), after the terrain (InstanceData index and
+    // TLAS instance ID the terrain's plus one, or its place without a terrain; its TLAS instance the last regular one),
+    // its waves blown by `dynamics.wind`; over a terrain, shallow where the terrain's heights come near its level.
+    OceanDesc sea;
 };
 
 // Mesh builders. Quads are emitted so that cross(p1 - p0, p2 - p0) points along `normal`.
@@ -261,6 +280,10 @@ void SetTransform(Instance& instance, float3 translation, float yawRadians = 0.0
 //                  (Material::coat)
 //   subsurface     marble, jade, skin and wax balls and a thin jade slab against a low sun
 //                  (Material::subsurfaceRadius)
+//   pool           a sunlit pool whose floor steps 0.25, 0.5, 1, 1.5, 2.5 and 4 m below clear water
+//                  (Material::water): the water's colour by depth, refraction, the ripples' reflections
+//   still_sea      a calm sea over a sandy beach, boulders, foam along the waterline: depth, Snell's window
+//                  from below (move the camera under the water), foam
 //   prop_world     a world of cells (World.h): 4 x 4 km of meadow with villages, ruins, stone circles,
 //                  towers, windmills and crags, streamed around the camera
 //   forest         a meadow among oaks and hazels placed by cell on rolling ground (Vegetation.h, the
@@ -268,6 +291,10 @@ void SetTransform(Instance& instance, float3 translation, float yawRadians = 0.0
 //                  forest_mesh the same as meshes
 //   terrain_forest a forest over the terrain's valleys and lower slopes, made cell by cell around the
 //                  camera (World.h); terrain_forest_edge and terrain_forest_vista: other views of it
+//   ocean          the open sea to the horizon under a low sun (Ocean.h, docs/architecture.md §8.36);
+//                  ocean_vista: from 120 m up
+//   coast          a beach of the procedural world as an island (TerrainCoast.h), the sea and the forest;
+//                  coast_cliff and coast_vista: from a cliff, from above the sea
 SceneDesc MakeCornellBox();
 SceneDesc MakeFurnaceScene();
 // Procedural material textures, size x size texels, repeating (MaterialTextures.cpp): red bricks in
@@ -275,6 +302,15 @@ SceneDesc MakeFurnaceScene();
 MaterialTextures MakeBrickTextures(u32 size);
 MaterialTextures MakeTileTextures(u32 size);
 MaterialTextures MakeMetalPlateTextures(u32 size);
+// For water (docs/architecture.md §8.37): rippled sand, weathered rock with algae, a pool's mosaic tiles, sandstone
+// paving, the ripples of a calm water surface (its foam's colour white, its coverage 1) and the foam along a shore
+// (coverage in the alpha, a band at v = 0.5 thinning towards v = 0).
+MaterialTextures MakeSandTextures(u32 size);
+MaterialTextures MakeRockTextures(u32 size);
+MaterialTextures MakePoolTileTextures(u32 size);
+MaterialTextures MakePavingTextures(u32 size);
+MaterialTextures MakeWaterRippleTextures(u32 size);
+MaterialTextures MakeShoreFoamTextures(u32 size);
 // A texture set's levels of detail, for filtering over a pixel's footprint (docs/architecture.md §8.15): each
 // level halves the one before by a box filter, down to 1 x 1 (the colour in linear values, the normals as
 // their mean direction, roughness and metallic as stored), and `spread` says per level how far the normal
@@ -345,6 +381,12 @@ struct ClusterSettings
     // changed, in place, rather than building the TLAS anew. Applies when the scene is made. Off: it builds faster but
     // traces slower, which cost Zorah more than it saved (docs/architecture.md §8.22).
     bool partitionedTlas = false;
+    // A TLAS the GPU builds anew in the frames something in it changed (clustered meshes, the dynamics' bodies, a
+    // terrain; not partitioned): a frame whose instances are the last build's (none came, went or was hidden: only
+    // their transforms and BLAS changed) refits that build's tree instead, at most tlasRefits frames in a row (a refit
+    // keeps the tree, whose boxes grow as things move apart; 32 refits cost no measurable tracing time in the moving
+    // test scenes, docs/architecture.md §8.22). 0: built anew every time. Applies when the scene is made.
+    u32 tlasRefits = 32;
     // Levels of detail of a whole mesh that its instances share (ChooseSharedLevels): an instance for which one is fine
     // enough takes its BLAS, without a traversal or a BLAS of its own. Per mesh of several instances, at most
     // sharedLevels finer than its coarsest groups (0: none), each of at most sharedTriangles and of
@@ -417,8 +459,10 @@ struct ClusterStats
     u64 streamedBytes = 0;
     double streamCpuMillisecondsSum = 0.0;
     // Whether this frame built the cluster BLAS and the TLAS, or kept the last ones: a cut that cannot have
-    // changed (the same view, no group loaded or evicted) is not built again.
+    // changed (the same view, no group loaded or evicted) is not built again. Whether its TLAS build refit the last
+    // build's tree (ClusterSettings::tlasRefits).
     bool builtThisFrame = false;
+    bool tlasRefit = false;
     // The last feedback's cluster BLAS: traversed instances whose picks changed and were built again (in their blocks
     // or in the frame's arena), of them those in the arena (no block that holds them yet), those whose BLAS an
     // earlier frame built was kept, and the clusters built again. The blocks' pool: its size and what it holds.
@@ -515,6 +559,7 @@ struct GpuScene
     bool coatedMaterials = false;     // some material wears a clear coat (Material::coat)
     bool mirrorMaterials = false;     // some material is a mirror (Material::mirror)
     bool subsurfaceMaterials = false; // some material scatters beneath its surface (Material::subsurfaceRadius)
+    bool waterMaterials = false;      // some material is water (Material::water)
     // The description the scene was made from, kept current by its edits: for features that need the
     // materials on the CPU (the path tracer trains the neural coat for the coated ones).
     const SceneDesc* desc = nullptr;
@@ -541,6 +586,7 @@ struct GpuScene
     // Their bindless indices in `sky` are left to the features.
     rhi::TextureHandle aerialInscatter;
     rhi::TextureHandle aerialTransmittance;
+    rhi::TextureHandle aerialMultiple;
     // The cloud layer (enabled == 0: none, and no resources). Its bindless indices are left to the
     // features: they read the base and detail textures (R8_UNORM Texture3D) and the majorants
     // (StructuredBuffer<float>) laid out as CloudShared.h describes.
@@ -670,6 +716,12 @@ public:
     void SetTerrainSettings(const TerrainSettings& settings);
     TerrainStats GetTerrainStats() const;
     bool IsStreamingTerrain() const;
+
+    // The sea (SceneDesc::sea): how it is made from frame to frame, from the next frame (maxNodes only before the
+    // first), and what the last frame made. It moves on by SetTimeStep's seconds a frame.
+    void SetOceanSettings(const OceanSettings& settings);
+    const OceanSettings& GetOceanSettings() const { return mOceanSettings; }
+    OceanStats GetOceanStats() const;
 
     // The dynamics (SceneDesc::dynamics, docs/architecture.md §8.28), from the next frame on: the wind, the walker
     // under the camera (or under `eyes`, where its eyes are: a scripted walk), how many seconds the next frames advance
@@ -827,6 +879,8 @@ private:
     size_t InstanceCount() const;
     TerrainSettings mTerrainSettings;
     std::unique_ptr<class TerrainScene> mTerrain; // with a terrain
+    OceanSettings mOceanSettings;
+    std::unique_ptr<class OceanScene> mOcean; // with a sea
 };
 
 } // namespace air::renderer

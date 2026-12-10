@@ -123,7 +123,7 @@ ClusterScene::ClusterScene(rhi::Device& device, const SceneDesc& desc, const Clu
                            const ClusterOpacityMicromapSet* micromaps)
     : mDevice(device), mGeometry(desc.clusterGeometry), mInstances(desc.clusterInstances), mSettings(settings),
       mFirstTlasIndex(firstTlasIndex), mRegularCount(u32(regularInstances.size() / rhi::kTlasInstanceBytes)),
-      mTlas(tlas), mVersion(version)
+      mTlas(tlas), mVersion(version), mTlasRefits(settings.tlasRefits)
 {
     mMicromaps = micromaps != nullptr && micromaps->Any() ? micromaps : nullptr;
     AIR_CHECK(mGeometry, "ClusterScene without clustered meshes");
@@ -297,6 +297,10 @@ ClusterScene::~ClusterScene()
         {
             mDevice.DestroyBuffer(b);
         }
+    }
+    if (mSlotSpheres.IsValid())
+    {
+        mDevice.DestroyBuffer(mSlotSpheres);
     }
     for (Readback& r : mReadbacks)
     {
@@ -539,6 +543,10 @@ void ClusterScene::CreateResources(std::span<const u8> regularInstances, std::sp
                                        .stride = sizeof(gpu::ClusterSlotData),
                                        .usage = BufferUsage::ShaderResource | BufferUsage::UnorderedAccess,
                                        .debugName = "Clusters.Slots"});
+    mSlotSpheres = mDevice.CreateBuffer({.size = u64(mSlotAllocator.Capacity()) * sizeof(hlsl::float4),
+                                         .stride = sizeof(hlsl::float4),
+                                         .usage = BufferUsage::ShaderResource | BufferUsage::UnorderedAccess,
+                                         .debugName = "Clusters.SlotSpheres"});
     mRegularDescs = upload(regularInstances.data(), regularInstances.size(), 0, "Clusters.RegularInstances");
     std::vector<u64> zeros(mGeometry->meshes.size(), 0);
     mCoarseAddresses = upload(zeros.data(), zeros.size() * sizeof(u64), sizeof(u64), "Clusters.CoarseBlasAddresses");
@@ -663,7 +671,7 @@ void ClusterScene::CreateResources(std::span<const u8> regularInstances, std::sp
          .debugName = "Clusters.GeometryPool"});
     mClasPool = mDevice.CreateBuffer(
         {.size = mSettings.clasBytes, .usage = BufferUsage::AccelStructStorage, .debugName = "Clusters.ClasPool"});
-    AIR_CHECK(mSlotTable.IsValid() && mGeometryPool.IsValid() && mClasPool.IsValid(),
+    AIR_CHECK(mSlotTable.IsValid() && mSlotSpheres.IsValid() && mGeometryPool.IsValid() && mClasPool.IsValid(),
               "out of video memory for the clustered meshes' pools ({} MiB geometry, {} MiB CLAS)",
               mSettings.geometryBytes >> 20, mSettings.clasBytes >> 20);
 
@@ -821,6 +829,7 @@ void ClusterScene::CreateResources(std::span<const u8> regularInstances, std::sp
     {
         std::vector<rhi::Barrier> barriers = {
             rhi::Barrier::Buf(mSlotTable, Access::None, Access::SRVCompute),
+            rhi::Barrier::Buf(mSlotSpheres, Access::None, Access::SRVCompute),
             rhi::Barrier::Buf(mGeometryPool, Access::None, Access::SRVCompute),
             rhi::Barrier::Buf(mClasPool, Access::None, Access::AccelStructRead),
             rhi::Barrier::Buf(mBlas, Access::None, Access::AccelStructRead),
@@ -956,7 +965,7 @@ gpu::ClusterSlotData ClusterScene::MakeSlot(u32 group, u32 cluster) const
                 (s.material < mCutoutMaterials.size() && mCutoutMaterials[s.material] != 0 ? gpu::kClusterCutout : 0u);
     s.refinedGroup = c.refined == gpu::kInvalidIndex ? gpu::kInvalidIndex : GlobalGroup(r.mesh, c.refined);
     s.group = group;
-    if (r.state == GroupState::Resident || !r.clasSizes.empty())
+    if (r.state == GroupState::Resident || r.clasBytes != 0)
     {
         const u64 clas = ClasAddress(group, cluster);
         s.clasLow = u32(clas);
@@ -971,7 +980,7 @@ u64 ClusterScene::ClasAddress(u32 group, u32 cluster) const
     u64 offset = r.clasOffset;
     for (u32 i = 0; i < cluster; ++i)
     {
-        offset += r.clasSizes[i];
+        offset += mSlotClasSizes[r.firstSlot + i];
     }
     return mDevice.GetGpuAddress(mClasPool) + offset;
 }
@@ -1071,7 +1080,7 @@ void ClusterScene::ReleaseLoad(u32 group)
         r.firstSlot = ~0u;
     }
     std::vector<u8>().swap(r.geometry);
-    std::vector<u32>().swap(r.clasSizes);
+    r.clasBytes = 0;
     if (r.state != GroupState::Absent)
     {
         for (u32 p = mParentOffsets[group]; p < mParentOffsets[group + 1]; ++p)
@@ -1294,7 +1303,10 @@ void ClusterScene::ReadFeedback(u64 frame)
         const ClusterGroup& group = Group(g);
         const ClusteredMesh& mesh = mGeometry->meshes[gr.mesh];
         u64 total = 0;
-        gr.clasSizes.resize(group.clusterCount);
+        if (mSlotClasSizes.size() < size_t(gr.firstSlot) + group.clusterCount)
+        {
+            mSlotClasSizes.resize(size_t(gr.firstSlot) + group.clusterCount); // to the highest slot sized so far
+        }
         for (u32 i = 0; i < group.clusterCount; ++i)
         {
             u64 size = sizes[gr.sizingIndex + i];
@@ -1302,8 +1314,8 @@ void ClusterScene::ReadFeedback(u64 frame)
             {
                 size = EstimateClasBytes(mesh.clusters[group.firstCluster + i].triangleCount); // the Null backend's
             }
-            gr.clasSizes[i] = u32(AlignUp(size, rhi::kClasAlignment));
-            total += gr.clasSizes[i];
+            mSlotClasSizes[gr.firstSlot + i] = u32(AlignUp(size, rhi::kClasAlignment));
+            total += mSlotClasSizes[gr.firstSlot + i];
         }
         gr.clasBytes = total;
         mToBuild.push_back(g);
@@ -1659,7 +1671,8 @@ void ClusterScene::PlanLoads(u64 frame)
     // them streams in together (one round trip of feedback and CLAS sizes, not one per level: a camera
     // closing in waited for each level in turn); each still becomes resident only with its parents.
     (void)frame;
-    std::vector<u32> wanted;
+    std::vector<u32>& wanted = mWanted;
+    wanted.clear();
     if (!mCoarseRequested)
     {
         wanted = mPinned;
@@ -2030,12 +2043,9 @@ void ClusterScene::AddFramePasses(FrameContext& context, const std::filesystem::
     CompleteReads();
 
     // Groups whose sizes arrived: their CLAS go where the CPU puts them, then they are resident.
-    struct Build
-    {
-        u32 group;
-        std::vector<u64> addresses;
-    };
-    std::vector<Build> builds;
+    std::vector<ClasBuild>& builds = mClasBuilds;
+    builds.clear();
+    mClasBuildAddresses.clear();
     u32 buildClusters = 0;
     // Coarse first: a group is built once its parents are resident or built in this frame (the group table
     // turns them resident together, before the traversal); one whose parent went is released.
@@ -2052,7 +2062,8 @@ void ClusterScene::AddFramePasses(FrameContext& context, const std::filesystem::
         }
         return true;
     };
-    std::vector<u32> waiting;
+    std::vector<u32>& waiting = mBuildsWaiting;
+    waiting.clear();
     for (const u32 g : mToBuild)
     {
         GroupRuntime& r = mGroups[g];
@@ -2078,16 +2089,15 @@ void ClusterScene::AddFramePasses(FrameContext& context, const std::filesystem::
             continue;
         }
         // Each cluster's CLAS at its 128-aligned share, in order: as the sizes were summed.
-        Build b{g, {}};
+        builds.push_back({g, u32(mClasBuildAddresses.size()), group.clusterCount});
         for (u32 i = 0; i < group.clusterCount; ++i)
         {
-            b.addresses.push_back(ClasAddress(g, i));
+            mClasBuildAddresses.push_back(ClasAddress(g, i));
         }
-        builds.push_back(std::move(b));
         r.builtFrame = u32(frame);
         buildClusters += group.clusterCount;
     }
-    mToBuild = std::move(waiting);
+    mToBuild.swap(waiting);
 
     // New loads, and uploads of what was read, within the frame's budget.
     PlanLoads(frame);
@@ -2097,7 +2107,8 @@ void ClusterScene::AddFramePasses(FrameContext& context, const std::filesystem::
         rdg::UploadAllocator::Allocation memory;
     };
     std::vector<Upload> uploads;
-    std::vector<u32> sizing;
+    std::vector<u32>& sizing = mSizing;
+    sizing.clear();
     u32 sizingClusters = 0;
     const u64 poolBase = mDevice.GetGpuAddress(mGeometryPool);
     if (mReader)
@@ -2160,13 +2171,13 @@ void ClusterScene::AddFramePasses(FrameContext& context, const std::filesystem::
         float(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - uploadStart).count());
 
     // The resident groups' table entries: their slots (with their CLAS) and the groups.
-    for (const Build& b : builds)
+    for (const ClasBuild& b : builds)
     {
         GroupRuntime& r = mGroups[b.group];
         // Never in the frame its slots were taken (when an eviction may have freed them): the instances' kept BLAS
         // tell clusters apart by their slots (ClusterPickHash), and an evicted group's must go unpicked for a frame.
         AIR_DCHECK(r.sizingFrame < frame, "group {} resident in the frame it took its slots", b.group);
-        for (u32 i = 0; i < b.addresses.size(); ++i)
+        for (u32 i = 0; i < b.addressCount; ++i)
         {
             QueueSlotRecord(r.firstSlot + i, MakeSlot(b.group, i));
         }
@@ -2213,6 +2224,7 @@ void ClusterScene::AddFramePasses(FrameContext& context, const std::filesystem::
     const rdg::BufferRef groupTable = import(mGroupTable, Access::SRVCompute);
     const rdg::BufferRef slotTable = shared(&Traced::slots, mSlotTable, Access::SRVCompute);
     const rdg::BufferRef pool = shared(&Traced::pool, mGeometryPool, Access::SRVCompute);
+    const rdg::BufferRef slotSpheres = import(mSlotSpheres, Access::SRVCompute);
     const rdg::BufferRef clasPool = shared(&Traced::clasPool, mClasPool, Access::AccelStructRead);
     const rdg::BufferRef scratch = import(mScratch, Access::UAVCompute);
     const rdg::BufferRef nodeTable = import(mNodeTable, Access::SRVCompute);
@@ -2271,16 +2283,21 @@ void ClusterScene::AddFramePasses(FrameContext& context, const std::filesystem::
                 b.Write(groupTable, Access::UAVCompute);
                 b.Write(slotTable, Access::UAVCompute);
                 b.Write(blasRecords, Access::UAVCompute);
+                b.Read(pool, Access::SRVCompute);
+                b.Write(slotSpheres, Access::UAVCompute);
             },
-            [c, groupTable, slotTable, blasRecords, updatePipeline](rdg::PassContext& ctx)
+            [c, groupTable, slotTable, blasRecords, pool, slotSpheres, updatePipeline](rdg::PassContext& ctx)
             {
                 gpu::ClusterUpdateConstants k = c;
                 k.groups = ctx.UAV(groupTable);
                 k.slots = ctx.UAV(slotTable);
                 k.blasRecords = ctx.UAV(blasRecords);
+                k.pool = ctx.SRV(pool);
+                k.spheres = ctx.UAV(slotSpheres);
                 ctx.cmd.SetPipeline(updatePipeline);
                 ctx.cmd.PushConstants(&k, sizeof(k));
-                ctx.cmd.Dispatch((k.count + 63) / 64, 1, 1);
+                ctx.cmd.Dispatch(std::min(k.count, gpu::kClusterUpdateRowGroups),
+                                 (k.count + gpu::kClusterUpdateRowGroups - 1) / gpu::kClusterUpdateRowGroups, 1);
             });
     }
     // CLAS: the new groups' sizes, the sized groups' builds (which read the cut out clusters' micromap indices).
@@ -2341,11 +2358,11 @@ void ClusterScene::AddFramePasses(FrameContext& context, const std::filesystem::
         u8* out = static_cast<u8*>(args.cpu);
         u64* dst = static_cast<u64*>(addresses.cpu);
         u32 at = 0;
-        for (const Build& b : builds)
+        for (const ClasBuild& b : builds)
         {
             WriteClasArgs(b.group, out + u64(at) * rhi::kClusterBuildArgsBytes, poolBase);
-            std::memcpy(dst + at, b.addresses.data(), b.addresses.size() * 8);
-            at += u32(b.addresses.size());
+            std::memcpy(dst + at, mClasBuildAddresses.data() + b.firstAddress, u64(b.addressCount) * 8);
+            at += b.addressCount;
         }
         rhi::ClusterOperation op;
         op.limits = {.type = rhi::ClusterOpType::BuildClas,
@@ -2733,6 +2750,7 @@ void ClusterScene::AddFramePasses(FrameContext& context, const std::filesystem::
                            !mSettings.validate && std::memcmp(&cutView, &mBuiltView, sizeof(cutView)) == 0 &&
                            dynamic.detailVersion == mBuiltDetailVersion;
     mStats.builtThisFrame = !keepBuild;
+    mStats.tlasRefit = false;
     if (!keepBuild)
     {
         mBuiltView = cutView;
@@ -2995,6 +3013,7 @@ void ClusterScene::AddFramePasses(FrameContext& context, const std::filesystem::
         context.blackboard.SetBuffer(slots::kClusterGroups, groupTable);
         context.blackboard.SetBuffer(slots::kClusterSlots, slotTable);
         context.blackboard.SetBuffer(slots::kClusterGeometry, pool);
+        context.blackboard.SetBuffer(slots::kClusterSlotSpheres, slotSpheres);
         if (!mCasterChanges.empty())
         {
             std::vector<hlsl::float4> boxes;
@@ -3216,8 +3235,14 @@ void ClusterScene::AddFramePasses(FrameContext& context, const std::filesystem::
                 ctx.cmd.BuildPartitionedTlas(tlas, {ops, 0}, {ops, 48}, ctx.Get(tlasScratch), firstBuild);
             });
     }
-    else if (!keepBuild || dynamic.moved || dynamic.terrainBlas.IsValid())
+    else if (!keepBuild || dynamic.moved || dynamic.terrainBlas.IsValid() || dynamic.oceanBlas.IsValid())
     {
+        // A refit of the last build's tree (TlasRefits) where the instances are that build's: none came, went, was
+        // hidden or moved by the CPU (the render origin: a frame of instance updates, sceneInstances), and each has had
+        // a BLAS since (the coarse BLAS, which instances without picks take, built anew: before it they had none).
+        const bool refit = mTlasRefits.Next(!sceneInstances.IsValid() && mCoarseBuilt && !buildCoarse && !buildShared &&
+                                            !mSettings.validate);
+        mStats.tlasRefit = refit;
         graph.AddPass(
             "Clusters.Instances", rdg::PassFlags::Compute,
             [&](rdg::PassBuilder& b)
@@ -3265,11 +3290,15 @@ void ClusterScene::AddFramePasses(FrameContext& context, const std::filesystem::
                 {
                     b.Read(dynamic.terrainBlas, Access::AccelStructRead);
                 }
+                if (dynamic.oceanBlas.IsValid())
+                {
+                    b.Read(dynamic.oceanBlas, Access::AccelStructRead);
+                }
                 b.Write(tlasScratch, Access::UAVCompute);
                 b.Write(tlasToken, Access::UAVCompute); // what the compute queue's tracers wait for
             },
-            [tlas, descs, tlasScratch, tlasCount](rdg::PassContext& ctx)
-            { ctx.cmd.BuildTlasFromBuffer(tlas, ctx.Get(descs), 0, tlasCount, ctx.Get(tlasScratch)); });
+            [tlas, descs, tlasScratch, tlasCount, refit](rdg::PassContext& ctx)
+            { ctx.cmd.BuildTlasFromBuffer(tlas, ctx.Get(descs), 0, tlasCount, ctx.Get(tlasScratch), refit); });
     }
     context.blackboard.SetBuffer(slots::kSceneTlasBuilt, tlasToken);
 

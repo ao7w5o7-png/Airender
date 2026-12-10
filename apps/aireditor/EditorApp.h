@@ -166,6 +166,14 @@ public:
     };
     Denoiser GetDenoiser() const;
     void SetDenoiser(Denoiser denoiser);
+    // The hybrid frame (pathtracer.hybrid, docs/architecture.md §8.34, §8.35): in real time the first surface
+    // rasterized, its direct light computed over it with the sun's shadows ray traced, its GI ray traced and its
+    // reflections screen-space and traced; accumulating, the paths (the reference). On from the start where the device
+    // can run it (the path tracer's status, hybridSupport). GetHybridFallback() says why the last frame did not use it
+    // while it is on, or why the device cannot run it while it is off ("" when it ran, or is off by choice).
+    void SetHybrid(bool enabled);
+    bool IsHybrid() const;
+    std::string GetHybridFallback() const;
     // A feature parameter as text ("" if the feature or parameter is missing).
     std::string GetParameter(std::string_view feature, std::string_view name) const;
     // The dynamics (docs/architecture.md §8.28): every scene loaded here gets balls to throw (hidden until thrown).

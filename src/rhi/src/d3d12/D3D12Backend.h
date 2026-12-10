@@ -196,6 +196,9 @@ struct D3D12AccelStruct
     u8* instanceMapped = nullptr;
     u32 ringSlots = 0;
     u32 nextSlot = 0; // advanced with std::atomic_ref
+    // The instances of the TLAS's last build anew (kNotBuilt: none yet), which a refit must take (std::atomic_ref).
+    static constexpr u32 kNotBuilt = 0xFFFFFFFFu;
+    u32 builtInstances = kNotBuilt;
 };
 
 struct D3D12Pipeline
@@ -337,7 +340,7 @@ public:
     void BuildOpacityMicromapArray(AccelStructHandle array, BufferHandle scratch) override;
     void BuildTlas(AccelStructHandle tlas, std::span<const TlasInstance> instances, BufferHandle scratch) override;
     void BuildTlasFromBuffer(AccelStructHandle tlas, BufferHandle instances, u64 offset, u32 count,
-                             BufferHandle scratch) override;
+                             BufferHandle scratch, bool refit) override;
     void ExecuteClusterOperations(std::span<const ClusterOperation> operations) override;
     void BuildPartitionedTlas(AccelStructHandle tlas, BufferSpan ops, BufferSpan opCount, BufferHandle scratch,
                               bool initial) override;

@@ -39,7 +39,9 @@ docs/architecture.md. Do not name or reference other game engines anywhere in th
   with `--crash-dumps full` (aircli render, aireditor: the driver's costly tracking, DRED, the passes'
   events in the dump). Windows writes dumps from 11 24H2 / 25H2 build 26100.8524 / 26200.8524.
   Where PIX's `pix-diagnose` skill or its `pix-dxdmp` MCP server is installed (docs/architecture.md
-  §9.3), follow that workflow for the diagnosis.
+  §9.3), follow that workflow for the diagnosis. A CPU crash of aircli or aireditor, also while it exits,
+  leaves a minidump, `out/crashes/<exe>-<date>-<time>-<pid>.dmp`, and a stderr line naming it: open it with
+  WinDbg's `cdbX64 -z FILE -c ".ecxr;kn"` or Visual Studio (PDBs next to the executables, Release too).
 - Image comparison: `aircli compare ref.pfm test.pfm --diff diff.ppm` prints rmse / psnr /
   differing pixels as JSON.
 - A failing golden snapshot (`tests/golden/`) means the command stream or render graph changed:
@@ -129,6 +131,22 @@ docs/architecture.md. Do not name or reference other game engines anywhere in th
   frames to warm the clocks): its first surfaces are the leaves' triangles at a pixel's error. A part's
   `ClusterMeshPart::errorWeight` draws it coarser (the bark's 0.5); judge a coarser canopy by its distant canopies'
   local contrast against full detail (fewer, larger cards sparkle), not by the mean alone.
+- Sea (docs/architecture.md §8.36; D3D12 with DXR clusters, the Null device validates its passes): waves from a
+  JONSWAP spectrum in 4 cascades, inverse FFTs on the GPU every frame, a surface of clusters to the horizon (the
+  terrain's templates and cut, `QuadtreeCut`), a CPU twin of both (`Ocean`, `OceanSurface::MakeVertices`). Scenes
+  `ocean`, `ocean_vista` (open sea, Beaufort 5, low sun), `coast`, `coast_cliff`, `coast_vista` (the procedural world as
+  an island, `TerrainCoast`: beaches, cliffs, shallows, the forest on its land); `--sea LEVEL[,FETCH_KM[,CHOPPINESS
+  [,DEPTH]]]` adds one to any scene (its waves from `--wind`; `--sea off` takes it away, to compare),
+  `--swell HEIGHT,PERIOD[,HEADING]`, `--sea-time S`. After changing the spectrum, the FFT, the foam or the vertices run
+  `aircli ocean-check --backend d3d12 --shaders build/shaders` (every texel, the foam's too, and vertex against the
+  twin); foam changes keep the whitecaps at the share of the sea observed at their wind
+  (`Ocean_WhitecapsCoverTheShareTheWindBreaks`); cut or filter changes keep `Ocean_*` green (watertight bit for bit
+  across levels), the amplitudes' hash
+  `Ocean_AmplitudesAreTheSameEverywhere` (check a change, then take it). Debug views 31 (cascades' heights, foam) and 32
+  (the cut's levels); the report's `ocean` (nodes, made, levels, significant height, `cpuMs`). The sea is a mover:
+  out of every shadow map, its shadows traced. Leaves and balls float on it (`Dynamics_*Float*`, `--leaves` / `--throw`
+  over the water). Time it on `coast` at 1280 x 720 rendered (`--render-scale 0.667` of 1920 x 1080), `--profile`:
+  the `Ocean.*` passes and the visibility's share, against 1.5 ms.
 - Blender (docs/architecture.md §8.25): a scene made in Blender is its glTF export with the add-on's extras
   (`tools/blender/airender`, installed by `python3 tools/air.py blender-install`), opened by path:
   `--scene X.glb` (aircli, aireditor; the editor loads it again whenever the file changes, which the add-on's
@@ -154,9 +172,11 @@ docs/architecture.md. Do not name or reference other game engines anywhere in th
   `readBytes` / `latencyMs` / `streamCpuMs` compare them), streamed by need and
   ray traced through a CLAS per cluster and a cluster BLAS per instance, kept in a block of its own and built again
   when the instance's picks change (`frames[i].clusters.blasRebuilt` / `blasKept`; a still camera keeps every build
-  and the TLAS: `frames[i].clusters.built`; `--partitioned-tlas` changes a partitioned TLAS in place instead of
-  building one, off: it traced 5 - 12% slower on Zorah; distant instances of a mesh share levels of detail built once,
-  `--shared-levels N[,TRIANGLES[,PER_INSTANCE]]`, `frames[i].clusters.sharedInstances`). Render with
+  and the TLAS: `frames[i].clusters.built`; a frame whose instances stayed refits the last build's TLAS, at most
+  `--tlas-refits N` (32, 0: never) in a row, `frames[i].clusters.tlasRefit`; `--partitioned-tlas` changes a
+  partitioned TLAS in place instead of building one, off: it traced 5 - 12% slower on Zorah; distant instances of a
+  mesh share levels of detail built once, `--shared-levels N[,TRIANGLES[,PER_INSTANCE]]`,
+  `frames[i].clusters.sharedInstances`). Render with
   `--stream-frames N` (warms up until streaming settles), `--lod-error PIXELS[,SHADOW[,OFFSCREEN[,MOTION]]]`
   (pixels of the render height; the shadow maps' cut of the output height; MOTION, 0.125: a moving camera streams
   in no detail its motion of a frame hides, `frames[i].clusters.motionPixels` / `motionError`, 0: off),
@@ -213,6 +233,21 @@ docs/architecture.md. Do not name or reference other game engines anywhere in th
   differ only in depth ties; a streamed cut differs from run to run). New raster passes use
   `PassFlags::Raster`, `BeginRendering` / `EndRendering` and graphics pipelines (`LazyGraphicsPipeline`,
   stage named by `// air-shader-target: vs_6_6` etc. in the shader's first line).
+- Hybrid frame (`--set pathtracer.hybrid=1`, the editor's default: in real time raster, hybridDirect, hybridIndirect;
+  docs/architecture.md §8.34): the first surface's direct light computed over the rasterized surfaces, the sun
+  analytic over its disc times a ray traced visibility denoised as visibility (`hybridSunRays`, `hybridShadowRate`,
+  `hybridShadowHistory`, `hybridShadowFilter`; grass, in no TLAS, shades by a march through the frame,
+  `hybridGrassShadows`), the triangles' light ReSTIR DI's. In a frame of its own (no kernel) the direct light is whole
+  as a texture (`PathTracer.HybridDirectLight` writes `PathTracer.DirectLight`) before the indirect light's passes,
+  which read it; `PathTracer.HybridCompose` adds their parts last. The report's `hybrid` status says what ran and why a
+  part fell back. Compare the mean of a few hundred frames of `debugView=8` (with `hybridDirect=1`: the sun over the
+  paths' frame) with an accumulated `debugView=8` (`raster=0`), `debugView=25` (its direct light alone) with an
+  accumulated `debugView=0` minus an accumulated `debugView=15`, and the frame with `hybridDirect=0` (virtual shadow
+  maps) and `hybridDirect=0 --set pathtracer.rasterShadows=0` (the kernel's rays). Views 23 / 24 show the visibility
+  denoised / this frame's rays (display views: encode a .pfm to sRGB again); the mean of view 24 over frames is view
+  23's reference, and must stay so at thin shadows. Its history lags a move: compare a moved camera's frames 30 after
+  it stopped with a still camera's there (view 25 without dlss, then through dlss). Time its passes with `--profile`
+  (`PathTracer.Hybrid*`) apart from `PathTracer.Visibility`.
 - Real-time volumes (`pathtracer.volumeMarch`, on when `accumulate=0`; docs/architecture.md §8.13):
   measure the method against tracked volumes with its CPU twin, `aircli reference --volume-march`
   (the same shader code; `--frames` frames of `--spp` paths), and the GPU against both with
@@ -239,6 +274,29 @@ docs/architecture.md. Do not name or reference other game engines anywhere in th
   (network, random walk reference, approximation). After changing the coat or its network run
   `aircli coat-check` and compare an accumulated `coatModel=0` image with a `coatModel=1` one; raise the
   version in `TrainNeuralCoat`'s cache key so stale networks are not reused.
+- Water (docs/architecture.md §8.37, test scenes `pool`, `still_sea`; Zorah's ponds): a surface wound towards the air
+  over a medium (`renderer/Water.h`). Compare the GPU with `aircli reference` on the same camera, also under water
+  (`--camera` below the surface); energy with `--set pathtracer.furnace=1` (0.18 above the water, 0.18 x 1.33^2 under
+  it, less what normal maps and the bounce limit lose: 5.5% under the pool); lights seen from under water against
+  `--set pathtracer.waterShadows=0` (blocked shadow rays: unbiased, slow to converge; `aircli reference
+  --water-shadows 0`). `--set pathtracer.water=0|1|2` (still water; the water kernels, in real time only for the
+  pixels whose camera ray meets water; everywhere) compares looks and cost; debug views 29 / 30 show the water's
+  transmittance and which layer the denoisers' guides describe. At one sample a pixel the reflections' paths run in a
+  pass of their own (`PathTracer.WaterBranch`); `--set pathtracer.waterBranchPass=0` keeps them in the trace's kernel
+  for comparison (the same estimator and random numbers: accumulated with the split forced, `--set
+  pathtracer.waterSplit=2 --set pathtracer.spp=1`, the images must agree to rounding). Under the hybrid's direct light
+  (`hybridDirect`) a water pixel's sun (every pixel's with the camera in the water) stays the paths' while the water
+  kernels run (with `water=0` the frame lights a water surface as any other): compare the mean of a few hundred
+  real-time frames with `hybridDirect=0 --set pathtracer.rasterShadows=0` (the same on water pixels) and with the
+  reference (`--set pathtracer.regularize=0 --set pathtracer.textureFilter=0` for an unbiased frame); `debugView=25`
+  shows no sun there. Under its traced indirect light (`hybridIndirect`) the camera's paths end at their first vertex in
+  clear water, which `PathTracer.WaterRefract` shades with the world radiance cache (`--set pathtracer.waterRefract=0`
+  keeps them whole): judge it on `pool` from above and under water by the water pixels' mean of 512 real-time frames
+  against the reference, the white furnace's over 2000 frames (the cache's light converges over hundreds), each of the
+  first 16 frames after a start against the converged mean (within a few percent: the walks go on past cells the cache
+  has not learned), a moving camera's frames against the kernel's whole paths on the same path and its held end against
+  a still camera at its `finalCamera` (`--camera-motion`, also after a still start), and Trace + WaterBranch +
+  WaterRefract with `--profile`.
 - Probe GI (docs/architecture.md §8.21): indirect light without ray tracing (voxel cascades, screen
   probes, a world-space radiance cache): `--features pathtracer,probe_gi,taa,tonemap --set
   pathtracer.accumulate=0` (nrd before taa denoises the direct light). Compare `--set probe_gi.view=1`
@@ -277,6 +335,30 @@ docs/architecture.md. Do not name or reference other game engines anywhere in th
   `pathtracer.debugView=3` (roughness). `ssr` after probe_gi (`pathtracer,probe_gi,ssr,taa,tonemap`,
   §8.24) takes its specular lobe over: screen-space reflections, probe_gi's irradiance / pi where they miss;
   `ssr.view=1` (the specular light) against `pathtracer.debugView=17`, `ssr.view=2` the rays' hits.
+- Ray-traced GI and reflections (`--set pathtracer.hybridIndirect=1`, real time; `2` also when accumulating;
+  docs/architecture.md §8.35): the kernel computes the first surface's direct light alone, compute passes add a GI ray
+  per pixel while the camera stands still and one of each two while it moves (`indirectRate=0`, the default: over
+  `indirectMotionPixels` a frame, with a hysteresis; `1|2|4` fix the rate; at 2 and 4 the others take their own ray of
+  the previous frame or the traced pixels around them that fit their surfaces) and reflections (the screen first, rays
+  where it has no answer), their hits shaded by `HitShading.hlsli` with a world radiance cache for the light beyond.
+  Check each lobe accumulated (`hybridIndirect=2 --set pathtracer.accumulate=1`,
+  `debugView=26` / `27` against the paths' `16` / `17`; `many_lights` for the hits' light sampling next to small bright
+  emitters, where samples of unbounded value were clipped), the white furnace (must reach 0.18 once the cache has
+  settled: its bounces take frames, some 256 in the closed cornell_box), the mean of 32 real-time frames, and flicker
+  through dlss against `hybridIndirect=0` (`aircli flicker`); `debugView=28` shows where each pixel's specular light
+  came from. Through DLSS a ray per pixel flickered least: the upsampled rates and a history of the GI flickered more.
+  A still camera's frames are rate 1's; judge a moving camera's against `indirectRate=1` (after a stop, and through the
+  depth-reprojected frames of the same path, where rate 2's noise must not crawl in patches).
+  Without Ray Reconstruction (nrd, taa alone) the GI's samples are resampled across frames and pixels (ReSTIR GI,
+  `indirectReuse`: 1, the default, stands aside under dlss, whose graph and shaders stay those without it; it runs
+  only where every pixel traces: at rest under the automatic rate, every frame at `indirectRate=1`): keep it unbiased
+  by accumulating it (`indirectReuse=2 --set pathtracer.hybridIndirect=2 --set pathtracer.accumulate=1`, 2000 frames)
+  against `indirectReuse=0`, 16 x 16 block by block (a weight that misses a domain, or a pixel without a sample of its
+  own, loses light in some regions only), a moving camera's last frame at `indirectRate=1` against the reference at
+  its `finalCamera`, and judge its noise through `pathtracer,nrd,taa,exposure,tonemap` and
+  `pathtracer,taa,exposure,tonemap` (flicker, trails after a stop).
+  Judge its cost by the frame: on the compute queue (`indirectAsync=1`) the passes' times looked alike, but the
+  hand-overs left the GPU idle (the GI waits for the kernel, the reflections for the GI).
 - Real-time denoising (docs/architecture.md §8.14): two alternatives, never combined:
   `pathtracer,dlss,tonemap` (DLSS Ray Reconstruction denoises, anti-aliases and upscales; the editor's
   default, `--no-dlss` or a GPU without it falls back) and `pathtracer,nrd,taa,tonemap` (NRD on the

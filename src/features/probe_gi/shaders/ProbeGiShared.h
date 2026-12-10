@@ -44,7 +44,7 @@ AIR_CONST uint kBrickResolution = 32u;  // bricks per side of a cascade
 AIR_CONST float kVoxelBand = 2.0f;      // distances are exact up to this many voxels
 AIR_CONST uint kBrickDistanceMax = 15u; // brick distances are counted up to this
 AIR_CONST uint kMaxCascades = 8u;
-AIR_CONST uint kGiFrameCascades = 192u; // byte offset of GiFrame::cascades
+AIR_CONST uint kGiFrameCascades = 208u; // byte offset of GiFrame::cascades
 AIR_CONST uint kVoxelFaces = 6u;        // +x, -x, +y, -y, +z, -z
 AIR_CONST uint kCacheResolution = 16u;  // radiance cache probes per side of a level (one per 8^3 voxels)
 AIR_CONST uint kCacheTexels = 8u;       // octahedral texels per side of a cache probe
@@ -342,7 +342,9 @@ struct ObserveView
     // ObserveTiles.hlsl), for ObserveSelect.hlsl (kInvalidIndex: none)
     uint depthTiles;
     uint depthTile;
-    uint pad0;
+    // Texture2D<float4>: the air's light `color` holds in front of the surface, times exposure (renderer::slots::
+    // kAirLight; kInvalidIndex: the aerial perspective's tables' light)
+    uint airLight;
     uint pad1;
 };
 // Pixels per side of a tile of ObserveView::depthTiles: the camera's, and the auxiliary views' (whose pixels are
@@ -432,7 +434,7 @@ static_assert(sizeof(CascadeData) == 80);
 static_assert(sizeof(SurfaceVoxel) == 104);
 static_assert(sizeof(ProbeSh) == 128);
 static_assert(sizeof(ScreenProbe) == 32);
-static_assert(sizeof(GiFrame) == 128 + 64 + 640 + 16 + 112);
+static_assert(sizeof(GiFrame) == 128 + sizeof(SkyData) + 640 + 16 + 112);
 static_assert(offsetof(GiFrame, cascades) == kGiFrameCascades);
 static_assert(sizeof(VoxelizeRange) == 16);
 static_assert(sizeof(VoxelizeConstants) <= 128, "push constants are limited to 128 bytes");

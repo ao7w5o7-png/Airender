@@ -3,6 +3,8 @@
 //   float3 SkyTableLoad(uint texel)   linear sRGB radiance of texel y * width + x, nits
 //   float4 AerialInscatterSample(SkyData sky, float3 uvw)      the aerial perspective tables at
 //   float4 AerialTransmittanceSample(SkyData sky, float3 uvw)  texture coordinates (trilinear, clamping)
+// and, where it defines AIR_SKY_AERIAL_PARTS (for AerialPerspectiveParts):
+//   float4 AerialMultipleSample(SkyData sky, float3 uvw)       the table of the light scattered more than once
 #ifndef AIR_RENDERER_SKY_LOOKUP_HLSLI
 #define AIR_RENDERER_SKY_LOOKUP_HLSLI
 
@@ -38,6 +40,20 @@ struct Aerial
     float3 transmittance;
 };
 
+// The tables' coordinates for the air over `distance` along `direction`, and the share of the first slice's light
+// (104 m) it holds below that slice (1 beyond). The air's density barely changes over the first slice, so its light
+// and its extinction grow there in proportion to the distance: read between slices 0 and 1, whose square-root spacing
+// interpolates in the distance's square root, they came out 3.2 times too large at 10 m and 10 times at 1 m.
+float3 AerialTableUvw(SkyData sky, float3 direction, float distance, AIR_OUT(float) share)
+{
+    float2 uv = SkyTableUv(direction, sky.sunDirection);
+    float slices = float(sky.aerialSlices);
+    float first = sky.aerialDistance / ((slices - 1.0f) * (slices - 1.0f));
+    share = saturate(distance / first);
+    float w = (sqrt(saturate(max(distance, first) / sky.aerialDistance)) * (slices - 1.0f) + 0.5f) / slices;
+    return float3(uv.x, uv.y, w);
+}
+
 Aerial AerialPerspective(SkyData sky, float3 direction, float distance)
 {
     Aerial air;
@@ -47,15 +63,59 @@ Aerial AerialPerspective(SkyData sky, float3 direction, float distance)
     {
         return air;
     }
-    float2 uv = SkyTableUv(direction, sky.sunDirection);
-    float slices = float(sky.aerialSlices);
-    float w = (sqrt(saturate(distance / sky.aerialDistance)) * (slices - 1.0f) + 0.5f) / slices;
-    float4 inscatter = AerialInscatterSample(sky, float3(uv.x, uv.y, w));
-    float4 transmittance = AerialTransmittanceSample(sky, float3(uv.x, uv.y, w));
-    air.inscatter = float3(inscatter.x, inscatter.y, inscatter.z) * kAerialInscatterScale;
-    air.transmittance = float3(transmittance.x, transmittance.y, transmittance.z);
+    float share;
+    float3 uvw = AerialTableUvw(sky, direction, distance, share);
+    float4 inscatter = AerialInscatterSample(sky, uvw);
+    float4 transmittance = AerialTransmittanceSample(sky, uvw);
+    air.inscatter = float3(inscatter.x, inscatter.y, inscatter.z) * (kAerialInscatterScale * share);
+    air.transmittance = 1.0f - (1.0f - float3(transmittance.x, transmittance.y, transmittance.z)) * share;
     return air;
 }
+
+#ifdef AIR_SKY_AERIAL_PARTS
+// The air's light split by where it comes from: `sun` the sun's light scattered once (lit where the sun reaches the
+// air), `sky` the light scattered more than once, which the air takes from the whole sky and the planet's ground (lit
+// where the sky reaches it); together AerialPerspective's inscatter.
+struct AerialParts
+{
+    float3 sun;
+    float3 sky;
+    float3 transmittance;
+};
+
+AerialParts AerialPerspectiveParts(SkyData sky, float3 direction, float distance)
+{
+    AerialParts air;
+    air.sun = float3(0.0f, 0.0f, 0.0f);
+    air.sky = float3(0.0f, 0.0f, 0.0f);
+    air.transmittance = float3(1.0f, 1.0f, 1.0f);
+    if (sky.aerialDistance <= 0.0f)
+    {
+        return air;
+    }
+    float share;
+    float3 uvw = AerialTableUvw(sky, direction, distance, share);
+    float4 inscatter = AerialInscatterSample(sky, uvw);
+    float4 multiple = AerialMultipleSample(sky, uvw);
+    float4 transmittance = AerialTransmittanceSample(sky, uvw);
+    float3 all = float3(inscatter.x, inscatter.y, inscatter.z) * (kAerialInscatterScale * share);
+    air.sky = min(float3(multiple.x, multiple.y, multiple.z) * (kAerialInscatterScale * share), all);
+    air.sun = all - air.sky;
+    air.transmittance = 1.0f - (1.0f - float3(transmittance.x, transmittance.y, transmittance.z)) * share;
+    return air;
+}
+
+// Where along a camera ray of `distance` metres the air's light is sampled: t drawn with a density proportional to the
+// air's transmittance from the camera, exp(-tau t / distance) for the optical depth tau of the transmittance over the
+// whole ray (its channels' mean), as the air's light per metre falls; uniform where the air is clear (and within the
+// tables' first slice, 104 m, where the lookups grow in proportion to the distance). Kept short of the surface.
+float AirSamplePoint(float3 transmittance, float distance, float u)
+{
+    float tau = -log(max((transmittance.x + transmittance.y + transmittance.z) * (1.0f / 3.0f), 1e-6f));
+    float x = tau > 1e-3f ? -log(1.0f - u * (1.0f - exp(-tau))) / tau : u;
+    return min(x, 1.0f - 1e-3f) * distance;
+}
+#endif
 
 bool HasSun(SkyData sky)
 {

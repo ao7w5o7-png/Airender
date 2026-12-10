@@ -19,6 +19,7 @@ AIR_CONST uint kWalkerFeet = 2u; // colliders 0 and 1; the balls follow
 AIR_CONST uint kMaxColliders = kWalkerFeet + kMaxBalls;
 AIR_CONST uint kMaxDynamicsSubsteps = 8u;
 AIR_CONST uint kNoDetailGrid = 0xFFFFFFFFu; // DynamicsFrame::detailGrid without clustered geometry
+AIR_CONST uint kNoSea = 0xFFFFFFFFu;        // DynamicsFrame::sea without one
 
 // LeafState::flags and BallState::flags (a leaf's shape index in the bits from kLeafShapeShift up).
 AIR_CONST uint kBodyMoved = 1u;   // its transform changed in the last frame: InstanceData::previousToWorld differs
@@ -26,6 +27,7 @@ AIR_CONST uint kBodyContact = 2u; // it lay on the ground at the end of its last
 AIR_CONST uint kBodyAsleep = 4u;  // it lies still: no steps until the air or a collider stirs it
 AIR_CONST uint kBodyLost = 8u;    // it fell below the scene: hidden, never stepped again
 AIR_CONST uint kLeafPlace = 16u;  // a leaf to put on the first surface below it in the next frame (Dynamics::dropped)
+AIR_CONST uint kBodyAfloat = 32u; // it floated on the sea at the end of its last step
 AIR_CONST uint kLeafShapeShift = 16u;
 
 // A leaf from frame to frame.
@@ -137,13 +139,20 @@ struct DynamicsFrame
     // RWByteAddressBuffer: the clustered geometry's detail grid (ClusterShared.h, renderer::BuildDetailGrid) the leaves
     // mark, or kNoDetailGrid
     uint detailGrid;
-    uint pad1;
-    uint pad2;
+    // The sea the bodies float on (docs/architecture.md §8.36): its info buffer (ByteAddressBuffer, OceanHeader) as the
+    // last frame wrote it (the sea's passes run after the steps), or kNoSea; the seconds its waves moved in that frame.
+    uint sea;
+    float seaStep;
     // In a frame after the render origin moved (Dynamics.Shift moved the bodies first): the move, by which the TLAS the
     // steps trace, built in the frame before, still lies off the bodies' new coordinates (its rays start at the
     // positions plus this). Zero in other frames.
     float3 traceShift;
-    uint pad3;
+    uint pad1;
+    // The sea's instance translation in that frame: where its coordinates' zero lay in the GPU's then. x and z: its
+    // anchor less the render origin, seldom zero (the anchor stays on its 4096 m grid while the origin moves in steps
+    // of 1024 m, OceanScene.h); y: the description's zero.
+    float3 seaTranslation;
+    uint pad2;
     BallThrow throws[kMaxThrows];
     WindData wind;
 };
@@ -185,7 +194,7 @@ static_assert(sizeof(Collider) == 48);
 static_assert(sizeof(WalkerState) == 64);
 static_assert(sizeof(BallThrow) == 32);
 static_assert(sizeof(DynamicsCounters) == 32);
-static_assert(sizeof(DynamicsFrame) == 128 + 32 * kMaxThrows + sizeof(WindData));
+static_assert(sizeof(DynamicsFrame) == 144 + 32 * kMaxThrows + sizeof(WindData));
 static_assert(sizeof(DynamicsConstants) == 16);
 static_assert(sizeof(DynamicsShiftConstants) == 64);
 } // namespace air::gpu

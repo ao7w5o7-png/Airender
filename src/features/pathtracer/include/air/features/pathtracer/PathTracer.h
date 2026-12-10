@@ -15,6 +15,7 @@
 // GGX) is shared with the CPU ReferenceRenderer. The output is scene-linear and exposed
 // (radiance * ExposureScale(EV100)); the `tonemap` feature turns it into a display image.
 
+#include "air/features/pathtracer/HybridIndirectSettings.h"
 #include "air/features/pathtracer/VirtualShadows.h"
 #include "air/rdg/RenderGraph.h"
 #include "air/renderer/RenderFeature.h"
@@ -195,6 +196,39 @@ struct GrassSettings
     bool operator==(const GrassSettings&) const = default;
 };
 
+// The hybrid frame (docs/architecture.md §8.34), in real time over the rasterized first surface. Its direct light: the
+// sun's light at the first surface computed over the rasterized surfaces with the kernel's BSDF over the sun's whole
+// disc (no noise), times the sun's visibility, which rays across the disc measure and filters denoise as visibility;
+// the emissive triangles' from ReSTIR DI as before.
+struct HybridSettings
+{
+    bool preset = false;      // pathtracer.hybrid: raster and every part of the hybrid frame on (an OR, not a change)
+    bool direct = false;      // pathtracer.hybridDirect: the hybrid's direct light
+    u32 sunRays = 1;          // rays across the sun's disc per pixel and frame
+    u32 rate = 1;             // 1: every pixel traces every frame; 2: one pixel of each 2 x 2, in turn
+    u32 history = 32;         // frames the visibility's history spans at most
+    float filter = 1.0f;      // the visibility filter's radius as a share of the penumbra's width; 0: none
+    bool grassShadows = true; // the grass blades' contact shadows, marched through the frame (they are in no TLAS)
+    // Under pathtracer.airShadows in a frame of the hybrid's own: the air's two rays are traced by one pixel of each
+    // cell of airCell x airCell pixels a frame, in turn (1, 2 or 4), and kept over frames per cell. 4: terrain_forest's
+    // rays took 0.15 ms at 1280 x 720 (0.32 ms at 2, their history converging four times sooner).
+    u32 airCell = 4;
+    bool operator==(const HybridSettings&) const = default;
+};
+
+// What the last frame made of the hybrid's direct light (PathTracer::GetHybridStatus).
+struct HybridStatus
+{
+    bool direct = false;   // the first surface's sun light was the hybrid's
+    bool ownFrame = false; // the kernel did not run for the first surface (the hybrid's passes wrote what it writes)
+    // Its surface pass drew the emissive triangles' light sample (a frame of its own where neither ReSTIR DI nor
+    // PathTracer.Indirect.Light draws it).
+    bool lightSample = false;
+    // Why the direct light asked for is not the hybrid's (a literal; empty: it is, or it was not asked for).
+    const char* fallback = "";
+    u32 historyResets = 0; // times the visibility's history started again
+};
+
 struct PathTracerSettings
 {
     u32 width = 1920;
@@ -238,13 +272,22 @@ struct PathTracerSettings
     // first surface of a mirror material keeps its diffuse base alone (kFlagMirrorElsewhere).
     bool mirrorElsewhere = false;
     bool emissionGuide = false;
+    // Set by the feature (not a parameter): another feature takes the air out of the frame (slots::kAirLight).
+    bool airLightGuide = false;
     // Set by the feature (not a parameter): another feature consumes slots::kAuxView, a face a frame of a cube of
     // low-resolution views around the camera, traced like the frame (its first surface's emission and direct light,
     // the guides), auxResolution texels on a side.
     bool auxView = false;
+    // Set by the feature (not a parameter): DLSS Ray Reconstruction denoises the frame (slots::kRayReconstruction), so
+    // that the hybrid's GI keeps its samples independent (HybridIndirectSettings::reuse).
+    bool rayReconstruction = false;
     u32 auxResolution = 128;
     float auxSunExtent = 48.0f; // metres around the camera the view from the sun covers (half its side)
     bool nextEventEstimation = true;
+    // The air's light in front of a camera ray's surface counted where the air is lit (kFlagAirShadows,
+    // docs/architecture.md §8.9): two rays a pixel from a point along the ray, to the sun and to the sky. Off: the
+    // physical sky's tables as they are, as if nothing in the scene shaded the air (a sealed room glows).
+    bool airShadows = true;
     // NEE at the first lightTreeBounces path vertices chooses lights with the light tree (power,
     // distance and orientation from the vertex), deeper ones by power alone (O(1)). 0: by power only.
     // At every vertex the tree halves the noise of many_lights per sample but costs ~3x the trace
@@ -259,10 +302,12 @@ struct PathTracerSettings
     u32 volumeEvents = 256;
     ReSTIRSettings restir;
     RadianceCacheSettings nrc;
+    HybridIndirectSettings hybridIndirect; // the hybrid's GI and reflections (HybridIndirectSettings.h)
     VolumeMarchSettings volumeMarch;
     CloudMarchSettings cloudMarch;
     RasterSettings raster;
     GrassSettings grass;
+    HybridSettings hybrid;
     bool furnace = false;     // white materials, emitters off, auto exposure on the environment
     u32 debugView = 0;        // gpu::kDebug*
     float debugScale = 10.0f; // metres for the depth view, intersections for the heatmap
@@ -276,14 +321,58 @@ struct PathTracerSettings
     // finds where it leaves (Subsurface.hlsli kSubsurface*: 0 the neural profile, 1 the random walk,
     // 2 Burley's profile). The walk is exact for any shape and cost about as much as the profiles.
     u32 subsurfaceModel = 1;
+    // Water (docs/architecture.md §8.37): the camera's water surface seen from the air leaves its reflection to a
+    // second path and the first goes across it (kFlagWaterSplit; kReSTIR* values: off, when not accumulating, always),
+    // which takes away the noise of choosing one by the Fresnel reflectance; and how vertices in water see the light
+    // above it: in straight lines through the surface (true: smooth, no caustics) or only by the paths the BSDFs sample
+    // through it (false, kFlagWaterBlocked: unbiased, noisy). water: 0 the plain kernels draw water materials as their
+    // still water (MaterialData::baseColor under a smooth surface), to compare looks and cost; 1 the water kernels, in
+    // real time only for the pixels whose camera ray meets water (kFlagWaterPixels: the plain kernels take the others,
+    // at their cost); 2 the water kernels for every pixel.
+    u32 waterSplit = kReSTIRRealTime;
+    bool waterShadows = true;
+    u32 water = 1;
+    // waterSunOnce: in real time a path's walk in water takes the sun in straight lines (waterShadows) at one of its
+    // scattering events, chosen among them by what each would take unshadowed, instead of at every one
+    // (kFlagWaterSunOnce; unbiased, one shadow test of three rays a walk: 4.3 ms less under coast's sea in mode B;
+    // docs/architecture.md §8.37).
+    bool waterSunOnce = true;
+    // waterRoulette: in real time, after a scattering event in water a path goes on with probability min(1, this times
+    // its throughput's largest component): unbiased, lower ends deep water's long walks sooner but is noisier
+    // (accumulating and with the camera under water: 4). 1 rather than 4 took 0.32 ms off coast's frame in mode B
+    // and 1.4 ms off coast_vista's, and its frames under DLSS flickered within 6% as much. waterBody (metres, real
+    // time; 0: off; accumulating: off): where the camera's ray meets water farther than this, the light the water sends
+    // back up is the body's term instead of the paths through it, the sea's biased term (coast's sea beyond 25 m 0.5 -
+    // 1.3% darker by rows, for 0.82 ms less; docs/architecture.md §8.37).
+    float waterRoulette = 1.0f;
+    float waterBody = 25.0f;
+    // seaLobe: the share of the sea's slope variance under a pixel's footprint (the waves it averages away) that its
+    // GGX lobe takes as alpha^2 (docs/architecture.md §8.36): GGX's tails see steeper facets at grazing views than the
+    // waves' Gaussian slopes do, so that the whole variance darkens the far sea, and a small share narrows the sun's
+    // glitter, which flickers under DLSS. 0.42 of it, without the facet weight (real time leaves it out): every band
+    // within 4% of the reference, the open sea's flickering pixels 1.62 times the whole variance's.
+    float seaLobe = 0.42f;
+    // waterBranchPass: at one sample a pixel without a debug view the water kernel leaves the reflection paths it
+    // splits off to a pass of their own (PathTracer.WaterBranch, one thread a path) instead of tracing them after the
+    // paths across: a kernel without a second path inlined, faster (docs/architecture.md §8.37), the same estimator.
+    bool waterBranchPass = true;
+    // waterRefract: in real time with the traced indirect light (hybridIndirect), the reflection paths' pass and the
+    // straight lines under water (waterShadows), the camera's paths end at their first vertex in clear water (behind
+    // the camera's water surface, or the first of a camera in water), which PathTracer.WaterRefract shades with the
+    // world radiance cache (kFlagWaterRefract, docs/architecture.md §8.37): its next event estimation as the water
+    // kernel's, the light beyond it the cache's. In waters that scatter more the kernel keeps them.
+    bool waterRefract = true;
 };
 
 class ReSTIR;
 class RadianceCache;
+class TracedIndirect;
 class VolumeMarcher;
+class WaterRefract;
 class CloudMarcher;
 class PrimaryRaster;
 class Grass;
+class HybridDirect;
 
 class PathTracer
 {
@@ -317,7 +406,7 @@ public:
     bool UsesShaderExecutionReordering() const
     {
         return mSettings.shaderExecutionReordering && mTracePipelineSer.IsValid() && !mUsedReSTIRGI &&
-               !mUsedNeuralKernels;
+               !mUsedNeuralKernels && !mUsedWaterKernels;
     }
     bool IsConverged() const { return mSettings.accumulate && mAccumulatedSamples >= mSettings.targetSamples; }
     // Whether the last traced frame's direct / indirect light came from ReSTIR DI / GI.
@@ -326,6 +415,11 @@ public:
     // Whether the last traced frame ran the kernels with the neural parts (AIR_PT_NEURAL: neural texture
     // sets decoded on sample, coated materials' models).
     bool UsesNeuralKernels() const { return mUsedNeuralKernels; }
+    // Whether the last traced frame ran the water kernels (AIR_PT_WATER: the scene has water materials).
+    bool UsesWaterKernels() const { return mUsedWaterKernels; }
+    // Whether the last traced frame's first vertices in clear water were PathTracer.WaterRefract's
+    // (PathTracerSettings::waterRefract).
+    bool UsesWaterRefract() const { return mUsedWaterRefract; }
     // Whether the last traced frame's paths ended in the neural radiance cache, and whether it ran
     // on the matrix units (Shader Model 6.10 linear algebra).
     bool UsesRadianceCache() const { return mUsedNrc; }
@@ -333,11 +427,25 @@ public:
     // groups besides the sun.
     bool UsesVolumeMarch() const { return mUsedVolumeMarch; }
     bool UsesCloudMarch() const { return mUsedCloudMarch; }
+    // Whether the last traced frame's indirect light came from the hybrid's passes (HybridIndirectSettings.h), and
+    // why not where they were asked for ("" where they ran or were not asked for).
+    bool UsesHybridIndirect() const { return mUsedHybridIndirect; }
+    const char* GetHybridIndirectReason() const { return mHybridIndirectReason; }
+    // The hybrid GI's rate in its last frame (HybridIndirectSettings::rate as kIndirectRateAuto chose it; 0: none yet).
+    u32 GetHybridIndirectRate() const;
+    // Whether the hybrid GI's last frame resampled its samples (HybridIndirectSettings::reuse as kIndirectReuseAuto
+    // chose).
+    bool UsesHybridIndirectReuse() const;
     u32 GetVolumeMarchLights() const;
     // The sun's virtual shadow maps' pages (VirtualShadowStats::active: the last frame used them).
     VirtualShadowStats GetVirtualShadowStats() const;
     bool RadianceCacheUsesLinearAlgebra() const;
     u32 GetRadianceCacheSteps() const;
+    const HybridStatus& GetHybridStatus() const { return mHybridStatus; }
+    // Why this device cannot run the hybrid frame (pathtracer.hybrid: the first surface rasterized, clustered meshes,
+    // terrain and the sea with mesh shaders, its direct light and the traced GI and reflections; docs/architecture.md
+    // §8.34, §8.35), "" where it can. The scene and the settings decide the rest frame by frame (GetHybridStatus).
+    const char* GetHybridUnsupportedReason() const;
     const PathTracerSettings& GetSettings() const { return mSettings; }
     // Settings other than width/height may change between frames.
     PathTracerSettings& MutableSettings() { return mSettings; }
@@ -375,6 +483,21 @@ private:
     // created the first time the cache runs.
     renderer::LazyComputePipeline mTraceNrc;
     renderer::LazyComputePipeline mTraceNrcPortable;
+    // The water kernels (AIR_PT_WATER: PathTracerWater.lib, PathTracerGiWater.lib), created the first time a scene
+    // has water materials, and the pass that finds the water the camera is in for them (WaterCamera.cs).
+    rhi::RayTracingPipelineDesc mTraceWaterDesc;
+    rhi::RayTracingPipelineDesc mTraceGiWaterDesc;
+    rhi::PipelineHandle mTracePipelineWater;
+    rhi::PipelineHandle mTracePipelineGiWater;
+    renderer::LazyComputePipeline mWaterCamera;
+    // PathTracerSettings::waterBranchPass: the water kernels that leave their reflection paths to
+    // PathTracer.WaterBranch (AIR_PT_WATER_DEFER: PathTracerWaterDefer.lib, PathTracerGiWaterDefer.lib), and that pass
+    // (PathTracerWaterBranch.cs).
+    rhi::RayTracingPipelineDesc mTraceWaterDeferDesc;
+    rhi::RayTracingPipelineDesc mTraceGiWaterDeferDesc;
+    rhi::PipelineHandle mTracePipelineWaterDefer;
+    rhi::PipelineHandle mTracePipelineGiWaterDefer;
+    renderer::LazyComputePipeline mWaterBranch;
     rhi::PipelineHandle mResolvePipeline;
     // The neural coat: its parameters (ByteAddressBuffer) for the coated materials it was trained on.
     TaskSystem* mTasks = nullptr;
@@ -391,16 +514,24 @@ private:
     u32 mFrameRingSize = 0;
     std::unique_ptr<ReSTIR> mReSTIR;
     std::unique_ptr<RadianceCache> mRadianceCache;
+    std::unique_ptr<TracedIndirect> mTracedIndirect;
+    std::unique_ptr<WaterRefract> mWaterRefract;
     std::unique_ptr<VolumeMarcher> mVolumeMarcher;
     std::unique_ptr<CloudMarcher> mCloudMarcher;
     std::unique_ptr<PrimaryRaster> mRaster;
     std::unique_ptr<Grass> mGrass;
+    std::unique_ptr<HybridDirect> mHybrid;
+    HybridStatus mHybridStatus;
     bool mUsedVolumeMarch = false;
     bool mUsedCloudMarch = false;
     bool mUsedReSTIRDI = false;
     bool mUsedReSTIRGI = false;
     bool mUsedNeuralKernels = false;
+    bool mUsedWaterKernels = false;
+    bool mUsedWaterRefract = false;
     bool mUsedNrc = false;
+    bool mUsedHybridIndirect = false;
+    const char* mHybridIndirectReason = "";
 
     u32 mAccumulatedSamples = 0;
     u32 mFrameIndex = 0;

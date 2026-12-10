@@ -16,6 +16,10 @@ using namespace air::hlsl;
 AIR_CONST uint kRasterMaxViews = 5u;
 // Mesh shader thread groups per row of an indirect dispatch: a view's clusters are rows of this many.
 AIR_CONST uint kRasterGroupsX = 32768u;
+// The threads of a cluster's or a meshlet's mesh shader group (RasterClusters.hlsl, RasterClusterHalves.hlsl,
+// RasterMeshlets.hlsl), each taking a few of its vertices and triangles: groups of 128 took terrain_forest's visibility
+// passes 6% longer on an RTX 5070 (groups of 32 as long as 64).
+AIR_CONST uint kRasterMeshThreads = 64u;
 
 struct RasterView
 {
@@ -52,10 +56,38 @@ AIR_CONST uint kRasterMeshletCutout = 0x80000000u;
 // The camera's meshlets, early and late, in lists of their own (RasterMeshlets.hlsl draws them).
 AIR_CONST uint kRasterMeshletList = kRasterMaxViews + 2u;
 AIR_CONST uint kRasterMeshletLateList = kRasterMaxViews + 3u;
-// A list's entries of cutout materials (kClusterCutout clusters, kRasterMeshletCutout meshlets) fill its room from its
-// end, counted at kRasterCounts + the list, whose mesh dispatch's arguments lie there too: the opaque draw and the
-// alpha-tested one each launch their own thread groups. RasterCullConstants::counts holds 2 * kRasterCounts.
+// A list's entries of cutout materials (a cascade's kClusterCutout clusters, kRasterMeshletCutout meshlets) fill its
+// room from its end, counted at kRasterCounts + the list, whose mesh dispatch's arguments lie there too: the opaque
+// draw and the alpha-tested one each launch their own thread groups. The camera's cluster lists (0, kRasterLateList)
+// are parted by shape instead: from the start the clusters that split in halves (kClusterHalves), two thread groups
+// each of half the outputs (RasterClusterHalves.hlsl), from the end the others (RasterClusters.hlsl), of every material
+// both, for a pixel shader whose alpha test takes the triangles of cutout materials (RasterClusterIdsCutout.hlsl). (A
+// group's outputs limit how many groups run at once: at the same work, half of them took terrain_forest's visibility
+// pass 42% less time on an RTX 5070.) RasterCullConstants::counts holds 2 * kRasterCounts.
 AIR_CONST uint kRasterCounts = kRasterMaxViews + 4u;
+// The camera's clusters that split in halves a list takes at most: their thread groups within the 2^22 of a mesh
+// dispatch. The cull puts more at the list's end.
+AIR_CONST uint kRasterMaxHalves = 1u << 21u;
+// RasterCull.hlsl's dispatches: rows of kRasterGroupsX thread groups of kRasterCullThreads threads, a thread per entry
+// of the list culled, as many as it holds. (A cut's lists hold far fewer entries than their room: dispatches of the
+// room launched 131k groups each in terrain_forest, nearly all of them empty, and more than the 65535 a dimension of a
+// dispatch may hold.) RasterArgs.hlsl writes their arguments after the mesh dispatches' (2 * kRasterCounts): the early
+// pass's lists' (kRasterCullArgs + kRasterCull* below), then the late pass's (the deferred entries).
+AIR_CONST uint kRasterCullThreads = 64u;
+AIR_CONST uint kRasterCullArgs = 2u * kRasterCounts;
+AIR_CONST uint kRasterCullClusters = 0u; // the clustered meshes' camera cut (slots::kClusterDrawList)
+AIR_CONST uint kRasterCullCasters = 1u;  // their shadow cut (slots::kClusterShadowDrawList), for the cascades
+AIR_CONST uint kRasterCullTerrain = 2u;  // the terrain's cut, for the camera and the cascades
+AIR_CONST uint kRasterCullMeshlets = 3u; // the mesh instances' meshlets
+AIR_CONST uint kRasterCullSea = 4u;      // the sea's cut, for the camera alone
+AIR_CONST uint kRasterCullLateArgs = kRasterCullArgs + 5u;
+AIR_CONST uint kRasterArgsCount = kRasterCullLateArgs + 1u; // the dispatches in RasterCullConstants::args
+
+// RasterArgs.hlsl's modes (RasterCullConstants::mode): kRasterArgsDraws the mesh dispatches of lists firstView .. +
+// viewCount - 1 (from the early pass's lists, the late cull's too); kRasterArgsCull a cull's dispatch over the entries
+// of list `listCount` counts (at most `capacity`), into kRasterCullArgs + firstView.
+AIR_CONST uint kRasterArgsDraws = 0u;
+AIR_CONST uint kRasterArgsCull = 1u;
 
 // RasterCull.hlsl's modes.
 AIR_CONST uint kRasterCullFrustum = 0u; // into every view whose frustum a cluster touches
@@ -81,7 +113,7 @@ struct RasterCullConstants
     uint counts;       // RWStructuredBuffer<uint>: per list (kRasterLateList, kRasterDeferredCount)
     uint args;         // RWByteAddressBuffer: per list the mesh dispatch's group counts (RasterArgs.hlsl)
     uint firstView;    // the views culled into (and the lists RasterArgs fills): firstView .. + viewCount - 1
-    uint mode;         // kRasterCull*
+    uint mode;         // kRasterCull* (RasterArgs.hlsl: kRasterArgs*)
     uint hzb;          // Texture2D<float>: the depth pyramid (RasterHzb.hlsl); kInvalidIndex: no occlusion test
     uint hzbWidth;     // the depth's size it was built from (its mip 0 is half of it, rounded up)
     uint hzbHeight;
@@ -94,6 +126,7 @@ struct RasterCullConstants
     uint meshlets;
     uint meshletFirst;
     uint meshletCapacity;
+    uint spheres; // StructuredBuffer<float4>: per slot its cluster's sphere (slots::kClusterSlotSpheres); else groups'
 };
 
 // RasterHzb.hlsl: one mip of the depth pyramid.
@@ -116,24 +149,31 @@ struct RasterDrawConstants
     uint instances; // StructuredBuffer<InstanceData>
     uint instance;  // RasterInstance.hlsl: the scene instance drawn (SV_VertexID walks its triangles)
     uint culled;    // RasterClusters.hlsl: StructuredBuffer<uint2>, the view's clusters from `first`
-    uint first;     // a cutout draw's: its list's last entry, from which its entries run backwards
-    uint counts;    // StructuredBuffer<uint>: [view] the view's clusters ([kRasterCounts + view] a cutout draw's)
+    uint first;     // its list's first entry (a draw from the end: its last, from which its entries run backwards)
+    uint counts;    // StructuredBuffer<uint>: [view] the view's clusters ([kRasterCounts + view] a draw from the end)
     uint view;
-    uint materials;   // StructuredBuffer<MaterialData>: cutouts
-    uint textureSets; // StructuredBuffer<TextureSetData>
-    // RasterClusters.hlsl: 1 draws the clusters of cutout materials (kClusterCutout, for a pixel shader with the
-    // alpha test), 0 the others.
-    uint cutouts;
+    uint materials;        // StructuredBuffer<MaterialData>: cutouts
+    uint textureSets;      // StructuredBuffer<TextureSetData>
+    uint entries;          // the entries of its list a draw takes (kRasterEntries*)
     uint meshlets;         // StructuredBuffer<RasterMeshlet>: the mesh instances' (RasterMeshlets.hlsl)
     uint meshletVertices;  // StructuredBuffer<uint>
     uint meshletTriangles; // StructuredBuffer<uint>
+    // RasterClusters.hlsl: StructuredBuffer<ClusterSlotData>, the cut's slots (slots::kClusterSlots); kInvalidIndex
+    // without clustered meshes.
+    uint slots;
 };
 
+// RasterDrawConstants::entries (kRasterCounts): from the list's start, its opaque materials' (a cascade's clusters,
+// meshlets) or the camera's clusters that split in halves; from its end its cutouts (for a pixel shader with the
+// alpha test), or the camera's clusters that do not split, of every material.
+AIR_CONST uint kRasterEntriesStart = 0u;
+AIR_CONST uint kRasterEntriesCutouts = 1u;
+AIR_CONST uint kRasterEntriesWhole = 2u;
 #ifdef __cplusplus
 static_assert(sizeof(RasterView) == 176);
-static_assert(sizeof(RasterCullConstants) == 96);
+static_assert(sizeof(RasterCullConstants) == 100);
 static_assert(sizeof(RasterHzbConstants) == 32);
-static_assert(sizeof(RasterDrawConstants) == 112);
+static_assert(sizeof(RasterDrawConstants) == 116);
 static_assert(sizeof(RasterMeshlet) == 32);
 } // namespace air::pt::gpu
 #endif

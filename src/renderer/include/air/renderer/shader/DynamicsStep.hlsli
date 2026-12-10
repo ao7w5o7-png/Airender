@@ -5,6 +5,9 @@
 //       the first surface of the scene's static instances along the ray within tMax: its distance and its unit
 //       normal (either side)
 //   Collider LoadCollider(uint index)  the frame's colliders, kMaxColliders of them (radius 0: none)
+//   bool DynamicsWater(float3 p, float back, out float surface, out float3 flow, out float3 normal)
+//       the sea over p `back` seconds before the frame's end: its surface's height there, the water's velocity at the
+//       surface (m/s) and its unit normal; false where there is no sea
 //
 // Leaves. The air acts on a leaf as on a thin plate (quasi-steady): a normal force growing with the angle of attack,
 // acting at a centre of pressure a quarter chord upstream of the middle at grazing incidence and at the middle
@@ -14,6 +17,11 @@
 // of its rim, settles flat on whichever side is down, and slides against Coulomb friction: it stirs once the air's
 // drag beats friction, which takes a stronger wind for a flat leaf than for a curled one. A leaf lying still sleeps
 // (no step, no ray) until the air at it or a collider near it could move it again.
+//
+// Water. A leaf that comes down on the sea floats (its buoyancy and the surface's tension hold it up): it lies flat on
+// the waves, the water carries it along (the viscous drag under it) and the wind pushes it at a few percent of its
+// speed; it never sleeps there, and strands where the ground under it rises out of the water. A ball floats as deep as
+// its weight needs (the buoyancy of its part under the surface), the water's drag on that part taking it along.
 #ifndef AIR_RENDERER_DYNAMICS_STEP_HLSLI
 #define AIR_RENDERER_DYNAMICS_STEP_HLSLI
 
@@ -47,6 +55,10 @@ AIR_CONST float kWalkerStride = 1.4f;  // metres per cycle: each foot steps 0.7 
 AIR_CONST float kWalkerFootRadius = 0.045f;
 AIR_CONST float kWalkerFootLift = 0.08f;
 AIR_CONST float kWalkerFeetApart = 0.11f; // either side of the hips
+AIR_CONST float kWaterDensity = 1025.0f;  // sea water, kg per cubic metre
+AIR_CONST float kLeafWaterDrag = 4.0f;    // per second: how fast a floating leaf takes the water's motion
+AIR_CONST float kWindDrift = 0.03f;       // a floating body drifts at this share of the wind's speed
+AIR_CONST float kBallWaterDrag = 0.5f;    // a sphere's drag coefficient in water
 
 AIR_INLINE uint DynamicsHash(uint x)
 {
@@ -358,8 +370,69 @@ AIR_INLINE bool LeafSupport(LeafState s, LeafBody b, float above, float below, b
     return hit;
 }
 
+// The colliders' push on a leaf at the end of a substep: off their surfaces and dragged along, tumbling.
+AIR_INLINE void LeafColliders(AIR_INOUT(LeafState) s, LeafBody b, float back, float dt)
+{
+    for (uint i = 0u; i < kMaxColliders; ++i)
+    {
+        Collider c = LoadCollider(i);
+        if (c.radius <= 0.0f)
+        {
+            continue;
+        }
+        c = ColliderAt(c, back - dt);
+        float3 centre = ClosestOnSegment(c.a, c.b, s.position);
+        float3 d = s.position - centre;
+        float distance = length(d);
+        float reach = c.radius + 0.25f * b.extent;
+        if (distance < reach)
+        {
+            float3 outward = distance > 1e-5f ? d / distance : float3(0.0f, 1.0f, 0.0f);
+            s.position = centre + outward * reach;
+            float3 relative = s.velocity - c.velocity;
+            float vn = dot(relative, outward);
+            if (vn < 0.0f)
+            {
+                relative = relative - outward * (1.3f * vn);
+                relative = relative - (relative - outward * dot(relative, outward)) * 0.3f;
+                s.velocity = LimitLength(c.velocity + relative, kMaxBodySpeed);
+                float3 push = cross(outward, c.velocity - relative);
+                s.spin = LimitLength(s.spin + push * ((1.0f + 2.0f * b.chance) / b.extent), kMaxBodySpin);
+            }
+        }
+    }
+}
+
+// A substep of a leaf afloat on the sea, whose surface at it lies at `surface` (moving at `flow`, its normal `up`): it
+// takes the water's motion at kLeafWaterDrag a second and drifts at kWindDrift of the wind, lies on the surface, and
+// turns flat on the waves as on the ground (critically damped), its spin about the normal slowed.
+AIR_INLINE void LeafFloat(AIR_INOUT(LeafState) s, LeafBody b, WindData wind, float back, float dt, float surface,
+                          float3 flow, float3 up)
+{
+    float3 air = DynamicsAir(wind, s.position, b.layer + 0.01f, back);
+    float3 target = flow + float3(air.x, 0.0f, air.z) * kWindDrift;
+    float k = kLeafWaterDrag * dt / (1.0f + kLeafWaterDrag * dt);
+    s.velocity = float3(s.velocity.x + (target.x - s.velocity.x) * k, flow.y,
+                        s.velocity.z + (target.z - s.velocity.z) * k);
+    s.position = s.position + s.velocity * dt;
+    s.position.y = surface + flow.y * dt + 0.5f * b.layer;
+    float3 ex = QuatRotate(s.orientation, float3(1.0f, 0.0f, 0.0f));
+    float3 n = QuatRotate(s.orientation, float3(0.0f, 1.0f, 0.0f));
+    float3 ez = QuatRotate(s.orientation, float3(0.0f, 0.0f, 1.0f));
+    float3 w = float3(dot(s.spin, ex), dot(s.spin, n), dot(s.spin, ez));
+    float3 away = dot(n, up) >= 0.0f ? n : -n;
+    float3 axis = cross(away, up);
+    float pull = b.mass * kGravity * 0.5f;
+    float3 omega2 = float3(pull * b.halfWidth, 0.0f, pull * b.halfLength) / b.inertia;
+    w.x = (w.x + omega2.x * dot(axis, ex) * dt) / (1.0f + 2.0f * sqrt(omega2.x) * dt);
+    w.z = (w.z + omega2.z * dot(axis, ez) * dt) / (1.0f + 2.0f * sqrt(omega2.z) * dt);
+    w.y = w.y / (1.0f + 4.0f * dt);
+    s.spin = LimitLength(ex * w.x + n * w.y + ez * w.z, kMaxBodySpin);
+    s.orientation = QuatIntegrate(s.orientation, s.spin, dt);
+}
+
 // One substep of an awake leaf: `back` seconds before the frame's end, for `dt` seconds; `near`: it ended the last one
-// on the ground. Returns whether it ended this one on the ground.
+// on the ground. Returns whether it ended this one on the ground; afloat (kBodyAfloat) it is not.
 AIR_INLINE bool LeafSubstep(AIR_INOUT(LeafState) s, LeafBody b, WindData wind, float time, float back, float dt,
                             bool near)
 {
@@ -372,6 +445,19 @@ AIR_INLINE bool LeafSubstep(AIR_INOUT(LeafState) s, LeafBody b, WindData wind, f
     {
         hasGround = LeafSupport(s, b, above, 0.6f, hasGround, ground, up, height);
     }
+    // On or under the sea where the ground lies below it: afloat.
+    float surface = 0.0f;
+    float3 flow = float3(0.0f, 0.0f, 0.0f);
+    float3 waterUp = float3(0.0f, 1.0f, 0.0f);
+    if (DynamicsWater(s.position, back, surface, flow, waterUp) && s.position.y <= surface + b.layer + 0.002f &&
+        (!hasGround || ground.y < surface - 0.25f * b.layer))
+    {
+        LeafFloat(s, b, wind, back, dt, surface, flow, waterUp);
+        LeafColliders(s, b, back, dt);
+        s.flags |= kBodyAfloat;
+        return false;
+    }
+    s.flags &= ~kBodyAfloat;
     float3 arm;
     bool touching = hasGround && LeafDepth(b, s.position, s.orientation, ground, up, arm) > -0.002f;
 
@@ -465,34 +551,7 @@ AIR_INLINE bool LeafSubstep(AIR_INOUT(LeafState) s, LeafBody b, WindData wind, f
     }
 
     // The colliders: pushed off their surfaces and dragged along, tumbling.
-    for (uint i = 0u; i < kMaxColliders; ++i)
-    {
-        Collider c = LoadCollider(i);
-        if (c.radius <= 0.0f)
-        {
-            continue;
-        }
-        c = ColliderAt(c, back - dt);
-        float3 centre = ClosestOnSegment(c.a, c.b, s.position);
-        float3 d = s.position - centre;
-        float distance = length(d);
-        float reach = c.radius + 0.25f * b.extent;
-        if (distance < reach)
-        {
-            float3 outward = distance > 1e-5f ? d / distance : float3(0.0f, 1.0f, 0.0f);
-            s.position = centre + outward * reach;
-            float3 relative = s.velocity - c.velocity;
-            float vn = dot(relative, outward);
-            if (vn < 0.0f)
-            {
-                relative = relative - outward * (1.3f * vn);
-                relative = relative - (relative - outward * dot(relative, outward)) * 0.3f;
-                s.velocity = LimitLength(c.velocity + relative, kMaxBodySpeed);
-                float3 push = cross(outward, c.velocity - relative);
-                s.spin = LimitLength(s.spin + push * ((1.0f + 2.0f * b.chance) / b.extent), kMaxBodySpin);
-            }
-        }
-    }
+    LeafColliders(s, b, back, dt);
     return contact;
 }
 
@@ -543,8 +602,9 @@ AIR_INLINE void LeafFrameStep(AIR_INOUT(LeafState) s, LeafBody b, WindData wind,
     {
         float back = frame - dt * float(k + 1u);
         contact = LeafSubstep(s, b, wind, frameTime - back, back + dt, dt, contact);
-        touched = touched || contact;
+        touched = touched || contact || (s.flags & kBodyAfloat) != 0u;
     }
+    bool afloat = (s.flags & kBodyAfloat) != 0u;
     s.flags = contact ? (s.flags | kBodyContact) : (s.flags & ~kBodyContact);
     // Lying still: on the ground, slow and hardly spinning; or, where nothing stirs it, touching the ground slower than
     // kLeafSettleSpeed or not moving at all, whatever its velocity; and there a jolt or a hop up to twice as fast
@@ -554,9 +614,9 @@ AIR_INLINE void LeafFrameStep(AIR_INOUT(LeafState) s, LeafBody b, WindData wind,
     float3 moved = s.position - start;
     float speed2 = dot(s.velocity, s.velocity);
     float settle2 = kLeafSettleSpeed * kLeafSettleSpeed;
-    bool resting = (contact && speed2 < 0.04f * 0.04f && dot(s.spin, s.spin) < 0.8f * 0.8f) ||
-                   (!stirred && ((touched && speed2 < settle2) || dot(moved, moved) < 1e-6f));
-    bool jolting = !stirred && s.still > 0.0f && speed2 < 4.0f * settle2 &&
+    bool resting = !afloat && ((contact && speed2 < 0.04f * 0.04f && dot(s.spin, s.spin) < 0.8f * 0.8f) ||
+                               (!stirred && ((touched && speed2 < settle2) || dot(moved, moved) < 1e-6f)));
+    bool jolting = !afloat && !stirred && s.still > 0.0f && speed2 < 4.0f * settle2 &&
                    dot(moved, moved) < 4.0f * settle2 * frame * frame;
     // `still` counts the seconds it has lain still, and those it has been in the air below zero.
     if (resting)
@@ -608,7 +668,8 @@ AIR_INLINE float4 QuatBetween(float3 a, float3 b)
 
 // A dropped leaf (kLeafPlace) put on the first surface below it (LeafSupport), lying flat on it on the side it was:
 // asleep where its friction holds it, else awake to slide off; lost without one within its reach (`still` until then:
-// a leaf scattered past an edge, which a ray from it would find on a valley floor 80 m down).
+// a leaf scattered past an edge, which a ray from it would find on a valley floor 80 m down). Over the sea it is put on
+// the water, afloat (awake).
 AIR_INLINE void LeafPlace(AIR_INOUT(LeafState) s, LeafBody b)
 {
     float reach = s.still > 0.0f ? s.still : 200.0f;
@@ -619,7 +680,24 @@ AIR_INLINE void LeafPlace(AIR_INOUT(LeafState) s, LeafBody b)
     float3 ground;
     float3 up;
     float height;
-    if (!LeafSupport(s, b, 0.0f, reach, LeafGround(s.position, 0.0f, reach, ground, up, height), ground, up, height))
+    bool supported =
+        LeafSupport(s, b, 0.0f, reach, LeafGround(s.position, 0.0f, reach, ground, up, height), ground, up, height);
+    float surface = 0.0f;
+    float3 flow = float3(0.0f, 0.0f, 0.0f);
+    float3 waterUp = float3(0.0f, 1.0f, 0.0f);
+    if (DynamicsWater(s.position, 0.0f, surface, flow, waterUp) && surface < s.position.y &&
+        (!supported || ground.y < surface))
+    {
+        float3 normal = QuatRotate(s.orientation, float3(0.0f, 1.0f, 0.0f));
+        float3 away = dot(normal, waterUp) >= 0.0f ? normal : -normal;
+        s.orientation = QuatMul(QuatBetween(away, waterUp), s.orientation);
+        s.position.y = surface + 0.5f * b.layer;
+        s.velocity = flow;
+        s.flags = (s.flags | kBodyAfloat) & ~(kBodyContact | kBodyAsleep);
+        s.still = 0.0f;
+        return;
+    }
+    if (!supported)
     {
         s.flags |= kBodyLost | kBodyAsleep;
         return;
@@ -669,15 +747,32 @@ AIR_INLINE bool LeafReseat(AIR_INOUT(LeafState) s, LeafBody b)
 // Balls
 // ---------------------------------------------------------------------------------------------------------------
 
-// One substep of a ball of mass m: gravity and the air's drag, its motion, then the scene around it (probed along the
-// axes and its motion), bouncing, sliding and rolling.
-AIR_INLINE void BallSubstep(AIR_INOUT(BallState) s, float mass, WindData wind, float dt)
+// One substep of a ball of mass m, `back` seconds before the frame's end: gravity and the air's drag, on the sea the
+// buoyancy of its part under the surface and the water's drag on it (implicit: a light ball takes the water's motion
+// at once), its motion, then the scene around it (probed along the axes and its motion), bouncing, sliding and rolling.
+AIR_INLINE void BallSubstep(AIR_INOUT(BallState) s, float mass, WindData wind, float back, float dt)
 {
     float r = s.radius;
     float3 air = WindVelocity(wind, s.position, r);
     float3 relative = air - s.velocity;
     float3 drag = relative * (0.5f * kAirDensity * 0.47f * 3.14159265f * r * r * length(relative));
     s.velocity = LimitLength(s.velocity + (drag / mass + float3(0.0f, -kGravity, 0.0f)) * dt, kMaxBodySpeed);
+    float surface = 0.0f;
+    float3 flow = float3(0.0f, 0.0f, 0.0f);
+    float3 waterUp = float3(0.0f, 1.0f, 0.0f);
+    s.flags &= ~kBodyAfloat;
+    if (DynamicsWater(s.position, back, surface, flow, waterUp) && surface > s.position.y - r)
+    {
+        float h = min(surface - (s.position.y - r), 2.0f * r); // how deep it lies in the water
+        float volume = 3.14159265f * h * h * (3.0f * r - h) / 3.0f;
+        float wet = 3.14159265f * (h < r ? h * (2.0f * r - h) : r * r); // its wetted cross-section
+        s.velocity.y += kWaterDensity * kGravity * volume / mass * dt;
+        float3 inWater = s.velocity - flow - float3(air.x, 0.0f, air.z) * kWindDrift;
+        float c = 0.5f * kWaterDensity * kBallWaterDrag * wet / mass;
+        s.velocity = s.velocity - inWater + inWater / (1.0f + c * length(inWater) * dt);
+        s.spin = s.spin / (1.0f + 3.0f * dt * h / r);
+        s.flags |= kBodyAfloat;
+    }
     float3 from = s.position;
     s.position = s.position + s.velocity * dt;
     s.orientation = QuatIntegrate(s.orientation, s.spin, dt);
@@ -754,7 +849,7 @@ AIR_INLINE void BallFrameStep(AIR_INOUT(BallState) s, float mass, WindData wind,
     }
     for (uint k = 0u; k < substeps; ++k)
     {
-        BallSubstep(s, mass, wind, dt);
+        BallSubstep(s, mass, wind, dt * float(substeps - 1u - k), dt);
     }
     bool resting = (s.flags & kBodyContact) != 0u && dot(s.velocity, s.velocity) < 0.03f * 0.03f;
     s.still = resting ? s.still + dt * float(substeps) : 0.0f;

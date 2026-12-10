@@ -38,10 +38,12 @@ struct SkyTable
     gpu::SkyData data{};         // all zero: without a physical sky only the sun and the uniform radiance are set
     std::vector<float> radiance; // data.width * data.height texels, 3 floats each (linear sRGB, nits)
     // Aerial perspective (SkyShared.h): aerialWidth * aerialHeight * data.aerialSlices RGBA16F texels
-    // each, x fastest; empty without a physical sky.
+    // each, x fastest; empty without a physical sky. aerialMultiple: the part of aerialInscatter the air
+    // scattered more than once (its light from the whole sky), at most aerialInscatter channel by channel.
     u32 aerialWidth = 0;
     u32 aerialHeight = 0;
     std::vector<u16> aerialInscatter;
+    std::vector<u16> aerialMultiple;
     std::vector<u16> aerialTransmittance;
 };
 

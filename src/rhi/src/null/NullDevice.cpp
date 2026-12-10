@@ -132,6 +132,9 @@ struct NullAccelStruct
     OpacityMicromapArrayDesc omm;
     u32 built = 0;
     std::vector<std::string> problems;
+    // A TLAS's instances in its last build anew (kNotBuilt: none yet), which a refit must take (atomic_ref).
+    static constexpr u32 kNotBuilt = 0xFFFFFFFFu;
+    u32 tlasInstances = kNotBuilt;
 };
 
 struct NullPipeline
@@ -209,6 +212,7 @@ public:
     {
         AIR_CHECK(mPipeline.IsValid(), "Dispatch without pipeline");
         Record(std::format("Dispatch {}x{}x{}", x, y, z));
+        CheckGroupCounts("Dispatch", x, y, z);
     }
     void DispatchIndirect(BufferHandle args, u64 offset) override;
     void DispatchRays(u32 w, u32 h, u32 d) override
@@ -220,7 +224,7 @@ public:
     void BuildOpacityMicromapArray(AccelStructHandle array, BufferHandle scratch) override;
     void BuildTlas(AccelStructHandle tlas, std::span<const TlasInstance> instances, BufferHandle scratch) override;
     void BuildTlasFromBuffer(AccelStructHandle tlas, BufferHandle instances, u64 offset, u32 count,
-                             BufferHandle scratch) override;
+                             BufferHandle scratch, bool refit) override;
     void ExecuteClusterOperations(std::span<const ClusterOperation> operations) override;
     void CheckClusterTemplates(const ClusterOperation& op, std::vector<std::string>& problems,
                                std::vector<StateRequirement>& requirements,
@@ -281,6 +285,7 @@ private:
     bool mRenderingDepth = false;
     // A raster command's pipeline must match the bound targets.
     void CheckRasterCommand(const char* command);
+    void CheckGroupCounts(const char* command, u32 x, u32 y, u32 z);
     void ValidateRegularTlas(const char* command, AccelStructHandle tlas);
     std::vector<RecordedCommand> mCommands;
 };
@@ -329,7 +334,7 @@ public:
         mCaps.linearAlgebra = true; // likewise for the matrix conversions of neural network passes
         mCaps.clusteredGeometry = desc.clusteredGeometry; // and the cluster operations' arguments and states
         mCaps.opacityMicromaps = desc.opacityMicromaps;   // and the micromaps' inputs and links
-        mCaps.meshShaders = true;                         // and raster passes of mesh pipelines
+        mCaps.meshShaders = desc.meshShaders;             // and raster passes of mesh pipelines
         mCaps.bindless = true;
         mCaps.rebar = true;
         mCaps.dedicatedVideoMemory = 8ull << 30;
@@ -1256,6 +1261,31 @@ public:
         NullBuffer* b = mBuffers.Get(handle);
         return b ? std::format("buf '{}'", b->desc.debugName) : "buf <invalid>";
     }
+    // A TLAS's build of `count` instances, anew or (`refit`) a refit of its last build anew: the problem with a refit
+    // that does not take as many instances or of a TLAS that allows none (TlasDesc::allowUpdate), else empty.
+    std::string BuildRegularTlas(AccelStructHandle handle, u32 count, bool refit)
+    {
+        NullAccelStruct* as = mAccelStructs.Get(handle);
+        AIR_CHECK(as && as->isTlas, "{} is not a TLAS", Describe(handle));
+        std::atomic_ref<u32> built(as->tlasInstances);
+        if (!refit)
+        {
+            built.store(count);
+            return {};
+        }
+        if (!as->tlas.allowUpdate)
+        {
+            return std::format("a refit of {}, which allows none (TlasDesc::allowUpdate)", Describe(handle));
+        }
+        if (built.load() != count)
+        {
+            return built.load() == NullAccelStruct::kNotBuilt
+                       ? std::format("a refit of {}, never built anew", Describe(handle))
+                       : std::format("a refit of {} instances of {}, built anew with {}", count, Describe(handle),
+                                     built.load());
+        }
+        return {};
+    }
     bool IsPartitionedTlas(AccelStructHandle handle)
     {
         const NullAccelStruct* as = mAccelStructs.Get(handle);
@@ -1749,12 +1779,27 @@ void NullCommandList::Draw(u32 vertexCount, u32 instanceCount, u32 firstVertex, 
     Record(std::format("Draw {} vertices x{} from {} instance {}", vertexCount, instanceCount, firstVertex,
                        firstInstance));
 }
+// D3D12's limits on a dispatch's thread groups: 65535 in each dimension (a mesh dispatch's also 2^22 in all). Drivers
+// need not check them: one ran compute dispatches of 131k groups in a dimension.
+void NullCommandList::CheckGroupCounts(const char* command, u32 x, u32 y, u32 z)
+{
+    const bool mesh = std::string_view(command) == "DispatchMesh";
+    if (std::max({x, y, z}) > 65535u || (mesh && u64(x) * y * z > (1u << 22)))
+    {
+        const std::string message = std::format(
+            "VALIDATION: {} {}x{}x{} with pipeline '{}': more thread groups than {}", command, x, y, z,
+            mDevice.Pipeline(mPipeline)->name, mesh ? "65535 in a dimension or 2^22 in all" : "65535 in a dimension");
+        AIR_LOG(Error, "NullRHI", "{}", message);
+        Record(message);
+    }
+}
 void NullCommandList::DispatchMesh(u32 x, u32 y, u32 z)
 {
     CheckRasterCommand("DispatchMesh");
     AIR_CHECK(mDevice.Pipeline(mPipeline)->mesh, "DispatchMesh with vertex pipeline '{}'",
               mDevice.Pipeline(mPipeline)->name);
     Record(std::format("DispatchMesh {}x{}x{}", x, y, z));
+    CheckGroupCounts("DispatchMesh", x, y, z);
 }
 void NullCommandList::DispatchMeshIndirect(BufferHandle args, u64 offset)
 {
@@ -1834,6 +1879,7 @@ void NullCommandList::BuildTlas(AccelStructHandle tlas, std::span<const TlasInst
     Record(std::format("BuildTlas {} instances {} scratch {}", mDevice.Describe(tlas), instances.size(),
                        mDevice.Describe(scratch)));
     ValidateRegularTlas("BuildTlas", tlas);
+    mDevice.BuildRegularTlas(tlas, u32(instances.size()), false);
     // Instances that force no opacity leave it to their BLAS (its opacity micromaps), which must have something there.
     std::vector<std::string> problems;
     for (size_t i = 0; i < instances.size(); ++i)
@@ -1855,18 +1901,25 @@ void NullCommandList::BuildTlas(AccelStructHandle tlas, std::span<const TlasInst
     }
 }
 void NullCommandList::BuildTlasFromBuffer(AccelStructHandle tlas, BufferHandle instances, u64 offset, u32 count,
-                                          BufferHandle scratch)
+                                          BufferHandle scratch, bool refit)
 {
     const BufferDesc* desc = mDevice.GetBufferDesc(instances);
     AIR_CHECK(desc, "BuildTlasFromBuffer: invalid instance buffer");
     AIR_CHECK(offset % 16 == 0 && offset + u64(count) * kTlasInstanceBytes <= desc->size,
               "BuildTlasFromBuffer: {} does not hold {} instances at offset {}", mDevice.Describe(instances), count,
               offset);
-    Record(std::format("BuildTlasFromBuffer {} instances {} from {}+{} scratch {}", mDevice.Describe(tlas), count,
-                       mDevice.Describe(instances), offset, mDevice.Describe(scratch)),
+    Record(std::format("BuildTlasFromBuffer {} instances {} from {}+{} scratch {}{}", mDevice.Describe(tlas), count,
+                       mDevice.Describe(instances), offset, mDevice.Describe(scratch), refit ? " refit" : ""),
            {},
            {{.access = Access::SRVCompute, .buffer = instances}, {.access = Access::UAVCompute, .buffer = scratch}});
     ValidateRegularTlas("BuildTlasFromBuffer", tlas);
+    const std::string problem = mDevice.BuildRegularTlas(tlas, count, refit);
+    if (!problem.empty())
+    {
+        const std::string message = std::format("VALIDATION: BuildTlasFromBuffer: {}", problem);
+        AIR_LOG(Error, "NullRHI", "{}", message);
+        Record(message);
+    }
 }
 // A partitioned TLAS changes only by BuildPartitionedTlas: a build anew over it would leave its partitions behind.
 void NullCommandList::ValidateRegularTlas(const char* command, AccelStructHandle tlas)

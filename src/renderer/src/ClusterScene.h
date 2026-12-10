@@ -28,6 +28,7 @@
 // A resident cluster's slot is its CLAS's geometry index: the path tracer reads its triangle from the
 // slot table and the geometry pool (InstanceData::flags & kInstanceClustered).
 
+#include "TlasRefits.h"
 #include "air/core/RangeAllocator.h"
 #include "air/core/TaskSystem.h"
 #include "air/rdg/RenderGraph.h"
@@ -54,9 +55,9 @@ namespace air::renderer
 InstanceBounds ClusterInstanceBounds(const ClusteredMesh& mesh, const ClusterInstance& instance);
 
 // The regular instances' places after the render origin moved, kept until a frame's graph writes them (ClusterScene,
-// DynamicScene and TerrainScene hold them for the TLAS each builds): writes the TLAS instances of `ranges` (first,
-// count) from `moves` into `descs` and those of their InstanceData that `data` holds (the scene's first) into
-// `instances`, then clears the three.
+// DynamicScene and SurfaceTlas, the terrain's and the sea's, hold them for the TLAS each builds): writes the TLAS
+// instances of `ranges` (first, count) from `moves` into `descs` and those of their InstanceData that `data` holds (the
+// scene's first) into `instances`, then clears the three.
 void UploadRegularMoves(rdg::RenderGraph& graph, rdg::BufferRef descs, rdg::BufferRef instances,
                         std::vector<gpu::InstanceData>& data, std::vector<u8>& moves,
                         std::vector<std::pair<u32, u32>>& ranges);
@@ -176,6 +177,7 @@ public:
         u32 detailGridIndex = 0;
         u64 detailVersion = 0;
         rdg::BufferRef terrainBlas;
+        rdg::BufferRef oceanBlas; // the sea's, as the terrain's (OceanScene)
     };
     void AddFramePasses(FrameContext& context, const std::filesystem::path& shaderRoot, const DynamicInput& dynamic);
     bool CoarseReady() const { return mStats.coarseReady; }
@@ -201,14 +203,13 @@ private:
         u32 firstSlot = ~0u;
         u64 geometryOffset = RangeAllocator::kFailed;
         u64 clasOffset = RangeAllocator::kFailed;
-        u64 clasBytes = 0;
-        u64 sizingFrame = 0;        // the frame whose readback holds its CLAS sizes
-        u32 sizingIndex = 0;        // its first cluster's entry in them
-        u32 lastNeeded = 0;         // frame
-        u32 builtFrame = ~0u;       // the frame its CLAS build was taken into (resident at its end)
-        u32 requestFrame = 0;       // the frame its load started (ClusterStats' latency)
-        std::vector<u8> geometry;   // Read: its vertices and triangles
-        std::vector<u32> clasSizes; // per cluster, 128-byte aligned: its CLAS at clasOffset + the sum of those before
+        u64 clasBytes = 0;        // its clusters' CLAS (mSlotClasSizes), once their sizes arrived
+        u64 sizingFrame = 0;      // the frame whose readback holds its CLAS sizes
+        u32 sizingIndex = 0;      // its first cluster's entry in them
+        u32 lastNeeded = 0;       // frame
+        u32 builtFrame = ~0u;     // the frame its CLAS build was taken into (resident at its end)
+        u32 requestFrame = 0;     // the frame its load started (ClusterStats' latency)
+        std::vector<u8> geometry; // Read: its vertices and triangles
     };
     struct ReadBatch // groups a Background task reads
     {
@@ -337,6 +338,7 @@ private:
     rhi::BufferHandle mRootTable;         // uint
     rhi::BufferHandle mInstanceTable;     // ClusterInstanceData
     rhi::BufferHandle mSlotTable;         // ClusterSlotData
+    rhi::BufferHandle mSlotSpheres;       // float4 per slot: its cluster's sphere (slots::kClusterSlotSpheres)
     rhi::BufferHandle mGeometryPool;      // ByteAddressBuffer: ClusterVertex, uint8 triangles
     rhi::BufferHandle mClasPool;          // CLAS
     rhi::BufferHandle mBlas;              // the frame's arena: cluster BLAS of instances without a block that fits
@@ -376,6 +378,7 @@ private:
     // every level of detail (2 float4 each), the operations' arguments and entries (and their count, at byte 48).
     bool mPartitioned = false;
     bool mTlasBuilt = false; // its first (initial) build is done
+    TlasRefits mTlasRefits;  // the TLAS built anew (not partitioned)
     rhi::BufferHandle mTlasPartitions;
     rhi::BufferHandle mTlasBounds;
     rhi::BufferHandle mTlasWrites;
@@ -393,6 +396,10 @@ private:
     RangeAllocator mGeometryAllocator;
     RangeAllocator mClasAllocator;
     RangeAllocator mSlotAllocator;
+    // Per slot, its cluster's CLAS bytes (128-byte aligned) once its group's sizes arrived: a group's CLAS follow one
+    // another from its clasOffset in its clusters' order (a vector per group sized was an allocation each, hundreds a
+    // streaming frame). As long as the highest slot sized.
+    std::vector<u32> mSlotClasSizes;
     std::unique_ptr<ClusterBlasPool> mBlasBlocks;
     std::vector<gpu::ClusterBlasRecord> mBlasRecordsCpu; // what mBlasRecords holds once the frame's records are written
     // ClusterSettings::validate: what each instance's block was last built from (its picks' slots, sorted, and their
@@ -434,7 +441,21 @@ private:
     std::array<double, 4096> mFrameSeconds{};
     std::chrono::steady_clock::time_point mStartTime = std::chrono::steady_clock::now();
     std::vector<u32> mToBuild; // Sizing groups whose sizes arrived: their CLAS are built this frame
-    std::vector<u8> mRecords;  // this frame's table records
+    // A frame's CLAS builds: the groups, their clusters' CLAS addresses in the groups' order, and the groups left for
+    // a later frame; kept from frame to frame, as the requests, uploads and groups sized (a streaming frame built
+    // hundreds of groups, each with a list of its own).
+    struct ClasBuild
+    {
+        u32 group = 0;
+        u32 firstAddress = 0; // in mClasBuildAddresses
+        u32 addressCount = 0;
+    };
+    std::vector<ClasBuild> mClasBuilds;
+    std::vector<u64> mClasBuildAddresses;
+    std::vector<u32> mBuildsWaiting;
+    std::vector<u32> mWanted;
+    std::vector<u32> mSizing;
+    std::vector<u8> mRecords; // this frame's table records
     u32 mRecordCount = 0;
     u32 mRequestedLastFeedback = 0;
     float mLodScale = 1.0f; // ClusterStats::lodScale

@@ -399,6 +399,83 @@ TEST(RenderGraph_AsyncComputeHandsOverGraphicsOnlyStates)
     EXPECT(!HasValidationErrors(lines));
 }
 
+// A queue that waits for a fence value nobody has submitted yet hangs the GPU, or a debug layer that orders the queues
+// on the CPU inside ExecuteCommandLists: the Null device reports such a wait.
+TEST(RenderGraph_NullDeviceReportsWaitsOnUnsubmittedFences)
+{
+    Fixture f;
+    f.device->QueueWait(QueueType::Graphics, QueueType::Compute, 1);
+    EXPECT(Contains(f.device->TakeCapturedCommands(), "which was never submitted"));
+}
+
+// The hybrid frame's schedule (docs/architecture.md §8.34): a raster pass, compute passes that read what it drew and
+// keep a history, then the trace and the composition on the graphics queue; the compute passes on the graphics queue or
+// on the compute queue. Over two frames, every wait names a fence value already submitted.
+TEST(RenderGraph_HybridScheduleWaitsOnlyForSubmittedWork)
+{
+    for (const bool async : {false, true})
+    {
+        Fixture f;
+        TextureHandle history = f.device->CreateTexture(UavTexture("History"));
+        const PassFlags flags = async ? PassFlags::Compute | PassFlags::AsyncCompute : PassFlags::Compute;
+        for (int frame = 0; frame < 2; ++frame)
+        {
+            RenderGraph graph(*f.device);
+            const Access rest = frame == 0 ? Access::None : Access::SRVCompute;
+            TextureRef out = graph.ImportTexture(f.output, rest, Access::SRVCompute);
+            TextureRef kept = graph.ImportTexture(history, rest, Access::SRVCompute);
+            TextureDesc desc = UavTexture("Visibility");
+            desc.usage = desc.usage | TextureUsage::RenderTarget;
+            TextureRef visibility = graph.CreateTexture(desc);
+            TextureRef sun = graph.CreateTexture(UavTexture("Sun"));
+            TextureRef rays = graph.CreateTexture(UavTexture("Rays"));
+            graph.AddPass(
+                "Visibility", PassFlags::Raster, [&](PassBuilder& b) { b.Write(visibility, Access::RenderTarget); },
+                [](PassContext&) {});
+            graph.AddPass(
+                "Surfaces", flags,
+                [&](PassBuilder& b)
+                {
+                    b.Read(visibility, Access::SRVCompute);
+                    b.Write(sun, Access::UAVCompute);
+                    b.Write(kept, Access::UAVCompute);
+                },
+                f.Dispatch());
+            graph.AddPass(
+                "SunRays", flags,
+                [&](PassBuilder& b)
+                {
+                    b.Read(sun, Access::SRVCompute);
+                    b.Read(kept, Access::SRVCompute);
+                    b.Write(rays, Access::UAVCompute);
+                },
+                f.Dispatch());
+            graph.AddPass(
+                "Trace", PassFlags::Compute,
+                [&](PassBuilder& b)
+                {
+                    b.Read(visibility, Access::SRVCompute);
+                    b.Write(out, Access::UAVCompute);
+                },
+                f.Dispatch());
+            graph.AddPass(
+                "Compose", PassFlags::Compute,
+                [&](PassBuilder& b)
+                {
+                    b.Read(rays, Access::SRVCompute);
+                    b.Write(out, Access::UAVCompute);
+                },
+                f.Dispatch());
+            graph.Execute();
+        }
+        const auto lines = f.device->TakeCapturedCommands();
+        EXPECT(!HasValidationErrors(lines));
+        EXPECT(Contains(lines, "[Graphics] Wait Compute fence") == async);
+        EXPECT(Contains(lines, "[Compute] Wait Graphics fence") == async);
+        f.device->DestroyTexture(history);
+    }
+}
+
 // Write after read across queues: a graphics pass overwriting what an async pass reads waits for it.
 TEST(RenderGraph_GraphicsWaitsForAsyncReader)
 {
@@ -1022,4 +1099,25 @@ TEST(NullDevice_ValidatesCrossQueueUse)
 
     submit(QueueType::Compute, Barrier::Tex(f.output, Access::UAVCompute, Access::RenderTarget));
     EXPECT(Contains(f.device->TakeCapturedCommands(), "does not support"));
+}
+
+// A dispatch holds at most 65535 thread groups in each dimension (D3D12's limit, which drivers need not check): the
+// Null device reports more.
+TEST(NullDevice_ValidatesDispatchGroupCounts)
+{
+    Fixture f;
+    auto dispatch = [&](u32 x, u32 y, u32 z)
+    {
+        auto cmd = f.device->CreateCommandList(QueueType::Graphics);
+        cmd->Begin();
+        cmd->SetPipeline(f.pso);
+        cmd->Dispatch(x, y, z);
+        cmd->End();
+        CommandList* lists[] = {cmd.get()};
+        f.device->Submit(QueueType::Graphics, lists);
+        return f.device->TakeCapturedCommands();
+    };
+    EXPECT(!HasValidationErrors(dispatch(65535, 65535, 1)));
+    EXPECT(Contains(dispatch(131072, 1, 1), "more thread groups than 65535 in a dimension"));
+    EXPECT(Contains(dispatch(1, 1, 65536), "more thread groups than 65535 in a dimension"));
 }

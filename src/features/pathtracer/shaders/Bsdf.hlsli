@@ -356,7 +356,8 @@ float3 SampleBaseDirection(BsdfContext c, float uLobe, float2 u)
 // --- The coat's interface -------------------------------------------------------------------------
 // A rough dielectric (GGX, visible normal sampling) of index eta seen from either side, as pbrt-v4's
 // DielectricBxDF: z > 0 is outside, values are f without the cosine, and `radiance` selects the
-// transport mode (importance: without the 1 / eta'^2 of radiance crossing into another medium).
+// transport mode (importance: without the 1 / eta'^2 of radiance crossing into another medium). The coat
+// passes kCoatIor; water (Water.hlsli) its own index.
 
 AIR_CONST uint kInterfaceReflection = 1u;
 AIR_CONST uint kInterfaceTransmission = 2u;
@@ -414,15 +415,15 @@ bool InterfaceHalfVector(float3 wo, float3 wi, float eta, AIR_OUT(float3) wm, AI
     return dot(wm, wi) * wi.z >= 0.0f && dot(wm, wo) * wo.z >= 0.0f;
 }
 
-float EvaluateInterface(float3 wo, float3 wi, float alpha, bool radiance)
+float EvaluateInterface(float3 wo, float3 wi, float alpha, float eta, bool radiance)
 {
     float3 wm;
     float etap;
-    if (!InterfaceHalfVector(wo, wi, kCoatIor, wm, etap))
+    if (!InterfaceHalfVector(wo, wi, eta, wm, etap))
     {
         return 0.0f;
     }
-    float fr = FrDielectric(dot(wo, wm), kCoatIor);
+    float fr = FrDielectric(dot(wo, wm), eta);
     float dg = GgxD(wm, alpha) * GgxG2(wo, wi, alpha);
     if (wo.z * wi.z > 0.0f)
     {
@@ -434,15 +435,15 @@ float EvaluateInterface(float3 wo, float3 wi, float alpha, bool radiance)
 }
 
 // The pdf of SampleInterface drawing wi when restricted to `lobes`.
-float InterfacePdf(float3 wo, float3 wi, float alpha, uint lobes)
+float InterfacePdf(float3 wo, float3 wi, float alpha, float eta, uint lobes)
 {
     float3 wm;
     float etap;
-    if (!InterfaceHalfVector(wo, wi, kCoatIor, wm, etap))
+    if (!InterfaceHalfVector(wo, wi, eta, wm, etap))
     {
         return 0.0f;
     }
-    float r = FrDielectric(dot(wo, wm), kCoatIor);
+    float r = FrDielectric(dot(wo, wm), eta);
     float pr = (lobes & kInterfaceReflection) != 0u ? r : 0.0f;
     float pt = (lobes & kInterfaceTransmission) != 0u ? 1.0f - r : 0.0f;
     if (pr + pt <= 0.0f)
@@ -457,7 +458,7 @@ float InterfacePdf(float3 wo, float3 wi, float alpha, uint lobes)
     return GgxVisiblePdf(wo, wm, alpha) * abs(dot(wi, wm)) / (sum * sum) * pt / (pr + pt);
 }
 
-InterfaceSample SampleInterface(float3 wo, float alpha, float uLobe, float2 u, uint lobes, bool radiance)
+InterfaceSample SampleInterface(float3 wo, float alpha, float eta, float uLobe, float2 u, uint lobes, bool radiance)
 {
     InterfaceSample s;
     s.wi = float3(0.0f, 0.0f, 1.0f);
@@ -465,7 +466,7 @@ InterfaceSample SampleInterface(float3 wo, float alpha, float uLobe, float2 u, u
     s.pdf = 0.0f;
     s.valid = false;
     float3 wm = SampleGgxVndf(wo.z < 0.0f ? -wo : wo, alpha, u);
-    float r = FrDielectric(dot(wo, wm), kCoatIor);
+    float r = FrDielectric(dot(wo, wm), eta);
     float pr = (lobes & kInterfaceReflection) != 0u ? r : 0.0f;
     float pt = (lobes & kInterfaceTransmission) != 0u ? 1.0f - r : 0.0f;
     if (pr + pt <= 0.0f)
@@ -486,7 +487,7 @@ InterfaceSample SampleInterface(float3 wo, float alpha, float uLobe, float2 u, u
     {
         float etap;
         float3 wt;
-        if (!RefractInterface(wo, wm, kCoatIor, etap, wt) || wo.z * wt.z >= 0.0f)
+        if (!RefractInterface(wo, wm, eta, etap, wt) || wo.z * wt.z >= 0.0f)
         {
             return s;
         }
@@ -610,9 +611,9 @@ float3 CoatInnerWalk(BsdfContext c, float3 wi, AIR_INOUT(uint) seed)
     BsdfMaterial base = CoatBase(c.material);
     float alpha = c.coatAlpha;
     float u0 = Rand(seed);
-    InterfaceSample entry = SampleInterface(c.wo, alpha, u0, Rand2(seed), kInterfaceTransmission, true);
+    InterfaceSample entry = SampleInterface(c.wo, alpha, kCoatIor, u0, Rand2(seed), kInterfaceTransmission, true);
     float u1 = Rand(seed);
-    InterfaceSample exit = SampleInterface(wi, alpha, u1, Rand2(seed), kInterfaceTransmission, false);
+    InterfaceSample exit = SampleInterface(wi, alpha, kCoatIor, u1, Rand2(seed), kInterfaceTransmission, false);
     if (!entry.valid || !exit.valid)
     {
         return f;
@@ -637,7 +638,7 @@ float3 CoatInnerWalk(BsdfContext c, float3 wi, AIR_INOUT(uint) seed)
         {
             // Back at the interface from inside: reflect down again.
             float u = Rand(seed);
-            InterfaceSample r = SampleInterface(-w, alpha, u, Rand2(seed), kInterfaceReflection, true);
+            InterfaceSample r = SampleInterface(-w, alpha, kCoatIor, u, Rand2(seed), kInterfaceReflection, true);
             if (!r.valid)
             {
                 break;
@@ -669,10 +670,10 @@ float3 CoatInnerWalk(BsdfContext c, float3 wi, AIR_INOUT(uint) seed)
             }
             beta = beta * e.fCos / e.pdf;
             w = next;
-            float fExit = EvaluateInterface(-w, wi, alpha, true);
+            float fExit = EvaluateInterface(-w, wi, alpha, kCoatIor, true);
             if (fExit > 0.0f)
             {
-                float weight = PowerHeuristic(e.pdf, InterfacePdf(-w, wi, alpha, kInterfaceTransmission));
+                float weight = PowerHeuristic(e.pdf, InterfacePdf(-w, wi, alpha, kCoatIor, kInterfaceTransmission));
                 f += beta * CoatTransmittance(base, w) * (fExit * weight);
             }
         }
@@ -683,7 +684,7 @@ float3 CoatInnerWalk(BsdfContext c, float3 wi, AIR_INOUT(uint) seed)
 // The coat's reflection off its interface, times cos(theta_i).
 float CoatReflectionFCos(BsdfContext c, float3 wi)
 {
-    return EvaluateInterface(c.wo, wi, c.coatAlpha, true) * wi.z;
+    return EvaluateInterface(c.wo, wi, c.coatAlpha, kCoatIor, true) * wi.z;
 }
 
 // The pdf of sampling that reflection with visible normals.

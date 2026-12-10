@@ -18,7 +18,9 @@
 // (pages, vertices, CLAS, the cluster BLAS, the virtual texture) is TerrainScene's.
 
 #include "air/core/Types.h"
+#include "air/renderer/QuadtreeCut.h"
 #include "air/renderer/Scene.h"
+#include "air/renderer/TerrainCoast.h"
 #include "air/renderer/TerrainSettings.h"
 #include "air/renderer/shader/ClusterShared.h"
 #include "air/renderer/shader/TerrainShared.h"
@@ -54,22 +56,16 @@ enum class TerrainLayerKind : u32
     Rock,
     Scree,
     Snow,
+    Sand,
     Count,
 };
 
-// The layers' procedural textures (TerrainLayers.cpp): grass, soil, rock, scree, snow, `size` texels a side, tiling
-// seamlessly. Deterministic.
+// The layers' procedural textures (TerrainLayers.cpp): grass, soil, rock, scree, snow, sand, `size` texels a side,
+// tiling seamlessly. Deterministic.
 std::vector<TerrainLayer> MakeTerrainLayers(u32 size, u64 seed);
 
 // A node of the quadtree, and in a cut the sides it stitches to coarser neighbours (gpu::kTerrainStitch*).
-struct TerrainNode
-{
-    u32 level = 0;
-    u32 x = 0;
-    u32 z = 0;
-    u32 mask = 0;
-    u64 Key() const { return u64(level) | u64(x) << 8 | u64(z) << 36; }
-};
+using TerrainNode = QuadtreeNode;
 
 struct TerrainNodeBounds
 {
@@ -87,10 +83,14 @@ struct TerrainLook
     bool plainOnly = false;  // never the virtual texture: plainAlbedo and the vertices' normals (the validation scenes)
     float snowLine = 880.0f; // metres
     float treeLine = 860.0f;
+    // A sea's coast (TerrainCoast, docs/architecture.md §8.36): sand on the beaches below the shore line, the ground
+    // wet near the sea's level (metres; -1e9: no sea).
+    float shoreLine = -1e9f;
+    float seaLevel = -1e9f;
     bool operator==(const TerrainLook&) const = default;
 };
 
-class Terrain
+class Terrain final : public QuadtreeField
 {
 public:
     struct Desc
@@ -131,9 +131,12 @@ public:
     float3 Drop(float3 p, float lift = 0.0f) const;
 
     // The quadtree: levels 0 (the finest) to GetDesc().levels (the root), NodesPerSide(level) nodes a side.
-    u32 Levels() const { return mDesc.levels; }
-    u32 NodesPerSide(u32 level) const { return 1u << (mDesc.levels - level); }
-    float NodeError(u32 level, u32 x, u32 z) const { return mErrors[level][size_t(z) * NodesPerSide(level) + x]; }
+    u32 Levels() const override { return mDesc.levels; }
+    float NodeError(u32 level, u32 x, u32 z) const override
+    {
+        return mErrors[level][size_t(z) * NodesPerSide(level) + x];
+    }
+    void NodeSphere(u32 level, u32 x, u32 z, float3& center, float& radius) const override;
     TerrainNodeBounds NodeBounds(u32 level, u32 x, u32 z) const;
     // A node's vertex (i, j) (each in [0, kTerrainGrid]): the sample it is.
     u32 NodeSampleX(const TerrainNode& n, u32 i) const { return (n.x * gpu::kTerrainGrid + i) << n.level; }
@@ -174,36 +177,8 @@ private:
 // border strips are triangulated from their outer edge to the inner one, the corners' quads split through the corner.
 std::vector<u8> TerrainTemplateTriangles(u32 mask);
 
-// A frame's cut of the quadtree.
-class TerrainCut
-{
-public:
-    // Asked before a node is split: whether its four children may be in the cut (their heights resident, room for their
-    // clusters this frame). `forced`: the restriction splits it whatever the answer (the caller makes room anyway).
-    using RefineFn = std::function<bool(const TerrainNode& node, bool forced)>;
-
-    // The coarsest nodes fine enough for `view` (ClusterFineEnough of their bounds and error) that `refine` let be
-    // split down to, then split further until no two neighbours differ by more than a level, with their stitch masks.
-    void Select(const Terrain& terrain, const gpu::ClusterTraversalConstants& view, const RefineFn& refine);
-    const std::vector<TerrainNode>& Nodes() const { return mNodes; }
-    u32 Visited() const { return mVisited; } // nodes tested
-    u32 Forced() const { return mForced; }   // splits the restriction added
-    // Whether the cut before this one split the node (its children, or their descendants, were in that cut): during
-    // Select, which of a node's children without clusters of their own were split anyway, not new to the cut.
-    bool WasSplit(u32 level, u32 x, u32 z) const;
-
-private:
-    bool IsSplit(u32 level, u32 x, u32 z) const;
-    void Split(const Terrain& terrain, TerrainNode node, const RefineFn& refine);
-
-    std::vector<std::vector<u64>> mSplit;    // per level, a bit per node
-    std::vector<std::vector<u64>> mWasSplit; // the cut before's
-    std::vector<TerrainNode> mNodes;
-    std::vector<TerrainNode> mStack;
-    std::vector<TerrainNode> mWork;
-    u32 mVisited = 0;
-    u32 mForced = 0;
-};
+// A frame's cut of the quadtree (QuadtreeCut over the Terrain, docs/architecture.md §8.36).
+using TerrainCut = QuadtreeCut;
 
 // A plain mesh of the heightfield's samples [x0, x0 + quads] x [z0, z0 + quads] at full resolution, triangulated as the
 // finest level is and with the samples' smooth normals: what the clusters must look like where they are finest (the
@@ -223,6 +198,7 @@ struct ProceduralTerrain
     u32 windowQuads = 0;    // its size (8 << n; 0: the whole world)
     u32 textureSize = 1024; // of the layers (0: none)
     TerrainLook look;
+    TerrainCoast coast; // a sea's coast (docs/architecture.md §8.36; off: the land everywhere)
     bool operator==(const ProceduralTerrain&) const = default;
 };
 std::shared_ptr<const Terrain> MakeProceduralTerrain(const ProceduralTerrain& desc);

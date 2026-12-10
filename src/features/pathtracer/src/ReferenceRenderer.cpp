@@ -31,6 +31,7 @@ struct Kernel : SceneHooks
 #define AIR_PT_PROBE 1  // and the probes of the real-time volumes (kFlagProbe)
 #define AIR_BSDF_COATS 1
 #define AIR_PT_SUBSURFACE 1
+#define AIR_PT_WATER 1 // water's interface and medium (Water.hlsli; the water the camera is in: RenderReference)
 #include "Integrator.hlsli"
 #include "VolumeProbes.hlsli"
     // NOLINTEND(readability-identifier-naming)
@@ -105,7 +106,8 @@ Image RenderReference(const renderer::SceneDesc& scene, const renderer::Camera& 
 
     const SceneTables tables = BuildSceneTables(scene, settings.tasks);
     const ReferenceLighting lighting = LightingFor(tables, camera, settings);
-    const Kernel::IntegratorParams params = MakeParams<Kernel::IntegratorParams>(tables, settings, lighting.sky, 0u);
+    Kernel::IntegratorParams params = MakeParams<Kernel::IntegratorParams>(tables, settings, lighting.sky, 0u);
+    params.waterCamera = Kernel{{tables}}.WaterMediumAt(camera.position); // as PathTracer.WaterCamera
     const float exposure = lighting.exposure;
 
     const float2 size(float(settings.width), float(settings.height));
@@ -126,7 +128,7 @@ Image RenderReference(const renderer::SceneDesc& scene, const renderer::Camera& 
                 const float3 direction =
                     kernel.CameraRayDirection(cameraData, float2(float(x) + jx, float(y) + jy), size);
                 Kernel::PathSample sample = kernel.TracePath(camera.position, direction, params, seed);
-                kernel.AddAerialPerspective(params, direction, sample);
+                kernel.AddAerialPerspective(params, camera.position, direction, sample, seed);
                 sum[0] += sample.radiance.x;
                 sum[1] += sample.radiance.y;
                 sum[2] += sample.radiance.z;

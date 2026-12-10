@@ -15,7 +15,9 @@
 //   counters the texels' surfaces (Texture2D<float4>: the surface's normal, view depth; GiTemporal.hlsl), probes
 //   normal + roughness, input8 the pixels' visibility (Texture2D<float2>, GiOcclusion.hlsl; kInvalidIndex: none),
 //   input9 the texels' gradient (Texture2D<float4>), input10 the pixels' irradiance as composed here
-//   (RWTexture2D<float4>, times kHalfLightScale, for the feature that adds the specular light; kInvalidIndex: none).
+//   (RWTexture2D<float4>, times kHalfLightScale, for the feature that adds the specular light; kInvalidIndex: none),
+//   input11 the air's light the frame holds in front of the surface (Texture2D<float4>, exposed, renderer::slots::
+//   kAirLight: where the air is lit; kInvalidIndex: the tables' light).
 //   With kGiHalfRes the irradiance, specular light, gradient, surfaces and `rays` have a texel per 2 x 2 pixels.
 
 #include "GiOcclusion.hlsli"
@@ -213,6 +215,12 @@ void Main(uint3 id : SV_DispatchThreadID)
     float3 p = PixelPosition(f, id.xy, z, view);
     float distance = z / max(dot(view, f.camera.forward.xyz), 1e-6f);
     Aerial air = AerialPerspective(f.sky, view, distance);
+    if (g.input11 != kInvalidIndex)
+    {
+        Texture2D<float4> airLight = ResourceDescriptorHeap[g.input11];
+        float4 lit = airLight.Load(int3(id.xy, 0));
+        air.inscatter = lit.a > 0.0f ? lit.rgb / f.exposure : air.inscatter;
+    }
     float3 n = dot(nr.xyz, nr.xyz) > 0.0f ? normalize(nr.xyz) : -view;
     float4 light;
     float4 lobe;

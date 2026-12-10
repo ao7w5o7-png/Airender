@@ -6,10 +6,12 @@
 // is mirror-symmetric about the sun's vertical plane), v = 0.5 + 0.5 sign(e) sqrt(|e| / (pi / 2)) for
 // the elevation e. Both square roots spend the texels near the sun's azimuth and near the horizon.
 //
-// Aerial perspective: two RGBA16F 3D textures over the same (u, v), at a lower resolution, and the
+// Aerial perspective: three RGBA16F 3D textures over the same (u, v), at a lower resolution, and the
 // distance: slice k holds aerialDistance * (k / (aerialSlices - 1))^2. One holds the radiance the air
-// scatters towards the viewer over that distance (nits, divided by kAerialInscatterScale), the other its
-// transmittance.
+// scatters towards the viewer over that distance (nits, divided by kAerialInscatterScale), one the part
+// of it scattered more than once (the rest is the sun's light scattered once), the third its
+// transmittance. Below the first slice (104 m) the lookups take both as growing in proportion to the
+// distance.
 #ifndef AIR_RENDERER_SKY_SHARED_H
 #define AIR_RENDERER_SKY_SHARED_H
 
@@ -33,10 +35,14 @@ struct SkyData
     uint aerialSlices;        // distance slices of its tables
     uint aerialInscatter;     // bindless Texture3D<float4> (GPU only)
     uint aerialTransmittance; // bindless Texture3D<float4> (GPU only)
+    uint aerialMultiple;      // bindless Texture3D<float4> (GPU only; read by AerialPerspectiveParts)
+    uint skyPad0;
+    uint skyPad1;
+    uint skyPad2;
 };
 
 #ifdef __cplusplus
-static_assert(sizeof(SkyData) == 64);
+static_assert(sizeof(SkyData) == 80);
 #endif
 
 AIR_CONST float kSkyPi = 3.14159265358979f;

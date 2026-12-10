@@ -321,11 +321,15 @@ def branch_tubes(skeleton, extent_old, extent_young, young_below, min_radius, rn
 
 class LeafCard:
     """A leaf template's card in its own frame (x along the midrib from the blade's base, z across, metres at the
-    template's length): its corners' (x, z) ((x0, z+), (x1, z+), (x1, z-), (x0, z-): a rectangle round the blade), their
-    atlas coordinates, and where it meets its twig."""
+    template's length): its corners' (x, z), their atlas coordinates, and where it meets its twig. The card's frame is
+    the rectangle round the blade, `rect` ((x0, z+), (x1, z+), (x1, z-), (x0, z-)); the card is that rectangle or a
+    quadrilateral round the leaf in its plane (`xz`, clockwise as the rectangle's corners), each corner a blend of the
+    rectangle's (`weights`, treephoto.card_weights)."""
 
-    def __init__(self, xz, uv, stalk):
+    def __init__(self, xz, uv, stalk, rect=None, weights=None):
         self.xz, self.uv, self.stalk = np.asarray(xz, np.float64), np.asarray(uv, np.float64), stalk
+        self.rect = self.xz if rect is None else np.asarray(rect, np.float64)
+        self.weights = np.eye(4) if weights is None else np.asarray(weights, np.float64)
 
 
 def card_triangles():
@@ -336,14 +340,16 @@ def card_triangles():
 def leaf_cards(templates, anchors, directions, ups, lengths, folds, rng):
     """Cards of `templates` (a LeafCard each, picked at random) meeting their twigs at `anchors`, their midribs along
     `directions` and their upper sides towards `ups` (made perpendicular), `lengths` times the template's length.
-    A card is flat; its corners' normals lean as a leaf folded along its midrib by `folds` (radians) and drooping at
-    its tip would. Returns positions (n x 4 x 3), uvs (n x 4 x 2) and normals (n x 4 x 3)."""
+    A card is flat; its rectangle's corners' normals lean as a leaf folded along its midrib by `folds` (radians) and
+    drooping at its tip would, and a quadrilateral's corners blend them as the rectangle's triangles do. Returns
+    positions (n x 4 x 3), uvs (n x 4 x 2) and normals (n x 4 x 3)."""
     n = len(anchors)
     pick = rng.integers(0, len(templates), n)
     x = normalize(directions)
     y = normalize(ups - np.sum(ups * x, axis=1, keepdims=True) * x)
     z = np.cross(x, y)
-    xz = np.stack([templates[k].xz for k in pick])  # n x 4 x 2
+    xz = np.stack([templates[k].rect for k in pick])  # n x 4 x 2
+    weights = np.stack([templates[k].weights for k in pick])  # n x 4 x 4
     uv = np.stack([templates[k].uv for k in pick])
     stalk = np.array([templates[k].stalk for k in pick])  # n x 2
     scale = lengths[:, None]
@@ -357,8 +363,13 @@ def leaf_cards(templates, anchors, directions, ups, lengths, folds, rng):
     side = np.sign(xz[..., 1])  # +1 on the +z half
     lean = np.tan(folds)[:, None] * side
     slope = 0.36 * np.maximum(lx, 0.0) / reach  # d(droop)/dx
-    normals = (y[:, None, :] - lean[..., None] * z[:, None, :] + slope[..., None] * x[:, None, :])
-    return positions, uv, normalize(normals)
+    normals = normalize(y[:, None, :] - lean[..., None] * z[:, None, :] + slope[..., None] * x[:, None, :])
+    if np.array_equal(weights, np.broadcast_to(np.eye(4), weights.shape)):
+        return positions, uv, normals  # the rectangles themselves
+    # The card's corners as blends of its rectangle's: the same plane and texture mapping, and the rectangle's normals.
+    positions = np.einsum("nck,nkd->ncd", weights, positions)
+    normals = normalize(np.einsum("nck,nkd->ncd", weights, normals))
+    return positions, uv, normals
 
 
 def twig_points(skeleton, below, rng, spacing):

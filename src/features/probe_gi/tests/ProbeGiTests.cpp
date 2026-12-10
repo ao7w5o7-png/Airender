@@ -306,6 +306,37 @@ TEST(ProbeGi_DepthSourceObservesTheFrameAndTheAuxiliaryViews)
     }
 }
 
+// Under a physical sky the path tracer counts the air's light where the air is lit (pathtracer.airShadows) and gives
+// that light (slots::kAirLight): probe_gi takes it, not the tables', out of the frame for the surfaces' light, in its
+// composite and where it observes the frame (source 1). Off, the tables' light.
+TEST(ProbeGi_TakesTheLitAirOutOfTheFrame)
+{
+    for (const char* source : {"0", "1"})
+    {
+        Headless h({"pathtracer", "probe_gi"});
+        h.device->WaitIdle();
+        h.scene = std::make_unique<air::renderer::Scene>(*h.device, BuiltinScene("sunset"));
+        h.camera = h.scene->Desc().camera;
+        EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
+        EXPECT(h.runner->SetParameter("pathtracer.spp", "1"));
+        EXPECT(h.runner->SetParameter("probe_gi.source", source));
+        EXPECT(h.runner->SetParameter("probe_gi.mobile", "0"));
+        auto frame = h.Frame();
+        EXPECT(frame.validationErrors.empty());
+        EXPECT(PassAccesses(frame.graphText, "ProbeGi.Composite").find("read  PathTracer.AirLight") !=
+               std::string::npos);
+        if (source[0] == '1')
+        {
+            EXPECT(PassAccesses(frame.graphText, "ProbeGi.Observe.Surface").find("read  PathTracer.AirLight") !=
+                   std::string::npos);
+        }
+        EXPECT(h.runner->SetParameter("pathtracer.airShadows", "0"));
+        frame = h.Frame();
+        EXPECT(frame.validationErrors.empty());
+        EXPECT(frame.graphText.find("PathTracer.AirLight") == std::string::npos);
+    }
+}
+
 // halfRes: the pixels' light is gathered and kept over frames at half the size each way (a texel per 2 x 2 pixels,
 // brought back to every pixel by the composite); switching it makes the histories again and starts them over.
 TEST(ProbeGi_HalfResolutionLight)

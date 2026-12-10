@@ -851,6 +851,8 @@ TEST(Terrain_RasterDrawsTheCutOnNull)
         EXPECT(TerrainHasPass(result.graphText, "PathTracer.Visibility"));
         EXPECT(TerrainHasPass(result.graphText, "PathTracer.RasterCull"));
         EXPECT(TerrainHasPass(result.graphText, "PathTracer.VisibilityLate"));
+        // The terrain's clusters split in halves (81 vertices): two thread groups each.
+        EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'PathTracer.VisibilityHalves'"));
         EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'PathTracer.VisibilityClusters'"));
         if (frame == 0 || frame == 3)
         {
@@ -1125,7 +1127,7 @@ TEST(Terrain_ProceduralWorldIsTheSameEverywhere)
     std::fprintf(stderr, "  procedural world: heights %016llx, layers %016llx\n",
                  static_cast<unsigned long long>(heights), static_cast<unsigned long long>(layers));
     EXPECT(heights == 0x34e3dd84ada26781ull);
-    EXPECT(layers == 0x713fa381b13586c9ull);
+    EXPECT(layers == 0x6b3adee1d3ccf44dull);
 }
 
 // One memory-driven scale for a terrain and clustered meshes (ClusterScene::ReportLodFill): a terrain whose slots

@@ -60,6 +60,17 @@ struct MaterialData
     float undersideOffset;
     // The share of the sun's light a thin leaf lets through from behind (renderer::Material::translucency).
     float translucency;
+    // A water surface (renderer::Material::water, docs/architecture.md §8.37) where waterIor > 0 (its index relative
+    // to the air above; 0: not water): a rough dielectric interface of roughness over the water behind its front face,
+    // which absorbs and scatters by these coefficients (1/m) with Henyey-Greenstein's g, under foam of this coverage
+    // and colour (the colour texture's alpha and rgb scale them). baseColor is the colour kernels without water draw
+    // it with.
+    float waterIor;
+    float3 waterAbsorption;
+    float waterAnisotropy;
+    float3 waterScattering;
+    float foam;
+    float3 foamColor;
 };
 
 // A material's textures (renderer::MaterialTextures): bindless Texture2D<float4> indices on the GPU,
@@ -91,8 +102,17 @@ AIR_CONST uint kInstanceMaskBall = 0x04u;
 // Static and cut out all over (Material::IsCutout: grass, ferns, foliage): leaves settle through it to the ground, and
 // the clustered geometry's detail grid leaves it out (its blades hardly simplify).
 AIR_CONST uint kInstanceMaskFoliage = 0x08u;
-AIR_CONST uint kInstanceMaskMovers = kInstanceMaskLeaf | kInstanceMaskBall;
-AIR_CONST uint kRayMaskStatic = kInstanceMaskStatic;
+// A water surface (Material::water, docs/architecture.md §8.37), the sea's among them (§8.36): found alone by the rays
+// that look for water (the water the camera is in, WaterScene.hlsli); rays that must pass through water leave it out
+// (0xFF & ~kInstanceMaskWater), so a water surface carries no other bit. Still water holds the dynamics' bodies up
+// (leaves float on a pond), the sea does not: they float on its own surface (DynamicsFrame::sea), their rays going on
+// past its instance (kInstanceOcean, DynamicsTrace). The grass maps see water.
+AIR_CONST uint kInstanceMaskWater = 0x10u;
+// What a rasterized first surface traces the sun against where its shadow maps light it: what the maps leave out, the
+// dynamics' bodies and the sea, whose waves move every frame (never drawn into cached shadow pages). Still water is
+// static and in the maps as well: the ray meets nothing new there.
+AIR_CONST uint kInstanceMaskMovers = kInstanceMaskLeaf | kInstanceMaskBall | kInstanceMaskWater;
+AIR_CONST uint kRayMaskStatic = kInstanceMaskStatic | kInstanceMaskWater;
 
 // One TLAS instance. InstanceID() indexes this array.
 struct InstanceData
@@ -193,7 +213,7 @@ struct LightTreeNode
 
 #ifdef __cplusplus
 static_assert(sizeof(Vertex) == 32);
-static_assert(sizeof(MaterialData) == 112);
+static_assert(sizeof(MaterialData) == 160);
 static_assert(sizeof(TextureSetData) == 20);
 static_assert(sizeof(InstanceData) == 160);
 static_assert(sizeof(LightTriangle) == 80);

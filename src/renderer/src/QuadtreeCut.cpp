@@ -1,0 +1,304 @@
+// A restricted cut of a quadtree of clusters (QuadtreeCut.h, docs/architecture.md §8.30, §8.36).
+
+#include "air/renderer/QuadtreeCut.h"
+
+#include "air/core/Assert.h"
+
+#include <algorithm>
+#include <bit>
+
+namespace air::renderer
+{
+namespace
+{
+
+using namespace air::hlsl;
+using namespace air::gpu;
+
+// ClusterLod.hlsli on the CPU: the clustered meshes' level of detail test, here without a detail grid.
+struct QuadtreeLod
+{
+    // NOLINTBEGIN(readability-identifier-naming)
+    static u32 DetailGridWord(u32 /*grid*/, u32 /*index*/) { return 0u; }
+#include "air/renderer/shader/ClusterLod.hlsli"
+    // NOLINTEND(readability-identifier-naming)
+};
+
+constexpr u64 kEmpty = ~u64(0);
+// The largest quadtree whose split nodes are kept as bits (a bit per node of every level above the finest: 4 MB).
+constexpr u32 kDenseLevels = 13;
+
+u64 HashKey(u64 key)
+{
+    key ^= key >> 31;
+    key *= 0x7fb5d329728ea185ull;
+    key ^= key >> 27;
+    return key;
+}
+
+} // namespace
+
+// --- The split nodes ----------------------------------------------------------------------------------------------
+
+void QuadtreeCut::SplitSet::Reset(u32 levels, bool dense, const std::vector<u32>& sides)
+{
+    if (mLevels != levels || mDense != dense)
+    {
+        mLevels = levels;
+        mDense = dense;
+        mSides = sides;
+        mBits.clear();
+        mKeys.clear();
+        if (dense)
+        {
+            mBits.resize(levels + 1);
+            for (u32 level = 1; level <= levels; ++level)
+            {
+                mBits[level].assign((size_t(sides[level]) * sides[level] + 63) / 64, 0);
+            }
+        }
+        else
+        {
+            mKeys.assign(4096, kEmpty);
+        }
+        mCount = 0;
+        return;
+    }
+    for (std::vector<u64>& bits : mBits)
+    {
+        std::fill(bits.begin(), bits.end(), 0);
+    }
+    std::fill(mKeys.begin(), mKeys.end(), kEmpty);
+    mCount = 0;
+}
+
+bool QuadtreeCut::SplitSet::Contains(u32 level, u32 x, u32 z) const
+{
+    if (level == 0 || level > mLevels)
+    {
+        return false;
+    }
+    if (mDense)
+    {
+        const size_t bit = size_t(z) * mSides[level] + x;
+        return (mBits[level][bit >> 6] >> (bit & 63)) & 1u;
+    }
+    const u64 key = Key(level, x, z);
+    const size_t mask = mKeys.size() - 1;
+    for (size_t i = HashKey(key) & mask;; i = (i + 1) & mask)
+    {
+        if (mKeys[i] == key)
+        {
+            return true;
+        }
+        if (mKeys[i] == kEmpty)
+        {
+            return false;
+        }
+    }
+}
+
+void QuadtreeCut::SplitSet::Insert(u32 level, u32 x, u32 z)
+{
+    if (mDense)
+    {
+        const size_t bit = size_t(z) * mSides[level] + x;
+        mBits[level][bit >> 6] |= u64(1) << (bit & 63);
+        return;
+    }
+    if ((mCount + 1) * 2 > mKeys.size())
+    {
+        Grow();
+    }
+    const u64 key = Key(level, x, z);
+    const size_t mask = mKeys.size() - 1;
+    for (size_t i = HashKey(key) & mask;; i = (i + 1) & mask)
+    {
+        if (mKeys[i] == key)
+        {
+            return;
+        }
+        if (mKeys[i] == kEmpty)
+        {
+            mKeys[i] = key;
+            ++mCount;
+            return;
+        }
+    }
+}
+
+void QuadtreeCut::SplitSet::Grow()
+{
+    std::vector<u64> keys(mKeys.size() * 2, kEmpty);
+    keys.swap(mKeys);
+    const size_t mask = mKeys.size() - 1;
+    for (const u64 key : keys)
+    {
+        if (key == kEmpty)
+        {
+            continue;
+        }
+        size_t i = HashKey(key) & mask;
+        while (mKeys[i] != kEmpty)
+        {
+            i = (i + 1) & mask;
+        }
+        mKeys[i] = key;
+    }
+}
+
+// --- The cut ---------------------------------------------------------------------------------------------------------
+
+u32 QuadtreeCut::HoldingLevel(u32 level, u32 x, u32 z) const
+{
+    // Coarser than the node: an ancestor that is not split. The restriction keeps the cut within two levels of any
+    // node touching this one, which a caller asks about.
+    u32 holding = level;
+    for (u32 up = 1; up <= 2 && level + up <= mSplit.Levels(); ++up)
+    {
+        if (!mSplit.Contains(level + up, x >> up, z >> up))
+        {
+            holding = level + up;
+        }
+        else
+        {
+            break;
+        }
+    }
+    return holding;
+}
+
+void QuadtreeCut::Split(const QuadtreeField& field, QuadtreeNode node, const RefineFn& refine)
+{
+    if (mSplit.Contains(node.level, node.x, node.z))
+    {
+        return;
+    }
+    if (node.level < field.Levels())
+    {
+        Split(field, {node.level + 1, node.x >> 1, node.z >> 1}, refine);
+    }
+    refine(node, true);
+    mSplit.Insert(node.level, node.x, node.z);
+    ++mForced;
+    for (u32 c = 0; c < 4; ++c)
+    {
+        mWork.push_back({node.level - 1, node.x * 2 + (c & 1), node.z * 2 + (c >> 1)});
+    }
+}
+
+void QuadtreeCut::Select(const QuadtreeField& field, const ClusterTraversalConstants& view, const RefineFn& refine)
+{
+    const u32 levels = field.Levels();
+    AIR_CHECK(levels < 30, "quadtree of {} levels", levels);
+    mSides.resize(levels + 1);
+    for (u32 level = 0; level <= levels; ++level)
+    {
+        mSides[level] = field.NodesPerSide(level);
+    }
+    std::swap(mWasSplit, mSplit);
+    mSplit.Reset(levels, levels <= kDenseLevels, mSides);
+    mNodes.clear();
+    mStack.clear();
+    mWork.clear();
+    mVisited = 0;
+    mForced = 0;
+    QuadtreeLod lod;
+    ClusterInstanceData identity{};
+    identity.objectToWorld0 = float4(1.0f, 0.0f, 0.0f, 0.0f);
+    identity.objectToWorld1 = float4(0.0f, 1.0f, 0.0f, 0.0f);
+    identity.objectToWorld2 = float4(0.0f, 0.0f, 1.0f, 0.0f);
+    identity.scale = 1.0f;
+    // The coarsest nodes fine enough, top down.
+    mStack.push_back({levels, 0, 0});
+    while (!mStack.empty())
+    {
+        const QuadtreeNode n = mStack.back();
+        mStack.pop_back();
+        ++mVisited;
+        bool split = false;
+        if (n.level > 0)
+        {
+            float3 center;
+            float radius = 0.0f;
+            field.NodeSphere(n.level, n.x, n.z, center, radius);
+            split = !lod.ClusterFineEnough(view, identity, center, radius, field.NodeError(n.level, n.x, n.z)) &&
+                    refine(n, false);
+        }
+        if (split)
+        {
+            mSplit.Insert(n.level, n.x, n.z);
+            for (u32 c = 0; c < 4; ++c)
+            {
+                mStack.push_back({n.level - 1, n.x * 2 + (c & 1), n.z * 2 + (c >> 1)});
+            }
+        }
+        else
+        {
+            mWork.push_back(n);
+        }
+    }
+    // The restriction: a node's neighbours at its level must lie in nodes at most a level coarser, so the node two
+    // levels up over each of them must be split.
+    while (!mWork.empty())
+    {
+        const QuadtreeNode n = mWork.back();
+        mWork.pop_back();
+        if (mSplit.Contains(n.level, n.x, n.z) || n.level + 2 > levels)
+        {
+            continue;
+        }
+        const u32 side = mSides[n.level];
+        const int dx[4] = {-1, 1, 0, 0};
+        const int dz[4] = {0, 0, -1, 1};
+        for (u32 s = 0; s < 4; ++s)
+        {
+            const i64 mx = i64(n.x) + dx[s];
+            const i64 mz = i64(n.z) + dz[s];
+            if (mx < 0 || mz < 0 || mx >= i64(side) || mz >= i64(side))
+            {
+                continue;
+            }
+            const QuadtreeNode above{n.level + 2, u32(mx) >> 2, u32(mz) >> 2};
+            if (!mSplit.Contains(above.level, above.x, above.z))
+            {
+                Split(field, above, refine);
+            }
+        }
+    }
+    // The cut, and each node's sides next to a coarser neighbour: those whose neighbour's parent is not split.
+    mStack.push_back({levels, 0, 0});
+    while (!mStack.empty())
+    {
+        QuadtreeNode n = mStack.back();
+        mStack.pop_back();
+        if (mSplit.Contains(n.level, n.x, n.z))
+        {
+            for (u32 c = 0; c < 4; ++c)
+            {
+                mStack.push_back({n.level - 1, n.x * 2 + (c & 1), n.z * 2 + (c >> 1)});
+            }
+            continue;
+        }
+        n.mask = 0;
+        if (n.level < levels)
+        {
+            const u32 side = mSides[n.level];
+            const int dx[4] = {-1, 1, 0, 0};
+            const int dz[4] = {0, 0, -1, 1};
+            for (u32 s = 0; s < 4; ++s)
+            {
+                const i64 mx = i64(n.x) + dx[s];
+                const i64 mz = i64(n.z) + dz[s];
+                if (mx >= 0 && mz >= 0 && mx < i64(side) && mz < i64(side) &&
+                    !mSplit.Contains(n.level + 1, u32(mx) >> 1, u32(mz) >> 1))
+                {
+                    n.mask |= 1u << s;
+                }
+            }
+        }
+        mNodes.push_back(n);
+    }
+}
+
+} // namespace air::renderer

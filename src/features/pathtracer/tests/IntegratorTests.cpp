@@ -296,6 +296,60 @@ TEST(Integrator_SunNeeAndBsdfSamplingAgree)
     EXPECT(Near(withNee, bsdfOnly, 0.05, "sunset, NEE vs BSDF-only"));
 }
 
+// The air's light counts only where the air is lit (pathtracer.airShadows, LitAerialPerspective): inside a sealed room
+// under a physical sky neither the sun nor the sky reaches the air, whose light is then none at all (with black walls
+// the image is black), while the tables' light whole would glow there.
+TEST(Integrator_AirInASealedRoomIsDark)
+{
+    TaskSystem tasks(4);
+    renderer::Material black;
+    black.name = "Black";
+    black.baseColor = {0.0f, 0.0f, 0.0f};
+    renderer::SceneDesc scene = Room(black, nullptr);
+    scene.sky = {.physical = true, .sunElevation = 40.0f, .sunAzimuth = 30.0f};
+    pt::ReferenceSettings settings = Settings(tasks, 4, 2);
+    settings.airShadows = false;
+    const double glow = MeanLuminance(pt::RenderReference(scene, scene.camera, settings));
+    settings.airShadows = true;
+    const double lit = MeanLuminance(pt::RenderReference(scene, scene.camera, settings));
+    EXPECT(glow > 0.0);
+    EXPECT(lit == 0.0);
+}
+
+// Open air sees the sun and the sky from every point: the air's light where it is lit is the tables' light, bit for bit
+// (a black ground under a physical sky, one sample a pixel: the same rays either way).
+TEST(Integrator_OpenAirKeepsTheTablesLight)
+{
+    TaskSystem tasks(4);
+    renderer::SceneDesc scene;
+    scene.name = "ground";
+    scene.materials.push_back({.name = "Black", .baseColor = {0.0f, 0.0f, 0.0f}});
+    scene.meshes.push_back(renderer::MakeQuad("Ground", {-2000.0f, 0.0f, -2000.0f}, {2000.0f, 0.0f, -2000.0f},
+                                              {2000.0f, 0.0f, 2000.0f}, {-2000.0f, 0.0f, 2000.0f}, {0.0f, 1.0f, 0.0f}));
+    scene.instances.push_back({.name = "Ground", .mesh = 0, .material = 0});
+    scene.sky = {.physical = true, .sunElevation = 25.0f, .sunAzimuth = 60.0f};
+    scene.camera.position = {0.0f, 3.0f, 0.0f};
+    scene.camera.pitch = -0.08f;
+    pt::ReferenceSettings settings = Settings(tasks, 1, 1);
+    settings.airShadows = false;
+    const Image tables = pt::RenderReference(scene, scene.camera, settings);
+    settings.airShadows = true;
+    const Image lit = pt::RenderReference(scene, scene.camera, settings);
+    EXPECT(MeanLuminance(tables) > 0.0);
+    bool same = true;
+    for (u32 y = 0; y < tables.height; ++y)
+    {
+        for (u32 x = 0; x < tables.width; ++x)
+        {
+            for (int c = 0; c < 3; ++c)
+            {
+                same = same && tables.At(x, y)[c] == lit.At(x, y)[c];
+            }
+        }
+    }
+    EXPECT(same);
+}
+
 // Clouds scatter without absorbing (albedo 1 in the furnace), so in a uniform environment every
 // path through them returns exactly the environment: they vanish, pixel by pixel.
 TEST(Integrator_CloudsVanishInAWhiteFurnace)

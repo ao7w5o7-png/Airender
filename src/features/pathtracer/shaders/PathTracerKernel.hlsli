@@ -1,19 +1,22 @@
-// GPU path tracer kernel: one pixel per thread, bindless resources. Compiled nine times:
+// GPU path tracer kernel: one pixel per thread, bindless resources. Compiled fourteen times:
 // PathTracer.hlsl (DXR 1.1, SM 6.6, every RTX GPU), PathTracerSer.hlsl (AIR_PT_SER: DXR 1.2 shader
 // execution reordering, SM 6.9), PathTracerGi.hlsl (AIR_PT_RESTIR_GI: records ReSTIR GI's
 // candidates), PathTracerNeural.hlsl and PathTracerGiNeural.hlsl (AIR_PT_NEURAL: the first and the GI
 // kernel with neural texture decoding and the clear coats' network), PathTracerNrc.hlsl and PathTracerNrcPortable.hlsl (AIR_PT_NRC: paths end in the
 // neural radiance cache, evaluated with Shader Model 6.10 linear algebra or in float32),
 // PathTracerVolume.hlsl (AIR_PT_VOLUME: tracks the scene's volumes) and PathTracerVolumeShadows.hlsl
-// (AIR_PT_VOLUME_SHADOWS: lights through the volumes the ray march renders); PathTracer.cpp picks one
-// at runtime. The estimator itself is
+// (AIR_PT_VOLUME_SHADOWS: lights through the volumes the ray march renders), PathTracerWater.hlsl and
+// PathTracerGiWater.hlsl (AIR_PT_WATER: the first and the GI kernel with water's interface and medium, for scenes
+// with water materials), PathTracerWaterDefer.hlsl and PathTracerGiWaterDefer.hlsl (AIR_PT_WATER_DEFER: the same,
+// leaving their reflection paths to PathTracerWaterBranch.hlsl, AIR_PT_WATER_BRANCH, which traces them in a compute
+// shader); PathTracer.cpp picks one at runtime. The estimator itself is
 // Integrator.hlsli, shared with the CPU reference renderer. This file supplies TraceClosest (an inline
 // ray query; SceneAccess.hlsli has the other hooks) and writes the accumulation buffer, denoiser
 // guides, debug views and, for ReSTIR, the primary hits and GI reservoirs.
 // The ray tracing variants run TracePixel from a ray generation shader; their miss and closest-hit
 // shaders only serve the SER variant's hit objects (the pipeline keeps them in every variant). With
-// AIR_PT_COMPUTE (the cache's variants) a compute shader runs it instead: its rays are inline queries
-// anyway, and drivers that run linear algebra in compute shaders may not in ray tracing pipelines.
+// AIR_PT_COMPUTE (the cache's variants, the reflection paths' pass) a compute shader runs it instead: its rays are
+// inline queries anyway, and drivers that run linear algebra in compute shaders may not in ray tracing pipelines.
 #ifndef AIR_PT_SER
 #define AIR_PT_SER 0
 #endif
@@ -23,10 +26,19 @@
 #ifndef AIR_PT_GRASS
 #define AIR_PT_GRASS 1 // grass blades in the visibility buffer (GrassShared.h)
 #endif
+// The water kernels' reflection paths in a pass of their own (PathTracerSettings::waterBranchPass): the trace's water
+// kernels append them (AIR_PT_WATER_DEFER), PathTracer.WaterBranch traces them (AIR_PT_WATER_BRANCH).
+#ifndef AIR_PT_WATER_DEFER
+#define AIR_PT_WATER_DEFER 0
+#endif
+#ifndef AIR_PT_WATER_BRANCH
+#define AIR_PT_WATER_BRANCH 0
+#endif
 
 #include "air/renderer/shader/SceneShared.h"
 #include "PathTracerShared.h"
 #include "ReSTIRShared.h"
+#include "WaterShared.h"
 
 [[vk::push_constant]] ConstantBuffer<TraceConstants> g : register(b0);
 
@@ -57,85 +69,7 @@ static uint gFrameIndex;
 static float3 gCameraPosition;
 static float3 gCameraForward;
 
-// The camera ray's hit from the visibility buffer: the rasterized triangle (the raster took the ray's
-// jitter), intersected with the ray for its distance and barycentrics. False where the ray runs along
-// the triangle's plane: the caller traces it.
-bool RasterHit(float3 origin, float3 direction, out HitInfo hit)
-{
-    hit.hit = false;
-    hit.t = -1.0f;
-    hit.instance = 0u;
-    hit.primitive = 0u;
-    hit.barycentrics = float2(0.0f, 0.0f);
-    Texture2D<uint2> visibility = ResourceDescriptorHeap[g.rasterVisibility];
-    uint2 v = visibility[gPixel];
-    if (v.x == 0u)
-    {
-        return true; // nothing: the ray leaves the scene
-    }
-    float3 p[3];
-    bool grass = IsGrassHit(v.x);
-    if (grass)
-    {
-        // A grass blade's triangle, made again as GrassBlades.hlsl made it.
-        StructuredBuffer<FrameData> frames = ResourceDescriptorHeap[g.frameData];
-        float3 n[3];
-        float2 uv[3];
-        GrassBlade blade;
-        GrassTriangle(frames[g.frameSlot].grass, v.x, v.y, false, p, n, uv, blade);
-    }
-    else
-    {
-        InstanceData instance = LoadInstance(v.x - 1u);
-        Vertex v0;
-        Vertex v1;
-        Vertex v2;
-        uint material;
-        LoadTriangle(instance, v.y, v0, v1, v2, material);
-        p[0] = v0.position;
-        p[1] = v1.position;
-        p[2] = v2.position;
-        for (uint k = 0u; k < 3u; ++k)
-        {
-            float4 q = float4(p[k], 1.0f);
-            p[k] = float3(dot(instance.objectToWorld0, q), dot(instance.objectToWorld1, q),
-                          dot(instance.objectToWorld2, q));
-        }
-    }
-    float3 e1 = p[1] - p[0];
-    float3 e2 = p[2] - p[0];
-    float3 pv = cross(direction, e2);
-    float det = dot(e1, pv);
-    if (det == 0.0f)
-    {
-        return false;
-    }
-    float inv = 1.0f / det;
-    float3 tv = origin - p[0];
-    float b1 = dot(tv, pv) * inv;
-    float3 qv = cross(tv, e1);
-    float b2 = dot(direction, qv) * inv;
-    float t = dot(e2, qv) * inv;
-    if (!(t > 0.0f))
-    {
-        return false;
-    }
-    // The pixel centre on the triangle's edge: the ray may pass just beside it. Keep the hit on it.
-    b1 = saturate(b1);
-    b2 = saturate(b2);
-    if (b1 + b2 > 1.0f)
-    {
-        float s = 1.0f / (b1 + b2);
-        b1 *= s;
-        b2 *= s;
-    }
-    hit.hit = true;
-    hit.t = t;
-    hit.instance = grass ? v.x : v.x - 1u; // a blade keeps its ids (IsGrassHit)
-    hit.primitive = v.y;
-    hit.barycentrics = float2(b1, b2);
-    return true;
-}
+#include "RasterHit.hlsli" // RasterHit(): the camera ray's hit from the visibility buffer
 
 // Closest hits come from an inline ray query: TraceRay into the closest-hit shader measured 19-29%
 // slower on every test scene (it saves the megakernel's live state around each call), and twice as
@@ -338,6 +272,7 @@ void NrcDeferQuery(NrcQuery q, float3 throughput)
 #endif
 
 #include "Integrator.hlsli"
+#include "IntegratorFrame.hlsli"
 
 // --- Debug helpers -------------------------------------------------------------------------------
 
@@ -463,6 +398,50 @@ float3 ClusterDebugValue(uint view, PathSample s)
     return color * light;
 }
 
+// kDebugOceanCascades, kDebugOceanLevels at the first hit, lit by a fixed light so shapes read.
+float3 OceanDebugValue(uint view, PathSample s)
+{
+    if (!s.hit || s.instance == kInvalidIndex)
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+    float light = 0.4f + 0.6f * saturate(0.5f + 0.5f * dot(s.normal, float3(0.37f, 0.84f, 0.4f)));
+    InstanceData instance = LoadInstance(s.instance);
+    if ((instance.flags & kInstanceOcean) == 0u)
+    {
+        return float3(0.5f, 0.5f, 0.5f) * light;
+    }
+    ByteAddressBuffer info = ResourceDescriptorHeap[NonUniformResourceIndex(instance.indexBuffer)];
+    OceanHeader h = OceanLoadHeader(info);
+    float3 color;
+    if (view == kDebugOceanLevels)
+    {
+        uint level = OceanSlotLevel(TerrainHitWord(info, s.primitive));
+        float t = saturate(float(level + 1u) / 13.0f);
+        color = level >= h.surface.flatLevel ? float3(0.2f, 0.2f, 0.2f)
+                                             : saturate(float3(1.5f - abs(4.0f * t - 3.0f), 1.5f - abs(4.0f * t - 2.0f),
+                                                               1.5f - abs(4.0f * t - 1.0f)));
+    }
+    else
+    {
+        float2 r0;
+        float2 r1;
+        float2 r2;
+        OceanTriangleRest(info, s.primitive, TerrainTriangleVertices(info, s.primitive), r0, r1, r2);
+        float2 rest = r0 * (1.0f - s.barycentrics.x - s.barycentrics.y) + r1 * s.barycentrics.x + r2 * s.barycentrics.y;
+        Texture2DArray<float4> displacement = ResourceDescriptorHeap[NonUniformResourceIndex(h.displacement)];
+        float heights[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint c = 0u; c < h.surface.cascades; ++c)
+        {
+            float d = displacement.SampleLevel(gLinearWrap, OceanTexcoord(h.surface, c, rest), 0.0f).y;
+            heights[c] = d / max(2.5f * OceanComponent(h.shallow.cascadeSigma, c), 1e-4f);
+        }
+        color = saturate(0.5f + 0.5f * float3(heights[0], heights[1], 0.5f * (heights[2] + heights[3])));
+        color = lerp(color, float3(1.0f, 1.0f, 1.0f), OceanShade(h, gLinearWrap, rest, 0.0f).foam);
+    }
+    return color * light;
+}
+
 // kDebugVirtualShadows at the first hit (VirtualShadowDebugColor), lit by a fixed light so shapes read; black
 // without virtual shadow maps.
 float3 VirtualShadowDebugValue(PathSample s)
@@ -476,11 +455,94 @@ float3 VirtualShadowDebugValue(PathSample s)
     return VirtualShadowDebugColor(g.virtualShadows, g.virtualShadowOffset, s.position, viewDepth) * light;
 }
 
+#if AIR_PT_WATER
+// Water pixels whose guides describe the surface behind the water (docs/architecture.md §8.37): where it carries most
+// of the pixel's light, the share of the camera's view that comes through the water's surface (Fresnel transmittance)
+// and the water (its transmittance) reaching half.
+bool WaterGuidesThrough(PathSample s)
+{
+    return s.water && s.through && s.throughShare >= 0.5f;
+}
+
+// kDebugWaterGuides: green the surface behind the water, blue the water's surface, brighter with the share that comes
+// through; grey without water.
+float3 WaterGuidesView(PathSample s)
+{
+    if (!s.water)
+    {
+        return float3(0.15f, 0.15f, 0.15f);
+    }
+    float3 layer = WaterGuidesThrough(s) ? float3(0.0f, 1.0f, 0.0f) : float3(0.0f, 0.35f, 1.0f);
+    return layer * (0.25f + 0.75f * saturate(s.throughShare));
+}
+
+// The reflection path from its first vertex on: TraceWaterBranch runs it in the trace's kernel, PathTracer.WaterBranch
+// after the trace (AIR_PT_WATER_BRANCH, PathTracerSettings::waterBranchPass).
+PathSample TraceWaterBranchPath(IntegratorParams params, float3 origin, float3 direction, float pdf, float3 vertex,
+                                bool tree, uint medium, AIR_INOUT(uint) seed)
+{
+    PathStart start;
+    start.bounce = 1u;
+    start.bsdfPdf = pdf;
+    start.vertex = vertex;
+    start.tree = tree;
+    start.medium = medium;
+    // A path of its own: ReSTIR, the external GI, the hybrid frame's sun and the signals cover the first vertices of
+    // others (the camera's water surface is the paths' alone).
+    params.flags &= ~(kFlagReSTIR | kFlagReSTIRGI | kFlagRecordGi | kFlagExternalGi | kFlagHybridDirect |
+                      kFlagSignals | kFlagDirectSignals | kFlagWaterSplit | kFlagWaterRefract);
+    return TracePathFrom(origin, direction, params, start, seed);
+}
+#endif
+
+// The water the camera is in (TraceConstants::waterCamera; kInvalidIndex: the air): the trace's water kernel and
+// PathTracer.WaterBranch read it from the reflection paths' buffer when the paths go there (WaterShared.h).
+uint WaterCameraMedium()
+{
+    if (g.waterCamera == kInvalidIndex)
+    {
+        return kInvalidIndex;
+    }
+#if AIR_PT_WATER_DEFER
+    RWByteAddressBuffer branches = ResourceDescriptorHeap[g.waterCamera];
+    return branches.Load(kWaterCameraOffset);
+#elif AIR_PT_WATER_BRANCH
+    ByteAddressBuffer branches = ResourceDescriptorHeap[g.waterCamera];
+    return branches.Load(kWaterCameraOffset);
+#else
+    StructuredBuffer<uint> waterCamera = ResourceDescriptorHeap[g.waterCamera];
+    return waterCamera[0];
+#endif
+}
+
+// kFlagWaterPixels: whether the pixel is the water kernel's, by what its first sample's camera ray (`direction`) meets:
+// a water surface, or anything while the camera is under water. Both kernels ask it the same way.
+bool IsWaterPixel(FrameData f, float3 direction)
+{
+    if (WaterCameraMedium() != kInvalidIndex)
+    {
+        return true;
+    }
+    HitInfo hit = TraceClosest(f.camera.position.xyz, direction, 0u);
+    if (!hit.hit)
+    {
+        return false;
+    }
+    Vertex v0;
+    Vertex v1;
+    Vertex v2;
+    uint material;
+    LoadTriangle(LoadInstance(hit.instance), hit.primitive, v0, v1, v2, material);
+    return LoadMaterial(material).waterIor > 0.0f;
+}
+
 float3 DebugValue(uint view, PathSample s, float intersections, FrameData f)
 {
     switch (view)
     {
     case kDebugVirtualShadows: return VirtualShadowDebugValue(s);
+    case kDebugOceanCascades:
+    case kDebugOceanLevels: return OceanDebugValue(view, s);
     case kDebugClusters:
     case kDebugClusterLevels:
     case kDebugTriangles: return ClusterDebugValue(view, s);
@@ -497,6 +559,13 @@ float3 DebugValue(uint view, PathSample s, float intersections, FrameData f)
     case kDebugExternalGi: return s.radiance - s.directRadiance + s.skyRadiance;
     case kDebugGiIrradiance: return Demodulate(s.giDiffuse, s.diffuseAlbedo);
     case kDebugGiSpecular: return Demodulate(s.giSpecular, s.specularAlbedo);
+#if AIR_PT_WATER
+    case kDebugWaterTransmittance: return s.water ? s.waterTransmittance : float3(0.0f, 0.0f, 0.0f);
+    case kDebugWaterGuides: return WaterGuidesView(s);
+#else
+    case kDebugWaterTransmittance:
+    case kDebugWaterGuides: return float3(0.0f, 0.0f, 0.0f);
+#endif
     default: return s.radiance;
     }
 }
@@ -550,6 +619,10 @@ void AddCloudLayer(FrameData f, float2 uv, AIR_INOUT(PathSample) s)
     s.specularRadiance *= clouds.a;
     s.emission *= clouds.a;
     s.skyRadiance *= clouds.a;
+#if AIR_PT_WATER
+    s.branchWeight *= clouds.a;  // a reflection path traced after (TraceWaterBranch, AppendWaterBranch)
+    s.refractWeight *= clouds.a; // a vertex in the water shaded after (AppendWaterRefraction)
+#endif
 }
 
 // FrameData::fireflyClamp: the sample's indirect light (beyond its paths of at most one bounce) scaled down to
@@ -574,6 +647,133 @@ void ClampFireflies(FrameData f, AIR_INOUT(PathSample) s)
     s.giSpecular *= keep;
 }
 
+#if AIR_PT_WATER
+// kFlagWaterSplit: the reflection path's light at its pixel, its own times `weight` (the surface's reflection, times
+// what the air and the clouds in front of the surface let through), its fireflies clamped apart from the path across.
+// The trace's kernel (TraceWaterBranch) and PathTracer.WaterBranch (TraceDeferredWaterBranch) both weigh it here.
+void WeighWaterBranch(FrameData f, AIR_INOUT(PathSample) b, float3 weight)
+{
+    b.radiance *= weight;
+    b.directRadiance *= weight;
+    b.skyRadiance *= weight;
+    if (f.fireflyClamp > 0.0f)
+    {
+        ClampFireflies(f, b);
+    }
+}
+#endif
+
+#if AIR_PT_WATER && !AIR_PT_WATER_DEFER
+// kFlagWaterSplit: the reflection the camera's water surface left to a second path (PathSample::branch*), traced once
+// the sample is complete, as PathTracer.WaterBranch traces it after the trace, and added to its light as the
+// surface's own (it passes a denoiser of the surfaces, as the direct light does).
+void TraceWaterBranch(FrameData f, IntegratorParams params, AIR_INOUT(PathSample) s, AIR_INOUT(uint) seed)
+{
+    if (!any(s.branchWeight > 0.0f))
+    {
+        return;
+    }
+    PathSample b = TraceWaterBranchPath(params, s.branchOrigin, s.branchDirection, s.branchPdf, s.branchVertex,
+                                        s.branchTree, s.branchMedium, seed);
+    WeighWaterBranch(f, b, s.branchWeight);
+    s.radiance += b.radiance;
+    s.directRadiance += b.directRadiance;
+    s.skyRadiance += b.skyRadiance;
+}
+#endif
+
+#if AIR_PT_WATER_DEFER
+// The reflection path the camera's water surface left (kFlagWaterSplit), appended to the reflection paths' buffer for
+// PathTracer.WaterBranch (WaterShared.h; these kernels run at one sample a pixel). Its weight carries what the air and
+// clouds in front of the surface let through (AddAerialPerspective and AddCloudLayer scaled it).
+void AppendWaterBranch(FrameData f, PathSample s, uint2 pixel, uint seed)
+{
+    bool append = any(s.branchWeight > 0.0f);
+    uint count = WaveActiveCountBits(append);
+    if (count == 0u)
+    {
+        return;
+    }
+    RWByteAddressBuffer branches = ResourceDescriptorHeap[g.waterCamera];
+    uint first = 0u;
+    if (WaveIsFirstLane())
+    {
+        branches.InterlockedAdd(kWaterBranchCountOffset, count, first);
+        uint groups = (first + count + kWaterBranchGroupSize - 1u) / kWaterBranchGroupSize;
+        branches.InterlockedMax(kWaterBranchArgsOffset, groups);
+    }
+    uint slot = WaveReadLaneFirst(first) + WavePrefixCountBits(append);
+    if (append && slot < f.width * f.height)
+    {
+        WaterBranch b;
+        b.origin = s.branchOrigin;
+        b.pdf = s.branchPdf;
+        b.direction = s.branchDirection;
+        b.medium = s.branchMedium;
+        b.weight = s.branchWeight;
+        b.pixel = pixel.x | (pixel.y << 16) | (s.branchTree ? 0x80000000u : 0u);
+        b.vertex = s.branchVertex;
+        b.seed = seed;
+        branches.Store<WaterBranch>(kWaterBranchesOffset + slot * kWaterBranchSize, b);
+    }
+}
+
+// kFlagWaterRefract: the camera's path ended at its first vertex in the water, appended after the reflection paths for
+// PathTracer.WaterRefract (WaterShared.h), with a random sequence of its own. Its weight carries what the air and
+// clouds in front of the water's surface let through (AddAerialPerspective and AddCloudLayer scaled it).
+void AppendWaterRefraction(FrameData f, PathSample s, uint2 pixel, uint seed)
+{
+    bool append = any(s.refractWeight > 0.0f);
+    uint count = WaveActiveCountBits(append);
+    if (count == 0u)
+    {
+        return;
+    }
+    RWByteAddressBuffer branches = ResourceDescriptorHeap[g.waterCamera];
+    uint first = 0u;
+    if (WaveIsFirstLane())
+    {
+        branches.InterlockedAdd(kWaterRefractCountOffset, count, first);
+        uint groups = (first + count + kWaterRefractGroupSize - 1u) / kWaterRefractGroupSize;
+        branches.InterlockedMax(kWaterRefractArgsOffset, groups);
+    }
+    uint slot = WaveReadLaneFirst(first) + WavePrefixCountBits(append);
+    if (append && slot < f.width * f.height)
+    {
+        WaterRefraction r;
+        r.direction = s.refractDirection;
+        r.pixel = pixel.x | (pixel.y << 16) | (s.refractScatters ? 0x80000000u : 0u) |
+                  (s.refractFirst ? 0x40000000u : 0u);
+        r.weight = s.refractWeight;
+        r.seed = Pcg(seed ^ 0x52465241u);
+        r.position = s.refractScatters ? s.refractPosition : float3(s.refractHit.t, s.refractRoughness, 0.0f);
+        r.medium = s.refractMedium;
+        r.instance = s.refractHit.instance;
+        r.primitive = s.refractHit.primitive;
+        r.barycentrics = s.refractHit.barycentrics;
+        branches.Store<WaterRefraction>(kWaterBranchesOffset + f.width * f.height * kWaterBranchSize +
+                                            slot * kWaterRefractSize,
+                                        r);
+    }
+}
+#endif
+
+#if AIR_PT_WATER_BRANCH
+static WaterBranch gWaterBranch; // the path this thread traces (PathTracerWaterBranch.hlsl)
+
+// PathTracer.WaterBranch: the reflection path the trace left at this pixel, its light added to the pixel's samples.
+void TraceDeferredWaterBranch(FrameData f, IntegratorParams params, uint2 pixel)
+{
+    uint seed = gWaterBranch.seed;
+    PathSample b = TraceWaterBranchPath(params, gWaterBranch.origin, gWaterBranch.direction, gWaterBranch.pdf,
+                                        gWaterBranch.vertex, (gWaterBranch.pixel & 0x80000000u) != 0u,
+                                        gWaterBranch.medium, seed);
+    WeighWaterBranch(f, b, gWaterBranch.weight);
+    RWTexture2D<float4> accumulation = ResourceDescriptorHeap[g.accumulation];
+    accumulation[pixel] += float4(b.radiance, 0.0f);
+}
+#endif
+
 // --- Shaders -------------------------------------------------------------------------------------
 
 void TracePixel(uint2 pixel)
@@ -592,28 +792,16 @@ void TracePixel(uint2 pixel)
     gCameraPosition = f.camera.position.xyz;
     gCameraForward = f.camera.forward.xyz;
 
-    IntegratorParams params;
-    params.sky = f.sky;
-    params.clouds = f.clouds;
-    params.volumeCount = f.volumeCount;
-    params.volumeTable = f.volumeTable;
-    params.textureSets = f.textureSets;
-    gTextureSets = f.textureSets;
-    params.textureSeed = f.frameIndex;
-    params.coatModel = f.coatModel;
-    params.subsurfaceModel = f.subsurfaceModel;
-    gNeuralCoat = f.neuralCoat;
-    params.lightCount = f.lightCount;
-    params.maxBounces = f.maxBounces;
-    params.flags = f.flags;
-    params.lightTreeBounces = f.lightTreeBounces;
-    params.cloudEvents = f.cloudEvents;
-    params.volumeEvents = f.volumeEvents;
+    IntegratorParams params = FrameIntegratorParams(f);
     params.nrcSpread = f.nrc.spread;
-    params.nrcSlot = 0u;
-    params.regularization = f.regularization;
-    params.pixelSpread = (f.flags & kFlagTextureFilter) != 0u ? 2.0f * f.camera.position.w / float(f.height) : 0.0f;
     params.nrcRecords = f.nrc.recordsPerPath;
+#if AIR_PT_WATER
+    params.waterCamera = WaterCameraMedium();
+    // Under water every path walks the medium from its start: there 1 left still_sea's means of 31 frames 1.9 times the
+    // image's mean from 4's per pixel. The camera under water keeps the accumulation's 4.
+    params.waterRoulette = params.waterCamera != kInvalidIndex ? max(f.waterRoulette, 4.0f) : f.waterRoulette;
+    params.waterBody = f.waterBody;
+#endif
     uint nrcFlags = 0u; // of the first sample: its pixel's training path, if it traces one
 #if AIR_PT_VOLUME_SHADOWS
     gVolumeShadows = f.volumeShadows;
@@ -637,8 +825,27 @@ void TracePixel(uint2 pixel)
     }
 #endif
 
+#if AIR_PT_WATER_BRANCH
+    TraceDeferredWaterBranch(f, params, pixel);
+    return;
+#endif
     uint seed = Pcg(pixel.x + Pcg(pixel.y + Pcg(f.frameIndex)));
+    if ((f.flags & kFlagWaterPixels) != 0u)
+    {
+        uint probe = seed; // the first sample's jitter, as the loop below draws it
+        float2 jitter = (f.flags & kFlagGlobalJitter) != 0u ? f.jitter + 0.5f : Rand2(probe);
+        bool water = IsWaterPixel(f, CameraRayDirection(f.camera, float2(pixel) + jitter, size));
+#if AIR_PT_WATER
+        if (!water)
+#else
+        if (water)
+#endif
+        {
+            return; // the other kernel's pixel
+        }
+    }
     float3 sum = 0.0f;
+    float3 airSum = 0.0f;     // the air's light the samples took (TraceConstants::airLight)
     float3 diffuseSum = 0.0f; // kFlagSignals
     float3 specularSum = 0.0f;
     PathSample first = (PathSample)0;
@@ -651,7 +858,7 @@ void TracePixel(uint2 pixel)
         // ReSTIR GI and the cache's training take the first sample.
         params.flags = i == 0u ? f.flags | kFlagRecordGi | nrcFlags : f.flags;
         PathSample s = TracePath(f.camera.position.xyz, direction, params, seed);
-        AddAerialPerspective(params, direction, s);
+        airSum += AddAerialPerspective(params, f.camera.position.xyz, direction, s, seed);
         if ((f.flags & kFlagCloudMaps) != 0u)
         {
             AddCloudLayer(f, pixelPos / size, s);
@@ -671,6 +878,14 @@ void TracePixel(uint2 pixel)
         {
             ClampFireflies(f, s);
         }
+        // The reflection path the camera's water surface split off (kFlagWaterSplit), from the random sequence where
+        // the path across left it (nothing above draws from it): here, or appended for PathTracer.WaterBranch.
+#if AIR_PT_WATER_DEFER
+        AppendWaterBranch(f, s, pixel, seed);
+        AppendWaterRefraction(f, s, pixel, seed);
+#elif AIR_PT_WATER
+        TraceWaterBranch(f, params, s, seed);
+#endif
         float intersections = 0.0f;
         if (f.debugView == kDebugIntersections)
         {
@@ -729,14 +944,23 @@ void TracePixel(uint2 pixel)
         float4 previous = (f.flags & kFlagReset) != 0u ? float4(0.0f, 0.0f, 0.0f, 0.0f) : accumulation[pixel];
         accumulation[pixel] = previous + float4(sum, float(f.samplesPerPixel));
     }
-
-    if ((f.flags & (kFlagReSTIR | kFlagReSTIRGI)) != 0u)
+    if (g.airLight != kInvalidIndex)
     {
-        // Every sample left the direct light at its first surface out of `sum`; the ReSTIR passes
-        // add the first sample's, times the sample count, so the average stays unbiased.
+        RWTexture2D<float4> airLight = ResourceDescriptorHeap[g.airLight];
+        airLight[pixel] = float4(min(airSum * (f.exposure / float(f.samplesPerPixel)), 65504.0f), 1.0f);
+    }
+
+    if ((f.flags & (kFlagReSTIR | kFlagReSTIRGI | kFlagPrimaryHits)) != 0u)
+    {
+        // The first sample's surface for the passes after the kernel. Under ReSTIR every sample left the direct
+        // light at its first surface out of `sum`; the ReSTIR passes add the first sample's, times the sample count,
+        // so the average stays unbiased. The hybrid's GI and reflections (kFlagPrimaryHits) start from it.
         RWStructuredBuffer<PrimaryHit> primaryHits = ResourceDescriptorHeap[g.primaryHits];
         PrimaryHit h;
         h.instance = first.instance;
+#if AIR_PT_WATER
+        h.instance = first.water ? kInvalidIndex : first.instance; // the path gathered all of a water pixel's light
+#endif
         h.primitive = first.primitive;
         h.barycentrics = first.barycentrics;
         h.normalAndRoughness =
@@ -778,6 +1002,21 @@ void TracePixel(uint2 pixel)
         specularSignal[pixel] = float4(specularSum * scale, first.reflectionDistance);
     }
 
+#if AIR_PT_WATER
+    if (WaterGuidesThrough(first))
+    {
+        // The guides describe the surface behind the water where it carries most of the pixel's light: its normal,
+        // roughness and albedos (times what reaches the camera of its light), at its image's depth along the camera
+        // ray (the water's surface bends the rays: its distance behind it over the index), which moves as that image
+        // moves (docs/architecture.md §8.37).
+        first.normal = first.throughNormal;
+        first.material.roughness = first.throughRoughness;
+        first.diffuseAlbedo = first.throughDiffuseAlbedo * first.throughWeight;
+        first.specularAlbedo = first.throughSpecularAlbedo * first.throughWeight;
+        first.hitDistance += first.throughDistance;
+        first.position = f.camera.position.xyz + CameraRayDirection(f.camera, firstPixel, size) * first.hitDistance;
+    }
+#endif
     if ((f.flags & kFlagGuides) != 0u)
     {
         RWTexture2D<float4> diffuseAlbedo = ResourceDescriptorHeap[g.diffuseAlbedo];
@@ -810,6 +1049,11 @@ void TracePixel(uint2 pixel)
             {
                 previousPosition = InstancePreviousPosition(moved, first.position);
             }
+            else if ((moved.flags & kInstanceOcean) != 0u)
+            {
+                // The sea's waves move its points (docs/architecture.md §8.36).
+                previousPosition = OceanHitPreviousPosition(moved, first.primitive, first.barycentrics, first.position);
+            }
         }
         float2 previousPixel = first.hit ? CameraProject(f.previousCamera, previousPosition, 1.0f, size)
                                          : CameraProject(f.previousCamera, direction, 0.0f, size);
@@ -817,7 +1061,19 @@ void TracePixel(uint2 pixel)
     }
 }
 
-#if AIR_PT_COMPUTE
+#if AIR_PT_WATER_BRANCH
+[numthreads(kWaterBranchGroupSize, 1, 1)]
+void Main(uint3 id : SV_DispatchThreadID)
+{
+    ByteAddressBuffer branches = ResourceDescriptorHeap[g.waterCamera];
+    if (id.x >= branches.Load(kWaterBranchCountOffset))
+    {
+        return;
+    }
+    gWaterBranch = branches.Load<WaterBranch>(kWaterBranchesOffset + id.x * kWaterBranchSize);
+    TracePixel(uint2(gWaterBranch.pixel & 0xFFFFu, (gWaterBranch.pixel >> 16) & 0x7FFFu));
+}
+#elif AIR_PT_COMPUTE
 [numthreads(8, 8, 1)]
 void Main(uint3 id : SV_DispatchThreadID)
 {

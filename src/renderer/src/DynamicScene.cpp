@@ -1,6 +1,7 @@
 #include "DynamicScene.h"
 
 #include "ClusterScene.h"
+#include "OceanScene.h"
 #include "TerrainScene.h"
 #include "air/core/Log.h"
 #include "air/core/Profiler.h"
@@ -35,9 +36,9 @@ constexpr hlsl::float3 kDetailMargin{24.0f, 6.0f, 24.0f};
 
 DynamicScene::DynamicScene(rhi::Device& device, const SceneDesc& desc, std::span<const u8> regularDescs,
                            rhi::BufferHandle instances, rhi::AccelStructHandle tlas, ClusterScene* clusters,
-                           u64* motionVersion)
+                           u64* motionVersion, u32 tlasRefits)
     : mDevice(device), mClusters(clusters), mMotionVersion(motionVersion), mInstances(instances), mTlas(tlas),
-      mRegularCount(u32(regularDescs.size() / rhi::kTlasInstanceBytes))
+      mRegularCount(u32(regularDescs.size() / rhi::kTlasInstanceBytes)), mTlasRefits(tlasRefits)
 {
     const Dynamics& d = desc.dynamics;
     mFirstLeaf = d.firstLeaf;
@@ -52,6 +53,10 @@ DynamicScene::DynamicScene(rhi::Device& device, const SceneDesc& desc, std::span
     float3 hi;
     SceneBounds(desc, lo, hi);
     mBottom = lo.y <= hi.y ? lo.y - 20.0f : -1000.0f;
+    if (desc.sea.enabled) // what falls on it floats
+    {
+        mBottom = std::min(mBottom, desc.sea.level - 20.0f);
+    }
     mSimulated = device.GetCapabilities().rayTracing;
 
     // A shape per leaf mesh, and every leaf where its instance lies.
@@ -336,6 +341,9 @@ void DynamicScene::AddFramePasses(FrameContext& context, const std::filesystem::
     {
         ready = ready && mClusters->CoarseReady();
     }
+    // The bodies float on the sea the frame before made (its passes run after the steps): nothing steps until it has
+    // made one, or a leaf dropped then would find no water (lost over the open sea, laid on the seabed over a terrain).
+    ready = ready && (!mOcean || mOcean->Built());
     const float frameSeconds = ready ? std::clamp(mTimeStep, 0.0f, 0.05f) : 0.0f;
     const u32 substeps = frameSeconds > 0.0f
                              ? std::clamp(u32(std::ceil(frameSeconds * 240.0f - 1e-3f)), 1u, gpu::kMaxDynamicsSubsteps)
@@ -402,6 +410,10 @@ void DynamicScene::AddFramePasses(FrameContext& context, const std::filesystem::
         f.time = float(std::fmod(mSimulatedSeconds, 3600.0));
         f.detailGrid = mDetailGrid.IsValid() ? mDevice.GetBindlessUAV(mDetailGrid) : gpu::kNoDetailGrid;
         f.traceShift = mSimulated ? mShift : float3(0.0f, 0.0f, 0.0f); // (Dynamics.Shift runs first)
+        // The sea as the last frame made it (its passes run after the steps; none before its first frame).
+        f.sea = mOcean && mOcean->Built() ? mDevice.GetBindlessSRV(mOcean->Info()) : gpu::kNoSea;
+        f.seaStep = mOcean ? mOcean->LastTimeStep() : 0.0f;
+        f.seaTranslation = mOcean ? mOcean->LastTranslation() : float3(0.0f, 0.0f, 0.0f);
         f.wind = MakeWindData(mWind, mClock);
         PlaceWind(f.wind, mMovedFrom.x, mMovedFrom.y, mMovedFrom.z);
     }
@@ -422,6 +434,19 @@ void DynamicScene::AddFramePasses(FrameContext& context, const std::filesystem::
         return blas;
     };
     const auto terrainMoved = [&] { return mTerrain && mTerrain->Moved(); };
+    // The sea's passes, after the terrain's, as theirs (OceanScene).
+    const auto oceanPasses = [&](rdg::BufferRef token, rdg::BufferRef& sceneInstances)
+    {
+        if (!mOcean)
+        {
+            return rdg::BufferRef{};
+        }
+        OceanScene::Handover handover{.instances = sceneInstances, .tlasToken = token};
+        const rdg::BufferRef blas = mOcean->AddOceanPasses(context, shaderRoot, handover);
+        sceneInstances = handover.instances;
+        return blas;
+    };
+    const auto oceanMoved = [&] { return mOcean && mOcean->Moved(); };
     // Without clustered meshes: the regular instances' TLAS instances and InstanceData after the render origin moved
     // (MoveRegular), before the TLAS is built from them. True when it wrote them.
     const auto placeRegular = [&](rdg::BufferRef& regularDescs, rdg::BufferRef& sceneInstances)
@@ -441,13 +466,15 @@ void DynamicScene::AddFramePasses(FrameContext& context, const std::filesystem::
         UploadRegularMoves(graph, regularDescs, sceneInstances, mRegularData, mRegularMoves, mRegularRanges);
         return true;
     };
-    // The TLAS from the regular instances (without clustered meshes).
-    const auto buildTlas =
-        [&](rdg::BufferRef descs, rdg::BufferRef token, rdg::BufferRef instances, rdg::BufferRef terrainBlas)
+    // The TLAS from the regular instances (without clustered meshes): a refit (TlasRefits) unless the render origin
+    // moved them (`originMoved`; the bodies hide with a mask of 0, keeping their BLAS).
+    const auto buildTlas = [&](rdg::BufferRef descs, rdg::BufferRef token, rdg::BufferRef instances,
+                               rdg::BufferRef terrainBlas, rdg::BufferRef oceanBlas, bool originMoved)
     {
         const rdg::BufferRef scratch = import(mTlasScratch, Access::UAVCompute);
         const rhi::AccelStructHandle tlas = mTlas;
         const u32 count = mRegularCount;
+        const bool refit = mTlasRefits.Next(!originMoved);
         graph.AddPass(
             "Dynamics.BuildTlas", rdg::PassFlags::Compute | rdg::PassFlags::NeverCull,
             [&](rdg::PassBuilder& b)
@@ -461,11 +488,15 @@ void DynamicScene::AddFramePasses(FrameContext& context, const std::filesystem::
                 {
                     b.Read(terrainBlas, Access::AccelStructRead);
                 }
+                if (oceanBlas.IsValid())
+                {
+                    b.Read(oceanBlas, Access::AccelStructRead);
+                }
                 b.Write(scratch, Access::UAVCompute);
                 b.Write(token, Access::UAVCompute); // what the compute queue's tracers wait for
             },
-            [tlas, descs, scratch, count](rdg::PassContext& ctx)
-            { ctx.cmd.BuildTlasFromBuffer(tlas, ctx.Get(descs), 0, count, ctx.Get(scratch)); });
+            [tlas, descs, scratch, count, refit](rdg::PassContext& ctx)
+            { ctx.cmd.BuildTlasFromBuffer(tlas, ctx.Get(descs), 0, count, ctx.Get(scratch), refit); });
         context.blackboard.SetBuffer(slots::kSceneTlasBuilt, token);
     };
     std::optional<ClusterScene::Traced> traced;
@@ -553,9 +584,15 @@ void DynamicScene::AddFramePasses(FrameContext& context, const std::filesystem::
         const gpu::DynamicsConstants constants{.frameData = data.srv, .frameOffset = u32(data.offset)};
         const rhi::PipelineHandle bodiesPipeline = mBodiesPipeline.Get(mDevice);
         const rhi::PipelineHandle leavesPipeline = mLeavesPipeline.Get(mDevice);
+        // The sea's fields the steps read (the last frame's), before its passes make this frame's.
+        const OceanScene::Fields* sea = f.sea != gpu::kNoSea ? &mOcean->ImportFields(graph) : nullptr;
         // The steps trace the TLAS an earlier frame built: what it is made of is read before this frame changes it.
         auto traces = [&](rdg::PassBuilder& b)
         {
+            if (sea)
+            {
+                OceanScene::DeclareFieldReads(b, *sea);
+            }
             if (traced)
             {
                 b.Read(traced->slots, Access::SRVCompute);
@@ -633,16 +670,19 @@ void DynamicScene::AddFramePasses(FrameContext& context, const std::filesystem::
 
         // The TLAS from the instances as moved, which the build reads back into SRVCompute for the features.
         const rdg::BufferRef terrainBlas = terrainPasses(token, instances);
+        const rdg::BufferRef oceanBlas = oceanPasses(token, instances);
         if (mClusters)
         {
             clusterInput.moved = clusterInput.moved || moving;
             clusterInput.instances = instances;
             clusterInput.terrainBlas = terrainBlas;
+            clusterInput.oceanBlas = oceanBlas;
             mClusters->AddFramePasses(context, shaderRoot, clusterInput);
         }
-        else if (placeRegular(descs, instances) || moving || shift || terrainMoved() || terrainBlas.IsValid())
+        else if (const bool originMoved = placeRegular(descs, instances) || shift || terrainMoved() || oceanMoved();
+                 originMoved || moving || terrainBlas.IsValid() || oceanBlas.IsValid())
         {
-            buildTlas(descs, token, instances, terrainBlas);
+            buildTlas(descs, token, instances, terrainBlas, oceanBlas, originMoved);
         }
         if (moving)
         {
@@ -653,19 +693,22 @@ void DynamicScene::AddFramePasses(FrameContext& context, const std::filesystem::
     {
         const rdg::BufferRef token = traced ? traced->tlasToken : import(mTlasToken, Access::SRVCompute);
         const rdg::BufferRef terrainBlas = terrainPasses(token, instances);
+        const rdg::BufferRef oceanBlas = oceanPasses(token, instances);
         if (mClusters)
         {
             clusterInput.terrainBlas = terrainBlas;
+            clusterInput.oceanBlas = oceanBlas;
             clusterInput.instances = instances;
             mClusters->AddFramePasses(context, shaderRoot, clusterInput);
         }
-        else if (placeRegular(descs, instances) || shift || terrainMoved() || terrainBlas.IsValid())
+        else if (const bool originMoved = placeRegular(descs, instances) || shift || terrainMoved() || oceanMoved();
+                 originMoved || terrainBlas.IsValid() || oceanBlas.IsValid())
         {
             if (!descs.IsValid())
             {
                 descs = import(mRegularDescs, Access::SRVCompute);
             }
-            buildTlas(descs, token, instances, terrainBlas);
+            buildTlas(descs, token, instances, terrainBlas, oceanBlas, originMoved);
         }
     }
 }

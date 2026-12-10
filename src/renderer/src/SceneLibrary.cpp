@@ -77,6 +77,21 @@ gpu::MaterialData Material::ToGpu() const
     out.alphaCutoff = textures == kNoTextures ? 0.0f : alphaCutoff;
     out.undersideOffset = textures == kNoTextures ? 0.0f : undersideOffset;
     out.translucency = std::clamp(translucency, 0.0f, 1.0f);
+    if (water)
+    {
+        out.metallic = 0.0f;
+        out.coat = 0u;
+        out.flakes = 0.0f;
+        out.subsurfaceRadius = float3(0.0f);
+        out.mirror = 0u;
+        out.alphaCutoff = 0.0f;
+        out.waterIor = waterIor;
+        out.waterAbsorption = waterAbsorption;
+        out.waterScattering = waterScattering;
+        out.waterAnisotropy = waterAnisotropy;
+        out.foam = foam;
+        out.foamColor = foamColor;
+    }
     return out;
 }
 
@@ -350,6 +365,8 @@ constexpr BuiltinScene kBuiltinScenes[] = {
     {"textured", detail::MakeTextured, true},
     {"coated", detail::MakeCoated, true},
     {"subsurface", detail::MakeSubsurface, true},
+    {"pool", detail::MakePool, true},
+    {"still_sea", detail::MakeStillSea, true},
     {"prop_world", [] { return MakePropWorld(); }, true},
     {"terrain", detail::MakeTerrain, true},
     {"terrain_ridge", detail::MakeTerrainRidge, true},
@@ -362,6 +379,11 @@ constexpr BuiltinScene kBuiltinScenes[] = {
     {"terrain_forest", detail::MakeTerrainForest, true},
     {"terrain_forest_edge", detail::MakeTerrainForestEdge, true},
     {"terrain_forest_vista", detail::MakeTerrainForestVista, true},
+    {"ocean", detail::MakeOcean, true},
+    {"ocean_vista", detail::MakeOceanVista, true},
+    {"coast", detail::MakeCoast, true},
+    {"coast_cliff", detail::MakeCoastCliff, true},
+    {"coast_vista", detail::MakeCoastVista, true},
 };
 
 } // namespace
@@ -639,6 +661,19 @@ std::string Validate(const SceneDesc& desc)
         {
             return std::format("material '{}': an alpha cutoff (in [0, 1]) needs textures", m.name);
         }
+        if (m.water &&
+            (!(m.waterIor >= 1.0f && m.waterIor <= 2.0f) ||
+             !(std::min({m.waterAbsorption.x, m.waterAbsorption.y, m.waterAbsorption.z}) >= 0.0f) ||
+             !(std::min({m.waterScattering.x, m.waterScattering.y, m.waterScattering.z}) >= 0.0f) ||
+             !(m.waterAnisotropy > -1.0f && m.waterAnisotropy < 1.0f) || !(m.foam >= 0.0f && m.foam <= 1.0f) ||
+             !(std::min({m.foamColor.x, m.foamColor.y, m.foamColor.z}) >= 0.0f &&
+               std::max({m.foamColor.x, m.foamColor.y, m.foamColor.z}) <= 1.0f) ||
+             m.emissionNits > 0.0f || m.alphaCutoff > 0.0f))
+        {
+            return std::format("material '{}': water needs an index in [1, 2], absorption and scattering >= 0, "
+                               "anisotropy in (-1, 1), foam and its colour in [0, 1], and no emission or cutout",
+                               m.name);
+        }
     }
     for (const MaterialTextures& t : desc.textureSets)
     {
@@ -677,13 +712,25 @@ std::string Validate(const SceneDesc& desc)
             }
         }
     }
-    if (desc.instances.empty() && desc.clusterInstances.empty() && !desc.terrain)
+    if (desc.instances.empty() && desc.clusterInstances.empty() && !desc.terrain && !desc.sea.enabled)
     {
         return "scene has no instances";
     }
     if (desc.terrain && desc.terrainMaterial >= desc.materials.size())
     {
         return "the terrain references a missing material";
+    }
+    if (desc.sea.enabled)
+    {
+        const std::string problem = ValidateOcean(desc.sea);
+        if (!problem.empty())
+        {
+            return "sea: " + problem;
+        }
+        if (desc.sea.material >= desc.materials.size())
+        {
+            return "the sea references a missing material";
+        }
     }
     if (desc.volumes.size() > gpu::kMaxVolumes)
     {

@@ -26,12 +26,8 @@ namespace
 
 constexpr u32 kNone = ~0u;
 constexpr u32 kNodesPerPage = gpu::kTerrainPageQuads / gpu::kTerrainGrid; // a side
-constexpr u32 kVertexBytes = gpu::kTerrainNodeVertices * u32(sizeof(gpu::TerrainVertex));
-constexpr u32 kMaxGroups = 65535; // a dispatch's groups along x
-constexpr i32 kVtSnap = 64;       // the virtual texture's windows move in steps of this many texels
-// Frames a slot rests while the pool has room (TerrainScene.h): longer than ReSTIR GI's samples outlive their frame
-// but for a few in a million (each frame keeps its history's sample with some 4 in 5 at most).
-constexpr u64 kSlotRestFrames = 64;
+constexpr u32 kMaxGroups = 65535;                                         // a dispatch's groups along x
+constexpr i32 kVtSnap = 64; // the virtual texture's windows move in steps of this many texels
 // The BLAS is built again whenever the cut changes (every frame of a moving camera): built fast (0.17 ms of 12000
 // clusters with fast trace on the 5070).
 constexpr bool kBlasFastTrace = false;
@@ -75,70 +71,6 @@ TerrainScene::TerrainScene(rhi::Device& device, const SceneDesc& desc, const Ter
         mFreePool[i] = capacity - 1 - i; // the lowest first
     }
 
-    // Slots.
-    mSlotOf.resize(t.Levels() + 1);
-    for (u32 l = 0; l <= t.Levels(); ++l)
-    {
-        mSlotOf[l].assign(size_t(t.NodesPerSide(l)) * t.NodesPerSide(l), kNone);
-    }
-    mSlotNode.resize(maxNodes);
-    mSlotWord.assign(maxNodes, 0);
-    mSlotBounds.assign(maxNodes, {});
-    mSlotFrame.assign(maxNodes, 0);
-    mFreeSlots.resize(maxNodes);
-    for (u32 i = 0; i < maxNodes; ++i)
-    {
-        mFreeSlots[i] = maxNodes - 1 - i;
-    }
-    mResting.resize(maxNodes);
-
-    // The templates' triangles: three uint8 vertex indices each, kTerrainTemplateBytes apart.
-    mTemplateBytes.assign(size_t(gpu::kTerrainTemplates) * gpu::kTerrainTemplateBytes, 0);
-    for (u32 k = 0; k < gpu::kTerrainTemplates; ++k)
-    {
-        const std::vector<u8> triangles = TerrainTemplateTriangles(k);
-        AIR_CHECK(triangles.size() <= gpu::kTerrainTemplateBytes, "terrain template {}: {} indices", k,
-                  triangles.size());
-        std::memcpy(mTemplateBytes.data() + size_t(k) * gpu::kTerrainTemplateBytes, triangles.data(), triangles.size());
-        bool used[gpu::kTerrainNodeVertices] = {};
-        for (u8 index : triangles)
-        {
-            mTemplateVertices[k] += used[index] ? 0u : 1u;
-            used[index] = true;
-        }
-        mTemplateTriangles[k] = u32(triangles.size() / 3);
-    }
-
-    // The cluster operations' worst cases: the templates (their instances' geometry indices reach the last slot), every
-    // slot's CLAS instantiated in one frame, one BLAS over every slot.
-    const rhi::ClusterOpLimits templateLimits{.type = rhi::ClusterOpType::BuildClusterTemplates,
-                                              .mode = rhi::ClusterOpMode::ExplicitDestinations,
-                                              .maxArgs = gpu::kTerrainTemplates,
-                                              .maxTrianglesPerCluster = 128,
-                                              .maxVerticesPerCluster = gpu::kTerrainNodeVertices,
-                                              .maxTotalTriangles = gpu::kTerrainTemplates * 128,
-                                              .maxTotalVertices = gpu::kTerrainTemplates * gpu::kTerrainNodeVertices,
-                                              .maxGeometryIndex = maxNodes - 1};
-    rhi::ClusterOpLimits clasLimits = templateLimits;
-    clasLimits.type = rhi::ClusterOpType::InstantiateClusterTemplates;
-    clasLimits.maxArgs = maxNodes;
-    clasLimits.maxTotalTriangles = maxNodes * 128;
-    clasLimits.maxTotalVertices = maxNodes * gpu::kTerrainNodeVertices;
-    const rhi::ClusterOpLimits blasLimits{.type = rhi::ClusterOpType::BuildBlasFromClas,
-                                          .mode = rhi::ClusterOpMode::ExplicitDestinations,
-                                          .maxArgs = 1,
-                                          .maxTotalClas = maxNodes,
-                                          .maxClasPerBlas = maxNodes,
-                                          .fastTrace = kBlasFastTrace};
-    const rhi::ClusterOpSizes templateSizes = mDevice.GetClusterOperationSizes(templateLimits);
-    const rhi::ClusterOpSizes clasSizes = mDevice.GetClusterOperationSizes(clasLimits);
-    const rhi::ClusterOpSizes blasSizes = mDevice.GetClusterOperationSizes(blasLimits);
-    mTemplateStride = AlignUp(std::max<u64>(templateSizes.resultBytes, 1), rhi::kClusterTemplateAlignment);
-    mClasStride = AlignUp(std::max<u64>(clasSizes.resultBytes, 1), rhi::kClasAlignment);
-    mBlasBytes = AlignUp(std::max<u64>(blasSizes.resultBytes, 1), rhi::kClusterBlasAlignment);
-    const u64 scratchBytes =
-        std::max({templateSizes.scratchBytes, clasSizes.scratchBytes, blasSizes.scratchBytes, u64(256)});
-
     auto create = [&](u64 size, u32 stride, BufferUsage usage, MemoryLocation memory, const char* what)
     {
         const rhi::BufferHandle b = mDevice.CreateBuffer({.size = std::max<u64>(size, 16),
@@ -153,36 +85,11 @@ TerrainScene::TerrainScene(rhi::Device& device, const SceneDesc& desc, const Ter
     mPagePool = create(u64(capacity) * gpu::kTerrainPageBytes, 0, BufferUsage::ShaderResource | BufferUsage::CopyDst,
                        local, "Pages");
     mPageTable = create(u64(pages) * 4, 4, BufferUsage::ShaderResource | BufferUsage::CopyDst, local, "PageTable");
-    // The info buffer: the header, the templates, a word per slot, then (aligned) a sphere per slot.
-    mBoundsOffset = u32(AlignUp(gpu::kTerrainSlotOffset + u64(maxNodes) * 4, 16));
-    mInfo = create(mBoundsOffset + u64(maxNodes) * 16, 0, BufferUsage::ShaderResource | BufferUsage::CopyDst, local,
-                   "Info");
-    // The cut for raster views (slots::kTerrainDrawList): (instance, slot) pairs and their count.
-    mDrawList = create(u64(maxNodes) * 8, 8, BufferUsage::ShaderResource | BufferUsage::CopyDst, local, "DrawList");
-    mDrawCount = create(16, 4, BufferUsage::ShaderResource | BufferUsage::CopyDst, local, "DrawCount");
-    mVertexPool =
-        create(u64(maxNodes) * kVertexBytes, 0,
-               BufferUsage::ShaderResource | BufferUsage::UnorderedAccess | BufferUsage::AccelStructBuildInput, local,
-               "Vertices");
-    mTemplateIndices =
-        create(mTemplateBytes.size(), 0, BufferUsage::ShaderResource, MemoryLocation::Upload, "TemplateIndices");
-    std::memcpy(mDevice.GetMappedPointer(mTemplateIndices), mTemplateBytes.data(), mTemplateBytes.size());
-    mTemplates =
-        create(gpu::kTerrainTemplates * mTemplateStride, 0, BufferUsage::AccelStructStorage, local, "Templates");
-    mClasPool = create(u64(maxNodes) * mClasStride, 0, BufferUsage::AccelStructStorage, local, "Clas");
-    mBlas = create(mBlasBytes, 0, BufferUsage::AccelStructStorage, local, "Blas");
-    mScratch = create(scratchBytes, 0, BufferUsage::UnorderedAccess, local, "Scratch");
+    // The cut's clusters: slots, templates, CLAS, the cluster BLAS and the draw list (slots::kTerrainDrawList).
+    mSurface = std::make_unique<TemplateSurface>(mDevice, mName + ".Terrain", "Terrain", maxNodes, kBlasFastTrace);
     // Their states between frames, in which the passes import them.
     const std::array barriers = {rhi::Barrier::Buf(mPagePool, Access::None, Access::SRVCompute),
-                                 rhi::Barrier::Buf(mPageTable, Access::None, Access::SRVCompute),
-                                 rhi::Barrier::Buf(mInfo, Access::None, Access::SRVCompute),
-                                 rhi::Barrier::Buf(mVertexPool, Access::None, Access::SRVCompute),
-                                 rhi::Barrier::Buf(mTemplates, Access::None, Access::AccelStructRead),
-                                 rhi::Barrier::Buf(mClasPool, Access::None, Access::AccelStructRead),
-                                 rhi::Barrier::Buf(mBlas, Access::None, Access::AccelStructRead),
-                                 rhi::Barrier::Buf(mScratch, Access::None, Access::UAVCompute),
-                                 rhi::Barrier::Buf(mDrawList, Access::None, Access::SRVCompute),
-                                 rhi::Barrier::Buf(mDrawCount, Access::None, Access::SRVCompute)};
+                                 rhi::Barrier::Buf(mPageTable, Access::None, Access::SRVCompute)};
     auto cmd = mDevice.CreateCommandList(rhi::QueueType::Graphics);
     cmd->Begin();
     cmd->Barriers(barriers);
@@ -200,7 +107,7 @@ TerrainScene::TerrainScene(rhi::Device& device, const SceneDesc& desc, const Ter
     mHeader.mips = t.Mips();
     mHeader.quads = t.Quads();
     mHeader.flags = gpu::kTerrainPlainMaterial;
-    mHeader.boundsOffset = mBoundsOffset;
+    mHeader.boundsOffset = mSurface->BoundsOffset();
     for (u32 m = 0; m < gpu::kTerrainMaxMips; ++m)
     {
         mHeader.pageBase[m] = m < t.Mips() ? mPageBase[m] : pages;
@@ -213,14 +120,14 @@ TerrainScene::TerrainScene(rhi::Device& device, const SceneDesc& desc, const Ter
 
     mStats.pageCapacity = capacity;
     mStats.pagePoolBytes = u64(capacity) * gpu::kTerrainPageBytes;
-    mStats.vertexPoolBytes = u64(maxNodes) * kVertexBytes;
-    mStats.clasPoolBytes = u64(maxNodes) * mClasStride;
-    mStats.blasBytes = mBlasBytes;
+    mStats.vertexPoolBytes = mSurface->VertexPoolBytes();
+    mStats.clasPoolBytes = mSurface->ClasPoolBytes();
+    mStats.blasBytes = mSurface->BlasBytes();
     AIR_LOG(Info, "Terrain",
             "'{}': {} x {} quads at {} m, {} levels; pools: {} pages ({} MiB), {} slots ({} MiB of vertices, {} MiB of "
             "CLAS at {} bytes each), BLAS {} MiB, virtual texture {} MiB",
             mName, t.Quads(), t.Quads(), d.spacing, t.Levels(), capacity, mStats.pagePoolBytes >> 20, maxNodes,
-            mStats.vertexPoolBytes >> 20, mStats.clasPoolBytes >> 20, mClasStride, mBlasBytes >> 20,
+            mStats.vertexPoolBytes >> 20, mStats.clasPoolBytes >> 20, mSurface->ClasStride(), mStats.blasBytes >> 20,
             mStats.vtBytes >> 20);
 }
 
@@ -404,8 +311,7 @@ void TerrainScene::PlanBake(const FrameContext& context, bool first)
 
 TerrainScene::~TerrainScene()
 {
-    for (rhi::BufferHandle b : {mPagePool, mPageTable, mInfo, mVertexPool, mTemplateIndices, mTemplates, mClasPool,
-                                mBlas, mScratch, mRegularDescs, mTlasScratch, mTlasToken, mDrawList, mDrawCount})
+    for (rhi::BufferHandle b : {mPagePool, mPageTable})
     {
         if (b.IsValid())
         {
@@ -436,8 +342,8 @@ gpu::InstanceData TerrainScene::MakeInstanceData() const
     placed.transform[0][3] = float(-mOrigin.x);
     placed.transform[1][3] = float(-mOrigin.y);
     placed.transform[2][3] = float(-mOrigin.z);
-    gpu::InstanceData data =
-        renderer::MakeInstanceData(placed, mDevice.GetBindlessSRV(mVertexPool), mDevice.GetBindlessSRV(mInfo));
+    gpu::InstanceData data = renderer::MakeInstanceData(placed, mDevice.GetBindlessSRV(mSurface->VertexPool()),
+                                                        mDevice.GetBindlessSRV(mSurface->Info()));
     data.flags = gpu::kInstanceTerrain;
     return data;
 }
@@ -449,7 +355,7 @@ void TerrainScene::WriteTlasInstance(u8* out) const
     std::memcpy(words, placed, sizeof(placed));
     words[12] = (mInstance & 0xFFFFFFu) | gpu::kInstanceMaskStatic << 24;
     words[13] = (rhi::kTlasInstanceFlagCullDisable | rhi::kTlasInstanceFlagForceOpaque) << 24;
-    const u64 address = mDevice.GetGpuAddress(mBlas);
+    const u64 address = mDevice.GetGpuAddress(mSurface->Blas());
     words[14] = u32(address);
     words[15] = u32(address >> 32);
     std::memcpy(out, words, sizeof(words));
@@ -461,36 +367,11 @@ void TerrainScene::SetTlasBuilder(bool dynamics, ClusterScene* clusters, rhi::Ac
     mDynamics = dynamics;
     mClusters = dynamics ? nullptr : clusters;
     mLodShare = clusters;
-    mTlas = tlas;
-    if (dynamics || clusters)
+    if (!dynamics && !clusters)
     {
-        return;
+        // Built here: the TLAS instances on the GPU, as the CPU wrote them (they change when the render origin moves).
+        mOwnTlas = std::make_unique<SurfaceTlas>(mDevice, mName + ".Terrain", tlas, regular, mLod.tlasRefits);
     }
-    // Built here: the TLAS instances on the GPU, as the CPU wrote them (they never change).
-    mTlasCount = u32(regular.size() / rhi::kTlasInstanceBytes);
-    mRegularDescs = mDevice.CreateBuffer(
-        {.size = std::max<u64>(regular.size(), 16),
-         .usage = BufferUsage::ShaderResource | BufferUsage::CopyDst | BufferUsage::AccelStructBuildInput,
-         .debugName = mName + ".Terrain.TlasInstances"});
-    mTlasScratch = mDevice.CreateBuffer({.size = std::max<u64>(mDevice.GetAccelStructScratchSize(tlas), 256),
-                                         .usage = BufferUsage::UnorderedAccess,
-                                         .debugName = mName + ".Terrain.TlasScratch"});
-    mTlasToken = mDevice.CreateBuffer({.size = 256,
-                                       .usage = BufferUsage::ShaderResource | BufferUsage::UnorderedAccess,
-                                       .debugName = mName + ".Terrain.TlasBuilt"});
-    AIR_CHECK(mRegularDescs.IsValid() && mTlasScratch.IsValid() && mTlasToken.IsValid(),
-              "out of video memory for the terrain's TLAS");
-    UploadQueue uploads(mDevice);
-    uploads.WriteBuffer(mRegularDescs, 0, regular);
-    uploads.MakeAvailable(rhi::QueueType::Graphics, Access::SRVCompute);
-    const std::array barriers = {rhi::Barrier::Buf(mTlasScratch, Access::None, Access::UAVCompute),
-                                 rhi::Barrier::Buf(mTlasToken, Access::None, Access::SRVCompute)};
-    auto cmd = mDevice.CreateCommandList(rhi::QueueType::Graphics);
-    cmd->Begin();
-    cmd->Barriers(barriers);
-    cmd->End();
-    rhi::CommandList* lists[] = {cmd.get()};
-    mDevice.Submit(rhi::QueueType::Graphics, lists);
 }
 
 void TerrainScene::MoveOrigin(const WorldPosition& origin)
@@ -502,11 +383,8 @@ void TerrainScene::MoveOrigin(const WorldPosition& origin)
 void TerrainScene::MoveRegular(std::vector<gpu::InstanceData> data, std::vector<u8> descs,
                                std::vector<std::pair<u32, u32>> ranges)
 {
-    AIR_CHECK(descs.size() == u64(mTlasCount) * rhi::kTlasInstanceBytes && data.size() < mTlasCount,
-              "the render origin moved {} TLAS instances of {}", descs.size() / rhi::kTlasInstanceBytes, mTlasCount);
-    mRegularData = std::move(data);
-    mRegularMoves = std::move(descs);
-    mRegularRanges = std::move(ranges);
+    AIR_CHECK(mOwnTlas != nullptr, "the terrain of '{}' does not build its TLAS", mName);
+    mOwnTlas->MoveRegular(std::move(data), std::move(descs), std::move(ranges));
 }
 
 void TerrainScene::SetSettings(const TerrainSettings& settings, const ClusterSettings& lod)
@@ -627,52 +505,14 @@ void TerrainScene::AddFramePasses(FrameContext& context, const std::filesystem::
         mClusters->AddFramePasses(context, shaderRoot, input);
         return;
     }
-    if (!mRegularDescs.IsValid())
+    if (!mOwnTlas)
     {
-        return; // (the dynamics run the terrain's passes)
+        return; // (the dynamics, or a sea, run the terrain's passes)
     }
-    handover.tlasToken = import(mTlasToken, Access::SRVCompute);
+    handover.tlasToken = mOwnTlas->ImportToken(graph);
     const rdg::BufferRef blas = AddTerrainPasses(context, shaderRoot, handover);
-    const rdg::BufferRef descs = import(mRegularDescs, Access::SRVCompute);
-    const bool moved = !mRegularMoves.empty() || Moved();
-    if (!mRegularMoves.empty())
-    {
-        // The render origin moved: the regular instances' TLAS instances (the terrain's last) and InstanceData.
-        AIR_CHECK(mSceneInstances.IsValid(), "the terrain's scene has no InstanceData to move");
-        if (!handover.instances.IsValid())
-        {
-            handover.instances = import(mSceneInstances, Access::SRVCompute);
-        }
-        UploadRegularMoves(graph, descs, handover.instances, mRegularData, mRegularMoves, mRegularRanges);
-    }
-    if (!blas.IsValid() && !moved)
-    {
-        return; // the last TLAS holds
-    }
-    const rdg::BufferRef scratch = import(mTlasScratch, Access::UAVCompute);
-    const rdg::BufferRef token = handover.tlasToken;
-    const rdg::BufferRef instances = handover.instances;
-    const rhi::AccelStructHandle tlas = mTlas;
-    const u32 count = mTlasCount;
-    graph.AddPass(
-        "Terrain.BuildTlas", rdg::PassFlags::Compute | rdg::PassFlags::NeverCull,
-        [&](rdg::PassBuilder& b)
-        {
-            b.Read(descs, Access::SRVCompute);
-            if (blas.IsValid())
-            {
-                b.Read(blas, Access::AccelStructRead);
-            }
-            if (instances.IsValid())
-            {
-                b.Read(instances, Access::SRVCompute); // moved: back in SRVCompute for the features
-            }
-            b.Write(scratch, Access::UAVCompute);
-            b.Write(token, Access::UAVCompute); // what the compute queue's tracers wait for
-        },
-        [tlas, descs, scratch, count](rdg::PassContext& ctx)
-        { ctx.cmd.BuildTlasFromBuffer(tlas, ctx.Get(descs), 0, count, ctx.Get(scratch)); });
-    context.blackboard.SetBuffer(slots::kSceneTlasBuilt, token);
+    mOwnTlas->AddPasses(context, handover.tlasToken, handover.instances, mSceneInstances, {&blas, 1}, Moved(),
+                        "Terrain.BuildTlas");
 }
 
 rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::filesystem::path& shaderRoot,
@@ -734,7 +574,7 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
         for (u32 c = 0; c < 4; ++c)
         {
             const TerrainNode child{node.level - 1, node.x * 2 + (c & 1u), node.z * 2 + (c >> 1u), 0};
-            entering += SlotOf(child) == kNone && !mCut.WasSplit(child.level, child.x, child.z) ? 1u : 0u;
+            entering += mSurface->SlotOf(child) == kNone && !mCut.WasSplit(child.level, child.x, child.z) ? 1u : 0u;
         }
         if (!forced && nodes + 3 > nodeLimit)
         {
@@ -753,12 +593,8 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
     mCut.Select(t, view, refine);
 
     // Slots that rested long enough are free again (TerrainScene.h).
-    while (mRestingCount > 0 && mResting[mRestingHead].frame + kSlotRestFrames <= frame)
-    {
-        mFreeSlots.push_back(mResting[mRestingHead].slot);
-        mRestingHead = (mRestingHead + 1) % u32(mResting.size());
-        --mRestingCount;
-    }
+    TemplateSurface& surface = *mSurface;
+    surface.BeginFrame(frame);
 
     // What stays with the same neighbours keeps its slot. What enters, or meets other coarser neighbours, takes another
     // (a free one, else the one resting longest) and needs its page (a parent merged back, whose page may have gone).
@@ -769,7 +605,7 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
     {
         for (u32 l = n.level + 1; l <= t.Levels(); ++l)
         {
-            if (SlotOf({l, n.x >> (l - n.level), n.z >> (l - n.level), 0}) != kNone)
+            if (surface.SlotOf({l, n.x >> (l - n.level), n.z >> (l - n.level), 0}) != kNone)
             {
                 return l;
             }
@@ -784,14 +620,9 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
         bool fits = mCut.Nodes().size() <= mSettings.maxNodes;
         for (const TerrainNode& n : mCut.Nodes())
         {
-            const u32 slot = SlotOf(n);
-            if (slot != kNone && gpu::TerrainSlotMask(mSlotWord[slot]) == n.mask)
+            if (!surface.Keep(n, frame))
             {
-                mSlotFrame[slot] = frame;
-            }
-            else
-            {
-                restitched += slot != kNone ? 1u : 0u;
+                restitched += surface.SlotOf(n) != kNone ? 1u : 0u;
                 mEntering.push_back(n);
                 mEnteringCover.push_back(coverLevel(n));
                 fits = fits && EnsurePage(NodePage(n.level, n.x, n.z), true);
@@ -809,8 +640,6 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
     const std::vector<TerrainNode>& cut = mCut.Nodes();
     u32 left = 0;
     mJobs.clear();
-    mInstantiate.clear();
-    mClasDestinations.clear();
     if (!complete)
     {
         // Not enough slots or pages for the cut: the last one holds (and the scale coarsens).
@@ -822,56 +651,26 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
     else
     {
         // The slots their nodes left (gone from the cut, or restitched) rest.
-        for (u32 slot : mCutSlots)
-        {
-            if (mSlotFrame[slot] != frame)
-            {
-                SlotOf(mSlotNode[slot]) = kNone;
-                mResting[(mRestingHead + mRestingCount) % u32(mResting.size())] = {slot, frame};
-                ++mRestingCount;
-                ++left;
-            }
-        }
-        mCutSlots.clear();
-        const u64 templates = mDevice.GetGpuAddress(mTemplates);
-        const u64 vertices = mDevice.GetGpuAddress(mVertexPool);
-        const u64 clas = mDevice.GetGpuAddress(mClasPool);
+        left = surface.Leave(frame);
         u32 entered = 0;
         for (const TerrainNode& n : cut)
         {
-            u32& slotOf = SlotOf(n);
-            if (slotOf == kNone)
+            u32 slot = surface.SlotOf(n);
+            if (slot == kNone)
             {
-                // The entering nodes in their order (classify), the slots they had gone: what the node replaced.
+                // The entering nodes in their order (classify): what the node replaced.
                 AIR_DCHECK(entered < mEntering.size() && mEntering[entered].Key() == n.Key(),
                            "the terrain's entering nodes are out of step");
                 const u32 cover = mEnteringCover[entered++];
-                if (!mFreeSlots.empty())
-                {
-                    slotOf = mFreeSlots.back();
-                    mFreeSlots.pop_back();
-                }
-                else
-                {
-                    // The one resting longest: one freed in this frame only when the pool cannot hold both the cut and
-                    // the nodes leaving it (rather than never changing the cut again).
-                    slotOf = mResting[mRestingHead].slot;
-                    mRestingHead = (mRestingHead + 1) % u32(mResting.size());
-                    --mRestingCount;
-                }
-                mSlotNode[slotOf] = n;
                 // How far its surface may lie from what it replaced: both lie within their errors of the heights.
                 const u32 up = cover - n.level;
                 const float change = t.NodeError(n.level, n.x, n.z) + t.NodeError(cover, n.x >> up, n.z >> up);
-                mSlotWord[slotOf] =
-                    gpu::TerrainSlotWord(n.mask, n.level, FloatToHalf(change * (1.0f + 1.0f / 1024.0f)));
                 const TerrainNodeBounds bounds = t.NodeBounds(n.level, n.x, n.z);
-                mSlotBounds[slotOf] = {bounds.center.x, bounds.center.y, bounds.center.z, bounds.radius};
-                mSlotFrame[slotOf] = frame;
-                mSlotHigh = std::max(mSlotHigh, slotOf + 1);
-                mSlotsDirty = true;
+                slot = surface.Enter(
+                    n, gpu::TerrainSlotWord(n.mask, n.level, FloatToHalf(change * (1.0f + 1.0f / 1024.0f))),
+                    {bounds.center.x, bounds.center.y, bounds.center.z, bounds.radius}, frame);
                 const u32 page = mPageSlot[NodePage(n.level, n.x, n.z)];
-                mJobs.push_back({.slot = slotOf,
+                mJobs.push_back({.slot = slot,
                                  .page = page,
                                  .localX = (n.x % kNodesPerPage) * gpu::kTerrainGrid,
                                  .localZ = (n.z % kNodesPerPage) * gpu::kTerrainGrid,
@@ -879,29 +678,21 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
                                  .sampleZ = t.NodeSampleZ(n, 0),
                                  .step = 1u << n.level,
                                  .pad = 0});
-                mInstantiate.push_back({.geometryIndexOffset = i32(slotOf),
-                                        .clusterIdOffset = slotOf,
-                                        .clusterTemplate = templates + n.mask * mTemplateStride,
-                                        .vertexBuffer = vertices + u64(slotOf) * kVertexBytes,
-                                        .vertexStride = sizeof(gpu::TerrainVertex)});
-                mClasDestinations.push_back(clas + u64(slotOf) * mClasStride);
+                surface.Instantiate(slot);
             }
-            mCutSlots.push_back(slotOf);
+            surface.AddToCut(slot);
         }
     }
-    const bool changed = complete && (first || !mJobs.empty() || !mInstantiate.empty() || left > 0);
+    const bool changed = complete && (first || !mJobs.empty() || surface.InstantiateCount() > 0 || left > 0);
     PlanBake(context, first);
 
     // --- The passes ---
     const auto import = [&](rhi::BufferHandle b, Access access) { return graph.ImportBuffer(b, access, access); };
     const rdg::BufferRef pagePool = import(mPagePool, Access::SRVCompute);
     const rdg::BufferRef pageTable = import(mPageTable, Access::SRVCompute);
-    const rdg::BufferRef info = import(mInfo, Access::SRVCompute);
-    const rdg::BufferRef vertexPool = import(mVertexPool, Access::SRVCompute);
-    const rdg::BufferRef templates = import(mTemplates, Access::AccelStructRead);
-    const rdg::BufferRef clasPool = import(mClasPool, Access::AccelStructRead);
-    const rdg::BufferRef blas = import(mBlas, Access::AccelStructRead);
-    const rdg::BufferRef scratch = import(mScratch, Access::UAVCompute);
+    const TemplateSurface::Refs refs = surface.Import(graph);
+    const rdg::BufferRef info = refs.info;
+    const rdg::BufferRef vertexPool = refs.vertices;
     rdg::TextureRef vtColor;
     rdg::TextureRef vtNormal;
     if (mVtColor.IsValid())
@@ -952,6 +743,7 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
         {
             places[i] = mPageSlot[mUploads[i]];
         }
+        ++mPagesVersion;
         graph.AddPass(
             "Terrain.Pages", rdg::PassFlags::Copy, [&](rdg::PassBuilder& b) { b.Write(pagePool, Access::CopyDst); },
             [staging, pagePool, places = std::move(places)](rdg::PassContext& ctx)
@@ -971,88 +763,21 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
         mPageTableDirty = false;
         written = true;
     }
-    if (mHeaderDirty)
-    {
-        graph.UploadToBuffer(info, 0, &mHeader, sizeof(mHeader));
-        mHeaderDirty = false;
-        written = true;
-    }
-    if (!mTemplatesBuilt)
-    {
-        // The templates, once: their triangles for the shaders (the info buffer) and for their build.
-        graph.UploadToBuffer(info, gpu::kTerrainTemplateOffset, mTemplateBytes.data(), mTemplateBytes.size());
-        const rdg::UploadAllocator::Allocation args =
-            graph.AllocateUpload(u64(gpu::kTerrainTemplates) * (rhi::kClusterTemplateArgsBytes + 8), 16);
-        const u64 indices = mDevice.GetGpuAddress(mTemplateIndices);
-        const u64 destination = mDevice.GetGpuAddress(mTemplates);
-        for (u32 k = 0; k < gpu::kTerrainTemplates; ++k)
-        {
-            rhi::ClusterTemplateArgs a;
-            a.triangleCount = u16(mTemplateTriangles[k]);
-            a.vertexCount = u16(mTemplateVertices[k]);
-            a.geometryIndexAndFlags = rhi::kClusterGeometryOpaque;
-            a.indexStride = 1;
-            a.indexBuffer = indices + u64(k) * gpu::kTerrainTemplateBytes;
-            std::memcpy(static_cast<u8*>(args.cpu) + u64(k) * sizeof(a), &a, sizeof(a));
-            const u64 at = destination + u64(k) * mTemplateStride;
-            std::memcpy(static_cast<u8*>(args.cpu) + u64(gpu::kTerrainTemplates) * sizeof(a) + k * 8, &at, 8);
-        }
-        rhi::ClusterOperation op{};
-        op.limits = {.type = rhi::ClusterOpType::BuildClusterTemplates,
-                     .mode = rhi::ClusterOpMode::ExplicitDestinations,
-                     .maxArgs = gpu::kTerrainTemplates,
-                     .maxTrianglesPerCluster = 128,
-                     .maxVerticesPerCluster = gpu::kTerrainNodeVertices,
-                     .maxTotalTriangles = gpu::kTerrainTemplates * 128,
-                     .maxTotalVertices = gpu::kTerrainTemplates * gpu::kTerrainNodeVertices,
-                     .maxGeometryIndex = mSettings.maxNodes - 1};
-        op.args = {args.buffer, args.offset, 0};
-        op.addresses = {args.buffer, args.offset + u64(gpu::kTerrainTemplates) * rhi::kClusterTemplateArgsBytes, 8};
-        graph.AddPass(
-            "Terrain.Templates", rdg::PassFlags::Compute,
-            [&](rdg::PassBuilder& b)
-            {
-                b.Write(templates, Access::AccelStructWrite);
-                b.Write(scratch, Access::UAVCompute);
-            },
-            [op, scratch](rdg::PassContext& ctx) mutable
-            {
-                op.scratch = {ctx.Get(scratch), 0, 0};
-                ctx.cmd.ExecuteClusterOperations({&op, 1});
-            });
-        mTemplatesBuilt = true;
-        written = true;
-    }
-    if (mSlotsDirty && mSlotHigh > 0)
-    {
-        graph.UploadToBuffer(info, gpu::kTerrainSlotOffset, mSlotWord.data(), u64(mSlotHigh) * sizeof(u32));
-        graph.UploadToBuffer(info, mBoundsOffset, mSlotBounds.data(), u64(mSlotHigh) * sizeof(mSlotBounds[0]));
-        mSlotsDirty = false;
-        written = true;
-    }
-    // The raster views' list, when the cut changed: every slot of it.
-    const rdg::BufferRef drawList = import(mDrawList, Access::SRVCompute);
-    const rdg::BufferRef drawCount = import(mDrawCount, Access::SRVCompute);
-    if (changed)
-    {
-        mDrawEntries.resize(mCutSlots.size());
-        for (size_t i = 0; i < mCutSlots.size(); ++i)
-        {
-            mDrawEntries[i] = {mInstance, mCutSlots[i]};
-        }
-        if (!mDrawEntries.empty())
-        {
-            graph.UploadToBuffer(drawList, 0, mDrawEntries.data(), mDrawEntries.size() * sizeof(mDrawEntries[0]));
-        }
-        const u32 count[4] = {u32(mDrawEntries.size()), 0, 0, 0};
-        graph.UploadToBuffer(drawCount, 0, count, sizeof(count));
-    }
+    // The header when it changed, the templates (the first frame), the slots' words and spheres, the draw list.
+    const std::span<const u8> header =
+        mHeaderDirty ? std::span(reinterpret_cast<const u8*>(&mHeader), sizeof(mHeader)) : std::span<const u8>{};
+    written = surface.AddUploads(graph, refs, header, changed, mInstance) || written;
+    mHeaderDirty = false;
+    const rdg::BufferRef drawList = refs.drawList;
+    const rdg::BufferRef drawCount = refs.drawCount;
     context.blackboard.SetBuffer(slots::kTerrainDrawList, drawList);
     context.blackboard.SetBuffer(slots::kTerrainDrawCount, drawCount);
     context.blackboard.SetValue(slots::kTerrainDrawCapacity, double(mSettings.maxNodes));
     context.blackboard.SetBuffer(slots::kTerrainInfo, info);
     context.blackboard.SetBuffer(slots::kTerrainVertices, vertexPool);
     context.blackboard.SetValue(slots::kTerrainShadowError, 2.0 / double(view.errorScale));
+    context.blackboard.SetBuffer(slots::kTerrainPagePool, pagePool);
+    context.blackboard.SetBuffer(slots::kTerrainPageTable, pageTable);
 
     // The entering nodes' vertices, a group each.
     if (!mJobs.empty())
@@ -1092,41 +817,7 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
     }
 
     // Their CLAS, and those of the nodes stitched to another set of sides: from the templates, at their slots.
-    if (!mInstantiate.empty())
-    {
-        const u32 count = u32(mInstantiate.size());
-        const rdg::UploadAllocator::Allocation args =
-            graph.AllocateUpload(u64(count) * (rhi::kInstantiateTemplateArgsBytes + 8), 16);
-        std::memcpy(args.cpu, mInstantiate.data(), u64(count) * rhi::kInstantiateTemplateArgsBytes);
-        std::memcpy(static_cast<u8*>(args.cpu) + u64(count) * rhi::kInstantiateTemplateArgsBytes,
-                    mClasDestinations.data(), u64(count) * 8);
-        rhi::ClusterOperation op{};
-        op.limits = {.type = rhi::ClusterOpType::InstantiateClusterTemplates,
-                     .mode = rhi::ClusterOpMode::ExplicitDestinations,
-                     .maxArgs = count,
-                     .maxTrianglesPerCluster = 128,
-                     .maxVerticesPerCluster = gpu::kTerrainNodeVertices,
-                     .maxTotalTriangles = count * 128,
-                     .maxTotalVertices = count * gpu::kTerrainNodeVertices,
-                     .maxGeometryIndex = mSettings.maxNodes - 1};
-        op.args = {args.buffer, args.offset, 0};
-        op.addresses = {args.buffer, args.offset + u64(count) * rhi::kInstantiateTemplateArgsBytes, 8};
-        graph.AddPass(
-            "Terrain.Clas", rdg::PassFlags::Compute,
-            [&](rdg::PassBuilder& b)
-            {
-                b.Read(vertexPool, Access::SRVCompute);
-                b.Read(templates, Access::AccelStructRead);
-                b.Write(clasPool, Access::AccelStructWrite);
-                b.Write(scratch, Access::UAVCompute);
-            },
-            [op, scratch](rdg::PassContext& ctx) mutable
-            {
-                op.scratch = {ctx.Get(scratch), 0, 0};
-                ctx.cmd.ExecuteClusterOperations({&op, 1});
-            });
-        written = true;
-    }
+    written = surface.AddClas(graph, refs) || written;
 
     // The virtual texture's new tiles, a group each.
     if (!mBakeTiles.empty())
@@ -1145,6 +836,8 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
         c.heightStep = t.GetDesc().heightStep;
         c.snowLine = t.Look().snowLine;
         c.treeLine = t.Look().treeLine;
+        c.shoreLine = t.Look().shoreLine;
+        c.seaLevel = t.Look().seaLevel;
         c.seed = 0x5eed7e11u;
         c.layerSize = layers[0].size;
         float tile[8] = {};
@@ -1180,44 +873,7 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
     // The cluster BLAS over the cut's CLAS, in place.
     if (changed)
     {
-        const u32 count = u32(mCutSlots.size());
-        const rdg::UploadAllocator::Allocation data = graph.AllocateUpload(u64(count) * 8 + 32, 16);
-        u8* cpu = static_cast<u8*>(data.cpu);
-        const u64 clas = mDevice.GetGpuAddress(mClasPool);
-        mClasAddresses.resize(count);
-        for (u32 i = 0; i < count; ++i)
-        {
-            mClasAddresses[i] = clas + u64(mCutSlots[i]) * mClasStride;
-        }
-        std::memcpy(cpu + 32, mClasAddresses.data(), u64(count) * 8);
-        const u64 array = mDevice.GetGpuAddress(data.buffer) + data.offset + 32;
-        const u32 header[4] = {count, 8, u32(array),
-                               u32(array >> 32)}; // D3D12_RTAS_OPERATION_BUILD_BLAS_FROM_CLAS_ARGS
-        std::memcpy(cpu, header, sizeof(header));
-        const u64 destination = mDevice.GetGpuAddress(mBlas);
-        std::memcpy(cpu + 16, &destination, 8);
-        rhi::ClusterOperation op{};
-        op.limits = {.type = rhi::ClusterOpType::BuildBlasFromClas,
-                     .mode = rhi::ClusterOpMode::ExplicitDestinations,
-                     .maxArgs = 1,
-                     .maxTotalClas = mSettings.maxNodes,
-                     .maxClasPerBlas = mSettings.maxNodes,
-                     .fastTrace = kBlasFastTrace};
-        op.args = {data.buffer, data.offset, 0};
-        op.addresses = {data.buffer, data.offset + 16, 8};
-        graph.AddPass(
-            "Terrain.Blas", rdg::PassFlags::Compute,
-            [&](rdg::PassBuilder& b)
-            {
-                b.Read(clasPool, Access::AccelStructRead);
-                b.Write(blas, Access::AccelStructWrite);
-                b.Write(scratch, Access::UAVCompute);
-            },
-            [op, scratch](rdg::PassContext& ctx) mutable
-            {
-                op.scratch = {ctx.Get(scratch), 0, 0};
-                ctx.cmd.ExecuteClusterOperations({&op, 1});
-            });
+        surface.AddBlas(graph, refs);
         mBuilt = true;
         ++*mGeometryVersion;
         written = true;
@@ -1234,10 +890,7 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
             {
                 b.Read(pagePool, Access::SRVCompute);
                 b.Read(pageTable, Access::SRVCompute);
-                b.Read(info, Access::SRVCompute);
-                b.Read(vertexPool, Access::SRVCompute);
-                b.Read(clasPool, Access::AccelStructRead);
-                b.Read(blas, Access::AccelStructRead);
+                TemplateSurface::DeclareReady(b, refs);
                 if (vtColor.IsValid())
                 {
                     b.Read(vtColor, Access::SRVCompute);
@@ -1272,19 +925,20 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
     }
     mStats.neededFill = float(fill);
 
-    mStats.nodes = u32(mCutSlots.size());
+    const std::vector<u32>& cutSlots = surface.CutSlots();
+    mStats.nodes = u32(cutSlots.size());
     std::fill(std::begin(mStats.levels), std::end(mStats.levels), 0u);
     mStats.triangles = 0;
-    for (u32 slot : mCutSlots)
+    for (u32 slot : cutSlots)
     {
-        const u32 word = mSlotWord[slot];
+        const u32 word = surface.Word(slot);
         ++mStats.levels[std::min(gpu::TerrainSlotLevel(word), 15u)];
-        mStats.triangles += mTemplateTriangles[gpu::TerrainSlotMask(word)];
+        mStats.triangles += surface.TemplateTriangles(gpu::TerrainSlotMask(word));
     }
     mStats.madeThisFrame = u32(mJobs.size());
     mStats.restitched = restitched;
     mStats.leftThisFrame = left;
-    mStats.restingSlots = mRestingCount;
+    mStats.restingSlots = surface.RestingCount();
     mStats.visited = mCut.Visited();
     mStats.forced = mCut.Forced();
     mStats.built = changed;
@@ -1292,10 +946,10 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
     mStats.pagesUploaded = u32(mUploads.size());
     mStats.pagesWanted = pagesWanted;
     mStats.lodScale = lodScale;
-    mStats.slotFill = float(mCutSlots.size()) / float(mSettings.maxNodes);
+    mStats.slotFill = float(cutSlots.size()) / float(mSettings.maxNodes);
     mStats.cpuMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     mNodesWanted = nodesWanted;
-    return changed ? blas : rdg::BufferRef{};
+    return changed ? refs.blas : rdg::BufferRef{};
 }
 
 } // namespace air::renderer

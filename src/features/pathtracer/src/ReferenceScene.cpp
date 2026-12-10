@@ -20,7 +20,7 @@ Bvh::Bvh(std::vector<Triangle> triangles) : mTriangles(std::move(triangles))
 }
 
 bool Bvh::Intersect(float3 origin, float3 direction, float tMax, bool anyHit, HitInfo& hit, float tMin, u32 skip,
-                    const CutoutTest* cutout) const
+                    const CutoutTest* cutout, u32 mask) const
 {
     const float3 inv(1.0f / direction.x, 1.0f / direction.y, 1.0f / direction.z);
     hit.hit = false;
@@ -39,7 +39,7 @@ bool Bvh::Intersect(float3 origin, float3 direction, float tMax, bool anyHit, Hi
         {
             for (u32 i = node.first; i < node.first + node.count; ++i)
             {
-                if (mTriangles[i].instance != skip &&
+                if (mTriangles[i].instance != skip && (mTriangles[i].mask & mask) != 0u &&
                     IntersectTriangle(mTriangles[i], origin, direction, tMin, hit, cutout) && anyHit)
                 {
                     return true;
@@ -156,12 +156,13 @@ SceneTables BuildSceneTables(const renderer::SceneDesc& scene, TaskSystem* tasks
         const renderer::Mesh& mesh = scene.meshes[in.mesh];
         const renderer::Material& material = scene.materials[in.material];
         const bool cutout = material.alphaCutoff > 0.0f && material.textures != renderer::kNoTextures;
+        const u32 mask = material.water ? kInstanceMaskWater : kInstanceMaskStatic; // as Scene.cpp's TLAS, for water
         for (u32 t = 0; t + 2 < mesh.indices.size(); t += 3)
         {
             const float3 p0 = renderer::TransformPoint(in.transform, mesh.vertices[mesh.indices[t]].position);
             const float3 p1 = renderer::TransformPoint(in.transform, mesh.vertices[mesh.indices[t + 1]].position);
             const float3 p2 = renderer::TransformPoint(in.transform, mesh.vertices[mesh.indices[t + 2]].position);
-            triangles.push_back({p0, p1 - p0, p2 - p0, u32(i), t / 3, cutout});
+            triangles.push_back({p0, p1 - p0, p2 - p0, u32(i), t / 3, cutout, mask});
         }
     }
     for (const renderer::Mesh& mesh : scene.meshes)

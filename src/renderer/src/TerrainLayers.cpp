@@ -430,6 +430,57 @@ TerrainLayer MakeSoil(u32 n, u32 seed)
     return Finish("soil", 2.0f, c, 2.0f, 1.6f);
 }
 
+// Beach sand: fine pale grains of wandering tone, the ripples waves and wind leave (crests about 8 cm apart, their
+// lines wandering, in patches) with the darker heavy grains gathered in their troughs, scattered dark mineral grains
+// and fragments of shells.
+TerrainLayer MakeSand(u32 n, u32 seed)
+{
+    Canvas c(n);
+    const Rgb pale = Srgb(204, 186, 152);
+    const Rgb warm = Srgb(178, 154, 116);
+    const Rgb shellColors[3] = {Srgb(236, 230, 216), Srgb(216, 198, 176), Srgb(186, 168, 158)};
+    const float turn = 2.0f * std::numbers::pi_v<float>;
+    ForEachTexel(n,
+                 [&](u32 x, u32 y, float u, float v)
+                 {
+                     const size_t i = size_t(y) * n + x;
+                     const float tone = SmoothStep(-0.4f, 0.5f, TileFbm(u, v, 3, seed + 3u, 4));
+                     const float grain = TileFbm(u, v, 256, seed + 5u, 2);
+                     const float warp = TileFbm(u, v, 4, seed + 7u, 3);
+                     const float strength = SmoothStep(-0.25f, 0.35f, TileFbm(u, v, 2, seed + 9u, 2));
+                     // Whole periods across the tile (24 along v, 2 along u): it tiles seamlessly.
+                     const float s = 0.5f + 0.5f * Sin(turn * (24.0f * v + 2.0f * u + 1.5f * warp));
+                     const float ripple = s * s * strength; // sharp crests, wide troughs
+                     Rgb sand = Mix(pale, warm, tone);
+                     sand = Scale(sand, (0.9f + 0.2f * grain) * (0.93f + 0.07f * ripple + 0.07f * (1.0f - strength)));
+                     float height = 0.4f + 0.16f * ripple + 0.04f * grain;
+                     float roughness = 0.86f;
+                     // Dark mineral grains.
+                     const detail::Cells grains = TileCells(u, v, 300, seed + 11u);
+                     if (NoiseUnit(grains.id) < 0.07f && grains.f1 < 0.35f)
+                     {
+                         sand = Scale(Srgb(96, 86, 76), 0.8f + 0.4f * grain);
+                     }
+                     // Shell fragments: a few cells of a coarser grid hold a flat, pale piece.
+                     const detail::Cells cells = TileCells(u, v, 40, seed + 13u, 0.9f);
+                     if (NoiseUnit(cells.id) < 0.06f)
+                     {
+                         const float radius = 0.12f + 0.2f * NoiseUnit(cells.id * 7u + 1u);
+                         if (cells.f1 < radius)
+                         {
+                             const float edge = cells.f1 / radius;
+                             height = std::max(height, 0.5f + 0.06f * (1.0f - edge));
+                             sand = Scale(shellColors[cells.id % 3u], 0.85f + 0.15f * (1.0f - edge));
+                             roughness = 0.55f;
+                         }
+                     }
+                     c.color[i] = sand;
+                     c.height[i] = height;
+                     c.roughness[i] = roughness;
+                 });
+    return Finish("sand", 2.0f, c, 1.5f, 1.0f);
+}
+
 // Periodic ridged octaves over the tile, in [0, 1]: sharp crests where each octave's noise crosses zero.
 float TileRidged(float u, float v, u32 cells, u32 seed, u32 octaves, float gain)
 {
@@ -811,7 +862,8 @@ std::vector<TerrainLayer> MakeTerrainLayers(u32 size, u64 seed)
     layers.push_back(MakeRock(size, s + 3u));
     layers.push_back(MakeScree(size, s + 4u));
     layers.push_back(MakeSnow(size, s + 5u));
-    static_assert(u32(TerrainLayerKind::Count) == 5 && gpu::kTerrainLayers == 5);
+    layers.push_back(MakeSand(size, s + 6u));
+    static_assert(u32(TerrainLayerKind::Count) == 6 && gpu::kTerrainLayers == 6);
     return layers;
 }
 

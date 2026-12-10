@@ -3,7 +3,8 @@
 //   - its height and normal from the height page of the level's mip (the full resolution where the texels are finer
 //     than the samples): the samples' smooth normals (central differences, as the vertices'), interpolated;
 //   - the layers' weights: rock where it is steep, snow above the snow line on what is not too steep, scree above the
-//     tree line and below cliffs, soil in hollows and patches, grass elsewhere; noise breaks every border up, and the
+//     tree line and below cliffs, sand on a sea's beaches (below the shore line, §8.36), soil in hollows and patches,
+//     grass elsewhere; noise breaks every border up, and the
 //     layers' own heights sharpen the blend (a stone stands out of the grass around it);
 //   - the layers' textures at the texel's footprint (their mips), each read at two scales against tiling; rock over
 //     three planes on cliffs, where the ground's own projection would stretch it;
@@ -21,6 +22,7 @@ AIR_CONST uint kSoil = 1u;
 AIR_CONST uint kRock = 2u;
 AIR_CONST uint kScree = 3u;
 AIR_CONST uint kSnow = 4u;
+AIR_CONST uint kSand = 5u;
 
 uint Hash(int2 c, uint seed)
 {
@@ -208,15 +210,20 @@ void Main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     weights[kSnow] = smoothstep(g.snowLine - 70.0f, g.snowLine + 70.0f, height + 140.0f * broad + 25.0f * patch) *
                      smoothstep(0.5f, 0.68f, slope + 0.08f * patch);
     weights[kRock] = smoothstep(0.83f, 0.69f, slope) * (1.0f - weights[kSnow]);
+    // Sand on a sea's beaches and shallows: below the shore line on what is not steep, its edge wandering.
+    bool coast = g.seaLevel > -1e8f; // else no sea (-1e9, where the edges below would meet)
+    weights[kSand] = coast ? smoothstep(g.shoreLine + 1.0f, g.shoreLine - 1.0f, height + 1.2f * patch + 0.4f * fine) *
+                                 smoothstep(0.78f, 0.9f, slope) * (1.0f - weights[kRock])
+                           : 0.0f;
     float alpine = smoothstep(g.treeLine - 160.0f, g.treeLine + 60.0f, height + 90.0f * broad);
     float talus = smoothstep(0.9f, 0.8f, slope) * saturate(0.55f + patch + 0.4f * fine);
     weights[kScree] = max(alpine * saturate(0.25f + 0.8f * patch), talus) * (1.0f - weights[kRock]) *
-                      (1.0f - weights[kSnow]);
+                      (1.0f - weights[kSnow]) * (1.0f - weights[kSand]);
     float soil = saturate(0.35f + 1.2f * patch + 0.5f * fine - 0.4f * broad) * 0.7f + saturate(hollow * 0.6f);
     weights[kSoil] = saturate(soil - 0.35f) * (1.0f - weights[kRock]) * (1.0f - weights[kSnow]) *
-                     (1.0f - weights[kScree]);
+                     (1.0f - weights[kScree]) * (1.0f - weights[kSand]);
     weights[kGrass] = (1.0f - weights[kSoil]) * (1.0f - weights[kRock]) * (1.0f - weights[kSnow]) *
-                      (1.0f - weights[kScree]) * (1.0f - alpine * 0.8f);
+                      (1.0f - weights[kScree]) * (1.0f - weights[kSand]) * (1.0f - alpine * 0.8f);
 
     // Their textures; the blend sharpened by their heights (the scree's stones stand out of what lies around most).
     float mix2 = saturate(0.5f + 0.6f * patch);
@@ -280,6 +287,10 @@ void Main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     float3 rockTone = lerp(float3(1.06f, 1.0f, 0.92f), float3(0.88f, 0.94f, 1.03f), saturate(0.5f + meadow));
     albedo *= lerp(float3(1.0f, 1.0f, 1.0f), rockTone * (0.95f + 0.06f * beds), rockShare);
     albedo *= 1.0f + 0.12f * Fbm(xz / 173.0f, g.seed + 307u, 3);
+    // Near a sea's level the ground is wet: darker and smoother (the waves' swash, the spray), under it soaked.
+    float wet = coast ? smoothstep(g.seaLevel + 0.9f, g.seaLevel - 0.1f, height + 0.3f * patch + 0.15f * fine) : 0.0f;
+    albedo *= lerp(1.0f, 0.55f, wet);
+    roughness = lerp(roughness, 0.35f, wet);
     bent = normalize(bent);
     if (bent.y < 0.05f)
     {

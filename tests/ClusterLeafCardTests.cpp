@@ -41,8 +41,9 @@ struct TestMesh
 };
 
 // A crown of `count` leaf cards: quads of two triangles 3 - 8 cm long, half as wide, facing every way, in an
-// ellipsoid of 2 x 1.5 x 2 m.
-TestMesh MakeCrown(u32 count, u32 seed)
+// ellipsoid of 2 x 1.5 x 2 m; with a `taper`, their far ends that much narrower (quadrilaterals cut round their
+// leaves, tools/blender/trees).
+TestMesh MakeCrown(u32 count, u32 seed, float taper = 0.0f)
 {
     auto random = [&]
     {
@@ -69,9 +70,10 @@ TestMesh MakeCrown(u32 count, u32 seed)
         const float3 centre(c.x * 2.0f, c.y * 1.5f + 2.0f, c.z * 2.0f);
         const float3 du = u * (0.5f * length);
         const float3 dv = v * (0.25f * length);
+        const float3 tip = dv * (1.0f - taper);
         const u32 b = u32(mesh.positions.size());
         mesh.positions.insert(mesh.positions.end(),
-                              {centre - du - dv, centre + du - dv, centre + du + dv, centre - du + dv});
+                              {centre - du - dv, centre + du - tip, centre + du + tip, centre - du + dv});
         mesh.indices.insert(mesh.indices.end(), {b, b + 1, b + 2, b, b + 2, b + 3});
     }
     return mesh;
@@ -404,6 +406,45 @@ TEST(Cluster_LeafCardsKeepTheirAreaAtEveryCut)
     }
 }
 
+// Cards cut round their leaves, quadrilaterals narrower at one end (tools/blender/trees): aggregated as the rectangles
+// are, every cut keeps their area, every card its two triangles and every cluster whole cards.
+TEST(Cluster_LeafCardQuadsKeepTheirArea)
+{
+    const TestMesh crown = MakeCrown(3000, 11, 0.5f);
+    const std::array<Part, 1> parts = {Part{&crown, true}};
+    const auto geometry = Build(parts);
+    EXPECT(geometry->meshes.size() == 1);
+    const ClusteredMesh& mesh = geometry->meshes[0];
+    EXPECT(mesh.originalTriangles == 6000u);
+    for (const ClusterRecord& r : mesh.clusters)
+    {
+        EXPECT(r.triangleCount % 2 == 0);
+    }
+    const double area = Area(Corners(crown));
+    const std::vector<float> errors = Errors(mesh, 0);
+    EXPECT(errors.size() >= 5);
+    if (errors.size() < 5)
+    {
+        return;
+    }
+    u64 previous = ~0ull;
+    for (const float t :
+         {-1.0f, errors.front(), errors[errors.size() / 3], errors[errors.size() * 2 / 3], errors.back()})
+    {
+        const std::vector<float3> cut = CutTriangles(*geometry, mesh, t, 0);
+        const double cutArea = Area(cut);
+        const u64 triangles = cut.size() / 3;
+        EXPECT(std::abs(cutArea - area) <= 1e-4 * area);
+        EXPECT(triangles % 2 == 0 && triangles <= previous);
+        previous = triangles;
+        if (std::abs(cutArea - area) > 1e-4 * area)
+        {
+            std::fprintf(stderr, "  threshold %g: area %g of %g\n", t, cutArea, area);
+        }
+    }
+    EXPECT(previous <= 6000u / 16u);
+}
+
 // Leaf cards with texture coordinates (a textured, cut out part): every level's cards keep the coordinates of the cards
 // they grew from, the leaf's texture moving and scaling with its card (a card of 16 x 16 tiles of an atlas each).
 TEST(Cluster_LeafCardsKeepTheirTextureCoordinates)
@@ -567,6 +608,48 @@ TEST(Cluster_LeafCardsOnlyWhereThePiecesAreCards)
         same = ga.size() == gb.size() && std::equal(ga.begin(), ga.end(), gb.begin());
     }
     EXPECT(same);
+}
+
+// The raster draws a cluster that splits in halves (gpu::kClusterHalves, which ClusterUpdate.hlsl sets) by two mesh
+// shader thread groups of half the outputs (RasterClusterHalves.hlsl, docs/architecture.md §8.23): its first 64
+// triangles within its first 128 vertices, the others within its last 128. Leaf cards split so at every level (a card's
+// two triangles use its own four vertices, numbered in the order of their first use), as do a closed part's clusters
+// of at most 128 vertices.
+TEST(Cluster_LeafCardClustersSplitInHalves)
+{
+    EXPECT(gpu::ClusterTriangleInHalf(100, 0, 64, 127, 128));
+    EXPECT(gpu::ClusterTriangleInHalf(63, 0, 1, 127, 256) && !gpu::ClusterTriangleInHalf(63, 0, 1, 128, 256));
+    EXPECT(gpu::ClusterTriangleInHalf(64, 128, 200, 255, 256) && !gpu::ClusterTriangleInHalf(64, 127, 200, 255, 256));
+    EXPECT(gpu::ClusterHalfFirstVertex(200, 0) == 0 && gpu::ClusterHalfFirstVertex(200, 1) == 72);
+    EXPECT(gpu::ClusterTriangleInHalf(64, 72, 100, 199, 200) && !gpu::ClusterTriangleInHalf(64, 71, 100, 199, 200));
+
+    const TestMesh crown = MakeCrown(3000, 7);
+    const TestMesh sphere = MakeSphere(4);
+    const std::array<Part, 2> parts = {Part{&crown, true}, Part{&sphere, false}};
+    const auto geometry = Build(parts);
+    const ClusteredMesh& mesh = geometry->meshes[0];
+    std::array<u32, 2> clusters = {}; // per part
+    std::array<u32, 2> halves = {};
+    for (const ClusterGroup& g : mesh.groups)
+    {
+        const std::span<const u8> bytes = geometry->GroupGeometry(g);
+        for (u32 c = g.firstCluster; c < g.firstCluster + g.clusterCount; ++c)
+        {
+            const ClusterRecord& r = mesh.clusters[c];
+            bool split = true;
+            for (u32 t = 0; t < r.triangleCount; ++t)
+            {
+                const u8* corners = bytes.data() + r.indexOffset + t * 3u;
+                split = split && gpu::ClusterTriangleInHalf(t, corners[0], corners[1], corners[2], r.vertexCount);
+            }
+            clusters[r.part] += 1;
+            halves[r.part] += split ? 1 : 0;
+        }
+    }
+    std::fprintf(stderr, "  clusters that split in halves: cards %u of %u, closed part %u of %u\n", halves[0],
+                 clusters[0], halves[1], clusters[1]);
+    EXPECT(clusters[0] > 0 && halves[0] == clusters[0]);
+    EXPECT(clusters[1] > 0 && halves[1] == clusters[1]);
 }
 
 // A part's error weight (ClusterMeshPart::errorWeight, the vegetation's leaves and bark) scales what its groups' cut

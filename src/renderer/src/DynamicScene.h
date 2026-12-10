@@ -15,6 +15,7 @@
 // The steps trace the scene (the ground, walls) as the frame before built it. Without ray tracing, or before a
 // clustered scene's coarsest geometry is in, nothing moves.
 
+#include "TlasRefits.h"
 #include "air/rdg/RenderGraph.h"
 #include "air/renderer/Dynamics.h"
 #include "air/renderer/Scene.h"
@@ -29,6 +30,7 @@ namespace air::renderer
 {
 
 class ClusterScene;
+class OceanScene;
 class TerrainScene;
 
 class DynamicScene final : public SceneFramePasses
@@ -36,10 +38,12 @@ class DynamicScene final : public SceneFramePasses
 public:
     // `regularDescs`: the regular instances' TLAS instances as the CPU wrote them (rhi::kTlasInstanceBytes each);
     // `instances`: the scene's InstanceData (UnorderedAccess), which the steps rewrite for the leaves and balls;
-    // `clusters`: the scene's clustered meshes, whose frame passes build the TLAS (none: built here);
-    // `motionVersion`: GpuScene::motionVersion, bumped in frames things may have moved.
+    // `clusters`: the scene's clustered meshes, whose frame passes build the TLAS (none: built here, refit at most
+    // `tlasRefits` times in a row, TlasRefits); `motionVersion`: GpuScene::motionVersion, bumped in frames things may
+    // have moved.
     DynamicScene(rhi::Device& device, const SceneDesc& desc, std::span<const u8> regularDescs,
-                 rhi::BufferHandle instances, rhi::AccelStructHandle tlas, ClusterScene* clusters, u64* motionVersion);
+                 rhi::BufferHandle instances, rhi::AccelStructHandle tlas, ClusterScene* clusters, u64* motionVersion,
+                 u32 tlasRefits);
     ~DynamicScene() override;
     DynamicScene(const DynamicScene&) = delete;
     DynamicScene& operator=(const DynamicScene&) = delete;
@@ -71,6 +75,9 @@ public:
     // The scene's terrain, whose passes run here after the steps (they trace the TLAS of the frame before, made of its
     // clusters as they were).
     void SetTerrain(TerrainScene* terrain) { mTerrain = terrain; }
+    // The scene's sea, whose passes run here after the terrain's; the bodies float on the surface it made in the last
+    // frame.
+    void SetOcean(OceanScene* ocean) { mOcean = ocean; }
 
 private:
     void ReadStats(u64 frame);
@@ -78,6 +85,7 @@ private:
     rhi::Device& mDevice;
     ClusterScene* mClusters = nullptr;
     TerrainScene* mTerrain = nullptr;
+    OceanScene* mOcean = nullptr;
     u64* mMotionVersion = nullptr;
     rhi::BufferHandle mInstances; // the scene's
     rhi::AccelStructHandle mTlas; // the scene's
@@ -85,6 +93,7 @@ private:
     rhi::BufferHandle mRegularDescs; // own without clustered meshes, else the ClusterScene's
     rhi::BufferHandle mTlasScratch;  // without clustered meshes
     rhi::BufferHandle mTlasToken;    // without clustered meshes: slots::kSceneTlasBuilt
+    TlasRefits mTlasRefits;          // without clustered meshes
     rhi::BufferHandle mLeaves;
     rhi::BufferHandle mShapes;
     rhi::BufferHandle mBalls;

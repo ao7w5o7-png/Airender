@@ -1094,6 +1094,7 @@ void VoxelScene::AddObserve(rdg::RenderGraph& graph, u32 frameData, u32 frameOff
             o.color = srv(v.color);
             o.emission = srv(v.emission);
             o.transmittance = srv(v.transmittance);
+            o.airLight = srv(v.airLight);
             o.exposure = v.exposure;
             o.depthTiles = tiles && v.depthTiles.IsValid() ? ctx.SRV(v.depthTiles) : air::gpu::kInvalidIndex;
             o.depthTile = i == 0 ? gpu::kDepthTile : gpu::kAuxDepthTile;
@@ -1185,7 +1186,8 @@ void VoxelScene::AddObserve(rdg::RenderGraph& graph, u32 frameData, u32 frameOff
             }
             if (shading)
             {
-                for (const rdg::TextureRef& t : {v.diffuse, v.specular, v.color, v.emission, v.transmittance})
+                for (const rdg::TextureRef& t :
+                     {v.diffuse, v.specular, v.color, v.emission, v.transmittance, v.airLight})
                 {
                     if (t.IsValid())
                     {

@@ -61,7 +61,32 @@ AIR_CONST uint kDebugVirtualShadows = 21;
 // The alpha tests (Cutout.hlsli) the camera ray and a ray from its first hit towards the sun ask for, / debugScale,
 // raw: what opacity micromaps leave to the shaders (docs/architecture.md §8.31).
 AIR_CONST uint kDebugAlphaTests = 22;
-AIR_CONST uint kDebugViewCount = 23;
+// The hybrid frame's direct light (pathtracer.hybridDirect, docs/architecture.md §8.34): the sun's visibility the
+// frame takes (denoised), this frame's rays across the sun's disc before denoising (raw, black where a pixel traced
+// none), and the first surface's direct light alone with emission and the sky (as kDebugDirect, radiance).
+AIR_CONST uint kDebugHybridVisibility = 23;
+AIR_CONST uint kDebugHybridRays = 24;
+AIR_CONST uint kDebugHybridDirect = 25;
+// The hybrid's GI and reflections (pathtracer.hybridIndirect, docs/architecture.md §8.35; the lit frame without them):
+// its GI alone as diffuse irradiance / pi (kDebugGiIrradiance is its reference), its specular light over the specular
+// albedo (kDebugGiSpecular's), and where the specular light came from (green the screen, blue a traced hit, red the
+// sky, yellow the GI's ray, magenta the cache).
+AIR_CONST uint kDebugHybridGi = 26;
+AIR_CONST uint kDebugHybridSpecular = 27;
+AIR_CONST uint kDebugHybridSources = 28;
+// Water (docs/architecture.md §8.37; the water kernels, else black): the water's transmittance from the camera to the
+// first surface behind its surface (or from a camera in water to the first surface), Beer-Lambert's law; and which
+// layer the denoisers' guides describe where the camera sees water: green the surface behind it, blue the water's
+// surface, brighter where more of the light comes through (the share they switch at, 0.5), the rest grey.
+AIR_CONST uint kDebugWaterTransmittance = 29;
+AIR_CONST uint kDebugWaterGuides = 30;
+// The sea (docs/architecture.md §8.36) at the first hit, lit by a fixed light so its shapes read, other surfaces grey:
+// its cascades' heights at the hit's rest point (red the longest waves', green the next, blue the two shortest; middle
+// grey the mean level) and its foam (white); the levels of the cut's nodes (blue the finest, to red 12 levels coarser;
+// the flat ones, made once, dark grey).
+AIR_CONST uint kDebugOceanCascades = 31;
+AIR_CONST uint kDebugOceanLevels = 32;
+AIR_CONST uint kDebugViewCount = 33;
 
 AIR_CONST uint kFlagFurnace = 1u;      // every material white, emitters off: an energy-conserving image is uniform
 AIR_CONST uint kFlagReset = 2u;        // discard the accumulated samples
@@ -109,10 +134,43 @@ AIR_CONST uint kFlagTextureFilter = 262144u;
 // A feature after the denoiser draws the mirrors' reflections (slots::kMirrorSurfaces): the first surface of a mirror
 // material (MaterialData::mirror) keeps its diffuse base alone (BsdfMaterial::mirror).
 AIR_CONST uint kFlagMirrorElsewhere = 524288u;
-// With kFlagRaster: the scene's dynamics move instances (leaves, balls; SceneDesc::dynamics) the shadow maps leave out
-// (they stay cached while the leaves blow about): where the maps light the first surface, a shadow ray against those
-// alone (kInstanceMaskMovers) decides whether one of them hides the sun.
+// With kFlagRaster: the scene's dynamics move instances (leaves, balls; SceneDesc::dynamics), or its sea's waves, which
+// the shadow maps leave out (they stay cached while the leaves blow about): where the maps light the first surface, a
+// shadow ray against those alone (kInstanceMaskMovers) decides whether one of them hides the sun.
 AIR_CONST uint kFlagRasterMovers = 1048576u;
+// Water (Integrator.hlsli AIR_PT_WATER): the camera's water surface sends the path across and leaves its reflection
+// to a second path, which the kernel runs (PathSample::branch*); set by the kernel on the camera's samples in real
+// time (pathtracer.waterSplit).
+AIR_CONST uint kFlagWaterSplit = 2097152u;
+// Water surfaces block the shadow rays of vertices in water: their light from above comes by the paths the BSDFs
+// sample through the surface (unbiased, caustics; pathtracer.waterShadows=0), not in straight lines.
+AIR_CONST uint kFlagWaterBlocked = 4194304u;
+// Real time with water (pathtracer.water=1): the plain kernel and then the water kernel trace the frame, sharing its
+// pixels by what the first sample's camera ray meets: the water kernel takes those that meet a water surface (every
+// pixel while the camera is under water), the plain one the rest, at its own cost (it sees water further along its
+// paths as still water). Their writes never meet: no barrier between them.
+AIR_CONST uint kFlagWaterPixels = 8388608u;
+// The hybrid frame's direct light (docs/architecture.md §8.34) holds the sun's at the first surface, over its whole
+// disc: its paths take no sun sample there and do not count the disc their BSDF sample reaches from it (unless the
+// vertex is where the light beneath a subsurface material leaves, which stays theirs).
+AIR_CONST uint kFlagHybridDirect = 16777216u;
+// Real time with water and the hybrid's traced indirect light (pathtracer.waterRefract, docs/architecture.md §8.37): a
+// camera's path ends at its first vertex in clear water (a surface, or a point of the medium where it scattered;
+// Integrator.hlsli's WaterRefracts), which the water kernel that defers its reflection paths appends after them for
+// PathTracer.WaterRefract to shade with the world radiance cache (WaterRefract.hlsl).
+AIR_CONST uint kFlagWaterRefract = 33554432u; // 1 << 25
+// Real time with water (pathtracer.waterSunOnce, docs/architecture.md §8.37): a walk's scattering events in water take
+// the sun in straight lines at one of them, chosen by weight, not each its own (Integrator.hlsli's TracePathFrom).
+AIR_CONST uint kFlagWaterSunOnce = 67108864u; // 1 << 26
+// The air's light in front of a camera ray's surface counted where the air is lit (pathtracer.airShadows,
+// docs/architecture.md §8.9): its sun's part times the sun's visibility, its sky's part times the sky's, at a point
+// drawn along the ray (Integrator.hlsli's LitAerialPerspective). Without it the air glows as if nothing shaded it.
+AIR_CONST uint kFlagAirShadows = 134217728u; // 1 << 27
+// Clear water, for kFlagWaterRefract: its light scatters little within this distance (metres): the scattering
+// coefficient's largest channel times it under 1 (pools, mountain lakes; not the sea, coastal or murky waters).
+AIR_CONST float kWaterRefractFreePath = 25.0f;
+// The kernel writes each pixel's first surface (PrimaryHit) for the hybrid's GI and reflections (TracedIndirect.h).
+AIR_CONST uint kFlagPrimaryHits = 1073741824u;     // 1 << 30
 AIR_CONST float kMissReflectionDistance = 1000.0f; // a reflected ray that leaves the scene, metres
 
 AIR_CONST uint kRasterMaxCascades = 4u;
@@ -195,12 +253,12 @@ struct FrameData
     // Real time: a sample's indirect light (paths of two bounces or more, ReSTIR GI's) is scaled down to this
     // exposed luminance at most (fireflies a denoiser without history cannot spread); 0: no limit.
     float fireflyClamp;
-    // Path regularization (IntegratorParams::regularization); 0: none. Then padding that keeps RasterData
-    // 16-byte aligned.
+    // Path regularization (IntegratorParams::regularization); 0: none. Then water's roulette and body term and the
+    // sea's lobe (IntegratorParams::waterRoulette, waterBody, seaLobe), which keep RasterData 16-byte aligned.
     float regularization;
-    float regularizationPad0;
-    float regularizationPad1;
-    float regularizationPad2;
+    float waterRoulette;
+    float waterBody;
+    float seaLobe;
     RasterData raster; // with kFlagRaster
     GrassData grass;   // the rasterized first surface's grass (GrassShared.h)
 };
@@ -223,7 +281,7 @@ struct TraceConstants
     uint motionVectors;   // RWTexture2D<float2>
     uint instanceLights;  // StructuredBuffer<uint>: first light-list entry per instance
     uint lightTree;       // StructuredBuffer<LightTreeNode>
-    uint primaryHits;     // RWStructuredBuffer<PrimaryHit>, written with kFlagReSTIR or kFlagReSTIRGI
+    uint primaryHits;     // RWStructuredBuffer<PrimaryHit>, written with kFlagReSTIR, kFlagReSTIRGI or kFlagPrimaryHits
     uint giReservoirs;    // RWStructuredBuffer<GiReservoir>, written with kFlagReSTIRGI
     uint skyTable;        // StructuredBuffer<float>: the sky radiance table (SkyShared.h)
     // With kFlagSignals (RWTexture2D<float4>): the first surface's reflected indirect light per sample
@@ -242,6 +300,16 @@ struct TraceConstants
     // (ByteAddressBuffer, kInvalidIndex: none) at byte virtualShadowOffset.
     uint virtualShadows;
     uint virtualShadowOffset;
+    // The water the camera is in (StructuredBuffer<uint>, [0] its material, kInvalidIndex the air; written by
+    // PathTracer.WaterCamera, WaterCamera.hlsl); kInvalidIndex: the air (no water in the scene). The water kernels
+    // that leave their reflection paths to PathTracer.WaterBranch, and that pass, bind the reflection paths' buffer
+    // here instead (a RWByteAddressBuffer / ByteAddressBuffer whose header holds the camera's water, WaterShared.h).
+    uint waterCamera;
+    // RWTexture2D<float4> (kInvalidIndex: not wanted): the air's light the pixel's samples took in front of their first
+    // surfaces (their mean, exposed, a 1; kFlagAirShadows: where the air is lit), which the reflections' hits and
+    // probe_gi take out of the frame's light again (TracedIndirect::Frame::airLight, slots::kAirLight). In a frame of
+    // the hybrid's own PathTracer.HybridDirectLight writes it instead.
+    uint airLight;
 };
 
 struct ResolveConstants
@@ -259,7 +327,7 @@ struct ResolveConstants
 #ifdef __cplusplus
 static_assert(sizeof(CameraData) == 64);
 static_assert(sizeof(RasterData) == 288);
-static_assert(sizeof(FrameData) == 976 + sizeof(GrassData));
+static_assert(sizeof(FrameData) == 912 + sizeof(SkyData) + sizeof(GrassData));
 static_assert(sizeof(FrameData) <= 2048, "a structured buffer's stride is at most 2048 bytes");
 static_assert(sizeof(TraceConstants) <= 128, "push constants are limited to 128 bytes");
 static_assert(sizeof(ResolveConstants) <= 128, "push constants are limited to 128 bytes");

@@ -27,6 +27,13 @@ struct ReferenceSettings
     u32 coatModel = 1;           // Bsdf.hlsli kCoat* (1 neural, 2 random walk, 3 approximate): pathtracer.coatModel + 1
     u32 subsurfaceModel = 1;     // Subsurface.hlsli kSubsurface* (0 neural, 1 random walk, 2 approximate)
     float regularization = 0.0f; // as pathtracer.regularizeShare under regularize=2; 0: none
+    bool waterShadows = true;    // as pathtracer.waterShadows: false, water surfaces block shadow rays (§8.37)
+    bool airShadows = true;      // as pathtracer.airShadows: the air's light only where the air is lit (§8.9)
+    float waterRoulette = 4.0f;  // as pathtracer.waterRoulette
+    bool waterSunOnce = false;   // as pathtracer.waterSunOnce in real time: the sun at one of a walk's events (§8.37)
+    // The paths as under the hybrid frame's direct light (kFlagHybridDirect, §8.34), for tests: without the sun's light
+    // at the first surface, which the hybrid's passes add, but where the camera sees water or is in it (§8.37).
+    bool hybridDirect = false;
     bool furnace = false;
     // true: radiance * camera exposure, comparable with the pathtracer feature's output.
     // false: radiance in nits.

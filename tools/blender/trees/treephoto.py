@@ -113,6 +113,137 @@ def card_tile(card, size):
     return lf.Tile(0.5 * (lo + hi), 0.51 * float(np.max(hi - lo)), size)
 
 
+def _cross(a, b):
+    return a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0]
+
+
+def _hull(points):
+    """The convex hull of 2D points, counter-clockwise (Andrew's monotone chain), without collinear corners."""
+    pts = np.unique(np.asarray(points, np.float64), axis=0)
+    lower, upper = [], []
+    for p in pts:
+        while len(lower) >= 2 and _cross(lower[-1] - lower[-2], p - lower[-2]) <= 0.0:
+            lower.pop()
+        lower.append(p)
+    for p in pts[::-1]:
+        while len(upper) >= 2 and _cross(upper[-1] - upper[-2], p - upper[-2]) <= 0.0:
+            upper.pop()
+        upper.append(p)
+    return np.array(lower[:-1] + upper[:-1])
+
+
+def _area(polygon):
+    return 0.5 * float(np.sum(_cross(polygon, np.roll(polygon, -1, axis=0))))
+
+
+def _apart(polygon, box_lo, box_hi, box_corners):
+    """Per box, whether an axis separates it from the convex `polygon` (x, y or one of its edges' normals); touching,
+    or meeting by under a millionth of a texel (far below the coordinates' rounding), is apart."""
+    eps = 1e-6
+    apart = ((box_hi[:, 0] <= polygon[:, 0].min() + eps) | (box_lo[:, 0] >= polygon[:, 0].max() - eps) |
+             (box_hi[:, 1] <= polygon[:, 1].min() + eps) | (box_lo[:, 1] >= polygon[:, 1].max() - eps))
+    centre = polygon.mean(axis=0)
+    for i in range(len(polygon)):
+        a, b = polygon[i], polygon[(i + 1) % len(polygon)]
+        edge = b - a
+        inward = np.sign(_cross(edge, centre - a))
+        apart |= np.all(_cross(edge, box_corners - a) * inward <= eps * np.linalg.norm(edge), axis=1)
+    return apart
+
+
+def _support_polygon(hull, angles):
+    """The polygon of `hull`'s supporting lines whose outward normals point at `angles` (increasing, each turn under a
+    half turn: else None): its corners, counter-clockwise."""
+    normals = np.stack([np.cos(angles), np.sin(angles)], axis=1)
+    reach = (hull @ normals.T).max(axis=0)
+    corners = []
+    for i in range(len(angles)):
+        j = (i + 1) % len(angles)
+        if _cross(normals[i], normals[j]) <= 1e-9:
+            return None
+        corners.append(np.linalg.solve(normals[[i, j]], reach[[i, j]]))
+    return np.array(corners)
+
+
+def fit_quad(alpha, card, cutoff):
+    """A card for the leaf of a tile's `alpha` (as the atlas holds it, rows along z): the smallest convex quadrilateral
+    round every point of `card` (the rectangle round the blade, fit_card's corners in the tile's texel coordinates:
+    column, row; texel i spans [i, i + 1)) where the alpha test may keep the leaf. The test takes a bilinear sample of
+    the texture's first level, a blend of its four nearest texels: it can reach `cutoff` only within a texel of one at
+    the cutoff or above (less a byte's rounding). The quadrilateral holds the hull of those texels' 2 x 2 squares within
+    the card, its corners stay within the tile a texel from its edges (where the filter would blend the next tile's
+    texels), and it takes in nothing outside the card the test could keep (the stalk the card leaves out), so that it
+    keeps exactly what the card kept. Its edges are supporting lines of the hull, their directions turned one at a time
+    from the hull's bounding box while the area falls. Returns the corners in the card's order (clockwise in column,
+    row), the one nearest the card's base (the smallest column) first."""
+    size = alpha.shape[0]
+    passing = alpha >= cutoff - 1.0 / 255.0
+    lo, hi = card.min(axis=0), card.max(axis=0)
+    # The texels whose squares the hull needs: those on the rim of what may pass (with a neighbour that does not) and
+    # those whose squares the card's edges cut.
+    inner = passing.copy()
+    inner[1:, :] &= passing[:-1, :]
+    inner[:-1, :] &= passing[1:, :]
+    inner[:, 1:] &= passing[:, :-1]
+    inner[:, :-1] &= passing[:, 1:]
+    rows, cols = np.nonzero(passing)
+    rim = ~inner[rows, cols]
+    centre = np.stack([cols + 0.5, rows + 0.5], axis=1)
+    near = np.all(centre + 1.0 > lo, axis=1) & np.all(centre - 1.0 < hi, axis=1)
+    cut = np.any(centre - 1.0 < lo, axis=1) | np.any(centre + 1.0 > hi, axis=1)
+    hull = _hull(np.concatenate([np.clip(centre[near & (rim | cut)] + np.array([dx, dy]), lo, hi)
+                                 for dx in (-1.0, 1.0) for dy in (-1.0, 1.0)]))
+    # Where the test may keep something outside the card (the stalk): the squares reaching beyond it less the card, as
+    # boxes (the strips left and right of the card, and above and below it between them).
+    centre = centre[cut]
+    s_lo, s_hi = centre - 1.0, centre + 1.0
+    x0, x1 = np.maximum(s_lo[:, 0], lo[0]), np.minimum(s_hi[:, 0], hi[0])
+    box_lo = np.concatenate([s_lo, np.stack([np.maximum(s_lo[:, 0], hi[0]), s_lo[:, 1]], axis=1),
+                             np.stack([x0, s_lo[:, 1]], axis=1), np.stack([x0, np.maximum(s_lo[:, 1], hi[1])], axis=1)])
+    box_hi = np.concatenate([np.stack([np.minimum(s_hi[:, 0], lo[0]), s_hi[:, 1]], axis=1), s_hi,
+                             np.stack([x1, np.minimum(s_hi[:, 1], lo[1])], axis=1), np.stack([x1, s_hi[:, 1]], axis=1)])
+    real = np.all(box_hi > box_lo, axis=1)
+    box_lo, box_hi = box_lo[real], box_hi[real]
+    box_corners = np.stack([box_lo, np.stack([box_hi[:, 0], box_lo[:, 1]], axis=1), box_hi,
+                            np.stack([box_lo[:, 0], box_hi[:, 1]], axis=1)], axis=1)
+
+    def allowed(polygon):
+        return (polygon is not None and not np.any(polygon < 1.0) and not np.any(polygon > size - 1.0) and
+                bool(np.all(_apart(polygon, box_lo, box_hi, box_corners))))
+
+    angles = np.array([0.0, 0.5, 1.0, 1.5]) * np.pi
+    best = _area(_support_polygon(hull, angles))
+    turns = np.radians(np.arange(-60.0, 60.01, 0.25))
+    for _ in range(20):
+        better = False
+        for i in range(4):
+            for turn in turns:
+                trial = angles.copy()
+                trial[i] += turn
+                polygon = _support_polygon(hull, trial)
+                if polygon is not None and _area(polygon) < best - 1e-6 and allowed(polygon):
+                    best, angles, better = _area(polygon), trial, True
+        if not better:
+            break
+    polygon = _support_polygon(hull, angles)
+    polygon = polygon[::-1]  # clockwise, as the card's corners
+    return np.roll(polygon, -int(np.argmin(polygon[:, 0])), axis=0)
+
+
+def card_weights(card, polygon):
+    """Each corner of `polygon` as a blend of the card's four corners, by its barycentric coordinates in the card's
+    triangle on its side of the diagonal from corner 0 to corner 2 (the card's triangles (0, 1, 2), (0, 2, 3); extended
+    beyond the card): the polygon's positions and texture coordinates are the card's (an affine map), its normals the
+    card's as its two triangles blended them."""
+    weights = np.zeros((len(polygon), 4))
+    side = _cross(card[2] - card[0], card[1] - card[0])
+    for n, p in enumerate(polygon):
+        a, b, c = (0, 1, 2) if _cross(card[2] - card[0], p - card[0]) * side >= 0.0 else (0, 2, 3)
+        m = np.array([[card[a][0], card[b][0], card[c][0]], [card[a][1], card[b][1], card[c][1]], [1.0, 1.0, 1.0]])
+        weights[n, [a, b, c]] = np.linalg.solve(m, np.array([p[0], p[1], 1.0]))
+    return weights
+
+
 def outline_points(origin, mask, frame, side):
     """The frame coordinates of a mask's rim pixels (mirrored to both sides of the midrib where `side` is not 0)."""
     rim = mask & ~lp.erode(mask, 1)

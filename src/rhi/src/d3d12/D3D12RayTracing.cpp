@@ -159,7 +159,10 @@ AccelStructHandle D3D12Device::CreateTlas(const TlasDesc& desc)
     inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO prebuild = {};
     mDevice->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &prebuild);
-    as.scratchSize = AlignUp(prebuild.ScratchDataSizeInBytes, 256);
+    // (Refits take their own scratch size, usually less.)
+    as.scratchSize = AlignUp(
+        std::max(prebuild.ScratchDataSizeInBytes, desc.allowUpdate ? prebuild.UpdateScratchDataSizeInBytes : 0ull),
+        256);
 
     if (!CreateAccelStructStorage(as, prebuild.ResultDataMaxSizeInBytes, desc.debugName))
     {
@@ -297,6 +300,7 @@ void D3D12CommandList::BuildTlas(AccelStructHandle handle, std::span<const TlasI
     build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
     build.Inputs.InstanceDescs = as->instanceRing->GetGPUVirtualAddress() + slot * slotSize;
     mList->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+    std::atomic_ref<u32>(as->builtInstances).store(u32(instances.size()));
 
     D3D12_RESOURCE_BARRIER barriers[2] = {};
     barriers[0].Type = barriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -307,7 +311,7 @@ void D3D12CommandList::BuildTlas(AccelStructHandle handle, std::span<const TlasI
 }
 
 void D3D12CommandList::BuildTlasFromBuffer(AccelStructHandle handle, BufferHandle instancesHandle, u64 offset,
-                                           u32 count, BufferHandle scratchHandle)
+                                           u32 count, BufferHandle scratchHandle, bool refit)
 {
     D3D12AccelStruct* as = mDevice.AccelStruct(handle);
     D3D12Buffer* instances = mDevice.Buffer(instancesHandle);
@@ -321,11 +325,26 @@ void D3D12CommandList::BuildTlasFromBuffer(AccelStructHandle handle, BufferHandl
     AIR_CHECK(scratch && scratch->desc.size >= as->scratchSize, "BuildTlasFromBuffer '{}': scratch buffer too small",
               as->tlas.debugName);
     static_assert(sizeof(D3D12_RAYTRACING_INSTANCE_DESC) == kTlasInstanceBytes);
+    std::atomic_ref<u32> built(as->builtInstances);
+    AIR_CHECK(!refit || (as->tlas.allowUpdate && built.load() == count),
+              "TLAS '{}': a refit of {} instances needs a build anew of as many before it (allowUpdate {}; last build "
+              "anew: {} instances, -1: none)",
+              as->tlas.debugName, count, as->tlas.allowUpdate,
+              built.load() == D3D12AccelStruct::kNotBuilt ? -1 : i64(built.load()));
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build = {};
     build.DestAccelerationStructureData = as->address;
     build.ScratchAccelerationStructureData = scratch->address;
     build.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
     build.Inputs.Flags = BuildFlags(as->tlas.allowUpdate, true);
+    if (refit) // in place: the source is the destination
+    {
+        build.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+        build.SourceAccelerationStructureData = as->address;
+    }
+    else
+    {
+        built.store(count);
+    }
     build.Inputs.NumDescs = count;
     build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
     build.Inputs.InstanceDescs = instances->address + offset;
@@ -341,8 +360,8 @@ void D3D12CommandList::BuildTlasFromBuffer(AccelStructHandle handle, BufferHandl
     barriers[0].UAV.pResource = as->resource.Get();
     barriers[1].UAV.pResource = scratch->resource.Get();
     mList->ResourceBarrier(2, barriers);
-    Capture("BuildTlasFromBuffer '{}' instances {} from '{}'+{}", as->tlas.debugName, count, instances->desc.debugName,
-            offset);
+    Capture("BuildTlasFromBuffer '{}' instances {} from '{}'+{}{}", as->tlas.debugName, count,
+            instances->desc.debugName, offset, refit ? " refit" : "");
 }
 
 // ---------------------------------------------------------------------------

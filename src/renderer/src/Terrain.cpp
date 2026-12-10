@@ -1,5 +1,5 @@
 // Terrain from heightfields on the CPU (Terrain.h, docs/architecture.md §8.30): the quadtree's errors and bounds, the
-// ground queries, the templates' triangles and a frame's cut.
+// ground queries and the templates' triangles (a frame's cut: QuadtreeCut).
 
 #include "air/renderer/Terrain.h"
 
@@ -18,15 +18,6 @@ namespace
 
 using namespace air::hlsl;
 using namespace air::gpu;
-
-// ClusterLod.hlsli on the CPU: the clustered meshes' level of detail test, here without a detail grid.
-struct TerrainLod
-{
-    // NOLINTBEGIN(readability-identifier-naming)
-    static u32 DetailGridWord(u32 /*grid*/, u32 /*index*/) { return 0u; }
-#include "air/renderer/shader/ClusterLod.hlsli"
-    // NOLINTEND(readability-identifier-naming)
-};
 
 bool PowerOfTwo(float v)
 {
@@ -418,6 +409,13 @@ void Terrain::ComputeNodes()
     }
 }
 
+void Terrain::NodeSphere(u32 level, u32 x, u32 z, float3& center, float& radius) const
+{
+    const TerrainNodeBounds b = NodeBounds(level, x, z);
+    center = b.center;
+    radius = b.radius;
+}
+
 TerrainNodeBounds Terrain::NodeBounds(u32 level, u32 x, u32 z) const
 {
     const size_t i = size_t(z) * NodesPerSide(level) + x;
@@ -481,176 +479,6 @@ float3 Terrain::NormalAt(float x, float z) const
 float3 Terrain::Drop(float3 p, float lift) const
 {
     return float3(p.x, HeightAt(p.x, p.z) + lift, p.z);
-}
-
-// --- The cut ---------------------------------------------------------------------------------------------------------
-
-bool TerrainCut::IsSplit(u32 level, u32 x, u32 z) const
-{
-    if (level == 0)
-    {
-        return false;
-    }
-    const u32 side = 1u << (u32(mSplit.size()) - 1 - level);
-    const size_t bit = size_t(z) * side + x;
-    return (mSplit[level][bit >> 6] >> (bit & 63)) & 1u;
-}
-
-bool TerrainCut::WasSplit(u32 level, u32 x, u32 z) const
-{
-    if (level == 0 || mWasSplit.size() != mSplit.size())
-    {
-        return false;
-    }
-    const u32 side = 1u << (u32(mWasSplit.size()) - 1 - level);
-    const size_t bit = size_t(z) * side + x;
-    return (mWasSplit[level][bit >> 6] >> (bit & 63)) & 1u;
-}
-
-void TerrainCut::Split(const Terrain& terrain, TerrainNode node, const RefineFn& refine)
-{
-    if (IsSplit(node.level, node.x, node.z))
-    {
-        return;
-    }
-    if (node.level < terrain.Levels())
-    {
-        Split(terrain, {node.level + 1, node.x >> 1, node.z >> 1}, refine);
-    }
-    refine(node, true);
-    const size_t bit = size_t(node.z) * terrain.NodesPerSide(node.level) + node.x;
-    mSplit[node.level][bit >> 6] |= u64(1) << (bit & 63);
-    ++mForced;
-    for (u32 c = 0; c < 4; ++c)
-    {
-        mWork.push_back({node.level - 1, node.x * 2 + (c & 1), node.z * 2 + (c >> 1)});
-    }
-}
-
-void TerrainCut::Select(const Terrain& terrain, const ClusterTraversalConstants& view, const RefineFn& refine)
-{
-    const u32 levels = terrain.Levels();
-    mWasSplit.swap(mSplit);
-    if (mSplit.size() != levels + 1)
-    {
-        mSplit.assign(levels + 1, {});
-        for (u32 level = 1; level <= levels; ++level)
-        {
-            const size_t nodes = size_t(terrain.NodesPerSide(level)) * terrain.NodesPerSide(level);
-            mSplit[level].assign((nodes + 63) / 64, 0);
-        }
-    }
-    else
-    {
-        for (std::vector<u64>& bits : mSplit)
-        {
-            std::fill(bits.begin(), bits.end(), 0);
-        }
-    }
-    mNodes.clear();
-    mStack.clear();
-    mWork.clear();
-    mVisited = 0;
-    mForced = 0;
-    TerrainLod lod;
-    ClusterInstanceData identity{};
-    identity.objectToWorld0 = float4(1.0f, 0.0f, 0.0f, 0.0f);
-    identity.objectToWorld1 = float4(0.0f, 1.0f, 0.0f, 0.0f);
-    identity.objectToWorld2 = float4(0.0f, 0.0f, 1.0f, 0.0f);
-    identity.scale = 1.0f;
-    const auto setSplit = [&](const TerrainNode& n)
-    {
-        const size_t bit = size_t(n.z) * terrain.NodesPerSide(n.level) + n.x;
-        mSplit[n.level][bit >> 6] |= u64(1) << (bit & 63);
-    };
-    // The coarsest nodes fine enough, top down.
-    mStack.push_back({levels, 0, 0});
-    while (!mStack.empty())
-    {
-        const TerrainNode n = mStack.back();
-        mStack.pop_back();
-        ++mVisited;
-        bool split = false;
-        if (n.level > 0)
-        {
-            const TerrainNodeBounds b = terrain.NodeBounds(n.level, n.x, n.z);
-            split = !lod.ClusterFineEnough(view, identity, b.center, b.radius, terrain.NodeError(n.level, n.x, n.z)) &&
-                    refine(n, false);
-        }
-        if (split)
-        {
-            setSplit(n);
-            for (u32 c = 0; c < 4; ++c)
-            {
-                mStack.push_back({n.level - 1, n.x * 2 + (c & 1), n.z * 2 + (c >> 1)});
-            }
-        }
-        else
-        {
-            mWork.push_back(n);
-        }
-    }
-    // The restriction: a node's neighbours at its level must lie in nodes at most a level coarser, so the node two
-    // levels up over each of them must be split.
-    while (!mWork.empty())
-    {
-        const TerrainNode n = mWork.back();
-        mWork.pop_back();
-        if (IsSplit(n.level, n.x, n.z) || n.level + 2 > levels)
-        {
-            continue;
-        }
-        const u32 side = terrain.NodesPerSide(n.level);
-        const int dx[4] = {-1, 1, 0, 0};
-        const int dz[4] = {0, 0, -1, 1};
-        for (u32 s = 0; s < 4; ++s)
-        {
-            const i64 mx = i64(n.x) + dx[s];
-            const i64 mz = i64(n.z) + dz[s];
-            if (mx < 0 || mz < 0 || mx >= i64(side) || mz >= i64(side))
-            {
-                continue;
-            }
-            const TerrainNode above{n.level + 2, u32(mx) >> 2, u32(mz) >> 2};
-            if (!IsSplit(above.level, above.x, above.z))
-            {
-                Split(terrain, above, refine);
-            }
-        }
-    }
-    // The cut, and each node's sides next to a coarser neighbour: those whose neighbour's parent is not split.
-    mStack.push_back({levels, 0, 0});
-    while (!mStack.empty())
-    {
-        TerrainNode n = mStack.back();
-        mStack.pop_back();
-        if (IsSplit(n.level, n.x, n.z))
-        {
-            for (u32 c = 0; c < 4; ++c)
-            {
-                mStack.push_back({n.level - 1, n.x * 2 + (c & 1), n.z * 2 + (c >> 1)});
-            }
-            continue;
-        }
-        n.mask = 0;
-        if (n.level < levels)
-        {
-            const u32 side = terrain.NodesPerSide(n.level);
-            const int dx[4] = {-1, 1, 0, 0};
-            const int dz[4] = {0, 0, -1, 1};
-            for (u32 s = 0; s < 4; ++s)
-            {
-                const i64 mx = i64(n.x) + dx[s];
-                const i64 mz = i64(n.z) + dz[s];
-                if (mx >= 0 && mz >= 0 && mx < i64(side) && mz < i64(side) &&
-                    !IsSplit(n.level + 1, u32(mx) >> 1, u32(mz) >> 1))
-                {
-                    n.mask |= 1u << s;
-                }
-            }
-        }
-        mNodes.push_back(n);
-    }
 }
 
 // --- The plain mesh

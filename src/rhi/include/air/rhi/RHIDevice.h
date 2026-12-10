@@ -71,9 +71,12 @@ public:
     }
     virtual void BuildTlas(AccelStructHandle tlas, std::span<const TlasInstance> instances, BufferHandle scratch) = 0;
     // Builds `tlas` from `count` instances the GPU wrote (kTlasInstanceBytes each, in Access::SRVCompute)
-    // at byte `offset` of `instances`.
+    // at byte `offset` of `instances`. `refit`: refits in place the tree the last build made (TlasDesc::allowUpdate) to
+    // these instances instead, faster than a build, but its boxes grow as the instances move apart since that build and
+    // rays slow down. A refit takes as many instances as that build, and the same of them inactive (without a BLAS):
+    // an instance's transform and BLAS may change, never whether it has one.
     virtual void BuildTlasFromBuffer(AccelStructHandle tlas, BufferHandle instances, u64 offset, u32 count,
-                                     BufferHandle scratch) = 0;
+                                     BufferHandle scratch, bool refit) = 0;
     // Clustered geometry (DeviceCaps::clusteredGeometry; ClusterOperation). Each result and scratch buffer
     // gets a UAV barrier afterwards, so the next command of the pass may use them.
     virtual void ExecuteClusterOperations(std::span<const ClusterOperation> operations) = 0;
@@ -184,6 +187,9 @@ struct DeviceDesc
     // Opacity micromaps (DeviceCaps::opacityMicromaps) where the device has them (DXR 1.2); false leaves them out
     // (aircli --no-opacity-micromaps), to compare.
     bool opacityMicromaps = true;
+    // Mesh shaders (DeviceCaps::meshShaders) where the device has them; false leaves them out, as on a device without
+    // (to test the rasterized passes' fallbacks and the editor's start without the hybrid frame).
+    bool meshShaders = true;
     // D3D12: load PIX's GPU capturer (WinPixGpuCapturer.dll of the newest PIX under Program Files)
     // before the device is created, so that PIX can attach to the running process and capture it.
     bool loadPixCapturer = false;

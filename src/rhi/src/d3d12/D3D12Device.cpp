@@ -6,6 +6,8 @@
 #include "air/core/Assert.h"
 #include "air/core/Log.h"
 
+#include <tlhelp32.h>
+
 #include <algorithm>
 #include <format>
 #include <utility>
@@ -164,6 +166,39 @@ void __stdcall InfoQueueCallback(D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEVERITY 
     }
 }
 
+// NVIDIA's D3D12 driver (nvwgf2umx.dll 32.0.16.2101) runs a worker at THREAD_PRIORITY_IDLE and, when the device is
+// destroyed, waits at most 10 s for it to stop before it frees what the worker reads. While every CPU is busy with
+// threads of normal priority a thread of idle priority may not run for a minute: the worker then reads freed memory
+// once it does, an access violation while the process exits. Raised to normal priority before the device goes, it
+// stops within those 10 s. The driver's threads cannot be told apart from others, so every thread of idle priority
+// is raised, and stays so; only the device's destruction does this.
+void LetIdleThreadsRun()
+{
+    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snapshot == INVALID_HANDLE_VALUE)
+    {
+        return;
+    }
+    const DWORD process = GetCurrentProcessId();
+    THREADENTRY32 entry = {};
+    entry.dwSize = sizeof(entry);
+    for (BOOL more = Thread32First(snapshot, &entry); more; more = Thread32Next(snapshot, &entry))
+    {
+        const DWORD access = THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_LIMITED_INFORMATION;
+        const HANDLE thread =
+            entry.th32OwnerProcessID == process ? OpenThread(access, FALSE, entry.th32ThreadID) : nullptr;
+        if (thread)
+        {
+            if (GetThreadPriority(thread) == THREAD_PRIORITY_IDLE)
+            {
+                SetThreadPriority(thread, THREAD_PRIORITY_NORMAL);
+            }
+            CloseHandle(thread);
+        }
+    }
+    CloseHandle(snapshot);
+}
+
 } // namespace
 
 std::string ToUtf8(const wchar_t* text)
@@ -305,6 +340,7 @@ D3D12Device::D3D12Device(const DeviceDesc& desc) : mDesc(desc) {}
 
 D3D12Device::~D3D12Device()
 {
+    LetIdleThreadsRun();
     if (mDevice)
     {
         WaitIdle();
@@ -446,6 +482,15 @@ bool D3D12Device::CreateDeviceAndQueues()
         {
             debug->EnableDebugLayer();
             debug->SetEnableGPUBasedValidation(mDesc.enableGpuValidation);
+            if (mDesc.enableGpuValidation)
+            {
+                // Synchronized command queue validation (on by default) emulates the queues' order on the CPU. With
+                // GPU-based validation it waited forever inside ExecuteCommandLists on a frame of 18 passes in one
+                // submission (every queue wait named a fence value already submitted), and took minutes where the
+                // frame takes seconds without it. Cross-queue states stay checked by the render graph's own rules
+                // and the Null device's validation (docs/architecture.md §5.4).
+                debug->SetEnableSynchronizedCommandQueueValidation(FALSE);
+            }
         }
         else
         {
@@ -769,7 +814,7 @@ void D3D12Device::QueryCapabilities()
     D3D12_FEATURE_DATA_D3D12_OPTIONS7 options7 = {};
     if (SUCCEEDED(CheckFeature(D3D12_FEATURE_D3D12_OPTIONS7, &options7, sizeof(options7))))
     {
-        mCaps.meshShaders = options7.MeshShaderTier >= D3D12_MESH_SHADER_TIER_1;
+        mCaps.meshShaders = mDesc.meshShaders && options7.MeshShaderTier >= D3D12_MESH_SHADER_TIER_1;
     }
     if (mCaps.meshShaders)
     {

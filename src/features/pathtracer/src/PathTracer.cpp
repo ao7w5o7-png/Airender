@@ -9,17 +9,22 @@
 
 #include "CloudMarcher.h"
 #include "Grass.h"
+#include "HybridDirect.h"
 #include "PathTracerShared.h"
 #include "PrimaryRaster.h"
 #include "RadianceCache.h"
 #include "ReSTIR.h"
 #include "ReSTIRShared.h"
+#include "TracedIndirect.h"
 #include "VolumeMarcher.h"
+#include "WaterRefract.h"
+#include "WaterShared.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <utility>
 
 namespace air::pt
 {
@@ -28,6 +33,17 @@ using rhi::Access;
 
 namespace
 {
+
+// Adds a pass unless `skip` (PathTracer.Trace in a frame of the hybrid's own, docs/architecture.md §8.34).
+template <typename SetupFn, typename ExecuteFn>
+void AddPassUnless(bool skip, rdg::RenderGraph& graph, std::string_view name, rdg::PassFlags flags, SetupFn&& setup,
+                   ExecuteFn&& execute)
+{
+    if (!skip)
+    {
+        graph.AddPass(name, flags, std::forward<SetupFn>(setup), std::forward<ExecuteFn>(execute));
+    }
+}
 
 // Settings whose change invalidates the accumulated image.
 bool SameImage(const PathTracerSettings& a, const PathTracerSettings& b)
@@ -48,7 +64,10 @@ bool SameImage(const PathTracerSettings& a, const PathTracerSettings& b)
            a.subsurfaceModel == b.subsurfaceModel && a.denoiseDirect == b.denoiseDirect &&
            a.externalGi == b.externalGi && a.fireflyClamp == b.fireflyClamp && a.raster == b.raster &&
            a.regularize == b.regularize && a.regularizeShare == b.regularizeShare &&
-           a.textureFilter == b.textureFilter && a.mirrorElsewhere == b.mirrorElsewhere;
+           a.textureFilter == b.textureFilter && a.mirrorElsewhere == b.mirrorElsewhere &&
+           a.waterSplit == b.waterSplit && a.waterShadows == b.waterShadows && a.waterSunOnce == b.waterSunOnce &&
+           a.water == b.water && a.waterRoulette == b.waterRoulette && a.waterBody == b.waterBody &&
+           a.seaLobe == b.seaLobe && a.hybrid == b.hybrid && a.hybridIndirect == b.hybridIndirect;
 }
 
 gpu::CameraData ToGpu(const renderer::Camera& camera, float aspect)
@@ -74,11 +93,25 @@ float Halton(u32 index, u32 base)
     return r;
 }
 
+// Whether some water of the scene is clear enough for PathTracer.WaterRefract (Integrator.hlsli's WaterRefracts: its
+// scattering coefficient's largest channel times kWaterRefractFreePath under 1); in others the kernel keeps its paths.
+bool HasClearWater(const renderer::GpuScene& scene)
+{
+    return scene.desc != nullptr &&
+           std::ranges::any_of(scene.desc->materials,
+                               [](const renderer::Material& m)
+                               {
+                                   const hlsl::float3 s = m.waterScattering;
+                                   return m.water && std::max({s.x, s.y, s.z}) * gpu::kWaterRefractFreePath < 1.0f;
+                               });
+}
+
 bool IsDisplayDebugView(u32 view)
 {
     return view != gpu::kDebugNone && view != gpu::kDebugDirect && view != gpu::kDebugIndirect &&
            view != gpu::kDebugExternalGi && view != gpu::kDebugGiIrradiance && view != gpu::kDebugGiSpecular &&
-           view != gpu::kDebugNrcCache;
+           view != gpu::kDebugNrcCache && view != gpu::kDebugHybridDirect && view != gpu::kDebugHybridGi &&
+           view != gpu::kDebugHybridSpecular;
 }
 
 } // namespace
@@ -106,9 +139,12 @@ PathTracer::~PathTracer()
     }
     mTraceNrc.Destroy(mDevice);
     mTraceNrcPortable.Destroy(mDevice);
+    mWaterCamera.Destroy(mDevice);
+    mWaterBranch.Destroy(mDevice);
     for (rhi::PipelineHandle pipeline :
          {mTracePipeline, mTracePipelineSer, mTracePipelineGi, mTracePipelineVolume, mTracePipelineVolumeShadows,
-          mTracePipelineNeural, mTracePipelineGiNeural, mResolvePipeline})
+          mTracePipelineNeural, mTracePipelineGiNeural, mTracePipelineWater, mTracePipelineGiWater,
+          mTracePipelineWaterDefer, mTracePipelineGiWaterDefer, mResolvePipeline})
     {
         if (pipeline.IsValid())
         {
@@ -166,6 +202,24 @@ bool PathTracer::Initialize(const std::filesystem::path& shaderDir)
     mTraceVolumeShadowsDesc = trace;
     mTraceVolumeShadowsDesc.library = renderer::LoadShader(mDevice, shaderDir, "PathTracerVolumeShadows.lib", "");
     mTraceVolumeShadowsDesc.debugName = "PathTracer.TraceVolumeShadows";
+    // The water kernels (AIR_PT_WATER), likewise, and the pass that finds the camera's water for them.
+    mTraceWaterDesc = trace;
+    mTraceWaterDesc.library = renderer::LoadShader(mDevice, shaderDir, "PathTracerWater.lib", "");
+    mTraceWaterDesc.debugName = "PathTracer.TraceWater";
+    mTraceGiWaterDesc = trace;
+    mTraceGiWaterDesc.library = renderer::LoadShader(mDevice, shaderDir, "PathTracerGiWater.lib", "");
+    mTraceGiWaterDesc.debugName = "PathTracer.TraceGiWater";
+    mWaterCamera.Load(mDevice, shaderDir, "WaterCamera.cs", "PathTracer.WaterCamera",
+                      sizeof(gpu::WaterCameraConstants));
+    // With waterBranchPass: the water kernels that leave their reflection paths to a pass of their own, and that pass.
+    mTraceWaterDeferDesc = trace;
+    mTraceWaterDeferDesc.library = renderer::LoadShader(mDevice, shaderDir, "PathTracerWaterDefer.lib", "");
+    mTraceWaterDeferDesc.debugName = "PathTracer.TraceWaterDefer";
+    mTraceGiWaterDeferDesc = trace;
+    mTraceGiWaterDeferDesc.library = renderer::LoadShader(mDevice, shaderDir, "PathTracerGiWaterDefer.lib", "");
+    mTraceGiWaterDeferDesc.debugName = "PathTracer.TraceGiWaterDefer";
+    mWaterBranch.Load(mDevice, shaderDir, "PathTracerWaterBranch.cs", "PathTracer.WaterBranch",
+                      sizeof(gpu::TraceConstants));
     // The kernels whose paths end in the neural radiance cache, compute shaders with inline ray
     // queries: on the matrix units (Shader Model 6.10, built with the preview compiler) and in float32.
     if (mDevice.GetCapabilities().linearAlgebra)
@@ -204,10 +258,16 @@ bool PathTracer::Initialize(const std::filesystem::path& shaderDir)
     mVolumeMarcher->Initialize(shaderDir);
     mCloudMarcher = std::make_unique<CloudMarcher>(mDevice);
     mCloudMarcher->Initialize(shaderDir);
+    mTracedIndirect = std::make_unique<TracedIndirect>(mDevice);
+    mTracedIndirect->Initialize(shaderDir);
+    mWaterRefract = std::make_unique<WaterRefract>(mDevice);
+    mWaterRefract->Initialize(shaderDir);
     mRaster = std::make_unique<PrimaryRaster>(mDevice);
     mRaster->Initialize(shaderDir);
     mGrass = std::make_unique<Grass>(mDevice);
     mGrass->Initialize(shaderDir);
+    mHybrid = std::make_unique<HybridDirect>(mDevice);
+    mHybrid->Initialize(shaderDir);
 
     mFrameRingSize = mDevice.GetFramesInFlight() + 1;
     // Per frame in flight the frame's data, then the auxiliary view's (slots::kAuxView).
@@ -229,6 +289,16 @@ bool PathTracer::RadianceCacheUsesLinearAlgebra() const
 u32 PathTracer::GetRadianceCacheSteps() const
 {
     return mRadianceCache ? mRadianceCache->GetStep() : 0;
+}
+
+u32 PathTracer::GetHybridIndirectRate() const
+{
+    return mTracedIndirect ? mTracedIndirect->GetRate() : 0u;
+}
+
+bool PathTracer::UsesHybridIndirectReuse() const
+{
+    return mTracedIndirect && mTracedIndirect->Reuses();
 }
 
 u32 PathTracer::GetVolumeMarchLights() const
@@ -281,6 +351,17 @@ void PathTracer::UpdateNeuralCoat(const renderer::GpuScene& scene)
             std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
 }
 
+const char* PathTracer::GetHybridUnsupportedReason() const
+{
+    const rhi::DeviceCaps& caps = mDevice.GetCapabilities();
+    return !caps.rayTracing                                      ? "no ray queries"
+           : !caps.meshShaders                                   ? "no mesh shaders"
+           : !mRaster || !mRaster->IsAvailable()                 ? "the rasterized first surface's shaders are missing"
+           : !mHybrid || !mHybrid->IsAvailable()                 ? "the direct light's shaders are missing"
+           : !mTracedIndirect || !mTracedIndirect->IsAvailable() ? "the traced GI's shaders are missing"
+                                                                 : "";
+}
+
 void PathTracer::ResetAccumulation()
 {
     mResetPending = true;
@@ -303,8 +384,8 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
         !mLastCamera || scene.version != mLastSceneVersion || !SameImage(mSettings, mLastSettings);
     // Clustered meshes streaming (their level of detail) and the dynamics moving instances restart an accumulated
     // image, not the reuse of earlier frames (GpuScene::geometryVersion, motionVersion: motion vectors follow them).
-    const bool geometryChanged =
-        scene.geometryVersion != mLastGeometryVersion || scene.motionVersion != mLastMotionVersion;
+    const bool cutChanged = scene.geometryVersion != mLastGeometryVersion;
+    const bool geometryChanged = cutChanged || scene.motionVersion != mLastMotionVersion;
     mLastGeometryVersion = scene.geometryVersion;
     mLastMotionVersion = scene.motionVersion;
     if (cameraChanged || historyInvalid || geometryChanged || !mSettings.accumulate)
@@ -344,8 +425,9 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     // ReSTIR replaces the path's own estimate of the direct (DI) and indirect (GI) light at the first
     // surface, for the lit and direct / indirect views.
     const u32 view = mSettings.debugView;
+    const bool indirectView = view >= gpu::kDebugHybridGi && view <= gpu::kDebugHybridSources;
     const bool lightView = view == gpu::kDebugNone || view == gpu::kDebugDirect || view == gpu::kDebugIndirect ||
-                           view == gpu::kDebugExternalGi;
+                           view == gpu::kDebugExternalGi || indirectView;
     // Another feature adds the first surface's indirect light: the paths stop at the first surface's
     // BSDF sample, and neither ReSTIR GI nor the radiance cache runs.
     const bool externalGi = mSettings.externalGi;
@@ -355,6 +437,23 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     // know about media).
     const bool volume = !scene.volumes.empty();
     auto on = [&](u32 mode) { return mode == kReSTIRAlways || (mode == kReSTIRRealTime && !mSettings.accumulate); };
+    // The hybrid's GI and reflections (TracedIndirect.h): the kernel computes the first surface's emission and direct
+    // light alone (as under another feature's GI), the passes add the rest; in the lit view and their own views. They
+    // stand aside where their light would be wrong (volumes, no next event estimation) or counted twice (probe_gi).
+    mHybridIndirectReason = !on(mSettings.hybridIndirect.mode)         ? ""
+                            : !mTracedIndirect->IsAvailable()          ? "shaders"
+                            : !mDevice.GetCapabilities().rayTracing    ? "ray queries"
+                            : externalGi                               ? "probe_gi"
+                            : volume                                   ? "volumes"
+                            : !mSettings.nextEventEstimation           ? "nee=0"
+                            : !mSettings.guides                        ? "guides=0"
+                            : view != gpu::kDebugNone && !indirectView ? "debugView"
+                                                                       : nullptr;
+    const bool hybridIndirect = mHybridIndirectReason == nullptr && spp > 0;
+    if (mHybridIndirectReason == nullptr)
+    {
+        mHybridIndirectReason = "";
+    }
     const bool marchWanted = volume && on(mSettings.volumeMarch.mode) && mVolumeMarcher->IsAvailable();
     if (marchWanted && !mTracePipelineVolumeShadows.IsValid())
     {
@@ -381,8 +480,68 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     };
     create(mTracePipelineNeural, mTraceNeuralDesc);
     create(mTracePipelineGiNeural, mTraceGiNeuralDesc);
+    // Water materials (docs/architecture.md §8.37): the water kernels in place of the plain and ReSTIR GI ones and of
+    // the neural ones (whose parts they lack: coats approximated, neural sets' coarse copies), not with the volumes'
+    // kernels nor the radiance cache, where a water surface is the dielectric its material describes.
+    const bool waterWanted = scene.waterMaterials && !volume && mSettings.water != 0;
+    for (auto [pipeline, desc] :
+         {std::pair{&mTracePipelineWater, &mTraceWaterDesc}, std::pair{&mTracePipelineGiWater, &mTraceGiWaterDesc}})
+    {
+        // A missing kernel leaves water to the plain kernels (on the Null backend, which runs without shaders, none
+        // is).
+        if (waterWanted && !pipeline->IsValid() &&
+            (!desc->library.bytecode.empty() || mDevice.GetBackend() == rhi::Backend::Null))
+        {
+            *pipeline = mDevice.CreateRayTracingPipeline(*desc);
+            AIR_CHECK(pipeline->IsValid(), "PathTracer: {} did not compile", desc->debugName);
+        }
+    }
+    for (auto [pipeline, desc] : {std::pair{&mTracePipelineWaterDefer, &mTraceWaterDeferDesc},
+                                  std::pair{&mTracePipelineGiWaterDefer, &mTraceGiWaterDeferDesc}})
+    {
+        if (waterWanted && mSettings.waterBranchPass && !pipeline->IsValid() &&
+            (!desc->library.bytecode.empty() || mDevice.GetBackend() == rhi::Backend::Null))
+        {
+            *pipeline = mDevice.CreateRayTracingPipeline(*desc);
+            AIR_CHECK(pipeline->IsValid(), "PathTracer: {} did not compile", desc->debugName);
+        }
+    }
+    // The hybrid frame's direct light (docs/architecture.md §8.34): in real time over the rasterized first surface, in
+    // the lit views and its own. In its views the kernel does not run for the first surface (a frame of the hybrid's
+    // own: its passes write what the kernel's first vertex does).
+    const bool hybridOwnView =
+        view == gpu::kDebugHybridVisibility || view == gpu::kDebugHybridRays || view == gpu::kDebugHybridDirect;
+    // Mode B (docs/architecture.md §8.35): with the ray-traced GI and reflections, the lit view and theirs are a frame
+    // of the hybrid's own as well, their passes between its direct light and its composition. Water stays the water
+    // kernel's, which then runs for the pixels whose camera ray meets water alone (water=1: kFlagWaterPixels). Else
+    // mode A: the kernel traces the first surface for both.
+    const bool hybridIndirectFrame =
+        hybridIndirect && (view == gpu::kDebugNone || indirectView) &&
+        (!scene.waterMaterials || (waterWanted && mSettings.water == 1 && mTracePipelineWater.IsValid()));
+    const bool hybridView =
+        view == gpu::kDebugNone || view == gpu::kDebugDirect || hybridOwnView || hybridIndirectFrame;
+    // Over the paths' frame it computes the sun's light alone: as the kernel's next event estimation, a sun outside
+    // the furnace.
+    const bool hybridSun = !mSettings.furnace && mSettings.nextEventEstimation &&
+                           hlsl::dot(scene.sky.sunRadiance, hlsl::float3(1.0f)) > 0.0f;
+    const char* hybridFallback = "";
+    if (mSettings.hybrid.direct)
+    {
+        hybridFallback = mSettings.accumulate ? "accumulating: the path tracer is the reference"
+                         : !mSettings.raster.enabled || !mRaster->IsAvailable(scene)
+                             ? "no rasterized first surface (pathtracer.raster, D3D12)"
+                         : !mHybrid->IsAvailable() ? "its shaders are missing"
+                         : volume && !march        ? "volumes tracked by the paths (pathtracer.volumeMarch=0)"
+                         : !hybridView             ? "a debug view of the paths"
+                         : !hybridSun && !hybridOwnView && !hybridIndirectFrame
+                             ? "no sun (the emissive triangles' light is ReSTIR DI's or the paths' either way)"
+                             : "";
+    }
+    const bool hybrid = mSettings.hybrid.direct && hybridFallback[0] == 0 && spp > 0;
+    const bool hybridOwn = hybrid && (hybridOwnView || hybridIndirectFrame);
     const bool diWanted = on(mSettings.restir.di) && mSettings.nextEventEstimation && !mSettings.furnace &&
-                          scene.lightCount > 0 && lightView && !volume && mReSTIR->IsDiAvailable();
+                          scene.lightCount > 0 && (lightView || (hybridOwn && view == gpu::kDebugHybridDirect)) &&
+                          !volume && mReSTIR->IsDiAvailable();
     // The neural radiance cache: its own kernel variant, which leaves the indirect light to the cache
     // (no ReSTIR GI). On the matrix units when asked for and available, else in float32.
     const bool nrcView = lightView || view == gpu::kDebugNrcCache;
@@ -391,14 +550,23 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     const bool nrcLinearAlgebra =
         mSettings.nrc.linearAlgebra && mTraceNrc.IsAvailable() && mRadianceCache->IsAvailable(true);
     // The trace kernel is created the first time the cache runs.
-    const rhi::PipelineHandle nrcPipeline = !nrcOn || !nrcView || volume || externalGi ? rhi::PipelineHandle{}
-                                            : nrcLinearAlgebra                         ? mTraceNrc.Get(mDevice)
-                                            : mRadianceCache->IsAvailable(false)       ? mTraceNrcPortable.Get(mDevice)
-                                                                                       : rhi::PipelineHandle{};
+    const rhi::PipelineHandle nrcPipeline =
+        !nrcOn || !nrcView || volume || externalGi || waterWanted || hybridOwn || hybridIndirect ? rhi::PipelineHandle{}
+        : nrcLinearAlgebra                   ? mTraceNrc.Get(mDevice)
+        : mRadianceCache->IsAvailable(false) ? mTraceNrcPortable.Get(mDevice)
+                                             : rhi::PipelineHandle{};
     const bool nrcWanted = nrcPipeline.IsValid();
-    const bool giWanted = on(mSettings.restir.gi) && lightView && !nrcWanted && !volume && !externalGi &&
-                          mReSTIR->IsGiAvailable() && mTracePipelineGi.IsValid();
+    const bool giWanted = on(mSettings.restir.gi) && lightView && !nrcWanted && !volume && !externalGi && !hybridOwn &&
+                          !hybridIndirect && mReSTIR->IsGiAvailable() && mTracePipelineGi.IsValid();
     const bool restirDi = diWanted && spp > 0;
+    // Mode B's lit frame without ReSTIR DI: the emissive triangles' light sample is the indirect light's
+    // (TracedIndirect::AddLightSamplePass), whose reflections share the emitters in smooth lobes with it by MIS (the
+    // hybrid's light sample alone would leave mirrors without them; ReSTIR DI's BSDF candidates carry them).
+    const bool indirectLight = hybridOwn && hybridIndirect && view == gpu::kDebugNone && !restirDi &&
+                               mSettings.nextEventEstimation && !mSettings.furnace && scene.lightCount > 0;
+    // Else, in a frame of the hybrid's own without ReSTIR DI, its surface pass draws the light sample.
+    const bool hybridLightSample = hybridOwn && !restirDi && !indirectLight && mSettings.nextEventEstimation &&
+                                   !mSettings.furnace && scene.lightCount > 0;
     const bool restirGi = giWanted && spp > 0;
     const bool nrc = nrcWanted && spp > 0;
     AIR_CHECK(!restirDi || scene.lightCount <= gpu::kReSTIRMaxLight,
@@ -418,9 +586,31 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
         mUsedReSTIRDI = restirDi;
         mUsedReSTIRGI = restirGi;
         mUsedNrc = nrc;
+        mUsedHybridIndirect = hybridIndirect;
         mUsedVolumeMarch = march;
-        mUsedNeuralKernels =
-            neural && !nrc && (restirGi ? mTracePipelineGiNeural.IsValid() : mTracePipelineNeural.IsValid());
+        mUsedWaterKernels =
+            waterWanted && !nrc && (restirGi ? mTracePipelineGiWater.IsValid() : mTracePipelineWater.IsValid());
+        mUsedNeuralKernels = neural && !nrc && !mUsedWaterKernels &&
+                             (restirGi ? mTracePipelineGiNeural.IsValid() : mTracePipelineNeural.IsValid());
+        mHybridStatus.direct = hybrid;
+        mHybridStatus.ownFrame = hybridOwn;
+        mHybridStatus.lightSample = hybridLightSample;
+        mHybridStatus.fallback = hybridFallback;
+    }
+
+    // The water's refraction through the cache (PathTracerSettings::waterRefract, WaterRefract.h): with the traced
+    // indirect light, the water kernel that leaves its reflection paths to their pass (whose buffer takes the vertices,
+    // below), and the straight lines under water (the vertices' next event estimation); in scenes with clear water (in
+    // the others the flag cost the still sea's frame 0.17 ms under water, and the pass would have nothing to do).
+    const bool waterSplit =
+        mSettings.waterSplit == kReSTIRAlways || (mSettings.waterSplit == kReSTIRRealTime && !mSettings.accumulate);
+    const bool waterRefract = mSettings.waterRefract && hybridIndirect && mUsedWaterKernels && HasClearWater(scene) &&
+                              spp == 1 && view == gpu::kDebugNone && waterSplit && mSettings.waterBranchPass &&
+                              mSettings.waterShadows && mWaterBranch.IsAvailable() && mWaterRefract->IsAvailable() &&
+                              (restirGi ? mTracePipelineGiWaterDefer : mTracePipelineWaterDefer).IsValid();
+    if (spp > 0)
+    {
+        mUsedWaterRefract = waterRefract;
     }
 
     const float aspect = float(mSettings.width) / float(mSettings.height);
@@ -433,6 +623,7 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     {
         frame.sky.aerialInscatter = mDevice.GetBindlessSRV(scene.aerialInscatter);
         frame.sky.aerialTransmittance = mDevice.GetBindlessSRV(scene.aerialTransmittance);
+        frame.sky.aerialMultiple = mDevice.GetBindlessSRV(scene.aerialMultiple);
     }
     else
     {
@@ -525,20 +716,25 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     const bool signals =
         mSettings.signals && mSettings.guides && !mSettings.accumulate && (view == gpu::kDebugNone || lobeView);
     blackboard.SetValue(slots::kSignalView, signals && lobeView ? (view == gpu::kDebugGiIrradiance ? 1.0 : 2.0) : 0.0);
-    frame.flags = (mResetPending ? gpu::kFlagReset : 0u) | (mSettings.furnace ? gpu::kFlagFurnace : 0u) |
-                  (mSettings.accumulate ? 0u : gpu::kFlagGlobalJitter) | (mSettings.guides ? gpu::kFlagGuides : 0u) |
-                  (mSettings.nextEventEstimation ? 0u : gpu::kFlagNoNee) | (restirDi ? gpu::kFlagReSTIR : 0u) |
-                  (restirGi ? gpu::kFlagReSTIRGI : 0u) | (nrc ? gpu::kFlagNrc : 0u) |
-                  (march ? gpu::kFlagVolumeMarch | gpu::kFlagGlobalJitter : 0u) | (signals ? gpu::kFlagSignals : 0u) |
-                  (signals && mSettings.denoiseDirect && !lobeView ? gpu::kFlagDirectSignals : 0u) |
-                  (cloudMarch ? gpu::kFlagCloudMaps : 0u) | (externalGi ? gpu::kFlagExternalGi : 0u) |
-                  (mSettings.mirrorElsewhere ? gpu::kFlagMirrorElsewhere : 0u) |
-                  (raster ? gpu::kFlagRaster | gpu::kFlagGlobalJitter : 0u) |
-                  (raster && scene.movers ? gpu::kFlagRasterMovers : 0u) |
-                  (mSettings.textureFilter == kReSTIRAlways ||
-                           (mSettings.textureFilter == kReSTIRRealTime && !mSettings.accumulate)
-                       ? gpu::kFlagTextureFilter
-                       : 0u);
+    frame.flags =
+        (mResetPending ? gpu::kFlagReset : 0u) | (mSettings.furnace ? gpu::kFlagFurnace : 0u) |
+        (mSettings.accumulate ? 0u : gpu::kFlagGlobalJitter) | (mSettings.guides ? gpu::kFlagGuides : 0u) |
+        (mSettings.nextEventEstimation ? 0u : gpu::kFlagNoNee) | (restirDi ? gpu::kFlagReSTIR : 0u) |
+        (restirGi ? gpu::kFlagReSTIRGI : 0u) | (nrc ? gpu::kFlagNrc : 0u) |
+        (march ? gpu::kFlagVolumeMarch | gpu::kFlagGlobalJitter : 0u) | (signals ? gpu::kFlagSignals : 0u) |
+        (signals && mSettings.denoiseDirect && !lobeView ? gpu::kFlagDirectSignals : 0u) |
+        (cloudMarch ? gpu::kFlagCloudMaps : 0u) | (externalGi || hybridIndirect ? gpu::kFlagExternalGi : 0u) |
+        (hybridIndirect ? gpu::kFlagPrimaryHits : 0u) | (mSettings.mirrorElsewhere ? gpu::kFlagMirrorElsewhere : 0u) |
+        (hybrid ? gpu::kFlagHybridDirect : 0u) | (raster ? gpu::kFlagRaster | gpu::kFlagGlobalJitter : 0u) |
+        (raster && scene.movers ? gpu::kFlagRasterMovers : 0u) |
+        (mSettings.textureFilter == kReSTIRAlways ||
+                 (mSettings.textureFilter == kReSTIRRealTime && !mSettings.accumulate)
+             ? gpu::kFlagTextureFilter
+             : 0u) |
+        (waterSplit ? gpu::kFlagWaterSplit : 0u) | (waterRefract ? gpu::kFlagWaterRefract : 0u) |
+        (mSettings.waterShadows ? 0u : gpu::kFlagWaterBlocked) | (mSettings.airShadows ? gpu::kFlagAirShadows : 0u) |
+        (mSettings.waterSunOnce && !mSettings.accumulate ? gpu::kFlagWaterSunOnce : 0u) |
+        (mUsedWaterKernels && mSettings.water == 1 && !mSettings.accumulate ? gpu::kFlagWaterPixels : 0u);
     frame.lightTreeBounces = mSettings.lightTreeBounces;
     frame.width = mSettings.width;
     frame.height = mSettings.height;
@@ -551,6 +747,9 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     const bool regularize =
         mSettings.regularize == kReSTIRAlways || (mSettings.regularize == kReSTIRRealTime && !mSettings.accumulate);
     frame.regularization = regularize ? mSettings.regularizeShare : 0.0f;
+    frame.waterRoulette = mSettings.accumulate ? 4.0f : mSettings.waterRoulette;
+    frame.waterBody = mSettings.accumulate ? 0.0f : mSettings.waterBody;
+    frame.seaLobe = mSettings.seaLobe;
     if (nrc)
     {
         mRadianceCache->BeginFrame(graph, scene, mSettings.nrc, nrcLinearAlgebra, mSettings.width, mSettings.height,
@@ -574,8 +773,11 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     frame.grass = {};
     if (raster)
     {
+        // Under the hybrid's direct light nothing reads the sun's shadow maps: its rays see the sun.
+        RasterSettings rasterSettings = mSettings.raster;
+        rasterSettings.sunShadowMaps = rasterSettings.sunShadowMaps && !hybrid;
         rasterOutput = mRaster->AddPasses(graph, scene, blackboard, frame.camera, frame.jitter, mSettings.width,
-                                          mSettings.height, frame.sky, mSettings.raster, frame.raster);
+                                          mSettings.height, frame.sky, rasterSettings, frame.raster);
         grassOutput = mGrass->AddPasses(graph, scene, blackboard, mSettings.grass,
                                         {frame.camera.position.x, frame.camera.position.y, frame.camera.position.z},
                                         rasterOutput.clip, rasterOutput.visibility, rasterOutput.depth,
@@ -610,6 +812,8 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     constants.virtualShadows =
         rasterOutput.virtualShadows.IsValid() ? rasterOutput.virtualShadows.data : air::gpu::kInvalidIndex;
     constants.virtualShadowOffset = rasterOutput.virtualShadows.dataOffset;
+    constants.waterCamera = air::gpu::kInvalidIndex;
+    constants.airLight = air::gpu::kInvalidIndex;
 
     // Under real-time volumes with a denoiser: the trace's samples and the frame resolved without the
     // volumes (slots::kColorBeforeTransparency).
@@ -673,17 +877,116 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
         {
             restirOutputs = mReSTIR->BeginFrame(graph, width, height, !historyInvalid, restirDi, restirGi);
         }
-        const rdg::BufferRef primaryHits = restirOutputs.primaryHits;
+        rdg::BufferRef primaryHits = restirOutputs.primaryHits;
+        if (hybridIndirect && !primaryHits.IsValid())
+        {
+            primaryHits =
+                graph.CreateBuffer({.size = u64(width) * height * sizeof(gpu::PrimaryHit),
+                                    .stride = sizeof(gpu::PrimaryHit),
+                                    .usage = rhi::BufferUsage::UnorderedAccess | rhi::BufferUsage::ShaderResource,
+                                    .debugName = "PathTracer.Indirect.PrimaryHits"});
+        }
         const rdg::BufferRef giReservoirs = restirOutputs.giReservoirs;
+        // The air's light the samples take where the air is lit, for the reflections' hits, which take it out of the
+        // frame's light again (pathtracer.airShadows, docs/architecture.md §8.9).
+        const bool airShadows = (frame.flags & gpu::kFlagAirShadows) != 0u && frame.sky.aerialDistance > 0.0f;
+        rdg::TextureRef airLight;
+        if (airShadows && (hybridIndirect || mSettings.airLightGuide) && view == gpu::kDebugNone)
+        {
+            airLight =
+                graph.CreateTexture({.format = rhi::Format::RGBA16_FLOAT,
+                                     .width = width,
+                                     .height = height,
+                                     .usage = rhi::TextureUsage::UnorderedAccess | rhi::TextureUsage::ShaderResource,
+                                     .debugName = "PathTracer.AirLight"});
+            if (mSettings.airLightGuide)
+            {
+                blackboard.SetTexture(slots::kAirLight, airLight);
+            }
+        }
+        // In a frame of the hybrid's own PathTracer.HybridDirectLight writes it, every pixel (the water kernel's: from
+        // the tables).
+        const rdg::TextureRef kernelAirLight = hybridOwn ? rdg::TextureRef{} : airLight;
 
-        const rhi::PipelineHandle pipeline =
-            nrc        ? nrcPipeline
-            : restirGi ? (mUsedNeuralKernels ? mTracePipelineGiNeural : mTracePipelineGi)
-            : march    ? mTracePipelineVolumeShadows
-            : volume && mTracePipelineVolume.IsValid() ? mTracePipelineVolume
-                                                       : (mUsedNeuralKernels                ? mTracePipelineNeural
-                                                          : UsesShaderExecutionReordering() ? mTracePipelineSer
-                                                                                            : mTracePipeline);
+        rhi::PipelineHandle pipeline = nrc        ? nrcPipeline
+                                       : restirGi ? (mUsedNeuralKernels ? mTracePipelineGiNeural : mTracePipelineGi)
+                                       : march    ? mTracePipelineVolumeShadows
+                                       : volume && mTracePipelineVolume.IsValid()
+                                           ? mTracePipelineVolume
+                                           : (mUsedNeuralKernels                ? mTracePipelineNeural
+                                              : UsesShaderExecutionReordering() ? mTracePipelineSer
+                                                                                : mTracePipeline);
+        // The water kernels, and the water the camera is in for them: one thread before the trace (WaterCamera.hlsl).
+        rdg::BufferRef waterCamera;
+        // waterBranchPass: the reflection paths the water kernel leaves to PathTracer.WaterBranch (WaterShared.h).
+        rdg::BufferRef waterBranches;
+        // kFlagWaterPixels: the plain kernel first, for the pixels whose camera ray meets no water; in mode B the
+        // hybrid's passes take those, and the water kernel runs alone (after its surfaces, before ReSTIR DI).
+        const bool waterOnly = hybridOwn && hybridIndirect && mUsedWaterKernels;
+        rhi::PipelineHandle plainPipeline;
+        if (mUsedWaterKernels)
+        {
+            plainPipeline =
+                (frame.flags & gpu::kFlagWaterPixels) != 0u && !waterOnly ? pipeline : rhi::PipelineHandle{};
+            pipeline = restirGi ? mTracePipelineGiWater : mTracePipelineWater;
+            const rhi::PipelineHandle deferring = restirGi ? mTracePipelineGiWaterDefer : mTracePipelineWaterDefer;
+            if (mSettings.waterBranchPass && spp == 1 && view == gpu::kDebugNone &&
+                (frame.flags & gpu::kFlagWaterSplit) != 0u && deferring.IsValid() && mWaterBranch.IsAvailable())
+            {
+                pipeline = deferring;
+                // With kFlagWaterRefract the vertices in the water follow the reflection paths.
+                const u64 pixels = u64(width) * height;
+                waterBranches =
+                    graph.CreateBuffer({.size = gpu::kWaterBranchesOffset + pixels * gpu::kWaterBranchSize +
+                                                (waterRefract ? pixels * gpu::kWaterRefractSize : 0),
+                                        .usage = rhi::BufferUsage::UnorderedAccess | rhi::BufferUsage::ShaderResource |
+                                                 rhi::BufferUsage::Indirect,
+                                        .debugName = "PathTracer.WaterBranches"});
+            }
+            AIR_CHECK(!waterRefract || waterBranches.IsValid(),
+                      "PathTracer: kFlagWaterRefract without the water kernel that appends its vertices");
+            waterCamera =
+                graph.CreateBuffer({.size = 16,
+                                    .stride = sizeof(u32),
+                                    .usage = rhi::BufferUsage::UnorderedAccess | rhi::BufferUsage::ShaderResource,
+                                    .debugName = "PathTracer.WaterCamera"});
+            gpu::WaterCameraConstants water{};
+            water.frameData = constants.frameData;
+            water.frameSlot = constants.frameSlot;
+            water.tlas = constants.tlas;
+            water.instances = constants.instances;
+            water.materials = constants.materials;
+            water.lights = constants.lights;
+            water.bsdfLut = constants.bsdfLut;
+            water.instanceLights = constants.instanceLights;
+            water.lightTree = constants.lightTree;
+            water.skyTable = constants.skyTable;
+            water.textureSets = frame.textureSets;
+            water.branches = air::gpu::kInvalidIndex;
+            const rhi::PipelineHandle waterPipeline = mWaterCamera.Get(mDevice);
+            AIR_CHECK(waterPipeline.IsValid(), "PathTracer: WaterCamera.cs did not compile");
+            graph.AddPass(
+                "PathTracer.WaterCamera", rdg::PassFlags::Compute,
+                [&](rdg::PassBuilder& b)
+                {
+                    b.Write(waterCamera, Access::UAVCompute);
+                    if (waterBranches.IsValid())
+                    {
+                        b.Write(waterBranches, Access::UAVCompute);
+                    }
+                },
+                [=](rdg::PassContext& ctx) mutable
+                {
+                    water.result = ctx.UAV(waterCamera);
+                    if (waterBranches.IsValid())
+                    {
+                        water.branches = ctx.UAV(waterBranches);
+                    }
+                    ctx.cmd.SetPipeline(waterPipeline);
+                    ctx.cmd.PushConstants(&water, sizeof(water));
+                    ctx.cmd.Dispatch(1, 1, 1);
+                });
+        }
         RadianceCache* cache = nrc ? mRadianceCache.get() : nullptr;
         // Under real-time volumes the trace writes the frame's samples here, and the march accumulates.
         rdg::TextureRef target = accumulation;
@@ -714,8 +1017,61 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
             clouds->AddPasses(graph, scene, mSettings.cloudMarch, constants.frameData, constants.frameSlot,
                               constants.skyTable, frame.frameIndex);
         }
-        graph.AddPass(
-            "PathTracer.Trace", nrc ? rdg::PassFlags::Compute : rdg::PassFlags::RayTracing,
+        // The hybrid's direct light (docs/architecture.md §8.34): the surfaces, the sun's rays and their filters before
+        // the trace; in a frame of its own they write what the kernel's first vertex does, and the kernel does not run.
+        HybridDirect::Frame hybridFrame;
+        if (hybrid)
+        {
+            hybridFrame.width = width;
+            hybridFrame.height = height;
+            hybridFrame.ownFrame = hybridOwn;
+            hybridFrame.lightSample = hybridLightSample;
+            hybridFrame.march = march;
+            hybridFrame.neural = neural;
+            hybridFrame.volumeShadows = march;
+            hybridFrame.historyValid = !historyInvalid;
+            // A cut that streamed in (geometryVersion) ends the rest as a move would: a still camera's histories kept
+            // the first frames' coarse canopies, which let six times the light through to the meadow, for over 100
+            // frames (terrain_forest's shade under its trees 1.8 times its rays' light after the warm-up).
+            hybridFrame.cameraStill = frame.camera.position.x == frame.previousCamera.position.x &&
+                                      frame.camera.position.y == frame.previousCamera.position.y &&
+                                      frame.camera.position.z == frame.previousCamera.position.z && !cutChanged;
+            hybridFrame.rays = std::clamp(mSettings.hybrid.sunRays, 1u, 16u);
+            hybridFrame.rate = mSettings.hybrid.rate == 2 ? 2u : 1u;
+            hybridFrame.maxHistory = std::max(mSettings.hybrid.history, 1u);
+            hybridFrame.filter = std::max(mSettings.hybrid.filter, 0.0f);
+            hybridFrame.grassShadows = mSettings.hybrid.grassShadows;
+            hybridFrame.waterCamera = waterCamera; // (PathTracer.WaterCamera runs before HybridSurfaces)
+            hybridFrame.showDirect = view == gpu::kDebugHybridDirect;
+            hybridFrame.air = airShadows;
+            hybridFrame.airCell = mSettings.hybrid.airCell;
+            const float cosRadius = std::clamp(frame.sky.sunCosRadius, 1e-4f, 1.0f);
+            hybridFrame.sunTanRadius = std::sqrt(std::max(1.0f - cosRadius * cosRadius, 0.0f)) / cosRadius;
+            hybridFrame.pixelScale = float(height) / (2.0f * std::max(frame.camera.position.w, 1e-6f));
+            HybridDirect::OwnTargets own;
+            if (hybridOwn)
+            {
+                own.frame = target;
+                own.guides = guides;
+                own.emission = emissionGuide;
+                own.primaryHits = primaryHits;
+                own.diffuseSignal = diffuseSignal;
+                own.specularSignal = specularSignal;
+            }
+            mHybrid->AddPasses(graph, constants, rasterOutput.visibility, grassOutput, hybridFrame, own, clouds,
+                               marcher);
+            mHybridStatus.historyResets = mHybrid->GetHistoryResets();
+        }
+        else
+        {
+            mHybrid->Invalidate();
+        }
+        // In a frame of the hybrid's own its passes wrote what the kernel's first vertex writes: no path is traced but
+        // the water pixels' in mode B (whose light, guides and first surfaces, invalid, the water kernel writes over
+        // the hybrid's: theirs is the paths' alone).
+        AddPassUnless(
+            hybridOwn && !waterOnly, graph, "PathTracer.Trace",
+            nrc ? rdg::PassFlags::Compute : rdg::PassFlags::RayTracing,
             [&](rdg::PassBuilder& b)
             {
                 b.Write(target, Access::UAVCompute);
@@ -736,7 +1092,7 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
                 }
                 for (rdg::TextureRef t :
                      {guides.diffuseAlbedo, guides.specularAlbedo, guides.normalRoughness, guides.viewDepth,
-                      guides.motionVectors, emissionGuide, diffuseSignal, specularSignal})
+                      guides.motionVectors, emissionGuide, diffuseSignal, specularSignal, kernelAirLight})
                 {
                     if (t.IsValid())
                     {
@@ -752,10 +1108,22 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
                     PrimaryRaster::DeclareReads(b, rasterOutput);
                     Grass::DeclareReads(b, grassOutput);
                 }
+                if (waterCamera.IsValid())
+                {
+                    b.Read(waterCamera, Access::SRVCompute);
+                }
+                if (waterBranches.IsValid())
+                {
+                    b.Write(waterBranches, Access::UAVCompute);
+                }
             },
             [=](rdg::PassContext& ctx) mutable
             {
                 constants.accumulation = ctx.UAV(target);
+                if (waterCamera.IsValid())
+                {
+                    constants.waterCamera = ctx.SRV(waterCamera);
+                }
                 if (raster)
                 {
                     constants.rasterVisibility = ctx.SRV(rasterOutput.visibility);
@@ -776,6 +1144,10 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
                 {
                     constants.emission = ctx.UAV(emissionGuide);
                 }
+                if (kernelAirLight.IsValid())
+                {
+                    constants.airLight = ctx.UAV(kernelAirLight);
+                }
                 if (diffuseSignal.IsValid())
                 {
                     constants.diffuseSignal = ctx.UAV(diffuseSignal);
@@ -789,6 +1161,16 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
                 {
                     constants.giReservoirs = ctx.UAV(giReservoirs);
                 }
+                if (plainPipeline.IsValid())
+                {
+                    ctx.cmd.SetPipeline(plainPipeline);
+                    ctx.cmd.PushConstants(&constants, sizeof(constants));
+                    ctx.cmd.DispatchRays(width, height, 1);
+                }
+                if (waterBranches.IsValid())
+                {
+                    constants.waterCamera = ctx.UAV(waterBranches); // the deferring kernel reads the camera's there
+                }
                 ctx.cmd.SetPipeline(pipeline);
                 ctx.cmd.PushConstants(&constants, sizeof(constants));
                 if (cache)
@@ -800,6 +1182,136 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
                     ctx.cmd.DispatchRays(width, height, 1);
                 }
             });
+        if (waterBranches.IsValid())
+        {
+            // The reflection paths the water kernel left, one thread each (as many as it appended), their light added
+            // to their pixels' samples before ReSTIR's passes add the direct light.
+            const rhi::PipelineHandle branchPipeline = mWaterBranch.Get(mDevice);
+            AIR_CHECK(branchPipeline.IsValid(), "PathTracer: PathTracerWaterBranch.cs did not compile");
+            graph.AddPass(
+                "PathTracer.WaterBranch", rdg::PassFlags::Compute,
+                [&](rdg::PassBuilder& b)
+                {
+                    b.Write(target, Access::UAVCompute);
+                    b.Read(waterBranches, Access::IndirectArgs | Access::SRVCompute);
+                    if (clouds)
+                    {
+                        clouds->DeclareReads(b);
+                    }
+                },
+                [=](rdg::PassContext& ctx) mutable
+                {
+                    gpu::TraceConstants branch = constants;
+                    branch.accumulation = ctx.UAV(target);
+                    branch.waterCamera = ctx.SRV(waterBranches);
+                    // Its paths start beyond the camera's surface: neither the visibility buffer nor the sun's maps.
+                    branch.virtualShadows = air::gpu::kInvalidIndex;
+                    ctx.cmd.SetPipeline(branchPipeline);
+                    ctx.cmd.PushConstants(&branch, sizeof(branch));
+                    ctx.cmd.DispatchIndirect(ctx.Get(waterBranches), gpu::kWaterBranchArgsOffset);
+                });
+        }
+        // The hybrid's light into the frame's samples (docs/architecture.md §8.34). Over the kernel's samples the sun's
+        // alone, here: before the volumes' march and ReSTIR's passes. A frame of the hybrid's own takes its first
+        // surface's direct light whole first, with ReSTIR DI's triangles in it (after ReSTIR's passes below, or before
+        // the march, which leaves ReSTIR off), as a texture the indirect light's passes read, and their parts last.
+        // The ray-traced GI and reflections (docs/architecture.md §8.35), their screen hits' light from `surfaceLight`
+        // (rgb / a: its mean): mode A over the kernel's samples after ReSTIR DI, adding to them and to the signals;
+        // mode B over the hybrid's direct light, returning the parts its composition adds.
+        const auto indirectFrame = [&](rdg::TextureRef surfaceLight, bool parts)
+        {
+            TracedIndirect::Frame indirect;
+            indirect.width = width;
+            indirect.height = height;
+            indirect.verticalFov = camera.verticalFov;
+            indirect.scene.frameData = constants.frameData;
+            indirect.scene.frameSlot = constants.frameSlot;
+            indirect.scene.tlas = constants.tlas;
+            indirect.scene.instances = constants.instances;
+            indirect.scene.materials = constants.materials;
+            indirect.scene.lights = constants.lights;
+            indirect.scene.instanceLights = constants.instanceLights;
+            indirect.scene.lightTree = constants.lightTree;
+            indirect.scene.bsdfLut = constants.bsdfLut;
+            indirect.scene.skyTable = constants.skyTable;
+            indirect.primaryHits = primaryHits;
+            indirect.accumulation = accumulation;
+            indirect.surfaceLight = surfaceLight;
+            indirect.airLight = airLight;
+            indirect.viewDepth = guides.viewDepth;
+            indirect.normalRoughness = guides.normalRoughness;
+            indirect.diffuseAlbedo = guides.diffuseAlbedo;
+            indirect.specularAlbedo = guides.specularAlbedo;
+            indirect.emission = emissionGuide;
+            indirect.diffuseSignal = parts ? rdg::TextureRef{} : diffuseSignal;
+            indirect.specularSignal = parts ? rdg::TextureRef{} : specularSignal;
+            indirect.exportParts = parts;
+            indirect.emitterMis = indirectLight;
+            indirect.clouds = cloudMarch ? mCloudMarcher.get() : nullptr;
+            indirect.view = view == gpu::kDebugHybridGi         ? gpu::kIndirectViewGi
+                            : view == gpu::kDebugHybridSpecular ? gpu::kIndirectViewSpecular
+                            : view == gpu::kDebugHybridSources  ? gpu::kIndirectViewSources
+                                                                : gpu::kIndirectViewLit;
+            indirect.accumulating = mSettings.accumulate;
+            indirect.resetViews = (frame.flags & gpu::kFlagReset) != 0u;
+            indirect.sceneVersion = scene.version;
+            indirect.origin = scene.origin;
+            indirect.motionVectors = guides.motionVectors;
+            indirect.exposure = frame.exposure;
+            indirect.cameraMotion = CameraMotionPixels(previousCamera, camera, height);
+            indirect.rayReconstruction = mSettings.rayReconstruction;
+            indirect.historyValid = !historyInvalid;
+            return indirect;
+        };
+        const auto addIndirect = [&](rdg::TextureRef surfaceLight, bool parts)
+        {
+            TracedIndirect::Frame indirect = indirectFrame(surfaceLight, parts);
+            if (waterRefract)
+            {
+                // The camera's paths at their first vertex in clear water, shaded with the cache (WaterRefract.h):
+                // their light where the water kernel wrote the pixel's (in mode B the frame the hybrid composes, and
+                // the direct light the reflections' screen hits read), their lobes into the denoisers' signals in
+                // either mode.
+                mWaterRefract->SetFrame({.paths = waterBranches,
+                                         .accumulation = parts ? target : accumulation,
+                                         .surfaceLight = parts ? surfaceLight : rdg::TextureRef{},
+                                         .diffuseSignal = diffuseSignal,
+                                         .specularSignal = specularSignal,
+                                         .clouds = indirect.clouds});
+                indirect.cacheUser = mWaterRefract.get();
+            }
+            return mTracedIndirect->AddPasses(graph, mSettings.hybridIndirect, indirect);
+        };
+        const auto addHybridOwnLight = [&]()
+        {
+            if (indirectLight)
+            {
+                TracedIndirect::Frame light = indirectFrame(rdg::TextureRef{}, true);
+                light.accumulation = target;
+                light.diffuseSignal = diffuseSignal;
+                mTracedIndirect->AddLightSamplePass(graph, mSettings.hybridIndirect, light);
+            }
+            const rdg::TextureRef directLight =
+                mHybrid->AddDirectLightPass(graph, constants, target, hybridFrame, airLight);
+            // Mode B: the ray-traced GI and reflections between the two, their screen hits' light from directLight; the
+            // hybrid's own debug views leave them out (and their own views return no parts).
+            HybridIndirect indirect{};
+            if (hybridIndirect)
+            {
+                const TracedIndirect::Output parts = addIndirect(directLight, true);
+                indirect = {parts.diffuse, parts.specular};
+            }
+            mHybrid->AddComposePass(graph, constants, target, directLight, indirect, diffuseSignal, specularSignal,
+                                    hybridFrame);
+        };
+        if (hybrid && !hybridOwn)
+        {
+            mHybrid->AddDirectLightPass(graph, constants, target, hybridFrame);
+        }
+        else if (hybridOwn && march)
+        {
+            addHybridOwnLight();
+        }
 
         // An auxiliary view for another feature (slots::kAuxView): a face of a cube around the camera a frame, traced
         // like the frame's first surface (its emission and direct light, the guides), at a low resolution, unjittered
@@ -962,6 +1474,14 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
                                view != gpu::kDebugIndirect && view != gpu::kDebugExternalGi, view != gpu::kDebugDirect,
                                neural && (scene.coatedMaterials || scene.subsurfaceMaterials),
                                signals && mSettings.denoiseDirect);
+        }
+        if (hybridIndirect && !hybridOwn)
+        {
+            addIndirect(accumulation, false); // mode A: the kernel's direct light, after ReSTIR DI
+        }
+        if (hybridOwn && !march)
+        {
+            addHybridOwnLight();
         }
         if (nrc)
         {

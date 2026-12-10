@@ -204,8 +204,8 @@ public:
         {
             return {};
         }
-        return {slots::kDiffuseAlbedo, slots::kSpecularAlbedo, slots::kNormalRoughness,
-                slots::kViewDepth,     slots::kMotionVectors,  slots::kColorBeforeTransparency};
+        return {slots::kDiffuseAlbedo, slots::kSpecularAlbedo,          slots::kNormalRoughness,  slots::kViewDepth,
+                slots::kMotionVectors, slots::kColorBeforeTransparency, slots::kRayReconstruction};
     }
 
     void AddPasses(renderer::FrameContext& context) override

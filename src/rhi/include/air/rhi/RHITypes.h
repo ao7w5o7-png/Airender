@@ -308,7 +308,7 @@ struct TlasInstance
 struct TlasDesc
 {
     u32 maxInstances = 0;
-    bool allowUpdate = true;
+    bool allowUpdate = true; // builds may refit it (CommandList::BuildTlasFromBuffer's `refit`)
     std::string debugName;
 };
 

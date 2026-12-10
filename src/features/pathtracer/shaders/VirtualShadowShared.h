@@ -108,15 +108,7 @@ AIR_CONST uint kVsmFlagChanges = 1u; // the shadow cut was compared this frame (
 // VirtualShadowConstants::mode of VirtualShadowChanges.hlsl.
 AIR_CONST uint kVsmChangesCompare = 0u; // new clusters make the pages under them dirty
 AIR_CONST uint kVsmChangesFill = 1u;    // the cache began again: only this frame's bits are set
-AIR_CONST uint kVsmChangesBounds = 2u;  // the cut's clusters' own spheres, where a slot holds another cluster
 AIR_CONST uint kVsmChangesCasting = 3u; // streamed instances that began or stopped casting: the pages under them dirty
-
-// VirtualShadowConstants::bounds, per slot of the clusters' slot table: the sphere of the cluster it held when
-// written (a group's sphere bounds all of its clusters: several times wider than one), relative to its group's.
-// x: the group (kInvalidIndex: none), y: the cluster's index in it (the slot less the group's first: a slot holds
-// that cluster while both match), z: the centre's offset x, y over the group's radius (snorm16 each), w: its z
-// (snorm16) and the radius over the group's (unorm16, rounded up).
-AIR_CONST float kVsmBoundsSlack = 1.0f / 16384.0f; // of the group's radius: the quantization's error and more
 
 // The indirect arguments' byte offsets.
 AIR_CONST uint kVsmArgsCull = 0u;
@@ -225,7 +217,7 @@ struct VirtualShadowConstants
     uint textureSets;  // StructuredBuffer<TextureSetData>
     uint pairCapacity; // the opaque pairs from the start, the cutout ones from the end down: full where they meet
     uint casting;      // StructuredBuffer<float4>: kVsmChangesCasting's boxes (min, max; slots::kClusterCasterChanges)
-    uint bounds;       // (RW)StructuredBuffer<uint4>: the clusters' own spheres per slot; kInvalidIndex: none
+    uint bounds;       // StructuredBuffer<float4>: per slot its cluster's sphere (slots::kClusterSlotSpheres)
     uint slotCapacity; // its elements
     float3 shift;      // kVsmModeShift: the old render origin less the new (what the GPU's positions moved by)
     uint castingCount; // casting's boxes

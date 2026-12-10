@@ -19,9 +19,15 @@ add_library(air_renderer
     src/NeuralTextureCheck.cpp
     src/NeuralTextures.cpp
     src/NeuralNetwork.cpp
+    src/Ocean.cpp
+    src/OceanCheck.cpp
+    src/OceanScene.cpp
+    src/OceanScenes.cpp
+    src/OceanSurface.cpp
     src/OpacityMicromaps.cpp
     src/Parameters.cpp
     src/ProfileReport.cpp
+    src/QuadtreeCut.cpp
     src/Transfer.cpp
     src/UploadQueue.cpp
     src/Scene.cpp
@@ -31,7 +37,9 @@ add_library(air_renderer
     src/SceneLibrary.cpp
     src/Sky.cpp
     src/TestScenes.cpp
+    src/TemplateSurface.cpp
     src/Terrain.cpp
+    src/TerrainCoast.cpp
     src/TerrainErosion.cpp
     src/TerrainGenerate.cpp
     src/TerrainLayers.cpp
@@ -44,6 +52,8 @@ add_library(air_renderer
     src/Vdb.cpp
     src/Volume.cpp
     src/VolumeBricks.cpp
+    src/Water.cpp
+    src/WaterScenes.cpp
     src/Wind.cpp
     src/World.cpp
     src/WorldHlod.cpp
@@ -71,8 +81,8 @@ air_target_defaults(air_renderer)
 air_embed_text(TARGET air_renderer SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/report/ProfileReport.html
                NAME ProfileReportHtml)
 # The renderer's own shaders (the fallback upscale, the neural networks' optimizer, the checks of the
-# network kernels and of neural texture decoding, clustered meshes, the scene's dynamics, the terrain), loaded from
-# <shader root>/renderer.
+# network kernels and of neural texture decoding, clustered meshes, the scene's dynamics, the terrain, the sea), loaded
+# from <shader root>/renderer.
 air_compile_shaders(TARGET air_renderer NAME renderer
                     SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/shaders/Upscale.hlsl ${CMAKE_CURRENT_SOURCE_DIR}/shaders/MlpOptimize.hlsl
                             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/MlpCheck.hlsl ${CMAKE_CURRENT_SOURCE_DIR}/shaders/MlpCheckPortable.hlsl
@@ -90,4 +100,12 @@ air_compile_shaders(TARGET air_renderer NAME renderer
                             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/DynamicsShift.hlsl
                             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/TerrainVertices.hlsl
                             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/TerrainBake.hlsl
+                            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/OceanSpectrum.hlsl
+                            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/OceanFft.hlsl
+                            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/OceanFoam.hlsl
+                            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/OceanMips.hlsl
+                            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/OceanVertices.hlsl
+                            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/OceanDepth.hlsl
+                            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/OceanCheck.hlsl
+                            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/OceanCheckWater.hlsl
                     INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/shaders ${AIR_NTC_SHADER_INCLUDE})

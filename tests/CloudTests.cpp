@@ -44,8 +44,9 @@ struct CloudReader
     }
     static float Rand(uint& seed)
     {
-        seed = Pcg(seed);
-        return float(seed >> 8) * (1.0f / 16777216.0f);
+        const uint value = Pcg(seed);
+        seed = seed * 747796405u + 2891336453u;
+        return float(value >> 8) * (1.0f / 16777216.0f);
     }
     // Three uniforms in order (a constructor's arguments are unsequenced).
     static float3 Rand3(uint& seed)

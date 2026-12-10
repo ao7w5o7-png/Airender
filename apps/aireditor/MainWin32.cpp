@@ -29,6 +29,7 @@
 #include "WebViewHost.h"
 #endif
 
+#include "air/core/CrashHandler.h"
 #include "air/core/Log.h"
 #include "air/rhi/RHIDevice.h"
 
@@ -162,6 +163,7 @@ void ApplyStyle(float dpiScale)
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
 {
+    InstallCrashHandler("out/crashes"); // CPU crash dumps, next to the GPU's (docs/architecture.md §9.3)
     // WebView2 (the HTML profiler panel) needs a single-threaded apartment on the UI thread.
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     editor::EditorOptions options;

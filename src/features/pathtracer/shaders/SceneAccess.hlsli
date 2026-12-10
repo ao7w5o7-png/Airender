@@ -8,6 +8,7 @@
 #define AIR_PT_SCENE_ACCESS_HLSLI
 
 #include "air/renderer/shader/ClusterAccess.hlsli"
+#include "air/renderer/shader/OceanSample.hlsli"
 #include "air/renderer/shader/TerrainAccess.hlsli"
 #include "air/renderer/shader/TerrainSample.hlsli"
 
@@ -88,11 +89,53 @@ bool TerrainMaterialSample(InstanceData instance, float3 position, float footpri
     return true;
 }
 
+// The sea's material at a hit (docs/architecture.md §8.36), for LoadSurface and the water's shadow rays: at rest point
+// `rest` (the hit's texture coordinates, OceanTriangleRest), over a footprint of `footprint` metres (0: the finest), the
+// normal of the waves there, the variance of the slopes the footprint averages away (what widens the lobe: it adds to
+// GGX's alpha^2, WidenRoughness), and its foam's coverage and albedo (water's foam layer, Water.hlsli).
+void OceanMaterialSample(InstanceData instance, float2 rest, float footprint, out float3 normal, out float slopeVariance,
+                         out float foam, out float foamAlbedo)
+{
+    ByteAddressBuffer info = ResourceDescriptorHeap[NonUniformResourceIndex(instance.indexBuffer)];
+    OceanHeader h = OceanLoadHeader(info);
+    OceanShading o = OceanShade(h, gLinearWrap, rest, footprint);
+    normal = o.normal; // the sea's axes are the world's (its instance only moves it)
+    slopeVariance = o.slopeVariance;
+    foam = o.foam;
+    foamAlbedo = o.foamAlbedo;
+}
+
+// The variance of the sea's slopes at a hit that its triangle does not show: the waves its node's vertices filter out,
+// over a footprint of two spacings (OceanFacetWeight).
+float OceanTriangleSlopeVariance(InstanceData instance, uint primitive, float2 rest)
+{
+    ByteAddressBuffer info = ResourceDescriptorHeap[NonUniformResourceIndex(instance.indexBuffer)];
+    OceanHeader h = OceanLoadHeader(info);
+    float spacing = h.surface.spacing0 * float(1u << OceanSlotLevel(TerrainHitWord(info, primitive)));
+    return OceanSlopeVariance(h, gLinearWrap, rest, 2.0f * spacing);
+}
+
+// Where the point of the sea a hit lies on was in the frame before (the waves moved it: OceanPreviousPosition), at the
+// detail its node's vertices show (its spacing).
+float3 OceanHitPreviousPosition(InstanceData instance, uint primitive, float2 barycentrics, float3 position)
+{
+    ByteAddressBuffer info = ResourceDescriptorHeap[NonUniformResourceIndex(instance.indexBuffer)];
+    uint3 index = TerrainTriangleVertices(info, primitive);
+    float2 r0;
+    float2 r1;
+    float2 r2;
+    OceanTriangleRest(info, primitive, index, r0, r1, r2);
+    float2 rest = r0 * (1.0f - barycentrics.x - barycentrics.y) + r1 * barycentrics.x + r2 * barycentrics.y;
+    OceanHeader h = OceanLoadHeader(info);
+    float spacing = h.surface.spacing0 * float(1u << OceanSlotLevel(TerrainHitWord(info, primitive)));
+    return OceanPreviousPosition(h, gLinearWrap, position, rest, spacing);
+}
+
 // A hit's triangle and material: a mesh's from its buffers, a clustered mesh's from the hit cluster's
 // slot (ClusterShared.h): its three uint8 vertex indices in the geometry pool, then its vertices and their
 // texture coordinates (ClusterAccess.hlsli); the corners its flags byte names (across a crease from their
 // vertex's normal) take the face's normal. The terrain's from its slot's template and vertices
-// (TerrainAccess.hlsli).
+// (TerrainAccess.hlsli); the sea's likewise, its texture coordinates the vertices' rest points (OceanTriangleRest).
 void LoadTriangle(InstanceData instance, uint primitive, out Vertex v0, out Vertex v1, out Vertex v2, out uint material)
 {
     if ((instance.flags & kInstanceTerrain) != 0u)
@@ -104,6 +147,19 @@ void LoadTriangle(InstanceData instance, uint primitive, out Vertex v0, out Vert
         v1 = LoadTerrainVertex(pool, index.y);
         v2 = LoadTerrainVertex(pool, index.z);
         material = instance.materialIndex;
+        if ((instance.flags & kInstanceOcean) != 0u)
+        {
+            float2 r0;
+            float2 r1;
+            float2 r2;
+            OceanTriangleRest(info, primitive, index, r0, r1, r2);
+            v0.u = r0.x;
+            v0.v = r0.y;
+            v1.u = r1.x;
+            v1.v = r1.y;
+            v2.u = r2.x;
+            v2.v = r2.y;
+        }
         return;
     }
     if ((instance.flags & kInstanceClustered) != 0u)
@@ -257,6 +313,13 @@ float4 AerialTransmittanceSample(SkyData sky, float3 uvw)
     return table.SampleLevel(gLinearClamp, uvw, 0.0f);
 }
 
+#define AIR_SKY_AERIAL_PARTS 1 // the air's light split by where it comes from (AerialPerspectiveParts)
+float4 AerialMultipleSample(SkyData sky, float3 uvw)
+{
+    Texture3D<float4> table = ResourceDescriptorHeap[sky.aerialMultiple];
+    return table.SampleLevel(gLinearClamp, uvw, 0.0f);
+}
+
 float CloudBaseSample(CloudData c, float3 uvw)
 {
     Texture3D<float> base = ResourceDescriptorHeap[c.baseTexture];
@@ -326,6 +389,16 @@ bool CandidateIsSolid(uint candidateType, uint instance, uint primitive, float2 
            !AlphaCutsOut(gTextureSets, instance, primitive, barycentrics);
 }
 
+// A shader that includes this may give the queries over the scene ray flags of its own (default: none), e.g. the
+// hybrid GI's RAY_FLAG_FORCE_OMM_2_STATE: AIR_PT_RAY_FLAGS the closest hits' (ReSTIRCommon.hlsli's TraceClosest),
+// AIR_PT_SHADOW_RAY_FLAGS the visibility tests' (by default the same).
+#ifndef AIR_PT_RAY_FLAGS
+#define AIR_PT_RAY_FLAGS RAY_FLAG_NONE
+#endif
+#ifndef AIR_PT_SHADOW_RAY_FLAGS
+#define AIR_PT_SHADOW_RAY_FLAGS AIR_PT_RAY_FLAGS
+#endif
+
 // Whether nothing among the instances of `mask` (TLAS instance masks, SceneShared.h) lies on the ray before tMax.
 bool TraceVisibleMasked(float3 origin, float3 direction, float tMax, uint mask)
 {
@@ -336,7 +409,7 @@ bool TraceVisibleMasked(float3 origin, float3 direction, float tMax, uint mask)
     ray.TMin = 0.0f;
     ray.TMax = tMax;
     AIR_RAYQUERY(RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES) query;
-    query.TraceRayInline(scene, RAY_FLAG_NONE, mask, ray);
+    query.TraceRayInline(scene, AIR_PT_SHADOW_RAY_FLAGS, mask, ray);
     while (query.Proceed())
     {
         if (CandidateIsSolid(query.CandidateType(), query.CandidateInstanceID(),
@@ -352,6 +425,36 @@ bool TraceVisibleMasked(float3 origin, float3 direction, float tMax, uint mask)
 bool TraceVisible(float3 origin, float3 direction, float tMax)
 {
     return TraceVisibleMasked(origin, direction, tMax, 0xFFu);
+}
+
+// The closest hit among the instances of `mask` before tMax (the water surfaces alone, kInstanceMaskWater: the water
+// the camera is in, WaterScene.hlsli).
+HitInfo TraceClosestMasked(float3 origin, float3 direction, float tMax, uint mask)
+{
+    RaytracingAccelerationStructure scene = ResourceDescriptorHeap[g.tlas];
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = direction;
+    ray.TMin = 0.0f;
+    ray.TMax = tMax;
+    AIR_RAYQUERY(RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES) query;
+    query.TraceRayInline(scene, RAY_FLAG_NONE, mask, ray);
+    while (query.Proceed())
+    {
+        if (CandidateIsSolid(query.CandidateType(), query.CandidateInstanceID(),
+                             ClusterHitPrimitive(query.CandidatePrimitiveIndex(), query.CandidateGeometryIndex()),
+                             query.CandidateTriangleBarycentrics()))
+        {
+            query.CommitNonOpaqueTriangleHit();
+        }
+    }
+    HitInfo hit;
+    hit.hit = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+    hit.t = hit.hit ? query.CommittedRayT() : -1.0f;
+    hit.instance = hit.hit ? query.CommittedInstanceID() : 0u;
+    hit.primitive = hit.hit ? ClusterHitPrimitive(query.CommittedPrimitiveIndex(), query.CommittedGeometryIndex()) : 0u;
+    hit.barycentrics = hit.hit ? query.CommittedTriangleBarycentrics() : float2(0.0f, 0.0f);
+    return hit;
 }
 
 // How much of the sun's disc a surface point sees towards `direction`: a shadow ray. The trace kernel

@@ -63,6 +63,20 @@ inline size_t CountLines(const std::vector<std::string>& lines, std::string_view
                                 [&](const std::string& l) { return l.find(needle) != std::string::npos; }));
 }
 
+// A command stream's TLAS builds from instance buffers, in order: 'B' a build anew, 'R' a refit.
+inline std::string TlasBuilds(const std::vector<std::string>& lines)
+{
+    std::string builds;
+    for (const std::string& l : lines)
+    {
+        if (l.find("BuildTlasFromBuffer") != std::string::npos && l.find("VALIDATION") == std::string::npos)
+        {
+            builds += l.ends_with(" refit") ? 'R' : 'B';
+        }
+    }
+    return builds;
+}
+
 // Null device + task system + the Cornell box scene + FrameRunner with the named features.
 class Headless
 {

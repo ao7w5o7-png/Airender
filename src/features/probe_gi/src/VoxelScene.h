@@ -102,6 +102,7 @@ public:
         rdg::TextureRef color;
         rdg::TextureRef emission;      // invalid: none
         rdg::TextureRef transmittance; // invalid: none
+        rdg::TextureRef airLight;      // slots::kAirLight (invalid: the tables' air)
         float exposure = 1.0f;         // color = radiance * exposure
         rdg::TextureRef depthTiles;    // the farthest depth per gpu::kDepthTile pixels (AddPasses makes it)
     };

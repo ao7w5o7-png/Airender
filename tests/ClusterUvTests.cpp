@@ -557,17 +557,23 @@ TEST(Cluster_SceneMeshesAreClusteredWithTheirTexturesHeadless)
         EXPECT(scene.GetClusterStats().coarseReady);
         camera.position.x += 0.1f; // the shadow maps follow the camera
         renderer::FrameResult result = render();
-        // The cutout's clusters: a second dispatch with the alpha test, in the camera's view and the sun's maps (the
-        // virtual pages, docs/architecture.md §8.32, and the cascades).
-        EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'PathTracer.VisibilityClusters'"));
+        // The cutout's clusters with the alpha test: in the camera's view with the others (those that split in halves
+        // from the list's start, the others from its end: RasterShared.h, kRasterCounts), in the sun's maps (the
+        // virtual pages, docs/architecture.md §8.32, and the cascades) in a second dispatch.
+        EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'PathTracer.VisibilityHalvesCutout'"));
         EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'PathTracer.VisibilityClustersCutout'"));
+        EXPECT(!ContainsLine(result.commands, "SetPipeline pipeline 'PathTracer.VisibilityHalves'"));
+        EXPECT(!ContainsLine(result.commands, "SetPipeline pipeline 'PathTracer.VisibilityClusters'"));
         EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'PathTracer.VirtualShadowDrawCutout'"));
-        // From a half of the list of their own (RasterShared.h, kRasterCounts): their own groups launched.
         EXPECT(DispatchMeshAfter(result.commands, "PathTracer.VisibilityClustersCutout") !=
-               DispatchMeshAfter(result.commands, "PathTracer.VisibilityClusters"));
+               DispatchMeshAfter(result.commands, "PathTracer.VisibilityHalvesCutout"));
         EXPECT(runner.SetParameter("pathtracer.virtualShadows", "0"));
         result = render();
+        EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'PathTracer.SunShadowsClusters'"));
         EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'PathTracer.SunShadowsClustersCutout'"));
+        // From a half of the cascade's list of their own: their own groups launched.
+        EXPECT(DispatchMeshAfter(result.commands, "PathTracer.SunShadowsClustersCutout") !=
+               DispatchMeshAfter(result.commands, "PathTracer.SunShadowsClusters"));
         // Traced, the cutout's CLAS are non-opaque.
         EXPECT(runner.SetParameter("pathtracer.raster", "0"));
         render();

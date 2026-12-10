@@ -460,6 +460,87 @@ TEST(Editor_DenoiserChoice)
     EXPECT(app.GetLastResult().validationErrors.empty());
 }
 
+// The Render panel's Hybrid switch (pathtracer.hybrid, docs/architecture.md §8.34, §8.35), on from the start:
+// accumulating the path tracer stays the reference and the editor says why; in real time the frame is the hybrid's
+// own, its three parts on (the rasterized first surface, its direct light, its traced GI and reflections) and ReSTIR GI
+// aside, through the panels' frames.
+TEST(Editor_HybridSwitch)
+{
+    auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
+    TaskSystem tasks(2);
+    HeadlessUi ui;
+    editor::EditorApp app(*device, tasks, SmallOptions());
+    EXPECT(app.LoadScene("sunset"));
+    EXPECT(app.IsHybrid() && app.GetHybridFallback().empty());
+    ui.Frame(app);
+    EXPECT(app.GetLastResult().validationErrors.empty());
+    EXPECT(app.GetHybridFallback().find("accumulating") != std::string::npos);
+    app.SetDenoiser(editor::EditorApp::Denoiser::Dlss);
+    for (int i = 0; i < 3; ++i)
+    {
+        ui.Frame(app);
+        EXPECT(app.GetLastResult().validationErrors.empty());
+    }
+    EXPECT(app.IsHybrid() && app.GetHybridFallback().empty());
+    const auto status = [&] { return app.GetRunner()->FindFeature("pathtracer")->GetStatus(); };
+    EXPECT(status()["hybrid"]["direct"].AsString() == "on" && status()["hybrid"]["ownFrame"].AsBool());
+    EXPECT(status()["hybridIndirect"].AsBool() && !status()["restirGi"].AsBool());
+    // The preset turns them on without changing them.
+    EXPECT(app.GetParameter("pathtracer", "raster") == "false");
+    EXPECT(app.GetParameter("pathtracer", "hybridDirect") == "false");
+    EXPECT(app.GetParameter("pathtracer", "hybridIndirect") == "0");
+    app.SetHybrid(false);
+    ui.Frame(app);
+    EXPECT(!app.IsHybrid() && app.GetHybridFallback().empty());
+    EXPECT(app.GetLastResult().validationErrors.empty());
+    EXPECT(!status()["hybridIndirect"].AsBool() && status()["restirGi"].AsBool());
+}
+
+// The editor's start (docs/architecture.md §8.34): the hybrid frame where the device can run it, kept by later runners;
+// the startup parameters still decide (aireditor --set pathtracer.hybrid=false).
+TEST(Editor_StartsWithTheHybridFrame)
+{
+    auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
+    TaskSystem tasks(2);
+    HeadlessUi ui;
+    {
+        editor::EditorApp app(*device, tasks, SmallOptions());
+        EXPECT(app.GetRunner()->FindFeature("pathtracer")->GetStatus()["hybridSupport"].AsString() == "yes");
+        EXPECT(app.IsHybrid() && app.GetHybridFallback().empty());
+        app.Resize(128, 72);
+        EXPECT(app.IsHybrid());
+        ui.Frame(app);
+        EXPECT(app.GetLastResult().validationErrors.empty());
+    }
+    editor::EditorOptions options = SmallOptions();
+    options.parameters = {{"pathtracer.hybrid", "false"}};
+    editor::EditorApp app(*device, tasks, options);
+    EXPECT(!app.IsHybrid() && app.GetHybridFallback().empty());
+}
+
+// Where the device cannot run the hybrid frame (here without mesh shaders, which rasterize clustered meshes, terrain
+// and the sea) the editor starts as before, with the paths, and says why by the switch. Turned on by hand, it runs
+// where the scene allows (the Cornell box's plain meshes) and the fallback text says why where it does not.
+TEST(Editor_StartsWithoutTheHybridFrameWhereTheDeviceCannotRunIt)
+{
+    auto device = rhi::CreateDevice({.backend = rhi::Backend::Null, .meshShaders = false});
+    TaskSystem tasks(2);
+    HeadlessUi ui;
+    editor::EditorApp app(*device, tasks, SmallOptions());
+    EXPECT(!app.IsHybrid());
+    EXPECT(app.GetHybridFallback().find("mesh shaders") != std::string::npos);
+    ui.Frame(app);
+    EXPECT(app.GetLastResult().validationErrors.empty());
+    app.SetDenoiser(editor::EditorApp::Denoiser::Dlss);
+    app.SetHybrid(true);
+    for (int i = 0; i < 2; ++i)
+    {
+        ui.Frame(app);
+        EXPECT(app.GetLastResult().validationErrors.empty());
+    }
+    EXPECT(app.IsHybrid() && app.GetHybridFallback().empty());
+}
+
 // The neural texture choice reloads the scene: with LibNTC its sets are compressed and reported, without
 // it the plain textures load and the editor says why; frames run either way.
 TEST(Editor_NeuralTexturesReloadTheScene)

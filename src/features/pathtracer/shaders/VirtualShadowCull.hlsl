@@ -31,7 +31,7 @@ void Main(uint3 groupId : SV_GroupID, uint thread : SV_GroupIndex)
         uint2 entry = list[index];
         ClusterSlotData slot = slots[entry.y];
         float radius;
-        ClusterSphere(instances[entry.x], entry.y, slot, groups[slot.group], centre, radius);
+        ClusterSphere(instances[entry.x], entry.y, groups[slot.group], centre, radius);
         extent = float2(radius, radius);
         item = index;
         cutout = ClusterIsCutout(slot.counts);

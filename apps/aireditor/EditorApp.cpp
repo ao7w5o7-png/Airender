@@ -116,12 +116,12 @@ bool EditorApp::LoadScene(const std::string& name)
         AIR_LOG(Error, "Editor", "{}", problem);
         return false;
     }
-    if ((!desc->clusterInstances.empty() || desc->world || desc->terrain) &&
+    if ((!desc->clusterInstances.empty() || desc->world || desc->terrain || desc->sea.enabled) &&
         !mDevice.GetCapabilities().clusteredGeometry)
     {
         AIR_LOG(Error, "Editor",
-                "scene '{}' has clustered meshes or a terrain: they need DXR clustered geometry (D3D12 with the "
-                "preview Agility SDK and a driver that supports it; docs/architecture.md §8.22, §8.30)",
+                "scene '{}' has clustered meshes, a terrain or a sea: they need DXR clustered geometry (D3D12 with "
+                "the preview Agility SDK and a driver that supports it; docs/architecture.md §8.22, §8.30, §8.36)",
                 name);
         return false;
     }
@@ -318,6 +318,13 @@ void EditorApp::CreateRunner(u32 width, u32 height)
         SetParameter("pathtracer.accumulate", "false");
         SetParameter("pathtracer.spp", "1");
     }
+    // The hybrid frame (pathtracer.hybrid, docs/architecture.md §8.34, §8.35) where the device can run it, else the
+    // paths as before (GetHybridFallback() says why); the startup parameters may say otherwise.
+    renderer::RenderFeature* tracer = mRunner->FindFeature("pathtracer");
+    if (first && tracer && tracer->GetStatus()["hybridSupport"].AsString() == "yes")
+    {
+        SetHybrid(true);
+    }
     for (const auto& [name, value] : saved)
     {
         SetParameter(name, value);
@@ -456,6 +463,34 @@ EditorApp::Denoiser EditorApp::GetDenoiser() const
     return nrd && GetParameter("nrd", "enabled") == "true" && GetParameter("pathtracer", "accumulate") == "false"
                ? Denoiser::Nrd
                : Denoiser::Accumulate;
+}
+
+bool EditorApp::IsHybrid() const
+{
+    return GetParameter("pathtracer", "hybrid") == "true";
+}
+
+void EditorApp::SetHybrid(bool enabled)
+{
+    SetParameter("pathtracer.hybrid", enabled ? "true" : "false");
+}
+
+std::string EditorApp::GetHybridFallback() const
+{
+    renderer::RenderFeature* feature = mRunner->FindFeature("pathtracer");
+    if (!feature)
+    {
+        return {};
+    }
+    auto status = feature->GetStatus();
+    if (!IsHybrid())
+    {
+        // Off where the device cannot run it (the editor starts without it there): why.
+        const std::string support = status["hybridSupport"].AsString();
+        return support.starts_with("no: ") ? support.substr(4) : std::string();
+    }
+    const std::string direct = status["hybrid"]["direct"].AsString();
+    return direct.starts_with("off: ") ? direct.substr(5) : std::string();
 }
 
 void EditorApp::SetDenoiser(Denoiser denoiser)
@@ -1681,12 +1716,31 @@ void EditorApp::BuildRenderPanel()
         ImGui::SetItemTooltip("Direct light from emissive triangles resampled across pixels and frames; off:\n"
                               "one light sample per pixel. (The sun is sampled directly either way.)");
         ImGui::SameLine();
+        // The hybrid frame's GI is ray traced in its place.
+        bool hybrid = IsHybrid();
+        ImGui::BeginDisabled(hybrid);
         bool restirGi = GetParameter("pathtracer", "restirGi") != "0";
         if (ImGui::Checkbox("ReSTIR GI", &restirGi))
         {
             SetParameter("pathtracer.restirGi", restirGi ? "1" : "0");
         }
-        ImGui::SetItemTooltip("Indirect light resampled across pixels and frames; off: one path per pixel.");
+        ImGui::EndDisabled();
+        ImGui::SetItemTooltip(hybrid ? "Indirect light resampled across pixels and frames. Stands aside while Hybrid\n"
+                                       "is on: its GI is ray traced instead."
+                                     : "Indirect light resampled across pixels and frames; off: one path per pixel.");
+        if (ImGui::Checkbox("Hybrid", &hybrid))
+        {
+            SetHybrid(hybrid);
+        }
+        ImGui::SetItemTooltip("Real time: the first surface rasterized, its direct light computed over it with the\n"
+                              "sun's shadows from rays across its disc denoised as visibility, its GI ray traced, its\n"
+                              "reflections screen-space and traced (pathtracer.hybrid). Accumulating it stands aside\n"
+                              "for the path tracer, the reference. Off: the paths light every surface.");
+        if (const std::string fallback = GetHybridFallback(); !fallback.empty())
+        {
+            ImGui::SameLine();
+            ImGui::TextDisabled("(off: %s)", fallback.c_str());
+        }
         if (denoiser == Denoiser::Nrd)
         {
             bool denoiseDirect = GetParameter("pathtracer", "denoiseDirect") == "true";
@@ -1754,12 +1808,17 @@ void EditorApp::BuildRenderPanel()
 bool EditorApp::IsEditedElsewhere(std::string_view feature, std::string_view parameter)
 {
     // The Render panel's denoiser controls and the Debug panel's views and checks.
-    static constexpr std::pair<std::string_view, std::string_view> kElsewhere[] = {
-        {"pathtracer", "accumulate"}, {"pathtracer", "restirDi"},
-        {"pathtracer", "restirGi"},   {"pathtracer", "denoiseDirect"},
-        {"pathtracer", "debugView"},  {"pathtracer", "debugScale"},
-        {"pathtracer", "furnace"},    {"pathtracer", "nee"},
-        {"nrd", "enabled"},           {"nrd", "view"}};
+    static constexpr std::pair<std::string_view, std::string_view> kElsewhere[] = {{"pathtracer", "accumulate"},
+                                                                                   {"pathtracer", "restirDi"},
+                                                                                   {"pathtracer", "restirGi"},
+                                                                                   {"pathtracer", "denoiseDirect"},
+                                                                                   {"pathtracer", "debugView"},
+                                                                                   {"pathtracer", "debugScale"},
+                                                                                   {"pathtracer", "furnace"},
+                                                                                   {"pathtracer", "nee"},
+                                                                                   {"pathtracer", "hybrid"},
+                                                                                   {"nrd", "enabled"},
+                                                                                   {"nrd", "view"}};
     return std::find(std::begin(kElsewhere), std::end(kElsewhere), std::pair(feature, parameter)) !=
            std::end(kElsewhere);
 }

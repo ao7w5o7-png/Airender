@@ -9,6 +9,7 @@
 
 #include "ClusterScene.h"
 #include "DynamicScene.h"
+#include "OceanScene.h"
 #include "ParallelFor.h"
 #include "TerrainScene.h"
 #include "WorldStreamer.h"
@@ -344,6 +345,7 @@ Scene::~Scene()
     WaitForRebuilds();
     mWorld.reset(); // waits for the cells being made
     mDynamics.reset();
+    mOcean.reset(); // reads the terrain's pages
     mTerrain.reset();
     mClusters.reset(); // waits for its reads
     mUploads.reset();  // waits for the copies into the resources released below
@@ -618,7 +620,9 @@ void Scene::Upload()
     // the last regular one's).
     const u32 worldSlots = mWorld ? mWorld->Capacity() : 0;
     const bool terrain = mDesc.terrain != nullptr;
-    const u32 tlasCount = u32(tlasInstances.size() + mDesc.clusterInstances.size() + worldSlots) + (terrain ? 1u : 0u);
+    const bool sea = mDesc.sea.enabled; // (OceanScene: after the terrain)
+    const u32 tlasCount =
+        u32(tlasInstances.size() + mDesc.clusterInstances.size() + worldSlots) + (terrain ? 1u : 0u) + (sea ? 1u : 0u);
     const bool clustered = mDesc.clusterGeometry && (!mDesc.clusterInstances.empty() || worldSlots > 0);
     // Clustered meshes: a partitioned TLAS (ClusterSettings::partitionedTlas), which every frame changes in place where
     // instances changed, its partitions made from the instances' bounds (what moves anywhere, thrown balls, in the
@@ -627,7 +631,8 @@ void Scene::Upload()
     std::vector<u32> partitions;
     u32 firstCellPartition = 0;
     u32 cellPartitions = 0;
-    if (clustered && mClusterSettings.partitionedTlas && mDevice.GetCapabilities().clusteredGeometry && !terrain)
+    if (clustered && mClusterSettings.partitionedTlas && mDevice.GetCapabilities().clusteredGeometry && !terrain &&
+        !sea)
     {
         std::vector<InstanceBounds> meshBounds(mDesc.meshes.size());
         for (size_t m = 0; m < mDesc.meshes.size(); ++m)
@@ -679,8 +684,10 @@ void Scene::Upload()
     }
     else
     {
+        // Refit between builds where the GPU builds it in frames things change (TlasRefits).
+        const bool refits = mClusterSettings.tlasRefits > 0 && (clustered || dynamics.Any() || terrain || sea);
         mGpu.tlas = mDevice.CreateTlas(
-            {.maxInstances = std::max(tlasCount, 1u), .allowUpdate = false, .debugName = mDesc.name + ".TLAS"});
+            {.maxInstances = std::max(tlasCount, 1u), .allowUpdate = refits, .debugName = mDesc.name + ".TLAS"});
     }
     AIR_CHECK(mGpu.tlas.IsValid(), "failed to create the TLAS of scene '{}'", mDesc.name);
     // The regular instances as the GPU builds TLAS from them: every frame with clustered meshes (ClusterScene), in the
@@ -692,7 +699,14 @@ void Scene::Upload()
             mDevice, mDesc, mTerrainSettings, mClusterSettings,
             u32(mDesc.instances.size() + mDesc.clusterInstances.size()) + worldSlots, &mGpu.geometryVersion);
     }
-    if (clustered || dynamics.Any() || terrain)
+    if (sea)
+    {
+        mOcean = std::make_unique<OceanScene>(mDevice, mDesc, mOceanSettings, mClusterSettings,
+                                              u32(mDesc.instances.size() + mDesc.clusterInstances.size()) + worldSlots +
+                                                  (terrain ? 1u : 0u),
+                                              &mGpu.geometryVersion, &mGpu.motionVersion);
+    }
+    if (clustered || dynamics.Any() || terrain || sea)
     {
         regular.resize(tlasInstances.size() * rhi::kTlasInstanceBytes);
         for (size_t i = 0; i < tlasInstances.size(); ++i)
@@ -704,6 +718,11 @@ void Scene::Upload()
         {
             regular.resize(regular.size() + rhi::kTlasInstanceBytes);
             mTerrain->WriteTlasInstance(regular.data() + regular.size() - rhi::kTlasInstanceBytes);
+        }
+        if (mOcean) // after it: the last of the regular ones
+        {
+            regular.resize(regular.size() + rhi::kTlasInstanceBytes);
+            mOcean->WriteTlasInstance(regular.data() + regular.size() - rhi::kTlasInstanceBytes);
         }
     }
     if (clustered)
@@ -747,7 +766,11 @@ void Scene::Upload()
     {
         instances.push_back(mTerrain->MakeInstanceData());
     }
-    if (dynamics.Any() || mWorld || mTerrain)
+    if (mOcean)
+    {
+        instances.push_back(mOcean->MakeInstanceData());
+    }
+    if (dynamics.Any() || mWorld || mTerrain || mOcean)
     {
         // The dynamics rewrite their instances' data every frame they move, a world's cells theirs as they come and go,
         // a moved render origin every instance's: no shared, immutable buffer.
@@ -804,16 +827,16 @@ void Scene::Upload()
     if (dynamics.Any())
     {
         mDynamics = std::make_unique<DynamicScene>(mDevice, mDesc, regular, mInstances, mGpu.tlas, mClusters.get(),
-                                                   &mGpu.motionVersion);
+                                                   &mGpu.motionVersion, mClusterSettings.tlasRefits);
         mGpu.framePasses = mDynamics.get(); // it runs the clustered meshes' passes after its own
         mGpu.movers = dynamics.leafCount > 0;
     }
     if (mTerrain)
     {
-        // Its passes come before the TLAS is built: the dynamics run them after their steps, else it runs the
-        // clustered meshes' passes after its own, or builds the TLAS itself. A move of the render origin writes the
-        // scene's InstanceData (Scene::MoveOrigin).
-        mTerrain->SetTlasBuilder(mDynamics != nullptr, mClusters.get(), mGpu.tlas, regular);
+        // Its passes come before the TLAS is built: the dynamics run them after their steps, else a sea runs them
+        // before its own, else it runs the clustered meshes' passes after its own, or builds the TLAS itself. A move of
+        // the render origin writes the scene's InstanceData (Scene::MoveOrigin).
+        mTerrain->SetTlasBuilder(mDynamics != nullptr || mOcean != nullptr, mClusters.get(), mGpu.tlas, regular);
         mTerrain->SetSceneInstances(mInstances);
         if (mClusters)
         {
@@ -827,6 +850,28 @@ void Scene::Upload()
         {
             mGpu.framePasses = mTerrain.get();
         }
+    }
+    if (mOcean)
+    {
+        // As the terrain's, after them: the dynamics run its passes after their steps (the bodies float on the sea the
+        // last frame made), else it runs the terrain's and the clustered meshes' or builds the TLAS itself. It moves
+        // every frame: a mover, which the raster's first surface traces the sun against (kInstanceMaskMovers).
+        mOcean->SetTlasBuilder(mDynamics != nullptr, mTerrain.get(), mClusters.get(), mGpu.tlas, regular);
+        mOcean->SetSceneInstances(mInstances);
+        mOcean->SetSeabed(mTerrain.get());
+        if (mClusters)
+        {
+            mClusters->SetSceneInstances(mInstances);
+        }
+        if (mDynamics)
+        {
+            mDynamics->SetOcean(mOcean.get());
+        }
+        else
+        {
+            mGpu.framePasses = mOcean.get();
+        }
+        mGpu.movers = true;
     }
     if (mWorld)
     {
@@ -853,7 +898,9 @@ void Scene::MakeRegularInstance(size_t i, gpu::InstanceData& data, rhi::TlasInst
     const Material& material = mDesc.materials[in.material];
     tlas.opaque = !material.IsCutout();
     tlas.forceNonOpaque = !mMicromaps || !mMicromaps->Has(in.mesh); // else its micromaps decide
-    tlas.mask = material.IsFoliage() ? gpu::kInstanceMaskFoliage : gpu::kInstanceMaskStatic;
+    tlas.mask = material.IsFoliage() ? gpu::kInstanceMaskFoliage
+                : material.water     ? gpu::kInstanceMaskWater
+                                     : gpu::kInstanceMaskStatic;
     // What moves (Dynamics.h): leaves and balls carry their own TLAS masks, which the simulation's rays leave out, and
     // the balls are out of sight until thrown.
     const Dynamics& dynamics = mDesc.dynamics;
@@ -905,12 +952,12 @@ bool Scene::FollowCamera(Camera& camera)
 size_t Scene::InstanceCount() const
 {
     return mDesc.instances.size() + mDesc.clusterInstances.size() + (mWorld ? mWorld->Capacity() : 0) +
-           (mDesc.terrain ? 1 : 0);
+           (mDesc.terrain ? 1 : 0) + (mDesc.sea.enabled ? 1 : 0);
 }
 
 bool Scene::CanMoveOrigin() const
 {
-    return (mClusters && mWorld) || mTerrain;
+    return (mClusters && mWorld) || mTerrain || mOcean;
 }
 
 void Scene::MoveOrigin(const WorldPosition& origin)
@@ -969,6 +1016,14 @@ void Scene::MoveOrigin(const WorldPosition& origin)
         mTerrain->WriteTlasInstance(descs.data() + descs.size() - rhi::kTlasInstanceBytes);
         ranges.emplace_back(u32(mDesc.instances.size()), 1u);
     }
+    if (mOcean)
+    {
+        // After the terrain's: the last regular TLAS instance; its InstanceData it writes itself.
+        mOcean->MoveOrigin(mOrigin);
+        descs.resize(descs.size() + rhi::kTlasInstanceBytes);
+        mOcean->WriteTlasInstance(descs.data() + descs.size() - rhi::kTlasInstanceBytes);
+        ranges.emplace_back(u32(descs.size() / rhi::kTlasInstanceBytes) - 1u, 1u);
+    }
     // Whoever builds the TLAS writes them.
     if (mClusters)
     {
@@ -977,6 +1032,10 @@ void Scene::MoveOrigin(const WorldPosition& origin)
     else if (mDynamics)
     {
         mDynamics->MoveRegular(std::move(data), std::move(descs), std::move(ranges));
+    }
+    else if (mOcean)
+    {
+        mOcean->MoveRegular(std::move(data), std::move(descs), std::move(ranges));
     }
     else
     {
@@ -997,6 +1056,10 @@ void Scene::SetWind(const Wind& wind)
     {
         mDynamics->SetWind(wind);
     }
+    if (mOcean)
+    {
+        mOcean->SetWind(wind);
+    }
 }
 
 void Scene::SetWalker(bool on, std::optional<float3> eyes)
@@ -1014,6 +1077,10 @@ void Scene::SetTimeStep(float seconds)
     if (mDynamics)
     {
         mDynamics->SetTimeStep(seconds);
+    }
+    if (mOcean)
+    {
+        mOcean->SetTimeStep(seconds);
     }
 }
 
@@ -1044,6 +1111,10 @@ void Scene::SetClusterSettings(const ClusterSettings& settings)
     {
         mClusters->SetSettings(settings);
     }
+    if (mOcean)
+    {
+        mOcean->SetSettings(mOceanSettings, settings);
+    }
     if (mTerrain)
     {
         mTerrain->SetSettings(mTerrainSettings, settings);
@@ -1062,6 +1133,20 @@ void Scene::SetTerrainSettings(const TerrainSettings& settings)
 TerrainStats Scene::GetTerrainStats() const
 {
     return mTerrain ? mTerrain->GetStats() : TerrainStats{};
+}
+
+void Scene::SetOceanSettings(const OceanSettings& settings)
+{
+    mOceanSettings = settings;
+    if (mOcean)
+    {
+        mOcean->SetSettings(settings, mClusterSettings);
+    }
+}
+
+OceanStats Scene::GetOceanStats() const
+{
+    return mOcean ? mOcean->GetStats() : OceanStats{};
 }
 
 bool Scene::IsStreamingTerrain() const
@@ -1211,6 +1296,8 @@ void Scene::Update()
                                        [](const Material& m) { return m.ToGpu().mirror != 0u; });
     mGpu.subsurfaceMaterials = std::any_of(mDesc.materials.begin(), mDesc.materials.end(), [](const Material& m)
                                            { return m.ToGpu().subsurfaceRadius != float3(0.0f); });
+    mGpu.waterMaterials =
+        std::any_of(mDesc.materials.begin(), mDesc.materials.end(), [](const Material& m) { return m.water; });
     mGpu.version += mDirty ? 1u : 0u; // (a render origin that moved the lights changes nothing in the image)
     mDirty = false;
     mOriginMoved = false;
@@ -1364,6 +1451,7 @@ void Scene::ApplySky(SkyTable table, const Sky& sky)
         };
         mGpu.aerialInscatter = upload(mSkyTable.aerialInscatter, "AerialInscatter");
         mGpu.aerialTransmittance = upload(mSkyTable.aerialTransmittance, "AerialTransmittance");
+        mGpu.aerialMultiple = upload(mSkyTable.aerialMultiple, "AerialMultiple");
     }
 }
 
@@ -1676,9 +1764,11 @@ void Scene::DestroyAerial()
     {
         mDevice.DestroyTexture(mGpu.aerialInscatter);
         mDevice.DestroyTexture(mGpu.aerialTransmittance);
+        mDevice.DestroyTexture(mGpu.aerialMultiple);
     }
     mGpu.aerialInscatter = {};
     mGpu.aerialTransmittance = {};
+    mGpu.aerialMultiple = {};
 }
 
 void Scene::DestroyVolume(LoadedVolume& volume)

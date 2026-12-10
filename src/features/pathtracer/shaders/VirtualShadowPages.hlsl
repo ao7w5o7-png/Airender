@@ -10,15 +10,10 @@ groupshared uint sLimit;
 groupshared uint sRenders;
 groupshared uint sTake;
 
-// Every page free and every bit clear; the clusters' own spheres (VirtualShadowChanges.hlsl) none.
+// Every page free and every bit clear.
 void Reset(VirtualShadowData d, uint i)
 {
     VsmReset(d, i);
-    if (g.bounds != kInvalidIndex && i < g.slotCapacity)
-    {
-        RWStructuredBuffer<uint4> bounds = ResourceDescriptorHeap[g.bounds];
-        bounds[i] = uint4(kInvalidIndex, 0u, 0u, 0u);
-    }
 }
 
 // The least recently used pages freed for the requests the free list lacks: the threshold by the group's first

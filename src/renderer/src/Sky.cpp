@@ -387,6 +387,7 @@ struct ViewRay
     double phaseM = 0.0;
     std::array<double, kBins> throughput{};
     std::array<double, kBins> l{};
+    std::array<double, kBins> multiple{}; // the part of l scattered more than once (the aerial perspective's)
 };
 
 ViewRay MakeViewRay(double dx, double dy, double dz, double sunX, double sunY, double sunZ)
@@ -419,7 +420,9 @@ void MarchStep(const Tables& tables, ViewRay& ray, double t, double dt)
         const double extinction = rayleigh + a.mieExtinction[b] * d.mie + a.ozone[b] * d.ozone;
         const double source = (rayleigh * ray.phaseR + mie * ray.phaseM) * sun[b] + (rayleigh + mie) * multiple[b];
         const double step = std::exp(-extinction * dt);
-        ray.l[b] += ray.throughput[b] * source * (extinction > 0.0 ? (1.0 - step) / extinction : dt);
+        const double weight = ray.throughput[b] * (extinction > 0.0 ? (1.0 - step) / extinction : dt);
+        ray.l[b] += source * weight;
+        ray.multiple[b] += (rayleigh + mie) * multiple[b] * weight;
         ray.throughput[b] *= step;
     }
 }
@@ -533,11 +536,12 @@ constexpr u32 kAerialHeight = 64;
 constexpr u32 kAerialSlices = 32;
 constexpr double kAerialDistance = 100000.0;
 
-// The light the air scatters towards the viewer along a direction (per unit solar irradiance) and
-// its transmittance, from the viewer to each slice's distance; constant beyond the ground or the
+// The light the air scatters towards the viewer along a direction (per unit solar irradiance), the part of it scattered
+// more than once, and its transmittance, from the viewer to each slice's distance; constant beyond the ground or the
 // top of the atmosphere.
 void AerialSpectra(const Tables& tables, double dx, double dy, double dz, double sunX, double sunY, double sunZ,
                    std::array<std::array<double, kBins>, kAerialSlices>& inscatter,
+                   std::array<std::array<double, kBins>, kAerialSlices>& multiple,
                    std::array<std::array<double, kBins>, kAerialSlices>& transmittance)
 {
     constexpr int kSubsteps = 8;
@@ -545,6 +549,7 @@ void AerialSpectra(const Tables& tables, double dx, double dy, double dz, double
     const double end = RayEnd(*tables.atmosphere, dy, ground);
     ViewRay ray = MakeViewRay(dx, dy, dz, sunX, sunY, sunZ);
     inscatter[0] = ray.l;
+    multiple[0] = ray.multiple;
     transmittance[0] = ray.throughput;
     for (u32 k = 1; k < kAerialSlices; ++k)
     {
@@ -558,6 +563,7 @@ void AerialSpectra(const Tables& tables, double dx, double dy, double dz, double
             MarchStep(tables, ray, t0 + (double(s) + 0.5) * dt, dt);
         }
         inscatter[k] = ray.l;
+        multiple[k] = ray.multiple;
         transmittance[k] = ray.throughput;
     }
 }
@@ -630,6 +636,7 @@ SkyTable BuildSkyTable(const Sky& sky, float3 uniform)
     table.aerialWidth = kAerialWidth;
     table.aerialHeight = kAerialHeight;
     table.aerialInscatter.assign(size_t(kAerialWidth) * kAerialHeight * kAerialSlices * 4, 0);
+    table.aerialMultiple.assign(table.aerialInscatter.size(), 0);
     table.aerialTransmittance.assign(table.aerialInscatter.size(), 0);
     ParallelFor(
         int(kAerialHeight),
@@ -639,26 +646,32 @@ SkyTable BuildSkyTable(const Sky& sky, float3 uniform)
             const double w = 2.0 * v - 1.0;
             const double elevation = (w < 0.0 ? -1.0 : 1.0) * 0.5 * kPi * w * w;
             std::array<std::array<double, kBins>, kAerialSlices> inscatter;
+            std::array<std::array<double, kBins>, kAerialSlices> multiple;
             std::array<std::array<double, kBins>, kAerialSlices> transmittance;
             for (u32 x = 0; x < kAerialWidth; ++x)
             {
                 const double u = (x + 0.5) / kAerialWidth;
                 const double phi = kPi * u * u;
                 AerialSpectra(tables, std::cos(elevation) * std::sin(phi), std::sin(elevation),
-                              std::cos(elevation) * std::cos(phi), 0.0, sunY, sunZ, inscatter, transmittance);
+                              std::cos(elevation) * std::cos(phi), 0.0, sunY, sunZ, inscatter, multiple, transmittance);
                 for (u32 k = 0; k < kAerialSlices; ++k)
                 {
                     Spectrum light{};
+                    Spectrum again{};
                     Spectrum through{};
                     for (int b = 0; b < kBins; ++b)
                     {
                         light[b] = float(inscatter[k][b] * atmosphere.solar[b]);
+                        again[b] = float(multiple[k][b] * atmosphere.solar[b]);
                         through[b] = float(transmittance[k][b] * atmosphere.solar[b]);
                     }
                     const float3 rgb = ToRgb(atmosphere, light);
+                    const float3 rgbMultiple = ToRgb(atmosphere, again);
                     const float3 t = ToRgb(atmosphere, through) / white;
-                    u16* in = &table.aerialInscatter[((size_t(k) * kAerialHeight + y) * kAerialWidth + x) * 4];
-                    u16* tr = &table.aerialTransmittance[((size_t(k) * kAerialHeight + y) * kAerialWidth + x) * 4];
+                    const size_t texel = ((size_t(k) * kAerialHeight + y) * kAerialWidth + x) * 4;
+                    u16* in = &table.aerialInscatter[texel];
+                    u16* ms = &table.aerialMultiple[texel];
+                    u16* tr = &table.aerialTransmittance[texel];
                     // Finite and within the half table's range (gpu::kAerialInscatterScale).
                     const auto scaled = [](float v)
                     { return std::isfinite(v) ? std::clamp(v / gpu::kAerialInscatterScale, 0.0f, 65504.0f) : 0.0f; };
@@ -666,6 +679,11 @@ SkyTable BuildSkyTable(const Sky& sky, float3 uniform)
                     in[1] = FloatToHalf(scaled(rgb.y));
                     in[2] = FloatToHalf(scaled(rgb.z));
                     in[3] = FloatToHalf(0.0f);
+                    // At most the whole light, channel by channel (both rounded to half floats).
+                    ms[0] = FloatToHalf(std::min(scaled(rgbMultiple.x), HalfToFloat(in[0])));
+                    ms[1] = FloatToHalf(std::min(scaled(rgbMultiple.y), HalfToFloat(in[1])));
+                    ms[2] = FloatToHalf(std::min(scaled(rgbMultiple.z), HalfToFloat(in[2])));
+                    ms[3] = FloatToHalf(0.0f);
                     tr[0] = FloatToHalf(std::clamp(t.x, 0.0f, 1.0f));
                     tr[1] = FloatToHalf(std::clamp(t.y, 0.0f, 1.0f));
                     tr[2] = FloatToHalf(std::clamp(t.z, 0.0f, 1.0f));

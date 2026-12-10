@@ -35,6 +35,10 @@ import treephoto as tp  # noqa: E402
 SIZE = 512  # an atlas tile's texels across (one side of a leaf)
 FINE = 1024  # the outline's texels across a tile
 COLUMNS = 2  # leaves side by side in an atlas (each two tiles wide: upper side, underside)
+CUTOFF = 0.5  # the leaves' alpha cutoff (glTF MASK's default, which the exporter writes)
+# Leaf cards (card_templates): the "rectangle" round a blade, or the "quad" round what the alpha test keeps (its
+# draws 6% faster, but its distant canopies' aggregates further from full detail: docs/architecture.md §8.31).
+CARDS = "rectangle"
 TRANSLUCENCY = {"oak": 0.3, "hazel": 0.35}
 # The forms grown: species, form, seed, and the looks of its leaves (atlas entries; all where None).
 PLANTS = [("oak", "A", 11, None), ("oak", "B", 23, ("summer", "dark")), ("oak", "C", 37, ("summer", "pale")),
@@ -167,22 +171,34 @@ def export(path, objects):
 # ------------------------------------------------------------------------------------------------
 
 
-def card_templates(leaf, column, row, width, height):
+def card_templates(leaf, alpha, column, row, width, height, cards):
     """The card of a leaf in its atlas entry (texels from (column, row)), and its mirror image (the same texels on a
-    card turned over across its midrib: another leaf, as far as anyone can tell)."""
-    xz = leaf.card
+    card turned over across its midrib: another leaf, as far as anyone can tell). `cards` "rectangle": the rectangle
+    round the blade (treephoto.fit_card); "quad": the quadrilateral in its plane round all the alpha test keeps of the
+    entry's tile `alpha` (as the atlas holds it; treephoto.fit_quad)."""
+    rect = leaf.card
     centre, extent = leaf.tile.centre, leaf.tile.extent
+    xz = rect
+    if cards == "quad":
+        texels = (rect - np.asarray(centre)) / (2.0 * extent) * SIZE + 0.5 * SIZE  # (column, row) in the tile
+        quad = tp.fit_quad(alpha, texels, CUTOFF)
+        xz = (quad / SIZE - 0.5) * (2.0 * extent) + np.asarray(centre)
     tu = (xz[:, 0] - centre[0]) / (2.0 * extent) + 0.5
     tv = (xz[:, 1] - centre[1]) / (2.0 * extent) + 0.5
     uv = np.stack([(column + tu * SIZE) / width, (row + tv * SIZE) / height], axis=1)
-    stalk = (float(xz[0, 0]), 0.0)  # the card's base on the midrib: where it meets its twig
-    order = [3, 2, 1, 0]
-    return [tg.LeafCard(xz, uv, stalk),
-            tg.LeafCard(xz[order] * np.array([1.0, -1.0]), uv[order], stalk)]
+    stalk = (float(rect[0, 0]), 0.0)  # the card's base on the midrib: where it meets its twig
+    mirror_rect = rect[[3, 2, 1, 0]] * np.array([1.0, -1.0])
+    if cards != "quad":
+        return [tg.LeafCard(xz, uv, stalk), tg.LeafCard(mirror_rect, uv[[3, 2, 1, 0]], stalk)]
+    # The mirror image's corners reversed (clockwise again), from the one at the base.
+    order = [0, 3, 2, 1]
+    mirror = xz[order] * np.array([1.0, -1.0])
+    return [tg.LeafCard(xz, uv, stalk, rect, tp.card_weights(rect, xz)),
+            tg.LeafCard(mirror, uv[order], stalk, mirror_rect, tp.card_weights(mirror_rect, mirror))]
 
 
-def make_atlas(name, leaves, translucency):
-    """An atlas of `leaves` ((look, Leaf) pairs) and its material; the card templates per look."""
+def make_atlas(name, leaves, translucency, cards):
+    """An atlas of `leaves` ((look, Leaf) pairs) and its material; the card templates per look (card_templates)."""
     rows = (len(leaves) + COLUMNS - 1) // COLUMNS
     width, height = COLUMNS * 2 * SIZE, rows * SIZE
     albedo = np.zeros((height, width, 3), np.float32)
@@ -190,7 +206,7 @@ def make_atlas(name, leaves, translucency):
     normal = np.zeros((height, width, 3), np.float32)
     normal[..., 2] = 1.0
     rough = np.ones((height, width), np.float32)
-    templates = {}
+    entries = []
     for k, (look, leaf) in enumerate(leaves):
         r, c = divmod(k, COLUMNS)
         y0, x0 = r * SIZE, c * 2 * SIZE
@@ -201,10 +217,15 @@ def make_atlas(name, leaves, translucency):
         coverage = leaf.coverage.reshape(SIZE, f, SIZE, f).mean(axis=(1, 3))
         alpha[y0:y0 + SIZE, x0:x0 + SIZE] = coverage
         alpha[y0:y0 + SIZE, x0 + SIZE:x0 + 2 * SIZE] = coverage
-        templates.setdefault(look, []).extend(card_templates(leaf, x0, y0, width, height))
+        entries.append((look, leaf, x0, y0))
     material = make_material(name, make_image(f"{name}_color", albedo, alpha=alpha),
                              normal_image(f"{name}_normal", normal), surface_image(f"{name}_surface", rough),
                              cutout=True, extras={"translucency": translucency, "undersideOffset": SIZE / width})
+    alpha = np.round(np.clip(alpha, 0.0, 1.0) * 255.0) / 255.0  # the cards fit what the atlas holds (bytes)
+    templates = {}
+    for look, leaf, x0, y0 in entries:
+        templates.setdefault(look, []).extend(
+            card_templates(leaf, alpha[y0:y0 + SIZE, x0:x0 + SIZE], x0, y0, width, height, cards))
     return material, templates, (width, height)
 
 
@@ -253,6 +274,8 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--blend", type=Path)
     parser.add_argument("--preview", type=Path, help="also a .glb with the plants in a row, to look at them")
+    parser.add_argument("--cards", choices=("quad", "rectangle"), default=CARDS,
+                        help="leaf cards: quadrilaterals round what the alpha test keeps, or rectangles round blades")
     args = parser.parse_args(argv)
     args.photos = args.photos.resolve()  # Blender reads relative paths from the .blend file's folder
     args.output = args.output.resolve()
@@ -276,7 +299,7 @@ def main():
             by_species.setdefault(spec["species"], []).append((look, leaf))
     atlases = {}
     for kind, leaves in sorted(by_species.items()):
-        material, templates, size = make_atlas(f"{kind.capitalize()}Leaves", leaves, TRANSLUCENCY[kind])
+        material, templates, size = make_atlas(f"{kind.capitalize()}Leaves", leaves, TRANSLUCENCY[kind], args.cards)
         atlases[kind] = (material, templates)
         print(f"trees: {kind} atlas {size[0]} x {size[1]}, {len(leaves)} leaves", flush=True)
 

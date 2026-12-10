@@ -90,11 +90,6 @@ float InstanceScale(InstanceData instance)
     return sqrt(max(dot(column0, column0), max(dot(column1, column1), dot(column2, column2))));
 }
 
-float SnormHalf(uint bits)
-{
-    return max(float(int(bits << 16u) >> 16), -32767.0f) / 32767.0f;
-}
-
 // The casters of the shadow cut and of the terrain's cut this frame.
 uint VsmClusterCasters()
 {
@@ -126,27 +121,21 @@ void TerrainSphere(InstanceData instance, uint slot, out float3 centre, out floa
     radius = sphere.w;
 }
 
-// A cluster's bounds in world space: its own sphere where the slot's bounds hold it (kVsmChangesBounds), else its
-// group's, through its instance's transform.
-void ClusterSphere(InstanceData instance, uint slot, ClusterSlotData slotData, ClusterGroupData group,
-                   out float3 centre, out float radius)
+// A cluster's bounds in world space: its own sphere (slots::kClusterSlotSpheres, written with its slot) where it is
+// tighter than its group's (which bounds all of the group's clusters: several times wider), through its instance's
+// transform.
+void ClusterSphere(InstanceData instance, uint slot, ClusterGroupData group, out float3 centre, out float radius)
 {
-    float3 c = group.center;
-    float r = group.radius;
+    float4 sphere = float4(group.center, group.radius);
     if (g.bounds != kInvalidIndex && slot < g.slotCapacity)
     {
-        StructuredBuffer<uint4> bounds = ResourceDescriptorHeap[g.bounds];
-        uint4 b = bounds[slot];
-        if (b.x == slotData.group && b.y == slot - group.firstSlot)
-        {
-            float3 offset = float3(SnormHalf(b.z & 0xFFFFu), SnormHalf(b.z >> 16u), SnormHalf(b.w & 0xFFFFu));
-            c = group.center + offset * group.radius;
-            r = (float(b.w >> 16u) / 65535.0f + kVsmBoundsSlack) * group.radius;
-        }
+        StructuredBuffer<float4> spheres = ResourceDescriptorHeap[g.bounds];
+        float4 own = spheres[slot];
+        sphere = own.w < sphere.w ? own : sphere;
     }
-    float4 p = float4(c, 1.0f);
+    float4 p = float4(sphere.xyz, 1.0f);
     centre = float3(dot(instance.objectToWorld0, p), dot(instance.objectToWorld1, p), dot(instance.objectToWorld2, p));
-    radius = r * InstanceScale(instance);
+    radius = sphere.w * InstanceScale(instance);
 }
 
 #endif

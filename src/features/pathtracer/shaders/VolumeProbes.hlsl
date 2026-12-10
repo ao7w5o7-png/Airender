@@ -54,6 +54,7 @@ float VolumeAoSample(VolumeMarchData v, float3 uvw)
 #define AIR_PT_PROBE 1
 #include "VolumeShadowHooks.hlsli"
 #include "Integrator.hlsli"
+#include "IntegratorFrame.hlsli"
 #include "VolumeProbes.hlsli"
 
 // The volume's occlusion at x, as VolumeMarch.hlsli reads it.
@@ -77,27 +78,8 @@ void Main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     StructuredBuffer<VolumeMarchData> volumes = ResourceDescriptorHeap[g.volumes];
     VolumeMarchData v = volumes[probe / kVolumeProbes];
 
-    IntegratorParams params;
-    params.sky = f.sky;
-    params.clouds = f.clouds;
-    params.volumeCount = f.volumeCount;
-    params.volumeTable = f.volumeTable;
-    params.textureSets = f.textureSets;
-    gTextureSets = f.textureSets;
-    params.textureSeed = f.frameIndex;
-    params.coatModel = f.coatModel;
-    params.subsurfaceModel = f.subsurfaceModel;
-    gNeuralCoat = f.neuralCoat;
-    params.lightCount = f.lightCount;
-    params.maxBounces = f.maxBounces;
+    IntegratorParams params = FrameIntegratorParams(f);
     params.flags = (f.flags & (kFlagFurnace | kFlagNoNee)) | kFlagProbe;
-    params.lightTreeBounces = f.lightTreeBounces;
-    params.cloudEvents = f.cloudEvents;
-    params.volumeEvents = f.volumeEvents;
-    params.nrcSpread = 0.0f;
-    params.nrcSlot = 0u;
-    params.nrcRecords = 0u;
-    params.regularization = f.regularization;
     params.pixelSpread = 0.0f;
 
     uint local = probe % kVolumeProbes;

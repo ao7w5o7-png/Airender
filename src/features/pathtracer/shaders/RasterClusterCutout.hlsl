@@ -4,7 +4,7 @@
 
 #include "RasterAccess.hlsli"
 
-// RasterClusters.hlsl's outputs, in their order: the triangle's texture coordinates and material, so that the test
+// RasterClusters.hlsli's outputs, in their order: the triangle's texture coordinates and material, so that the test
 // reads no cluster data (the geometry pool is not in a pixel shader's state).
 struct RasterClusterCutoutInput
 {

@@ -50,8 +50,10 @@ public:
     PrimaryRaster& operator=(const PrimaryRaster&) = delete;
 
     void Initialize(const std::filesystem::path& shaderDir);
-    // The device rasterizes the scene: its meshes, and its clustered meshes with mesh shaders.
+    // The device rasterizes the scene: its meshes, and its clustered meshes, terrain and sea with mesh shaders.
     bool IsAvailable(const renderer::GpuScene& scene) const;
+    // The device rasterizes any scene's (IsAvailable for a scene with clustered meshes).
+    bool IsAvailable() const;
 
     struct Output
     {
@@ -72,6 +74,9 @@ public:
     static void DeclareReads(rdg::PassBuilder& builder, const Output& output);
 
 private:
+    bool MeshesAvailable() const;
+    bool ClustersAvailable() const; // with mesh shaders
+
     struct InstanceInfo
     {
         hlsl::float3 lo; // world box, in the description's coordinates (mDescriptionToGpu moves it to the GPU's)
@@ -108,9 +113,12 @@ private:
     renderer::LazyGraphicsPipeline mShadowInstances;
     renderer::LazyGraphicsPipeline mShadowInstancesCutout;
     renderer::LazyGraphicsPipeline mShadowClusters;
-    // The clusters of cutout materials (kClusterCutout), drawn by a second dispatch over the same lists with the alpha
-    // test, where the scene has any (mClusterCutouts).
+    // The camera's clusters through the pixel shader with the alpha test, where the scene has cutouts
+    // (mClusterCutouts).
     renderer::LazyGraphicsPipeline mVisibilityClustersCutout;
+    // The camera's clusters that split in halves (kClusterHalves, RasterClusterHalves.hlsl): two thread groups each.
+    renderer::LazyGraphicsPipeline mVisibilityHalves;
+    renderer::LazyGraphicsPipeline mVisibilityHalvesCutout;
     // The mesh instances' meshlets (RasterMeshlets.hlsl): opaque, and cutouts with the alpha test.
     renderer::LazyGraphicsPipeline mVisibilityMeshlets;
     renderer::LazyGraphicsPipeline mVisibilityMeshletsCutout;

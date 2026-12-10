@@ -37,6 +37,7 @@
 // dynamics' steps alone (DynamicScene runs these passes after them), and every frame ends with the graphics queue
 // waiting for the compute queue (RenderGraph).
 
+#include "TemplateSurface.h"
 #include "air/rdg/RenderGraph.h"
 #include "air/renderer/Scene.h"
 #include "air/renderer/ShaderLoader.h"
@@ -107,6 +108,10 @@ public:
     const TerrainStats& GetStats() const { return mStats; }
     // Pages or nodes the cut wanted and did not get yet (the next frames bring them).
     bool IsStreaming() const { return mStats.pagesWanted > 0 || mNodesWanted; }
+    // Bumped in every frame that brings height pages into the pool (the sea's depth map is baked from them,
+    // slots::kTerrainPagePool).
+    u64 PagesVersion() const { return mPagesVersion; }
+    const Terrain& GetTerrain() const { return *mTerrain; }
 
 private:
     struct Pipelines
@@ -127,10 +132,6 @@ private:
     // The virtual texture's windows for this camera and the tiles to bake (mBakeTiles), their pages made resident.
     void PlanBake(const FrameContext& context, bool first);
     void CreateVirtualTexture(const SceneDesc& desc);
-    u32& SlotOf(const TerrainNode& node)
-    {
-        return mSlotOf[node.level][size_t(node.z) * mTerrain->NodesPerSide(node.level) + node.x];
-    }
 
     rhi::Device& mDevice;
     std::shared_ptr<const Terrain> mTerrain;
@@ -147,34 +148,19 @@ private:
     ClusterScene* mClusters = nullptr;
     // The clustered meshes, whose memory-driven scale the terrain cuts at and reports its fill to (none: its own).
     ClusterScene* mLodShare = nullptr;
-    rhi::AccelStructHandle mTlas;
-    u32 mTlasCount = 0;
+    std::unique_ptr<SurfaceTlas> mOwnTlas; // building the TLAS itself
     // The render origin in the description's coordinates (the instance's transform is its negation), and the
-    // InstanceData to write after it moved; building the TLAS, the regular instances' moves to write too.
+    // InstanceData to write after it moved.
     WorldPosition mOrigin;
     rhi::BufferHandle mSceneInstances;
     bool mInstanceMoved = false;
     u64 mMovedFrame = 0;
-    std::vector<gpu::InstanceData> mRegularData;
-    std::vector<u8> mRegularMoves;
-    std::vector<std::pair<u32, u32>> mRegularRanges;
 
-    // GPU resources.
-    rhi::BufferHandle mPagePool;        // ByteAddressBuffer: pages of kTerrainPageBytes
-    rhi::BufferHandle mPageTable;       // StructuredBuffer<uint>: per page, its place in the pool or kTerrainNoPage
-    rhi::BufferHandle mInfo;            // ByteAddressBuffer: TerrainHeader, the templates' triangles, a word per slot
-    rhi::BufferHandle mVertexPool;      // ByteAddressBuffer: kTerrainNodeVertices TerrainVertex per slot
-    rhi::BufferHandle mTemplateIndices; // host-visible: the templates' triangles, which their build reads
-    rhi::BufferHandle mTemplates;       // the cluster templates, mTemplateStride apart
-    rhi::BufferHandle mClasPool;        // a CLAS per slot, mClasStride apart
-    rhi::BufferHandle mBlas;            // the cluster BLAS
-    rhi::BufferHandle mScratch;         // the cluster operations'
-    rhi::BufferHandle mRegularDescs;    // building the TLAS itself: every TLAS instance
-    rhi::BufferHandle mTlasScratch;
-    rhi::BufferHandle mTlasToken;
-    rhi::BufferHandle mDrawList;  // StructuredBuffer<uint2>: the cut's (instance, slot) for raster views
-    rhi::BufferHandle mDrawCount; // StructuredBuffer<uint>: [0]
-    u32 mBoundsOffset = 0;        // the slots' spheres in the info buffer
+    // GPU resources: the pages, and the cut's clusters (TemplateSurface: the info buffer, the vertex pool, the
+    // templates, the CLAS, the cluster BLAS and the raster views' draw list).
+    rhi::BufferHandle mPagePool;  // ByteAddressBuffer: pages of kTerrainPageBytes
+    rhi::BufferHandle mPageTable; // StructuredBuffer<uint>: per page, its place in the pool or kTerrainNoPage
+    std::unique_ptr<TemplateSurface> mSurface;
     // The virtual texture (none: the plain material): its levels, and the layers it is baked from.
     rhi::TextureHandle mVtColor;
     rhi::TextureHandle mVtNormal;
@@ -183,13 +169,6 @@ private:
     std::vector<std::array<i32, 2>> mVtWindows; // per level, its window's first texel (kTerrainNoWindow: none yet)
     std::vector<std::array<u32, 2>> mBakeTiles; // this frame's
     std::vector<std::array<u32, 2>> mBakeLevel; // PlanBake's, of one level
-    u64 mTemplateStride = 0;
-    u64 mClasStride = 0;
-    u64 mBlasBytes = 0;
-    std::array<u32, gpu::kTerrainTemplates> mTemplateTriangles{};
-    std::array<u32, gpu::kTerrainTemplates> mTemplateVertices{};
-    std::vector<u8> mTemplateBytes; // kTerrainTemplates * kTerrainTemplateBytes, the info buffer's
-
     // Pages: per mip its first page, per page its place in the pool, per place its page and the frame it was used.
     std::vector<u32> mPageBase;
     std::vector<u32> mPageSlot;
@@ -199,25 +178,8 @@ private:
     u32 mPoolHand = 0; // the clock's hand looking for a place to evict
     u32 mPageBudget = 0;
     u32 mPagesUsed = 0; // places this frame's cut used
+    u64 mPagesVersion = 0;
 
-    // Slots: per level, per node, its slot (~0u: none); per slot its node, word and the frame it was in the cut.
-    std::vector<std::vector<u32>> mSlotOf;
-    std::vector<TerrainNode> mSlotNode;
-    std::vector<u32> mSlotWord;
-    std::vector<hlsl::float4> mSlotBounds;
-    std::vector<u64> mSlotFrame;
-    std::vector<u32> mFreeSlots;
-    // The slots resting (TerrainScene.h's top), in the order they were freed: a ring of maxNodes from mRestingHead.
-    struct RestingSlot
-    {
-        u32 slot = 0;
-        u64 frame = 0; // freed in
-    };
-    std::vector<RestingSlot> mResting;
-    u32 mRestingHead = 0;
-    u32 mRestingCount = 0;
-    std::vector<u32> mCutSlots; // the cut's
-    u32 mSlotHigh = 0;          // slots below this have been used
     TerrainCut mCut;
 
     // A frame's work, kept from frame to frame (cleared, never freed).
@@ -225,10 +187,6 @@ private:
     std::vector<TerrainNode> mEntering;
     std::vector<u32> mEnteringCover; // per entering node, the level of what it replaces (TerrainSlotWord's change)
     std::vector<gpu::TerrainVertexJob> mJobs;
-    std::vector<rhi::InstantiateTemplateArgs> mInstantiate;
-    std::vector<u64> mClasDestinations;
-    std::vector<u64> mClasAddresses;
-    std::vector<std::array<u32, 2>> mDrawEntries;
     u32 mNewNodesAllowed = 0;
     u32 mNodesAllowed = 0;
     bool mNodesWanted = false;
@@ -236,8 +194,6 @@ private:
     gpu::TerrainHeader mHeader{};
     bool mHeaderDirty = true;
     bool mPageTableDirty = true;
-    bool mSlotsDirty = true; // words and bounds
-    bool mTemplatesBuilt = false;
     bool mBuilt = false; // the BLAS
     u64 mFrame = 0;
     float mLodScale = 1.0f;

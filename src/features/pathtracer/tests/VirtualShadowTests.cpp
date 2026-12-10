@@ -78,6 +78,18 @@ bool HasPass(const std::string& graph, std::string_view name)
     return false;
 }
 
+// Whether the pass named reads the resource named (its lines in RenderGraph::DumpText).
+bool PassReads(const std::string& graph, std::string_view pass, std::string_view resource)
+{
+    const size_t at = graph.find("] " + std::string(pass) + " (");
+    if (at == std::string::npos)
+    {
+        return false;
+    }
+    const size_t end = graph.find("\n  [", at);
+    return graph.substr(at, end - at).find("read  " + std::string(resource) + " as") != std::string::npos;
+}
+
 const char* const kVirtualShadowPasses[] = {
     "PathTracer.VirtualShadowMark",     "PathTracer.VirtualShadowUpdate", "PathTracer.VirtualShadowEvict",
     "PathTracer.VirtualShadowAllocate", "PathTracer.VirtualShadowArgs",   "PathTracer.VirtualShadowCull",
@@ -713,8 +725,12 @@ TEST(VirtualShadow_ClustersCastAndInvalidateHeadless)
         {
             EXPECT(HasPass(result.graphText, pass));
         }
-        EXPECT(HasPass(result.graphText, "PathTracer.VirtualShadowBounds"));
         EXPECT(HasPass(result.graphText, "PathTracer.VirtualShadowChanges"));
+        // The culling and the invalidation take the clusters' own spheres from the slot table's (made with a slot).
+        for (const char* pass : {"PathTracer.VirtualShadowChanges", "PathTracer.VirtualShadowCull"})
+        {
+            EXPECT(PassReads(result.graphText, pass, "Clusters.SlotSpheres"));
+        }
         EXPECT(!HasPass(result.graphText, "PathTracer.SunShadows"));
         EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'PathTracer.VirtualShadowChanges'"));
         EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'PathTracer.VirtualShadowDraw'"));

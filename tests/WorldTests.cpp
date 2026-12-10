@@ -220,11 +220,12 @@ u32 CellsWithinReach(const renderer::WorldDesc& world, const renderer::WorldPosi
     return count;
 }
 
-// A scene of a world on the Null device, rendered by the path tracer (in a partitioned TLAS: `partitionedTlas`).
+// A scene of a world on the Null device, rendered by the path tracer (in a partitioned TLAS: `partitionedTlas`; else
+// refit `tlasRefits` times in a row at most).
 struct WorldHarness
 {
     explicit WorldHarness(renderer::SceneDesc desc, std::vector<std::string> features = {"pathtracer"},
-                          bool partitionedTlas = false)
+                          bool partitionedTlas = false, u32 tlasRefits = 0)
         : device(rhi::CreateDevice({.backend = rhi::Backend::Null}))
     {
         world = desc.world;
@@ -233,7 +234,8 @@ struct WorldHarness
         scene = std::make_unique<renderer::Scene>(*device, std::move(desc),
                                                   renderer::ClusterSettings{.geometryBytes = 8u << 20,
                                                                             .clasBytes = 8u << 20,
-                                                                            .partitionedTlas = partitionedTlas});
+                                                                            .partitionedTlas = partitionedTlas,
+                                                                            .tlasRefits = tlasRefits});
         runner = std::make_unique<renderer::FrameRunner>(
             *device, tasks,
             renderer::FrameRunnerDesc{.width = 32, .height = 18, .captureCommands = true, .captureGraph = true});
@@ -471,6 +473,29 @@ TEST(World_StreamsAroundTheCameraHeadless)
     h.Settle();
     s = h.scene->GetWorldStats();
     EXPECT(s.totalCellsDropped == dropped && s.cellsLoaded >= CellsWithinReach(*h.world, At(h.camera)));
+}
+
+// A refit keeps which TLAS instances are inactive (rhi::CommandList::BuildTlasFromBuffer): with refits
+// (ClusterSettings::tlasRefits), a frame whose instances came, went or were hidden (it updates instance slots) builds
+// the TLAS anew, and the frames between that only moved the camera refit it.
+TEST(World_InstancesThatComeOrGoBuildTheTlasAnewHeadless)
+{
+    WorldHarness h(BoxWorld(1.0, 1.5f, 3.0f, 4), {"pathtracer"}, false, 8);
+    EXPECT(h.Settle());
+    u32 updates = 0;
+    u32 refits = 0;
+    for (u32 frame = 0; frame < 96; ++frame)
+    {
+        h.camera.position.x += 0.05f;
+        const bool updated = h.Frame();
+        const std::string builds = airtest::TlasBuilds(h.result.commands);
+        EXPECT(builds.size() <= 1);
+        EXPECT(!updated || builds == "B");
+        EXPECT((builds == "R") == h.scene->GetClusterStats().tlasRefit);
+        updates += updated ? 1u : 0u;
+        refits += builds == "R" ? 1u : 0u;
+    }
+    EXPECT(updates > 0 && refits > 0);
 }
 
 // A slot an instance gave back is kept from others for ClusterScene::kSlotQuarantine frames (the histories that name

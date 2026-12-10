@@ -15,11 +15,15 @@ uint Pcg(uint v)
     return (word >> 22u) ^ word;
 }
 
-// Uniform float in [0, 1).
+// Uniform float in [0, 1), the next of the sequence `seed` holds (PCG32, O'Neill 2014): the state steps by Pcg's LCG,
+// whose one cycle holds every 32-bit state, and the number is Pcg's output of that step. A state that was the previous
+// number's hash instead followed the cycles of a random permutation, and some are short: a seed of `ocean`'s white
+// furnace came back after 21 numbers (Sampling_RandomNumbersFollowOneCycle).
 float Rand(AIR_INOUT(uint) seed)
 {
-    seed = Pcg(seed);
-    return float(seed >> 8) * (1.0f / 16777216.0f);
+    uint value = Pcg(seed);
+    seed = seed * 747796405u + 2891336453u;
+    return float(value >> 8) * (1.0f / 16777216.0f);
 }
 
 // Two and three uniforms, drawn in order. float2(Rand(seed), Rand(seed)) is not: C++ leaves the

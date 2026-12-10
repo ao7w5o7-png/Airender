@@ -383,7 +383,7 @@ Image RenderVolumeMarchReference(const renderer::SceneDesc& scene, const rendere
                     for (u32 s = 0; s < spp; ++s)
                     {
                         Kernel::PathSample sample = kernel.TracePath(camera.position, d, params, seed);
-                        kernel.AddAerialPerspective(params, d, sample);
+                        kernel.AddAerialPerspective(params, camera.position, d, sample, seed);
                         total += sample.radiance;
                         if (s == 0 && sample.hit)
                         {

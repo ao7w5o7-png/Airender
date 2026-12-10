@@ -1,5 +1,15 @@
 # Shared warning / sanitizer settings applied through air_target_defaults().
 
+# Release builds keep their optimizations and also write a PDB next to each executable, so that a crash dump of a
+# release run (docs/architecture.md §9.3) shows functions, source lines and locals. /OPT:REF and /OPT:ICF are what
+# the linker does without /DEBUG. (C, enabled later for mimalloc and ufbx, keeps public symbols only.)
+if(MSVC)
+    string(APPEND CMAKE_CXX_FLAGS_RELEASE " /Zi")
+    foreach(kind EXE SHARED MODULE)
+        string(APPEND CMAKE_${kind}_LINKER_FLAGS_RELEASE " /DEBUG /OPT:REF /OPT:ICF")
+    endforeach()
+endif()
+
 function(air_target_defaults target)
     if(MSVC)
         target_compile_options(${target} PRIVATE /W4 /permissive- /Zc:__cplusplus /utf-8 /MP)

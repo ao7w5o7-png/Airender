@@ -9,7 +9,11 @@
 #include "PathTracerShared.h"
 #include "ReSTIRShared.h"
 
+// A shader with push constants of its own that hold the same fields declares `g` and defines this first
+// (IndirectCommon.hlsli).
+#ifndef AIR_PT_RESTIR_CONSTANTS_DECLARED
 [[vk::push_constant]] ConstantBuffer<ReSTIRConstants> g : register(b0);
+#endif
 
 #include "SceneAccess.hlsli"
 
@@ -22,7 +26,7 @@ HitInfo TraceClosest(float3 origin, float3 direction, uint bounce)
     ray.TMin = 0.0f;
     ray.TMax = 1e30f;
     AIR_RAYQUERY(RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES) query;
-    query.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, ray);
+    query.TraceRayInline(scene, AIR_PT_RAY_FLAGS, 0xFF, ray);
     while (query.Proceed())
     {
         if (CandidateIsSolid(query.CandidateType(), query.CandidateInstanceID(),
@@ -43,6 +47,7 @@ HitInfo TraceClosest(float3 origin, float3 direction, uint bounce)
 
 #define AIR_PT_GRASS 1 // the primary hits may be grass blades (GrassShared.h)
 #include "Integrator.hlsli"
+#include "IntegratorFrame.hlsli"
 
 AIR_CONST float kNormalThreshold = 0.5f;   // cosine between the normals of surfaces that share samples
 AIR_CONST float kDistanceThreshold = 0.1f; // relative difference of their distances to the eye
@@ -55,27 +60,7 @@ FrameData LoadFrame()
 
 IntegratorParams MakeParams(FrameData f)
 {
-    IntegratorParams params;
-    params.sky = f.sky;
-    params.clouds = f.clouds;
-    params.volumeCount = f.volumeCount;
-    params.volumeTable = f.volumeTable;
-    params.textureSets = f.textureSets;
-    gTextureSets = f.textureSets;
-    params.textureSeed = f.frameIndex;
-    params.coatModel = f.coatModel;
-    params.subsurfaceModel = f.subsurfaceModel;
-    gNeuralCoat = f.neuralCoat;
-    params.lightCount = f.lightCount;
-    params.maxBounces = f.maxBounces;
-    params.flags = f.flags;
-    params.lightTreeBounces = f.lightTreeBounces;
-    params.cloudEvents = f.cloudEvents;
-    params.volumeEvents = f.volumeEvents;
-    params.nrcSpread = 0.0f; // ReSTIR's paths do not end in the radiance cache
-    params.nrcSlot = 0u;
-    params.nrcRecords = 0u;
-    params.regularization = f.regularization;
+    IntegratorParams params = FrameIntegratorParams(f);
     params.pixelSpread = 0.0f; // ReSTIR reads the first surface as Trace stored it
     return params;
 }
@@ -116,6 +101,35 @@ bool RoughAtLeast(PrimaryHit h, float minRoughness, float minMetalRoughness)
 {
     return DecodeRoughness(h.normalAndRoughness) >=
            lerp(minRoughness, minMetalRoughness, saturate(f16tof32(h.metallic)));
+}
+
+// --- The reconnection shift of the GI's reuse (ReSTIRGI.hlsli, IndirectReuse.hlsl) ---------------
+
+AIR_CONST float kGiMinRoughness = 0.25f;      // perceptual roughness of a dielectric x1 or x2 for the shift
+AIR_CONST float kGiMinMetalRoughness = 0.55f; // of a metal
+
+// Whether a vertex is rough enough for the shift (a smoother one keeps its samples).
+bool RoughEnough(float roughness, float metallic)
+{
+    return roughness >= lerp(kGiMinRoughness, kGiMinMetalRoughness, saturate(metallic));
+}
+
+// The shift's Jacobian between receivers a and b at x2 (its cosine towards each over the squared distance)
+// may differ by this factor at most, either way (Ouyang et al. 2021).
+AIR_CONST float kGiMaxJacobian = 10.0f;
+
+// ReSTIRGI.hlsli's ShiftStable for an x2 given by its point and normal (n2): whether the shift moves a sample
+// between receivers at a and b, x2 not so close to one of them that its geometry term there dwarfs the other's.
+// Symmetric and fixed by the surfaces.
+bool ShiftStableAt(float3 a, float3 b, float3 x2, float3 n2)
+{
+    float3 toA = a - x2;
+    float3 toB = b - x2;
+    float da2 = dot(toA, toA);
+    float db2 = dot(toB, toB);
+    float ga = max(dot(toA, n2), 0.0f) * rsqrt(max(da2, 1e-12f)) / max(da2, 1e-12f);
+    float gb = max(dot(toB, n2), 0.0f) * rsqrt(max(db2, 1e-12f)) / max(db2, 1e-12f);
+    return ga <= kGiMaxJacobian * gb && gb <= kGiMaxJacobian * ga;
 }
 
 // --- Receivers and light samples -----------------------------------------------------------------

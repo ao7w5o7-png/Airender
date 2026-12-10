@@ -11,8 +11,8 @@
 //   directions (RWTexture2D<uint>, PackDirection).
 
 #include "SsrCommon.hlsli"
+#include "air/renderer/shader/ScreenMarch.hlsli"
 
-static const uint kRefineSteps = 5u;
 static const float kEdgeFade = 0.05f; // of the image's height: hits fade to the fallback towards the border
 
 [numthreads(8, 8, 1)]
@@ -55,79 +55,21 @@ void Main(uint3 id : SV_DispatchThreadID)
     float3 radiance = fallback;
     float distance = kSsrFarHit;
 
-    // The segment on screen: from a pixel's footprint off the surface to the near plane or far away, clipped to
-    // the image and to the reach.
+    // The march over the depth buffer (ScreenMarch.hlsli): from a pixel's footprint off the surface.
     float2 size = float2(f.width, f.height);
     float3 origin = p + n * PixelFootprint(f, z);
-    float3 p0 = CameraProject(f.camera, origin, size);
-    float dz = dot(direction, f.camera.forward.xyz);
-    float tMax = 1000.0f;
-    const float kNear = 0.01f;
-    if (dz < 0.0f)
-    {
-        tMax = min(tMax, (p0.z - kNear) / -dz);
-    }
-    float3 p1 = CameraProject(f.camera, origin + direction * tMax, size);
-    float2 delta = p1.xy - p0.xy;
-    float s1 = 1.0f;
-    float length2 = length(delta);
-    float reach = f.reach * size.x;
-    if (length2 > reach)
-    {
-        s1 = reach / length2;
-    }
-    float2 dInv = 1.0f / select(abs(delta) > 1e-6f, delta, 1e-6f);
-    float2 tExit = max(-p0.xy * dInv, (size - p0.xy) * dInv);
-    s1 = min(s1, min(tExit.x, tExit.y));
-    float invZ0 = 1.0f / p0.z;
-    float invZ1 = 1.0f / p1.z;
+    ScreenCamera camera;
+    camera.position = f.camera.position;
+    camera.forward = f.camera.forward;
+    camera.right = f.camera.right;
+    camera.up = f.camera.up;
     float jitter = Rand(seed);
-    uint steps = max(f.steps, 1u);
-    float sFree = 0.0f;
-    bool hit = false;
-    float sHit = 0.0f;
-    for (uint i = 1u; i <= steps && s1 > 0.0f; ++i)
+    ScreenRay ray = MarchScreen(camera, depth, origin, direction, pixel, size, f.steps, f.reach, f.thickness,
+                                kSsrSkyDepth, jitter);
+    if (ray.hit)
     {
-        float u = (float(i) - 1.0f + jitter) / float(steps);
-        float s = s1 * u * u;
-        uint2 texel = uint2(clamp(p0.xy + delta * s, 0.0f, size - 1.0f));
-        if (all(texel == pixel))
-        {
-            sFree = s;
-            continue;
-        }
-        float rayZ = 1.0f / lerp(invZ0, invZ1, s);
-        float sceneZ = depth.Load(int3(texel, 0));
-        if (rayZ > sceneZ && IsSurface(sceneZ))
-        {
-            hit = rayZ - sceneZ < f.thickness * sceneZ;
-            sHit = s;
-            break; // a hit, or behind something the depth buffer cannot see past: unknown
-        }
-        sFree = s;
-    }
-    if (hit)
-    {
-        // Bisection between the last free step and the hit.
-        float lo = sFree;
-        float hi = sHit;
-        for (uint k = 0u; k < kRefineSteps; ++k)
-        {
-            float mid = 0.5f * (lo + hi);
-            uint2 texel = uint2(clamp(p0.xy + delta * mid, 0.0f, size - 1.0f));
-            float rayZ = 1.0f / lerp(invZ0, invZ1, mid);
-            float sceneZ = depth.Load(int3(texel, 0));
-            if (rayZ > sceneZ && IsSurface(sceneZ))
-            {
-                hi = mid;
-            }
-            else
-            {
-                lo = mid;
-            }
-        }
-        float2 xy = clamp(p0.xy + delta * hi, 0.0f, size - 1.0f);
-        uint2 texel = uint2(xy);
+        float2 xy = ray.position;
+        uint2 texel = ray.texel;
         float sceneZ = depth.Load(int3(texel, 0));
         float3 hitView;
         float3 hitPoint = PixelPosition(f, texel, sceneZ, hitView);
@@ -142,8 +84,7 @@ void Main(uint3 id : SV_DispatchThreadID)
                 shown -= emission.Load(int3(texel, 0)).xyz;
             }
             float3 surfaceLight = max(shown, 0.0f) / max(f.exposure, 1e-12f);
-            float border = min(min(xy.x, size.x - xy.x), min(xy.y, size.y - xy.y));
-            float edge = saturate(border / (kEdgeFade * size.y));
+            float edge = ScreenBorderFade(xy, size, kEdgeFade);
             radiance = lerp(fallback, surfaceLight, edge);
             distance = edge > 0.5f ? length(hitPoint - p) : kSsrFarHit;
         }

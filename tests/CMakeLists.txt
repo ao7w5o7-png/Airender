@@ -5,6 +5,7 @@ add_executable(air_tests
     CoreTests.cpp
     MemoryTests.cpp
     CrashContextTests.cpp
+    CrashHandlerTests.cpp
     TaskSystemTests.cpp
     GpuMemoryTests.cpp
     RenderGraphTests.cpp
@@ -35,6 +36,7 @@ add_executable(air_tests
     VolumeBricksTests.cpp
     MlpTests.cpp
     TerrainTests.cpp
+    OceanTests.cpp
     ${feature_tests}
 )
 target_include_directories(air_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -46,6 +48,20 @@ air_use_engine_allocator(air_tests)
 air_target_d3d12_runtime(air_tests)
 air_target_ntc_runtime(air_tests)
 add_test(NAME air_tests COMMAND air_tests)
+
+# A process that crashes on purpose, and a DLL that crashes in its loader notifications: CrashHandlerTests.cpp checks
+# the dumps the crash handler writes for them (docs/architecture.md §9.3).
+if(WIN32)
+    add_executable(air_crash_probe CrashProbe.cpp)
+    target_link_libraries(air_crash_probe PRIVATE air_core)
+    air_target_defaults(air_crash_probe)
+    air_use_engine_allocator(air_crash_probe)
+    add_library(air_crash_probe_dll MODULE CrashProbeDll.cpp)
+    air_target_defaults(air_crash_probe_dll)
+    add_dependencies(air_tests air_crash_probe air_crash_probe_dll)
+    target_compile_definitions(air_tests PRIVATE AIR_CRASH_PROBE="$<TARGET_FILE:air_crash_probe>"
+                                                 AIR_CRASH_PROBE_DLL="$<TARGET_FILE:air_crash_probe_dll>")
+endif()
 
 # The editor UI runs headless on the Null device (no window, no ImGui backends).
 if(TARGET air_editor_ui)

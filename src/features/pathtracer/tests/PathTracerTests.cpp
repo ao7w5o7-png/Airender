@@ -128,12 +128,14 @@ TEST(PathTracer_WritesGuidesForDenoisers)
 TEST(PathTracer_DebugViewsAndFurnaceRun)
 {
     Headless h({"pathtracer", "tonemap"});
-    for (int view = 0; view < 23; ++view) // every view: clustered meshes' 18 - 20, shadow pages 21, alpha tests 22
+    // Every view: clustered meshes' 18 - 20, shadow pages 21, alpha tests 22, the hybrid's 23 - 25, the traced
+    // indirect light's 26 - 28, water's 29 - 30 (black without water), the sea's 31 - 32.
+    for (int view = 0; view < 33; ++view)
     {
         EXPECT(h.runner->SetParameter("pathtracer.debugView", std::to_string(view)));
         EXPECT(h.Frame().validationErrors.empty());
     }
-    EXPECT(!h.runner->SetParameter("pathtracer.debugView", "23"));
+    EXPECT(!h.runner->SetParameter("pathtracer.debugView", "33")); // past the sea's views (31 - 32)
     EXPECT(h.runner->SetParameter("pathtracer.furnace", "true"));
     EXPECT(h.runner->SetParameter("pathtracer.accumulate", "false"));
     EXPECT(h.Frame().validationErrors.empty());

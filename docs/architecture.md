@@ -691,7 +691,11 @@ standard containers in one (`deallocate` does nothing: the arena frees everythin
   slots' entries from frame to frame (`Clear()` unsets them), the D3D12 backend keeps a command list's
   pass names with the pooled list object, `Submit` uses lists of the calling thread, `Barriers()`
   translates on the stack, the crash context (§9.3) keeps a ring of submissions and stores every pass
-  name once, and the union of the features' consumed slots is rebuilt only when it changes.
+  name once, and the union of the features' consumed slots is rebuilt only when it changes. Cluster streaming
+  (§8.22) keeps its CLAS builds' lists, its groups' CLAS sizes in one array by slot and, in its `RangeAllocator`s,
+  the nodes of the free ranges it erased for the next it inserts; the virtual shadow maps make their cache keys in a
+  kept vector (with `--profile`, the Zorah flight at 30 m/s allocated 1870 times a frame and 5967 in its busiest
+  streaming frames, now 457 and 520; without it 155).
 - Formatting text costs allocations: the command stream (`SetCommandCapture`), graph dumps
   (`FrameRunnerDesc::captureGraph`, or `FrameRunner::RequestGraphDump()` for one frame) and the profile
   (`--profile`) are only made when asked for.
@@ -818,6 +822,18 @@ The graph schedules it in `Compile()`:
    therefore come after this frame's compute work, and its compute passes after the fork.
 6. **Memory**: a transient touched by an async pass shares memory only with transients the waits
    order it against (§4.3).
+
+7. **Submission order**: batches are submitted in declaration order and wait only for earlier
+   ones, so no queue ever waits for a fence value that is not submitted yet (the GPU would hang
+   there); the Null device reports such a wait (`RenderGraph_NullDeviceReportsWaitsOnUnsubmittedFences`,
+   `RenderGraph_HybridScheduleWaitsOnlyForSubmittedWork`).
+
+Under GPU-based validation (`--gpu-validation`) the D3D12 device turns the debug layer's
+synchronized command queue validation off. With it, the debug layer waited forever inside
+`ExecuteCommandLists` on the hybrid frame's one graphics submission (§8.34, sponza at 960 x 540:
+18 passes; every queue wait named a fence value already submitted, and the frame passed with the
+hybrid's passes on the compute queue), and validated a frame in minutes that takes seconds without
+it. Cross-queue states stay checked by the rules above and the Null device.
 
 `DumpText()` prints the schedule under `Submissions:`, one line per submission, e.g.
 `(0) Graphics: fork`, `(1) Graphics: [0] [1]`, `(2) Compute: [2], waits for (0)`,
@@ -1011,6 +1027,12 @@ differ.
   whatever the light count; the alias decision uses its own random number, so the selection
   probability is exactly `probability`, as MIS assumes. A light tree can choose instead (§8.6).
   Russian roulette from the third bounce ends paths without bias; `maxBounces` (32) is a cap only.
+- **Random numbers** (`Sampling.hlsli`): a pixel's sequence starts from a hash of its position and the frame (`Pcg`,
+  Jarzynski and Olano's PCG hash, 2020), and `Rand` steps it as PCG32 does (O'Neill 2014): the state by the LCG, whose
+  one cycle holds every 32-bit state, the number the hash's output of that step. The state was once the previous
+  number's hash, a random permutation's cycles, some of them short: a seed of `ocean`'s white furnace came back after 21
+  numbers, the walk it drew in the sea repeated every 7 events, and the coloured medium's weights grew until they
+  overflowed (one non-finite pixel in 512 frames; `Sampling_RandomNumbersFollowOneCycle`).
 - **Path regularization** (`pathtracer.regularize`, `regularizeShare`; `Regularize`; Kaplanyan and
   Dachsbacher 2013): a vertex after the first is at least `regularizeShare` (0.25) times as rough as the
   roughest vertex before it (a diffuse bounce counts as roughness 1). Light that only a narrow glossy lobe
@@ -1488,14 +1510,37 @@ and the editor's Scene panel edits it.
   keeps the sun as its MIS-weighted emission. The furnace replaces the sky with a uniform white one
   and switches the sun off.
 - **Aerial perspective**: the same ray march, stopped at 32 distances (quadratically spaced up to
-  100 km, the first at 104 m), fills two 32 x 64 x 32 RGBA16F tables over the sky table's
-  directions: the light the air scatters towards the viewer over that distance and its
-  transmittance (spectral, turned into RGB as the factor by which it changes sunlight's colour).
-  What a camera ray sees on its surface becomes `inscatter + transmittance * radiance`
-  (`AddAerialPerspective`; ReSTIR's light at that surface gets the same transmittance), and so does
-  everything a ray sees on the clouds (§8.10); the sky table includes the air already. Segments
-  between surfaces of the scene are taken as clear. The GPU samples the tables with hardware
-  filtering (linear clamp), the CPU reference emulates it (half-float texels, 8-bit weights).
+  100 km, the first at 104 m), fills three 32 x 64 x 32 RGBA16F tables over the sky table's
+  directions: the light the air scatters towards the viewer over that distance, the part of it
+  scattered more than once (the light of the sky the air scatters again: the march's multiple
+  scattering term), and its transmittance (spectral, turned into RGB as the factor by which it
+  changes sunlight's colour). Closer than the first slice the light and the extinction grow in
+  proportion to the distance (read between slices spaced by the distance's square root, 10 m of air
+  had 3.2 times its light, 1 m 10 times). What a camera ray sees on its surface becomes
+  `inscatter + transmittance * radiance` (`AddAerialPerspective`; ReSTIR's light at that surface gets
+  the same transmittance), and so does everything a ray sees on the clouds (§8.10); the sky table
+  includes the air already. Segments between surfaces of the scene are taken as clear. The GPU
+  samples the tables with hardware filtering (linear clamp), the CPU reference emulates it
+  (half-float texels, 8-bit weights).
+- **Where the air is lit** (`pathtracer.airShadows`, on; `aircli reference --air-shadows 0|1`): the
+  tables take every point of the air as seeing the sun and the sky, so a sealed room glowed with the
+  air's light, and eye adaptation brought it out (a fog in a hollow of sponza's wall, a haze in its
+  arcades). The light splits into the sun's, scattered once (the whole less the multiple part), and
+  the sky's (the multiple part), and each counts where its light reaches (`LitAerialPerspective`):
+  a point along the camera ray, drawn as the air in front of it lets the light through (density
+  exp(-tau t / d) over the segment's length d, tau its mean optical depth), traces a ray to a point
+  of the sun's disc (through the clouds' and the real-time volumes' shadows, as a surface's sun) and
+  one to the sky (cosine-distributed about the zenith); the air's light is `sun * V_sun + sky *
+  V_sky`. Unbiased for the segment's mean visibilities if the air along it is uniform, exact where
+  either is everywhere 0 or 1: open air keeps the tables' light bit for bit, a sealed room has none.
+  The kernel's camera rays (both kernels, the water kernel's too, and through it the CPU reference)
+  take it. The other segments of the paths have no air; the air the volume march lays in front of
+  its volumes (§8.13) and the clouds' (the layer, the walked clouds: kilometres of open air, §8.10,
+  §8.19) keep the tables' light. A frame of the hybrid's own (§8.34) leaves the air out of its
+  surfaces' pass and adds it with the sun's light, its rays traced in cells (below, §8.34). The
+  passes that take the air out of the frame's light again (the reflections' screen hits, §8.35;
+  probe_gi's surfaces, §8.21) read what was added: `PathTracer.AirLight` (`slots::kAirLight`, exposed;
+  a of 0, the water kernel's pixels in a frame of the hybrid's own: the tables' light).
 
 Validation:
 
@@ -1513,10 +1558,35 @@ Validation:
   atmosphere the air's light is the sky's within 1% (2% near the sun and 3% at the zenith, where the
   table's texels are wide); 10 km along the ground let through exp(-optical depth) in green (within
   0.03), red more than blue; the air's light grows with distance.
+- `Sky_AerialLightSplitsIntoTheSunsAndTheSkys`: the sun's and the sky's parts are not negative and
+  add up to the whole (the sky's share over a set of views: 40% with the sun 60 degrees high, where
+  the views across the sunlight see Rayleigh's weakest single scattering, 6% at 5 degrees); below the
+  first slice the light and the extinction grow in proportion to the distance.
+- `Integrator_AirInASealedRoomIsDark` / `Integrator_OpenAirKeepsTheTablesLight`: under a physical sky
+  a closed black room is black where the air is lit (its air glows without), and open air over a
+  black ground keeps the tables' light bit for bit.
+- The air where it is lit, in the editor's chain (`pathtracer,dlss,exposure,tonemap`, the hybrid's own
+  frame, 1920 x 1080 at render scale 0.667, 120 frames): the hollow in sponza's wall (`--camera
+  -7.908,8.553,6.943,2.088,8.286,7.002,57.3`), where eye adaptation brought out a blue fog, is black
+  (the CPU reference: 0 in every pixel, against the fog's 0.0006 without); in sponza's side aisle
+  (`--camera 0,1.7,-4.8,-10,1.9,-4.8,75`) the veil over the shade goes (its thirds 7 - 15% darker in
+  linear values, though eye adaptation opened 0.24 stops); from sponza's own camera the shaded far end
+  is 21% darker, the arcades 1 - 2%; terrain_forest 0.6% darker (1.3% in the middle third, under the
+  canopies). Open air does not change: the mean of 32 real-time frames (960 x 540, the path tracer's
+  output) on sunset -0.001%, terrain_vista -0.04%, coast +0.015% (against the tables' light before
+  the near field's correction, too).
+- GPU against the CPU reference on sponza under a low sun (`--sun 12,215`, 960 x 540, 256 samples per
+  pixel on the CPU, 1024 accumulated frames on the GPU): the means differ by 0.08% (by 0.10% with
+  `airShadows=0`); lighting the air where it is lit takes 3.37% of the image's light on the CPU, 3.35%
+  on the GPU, and in the mean of 32 real-time frames 3.38% in the kernel's and 3.43% in the hybrid's
+  own (§8.34), which lie 1.0% and 2.5% below the reference with the air lit or not (their indirect
+  light under a low sun; the hybrid's 2.3% below its reference before the air was lit).
 - GPU against the CPU reference on `terrain` (160x90): the means differ by 0.023%, by 0.024% with
   ReSTIR DI and GI accumulated.
-- Not modelled yet: the air's light in cloud shadows (crepuscular rays: the tables assume clear
-  sunlight); a viewer far above the scene's altitude (the tables are computed for that altitude);
+- Not modelled yet: the air's light varying along a segment beyond the sun's and the sky's
+  visibility (the scattering and the sunlight's transmittance are taken as uniform over it, the
+  point drawn by its mean optical depth); the real-time volumes' shadows in the air of a frame of the
+  hybrid's own; a viewer far above the scene's altitude (the tables are computed for that altitude);
   the sun's limb darkening.
 
 ### 8.10 Volumetric clouds
@@ -2707,7 +2777,8 @@ does the ray-traced GI's: the frame's mean -0.9% (sponza, RELAX; REBLUR -1.6%), 
     surface without a face around (magenta), now none (the GI's mean 0.92 -> 0.95, Zorah's alike, the
     flicker alike). Each frame a view shows it, the faces its normal faces take the pixel's albedo
     (diffuse plus specular), normal, plane and coverage at 20%, and its **direct light** at 25%: what the view
-    shows of the surface before the GI, without its emission and the air in front (`kGiScreenDirect`). The
+    shows of the surface before the GI, without its emission and the air in front (`kGiScreenDirect`; the air the
+    frame holds, `slots::kAirLight`, where the path tracer counts it only where it is lit, §8.9). The
     voxels need no shadow rays (`VoxelLight` gathers only their indirect light), and their direct light has
     the frame's shadows: the maps of a rasterized first surface, the sun's disc, every emitter. A voxel that
     loses its surface frees its slot; new ones are lit at once (the fresh ring, every frame).
@@ -3463,7 +3534,13 @@ cluster's triangles in shaders).
   million triangles resident (CLAS 2.58 GB, near its pool's 2.5 GiB) of which the last view needed a tenth
   (`neededFill` 0.10), so the next move evicts as it streams; with it 45 million. Loads took 4 frames from start
   to build throughout, and the scale stayed 1. A share of 0.25 hid as much as 0.125 on the 0.25 m move (407
-  against 491 groups) and settled alike.
+  against 491 groups) and settled alike. Flying through Zorah at 0.5 m a frame in the real-time chain (DLSS at
+  render scale 0.667, rasterized first surface, `--profile`), shares 0 / 0.125 / 0.5 took 20.1 / 18.2 / 17.0 ms a
+  frame (p95 30.9 / 25.9 / 21.7, at most 36.2 / 27.7 / 23.9) and loaded 393 / 87 / 15 groups a frame (at most 2351
+  / 440 / 47), 85 / 71 / 35 million triangles resident at the end. Sizing fewer clusters a frame
+  (`kMaxSizingPerFrame` 4096 instead of 65,536) spread the share 0.125's loads (at most 250 a frame; p95 24.0 ms, at
+  most 26.2) but delayed them (5.0 frames from start to build instead of 3.4; mid-flight, 18% of the pixels showed
+  other levels); 16,384 never bound.
 - **Level of detail** (`ClusterSeed` / `ClusterTraverse.hlsl`, the test in `shader/ClusterLod.hlsli`): a
   cluster is fine enough when its error, projected at its distance, is below `lodPixels` (`--lod-error
   PIXELS[,SHADOW_PIXELS[,OFFSCREEN_SCALE[,MOTION]]]`, the editor's Scene panel; 1 pixel of the render height:
@@ -3572,6 +3649,29 @@ cluster's triangles in shaders).
   partition of everything traced 2.4 ms slower. So it stays off: it pays only where building the TLAS
   costs more than the slower tracing (`Cluster_PartitionedTlasChangesInPlaceHeadless`,
   `Cluster_PartitionsHoldEveryInstance`).
+- **TLAS refits** (`ClusterSettings::tlasRefits`, `aircli render --tlas-refits N`; 32, 0: every build anew): the
+  TLAS the GPU builds from its instances (`CommandList::BuildTlasFromBuffer`: the clustered meshes', the dynamics'
+  bodies', a terrain's or a sea's own, `SurfaceTlas`, §8.28, §8.30, §8.36) is made with `allowUpdate`, and a frame whose
+  instances are the last build's, only their transforms and BLAS changed (cluster BLAS built again, leaves the wind
+  moved, the sea's BLAS made every frame), refits that build's tree in
+  place (DXR's update, the TLAS its own source) instead of building it anew. An update must take as many instances, and
+  the same of them without a BLAS, so `renderer/TlasRefits.h` builds anew in every frame that may change them: the CPU
+  wrote instances (a world's cells came or went, slots, hidden or dropped instances, §8.29), the render origin moved,
+  the coarse or shared levels were built (instances whose BLAS was null get one), `--cluster-validate`; and after N
+  refits in a row, since a refit keeps the tree, whose boxes grow as its instances move apart. D3D12 checks a refit's
+  count against the last build anew, and the Null device reports a refit without one, of another count or of a TLAS
+  made without `allowUpdate` (`NullDevice_TlasRefitsFollowABuildOfAsManyInstances`,
+  `Cluster_MovingCameraRefitsTheTlasHeadless`, `Dynamics_MovingBodiesRefitTheTlasOnNull`,
+  `World_InstancesThatComeOrGoBuildTheTlasAnewHeadless`); `frames[i].clusters.tlasRefit` marks a frame that refit.
+  Measured (RTX 5070, `pathtracer,dlss,exposure,tonemap` at 1920 x 1080, render scale 0.667, `raster=1`, `spp=1`,
+  the camera moving 5 cm and turning 0.08 degrees a frame, the mean of 120 frames after 100, two runs each): the TLAS
+  took 0.25 - 0.29 -> 0.07 ms a frame in `terrain_forest` (a build anew 0.25 - 0.29, a refit 0.065), 0.18 - 0.19 ->
+  0.04 in `prop_world` (frames whose cells came or went build anew) and 0.33 - 0.34 -> 0.06 in Zorah (its leaves move
+  every frame), and tracing (the path tracer's trace and indirect passes, the dynamics') took no longer, however old
+  the tree: up to 120 refits in a row traced as fast as a build anew in the same run. The first hits are the same
+  (`debugView=1`, `raster=0`, 90 moving frames): bit for bit in `terrain_forest` and `prop_world`; Zorah's differ in 129
+  of 921 600 pixels, fewer than two runs that both build anew (262: its streamed cut and its leaves vary from run to
+  run).
 - **Shared levels of detail** (`ClusterSettings::sharedLevels`, `sharedTriangles`, `sharedTrianglesPerInstance`;
   `aircli render --shared-levels N[,TRIANGLES[,PER_INSTANCE]]`: 4, 8192, 1024; 0 turns them off): levels between a
   mesh's coarse BLAS and its traversal, built once and shared by its instances as the coarse BLAS is. A level is the
@@ -3728,23 +3828,56 @@ maps are virtual shadow maps by default (§8.32); `virtualShadows=0` takes the c
 
 | Pass | What it does |
 |---|---|
+| `PathTracer.RasterCullArgs` | the culls' dispatches, a thread per entry of the lists they cull (the cuts' counts) |
 | `PathTracer.RasterCull` | Compute, clustered scenes: the camera's cut (`slots::kClusterDrawList`, the TLAS's) into its view, those behind last frame's depth pyramid deferred; the shadow cut into the cascades it touches; the mesh instances' meshlets into the camera's lists of their own |
-| `PathTracer.RasterArgs` | the lists' mesh dispatches (rows of 32768 groups) |
-| `PathTracer.Visibility` | RG32_UINT (scene instance + 1, `HitInfo::primitive`) and depth: mesh instances as meshlets (or by vertex pulling), clusters by mesh shaders |
+| `PathTracer.RasterArgs` | the lists' mesh dispatches (rows of 32768 groups; two groups a cluster that splits in halves), and the late cull's over the deferred entries |
+| `PathTracer.Visibility` | RG32_UINT (scene instance + 1, `HitInfo::primitive`) and depth: mesh instances as meshlets (or by vertex pulling), clusters by mesh shaders (in halves where they split) |
 | `PathTracer.RasterHzb` | a pass per mip: the depth's pyramid, each texel the farthest of the 2 x 2 below |
 | `PathTracer.RasterCullLate`, `RasterArgsLate`, `VisibilityLate` | the deferred clusters the pyramid does not hide, drawn into the same targets |
 | `PathTracer.SunShadows` | depth only, a layer per cascade, when the maps changed |
 
 - **Visibility**: mesh instances are culled by their world boxes on the CPU and drawn without an input
   layout (`RasterInstance.hlsl`: `SV_VertexID` walks the index buffer; cutouts discarded with
-  `SV_Barycentrics`). Clustered instances draw the same cut as their BLAS, a mesh shader group per
-  cluster (`RasterClusters.hlsl`: 128 threads, the positions and 8-bit indices from the geometry pool, the
-  hit's `ClusterHitPrimitive` per primitive), so raster and rays see the same geometry; in a scene with clusters
-  of cutout materials (§8.22) a second dispatch of the cut draws those, whose pixel shader alpha-tests them
-  (`RasterClusterIdsCutout.hlsl`; the shadow maps' `RasterClusterCutout.hlsl`), the first the others. The camera has
+  `SV_Barycentrics`). Clustered instances draw the same cut as their BLAS, by mesh shaders (`RasterClusters.hlsli`:
+  the positions and 8-bit indices from the geometry pool, the hit's `ClusterHitPrimitive` per primitive), so raster
+  and rays see the same geometry. Their thread groups have 64 threads (`kRasterMeshThreads`): with 128 the visibility
+  passes of `terrain_forest` took 6 - 8% longer (its first surfaces 4.59 / 5.04 ms in two rounds, 4.30 / 4.65 with
+  64; with 32 as long as with 64). A cluster's slot comes from
+  the cut's table (`slots::kClusterSlots`, in the draw's constants) beside its instance, not through the instance's
+  descriptor after it: the vertices wait for one load less (the visibility passes of `terrain_forest` 4.89 -> 4.77 ms,
+  the same triangle ids). In a scene with clusters
+  of cutout materials (§8.22) the camera's clusters are drawn through a pixel shader that alpha-tests the triangles of
+  cutout materials (`RasterClusterIdsCutout.hlsl`; the others' carry no material, `kInvalidIndex`, and skip the test),
+  a cascade's cutouts by a second dispatch of their own (`RasterClusterCutout.hlsl`). A discard that no pixel takes,
+  in the opaque clusters' pixel shader, left `terrain_forest`'s first surfaces as they were (4.62 against 4.59 ms):
+  that the test may discard, its depth then written after it, costs nothing measurable there. The camera has
   reversed infinite depth and the trace's jitter in its projection: a pixel centre samples the ray the
   kernel would trace. The kernel (`kFlagRaster`) rebuilds the hit from the ids (`RasterHit`: the ray
   against that triangle, barycentrics clamped) and traces where the buffer is empty.
+- **Halves**: where the visibility passes' time goes, in `terrain_forest` with occlusion culling off (every cluster in
+  the frustum drawn, 9.4 ms with groups of 128 threads): launching the groups and reading their entries and slots took
+  1.2 ms (a mesh shader that outputs nothing), the vertices (positions, transforms, texture coordinates and their
+  outputs) 5.5 ms (one that outputs no triangle), the triangles 2.7 ms, and rasterizing them with the pixel shaders
+  nothing measurable (degenerate triangles took as long). The outputs a group declares, sized for a whole cluster (256
+  vertices, 128 triangles), limit how many groups run at once: at the same work, half of them took the pass 5.8 -> 3.3
+  ms. So the camera's clusters that split in halves are drawn by two groups each with half the outputs
+  (`RasterClusterHalves.hlsl`, `RasterClusters.hlsli` with `AIR_RASTER_HALVES`): the first takes the cluster's first
+  64 triangles and first 128 vertices, the second its other triangles and last 128 vertices, both all of them where it
+  has no more (`ClusterHalfFirstVertex`). A cluster splits so (`kClusterHalves`, a flag of its slot's counts that
+  `ClusterUpdate` adds from its triangles in the pool when it writes the slot) when every triangle's corners lie within
+  its half's vertices (`ClusterTriangleInHalf`): leaf cards do at every level (a card's two triangles use its own four
+  vertices, numbered in the order of their first use), as do clusters of at most 128 vertices, the terrain's 81 and
+  most closed meshes' (`Cluster_LeafCardClustersSplitInHalves`; every cluster of the forests drawn in halves, the
+  triangles of those that do not split left out, showed in 3 - 4 of 921 600 pixels of their triangle ids). The camera's
+  cluster lists take those that split from their start (two groups each, `RasterArgs`; at most 2^21, a mesh dispatch's
+  2^22 groups) and the others from their end, of every material both; the cascades' stay parted by material.
+  Measured as the TLAS refits were (§8.22, still and moving cameras), the 64 threads, the culls' dispatches (below) and
+  the halves together took `terrain_forest`'s first surfaces 4.72 -> 3.17 ms still and 4.69 -> 3.21 moving (with the
+  refits, its frame 19.2 -> 17.5 and 21.0 -> 19.3 ms), Zorah's 1.45 -> 1.06 and 1.47 -> 1.03, `prop_world`'s 0.19 ->
+  0.10 (the culls' mostly). The triangle ids (`debugView=20`) of `terrain_forest`, `forest` and `prop_world` differ from
+  the whole clusters' in 0 - 2 of 921 600 pixels, still and moving, where two runs of one build differ in 0 - 1, and the
+  normals (`debugView=1`) of `terrain_forest` and `forest` in 0 - 1; Zorah's ids in 1.0% of them, fewer than two runs
+  of one build (1.2%: its streamed cut and its leaves vary from run to run).
 - **Meshlets** (`rasterMeshlets`, on; where mesh shaders run): the mesh instances are culled on the GPU like the
   clusters and drawn by a mesh shader of their own (`RasterMeshlets.hlsl`). Each mesh drawn is cut once, on the CPU,
   into meshlets (`RasterMeshlets.h`): runs of at most 128 of its triangles in their order, using at most 256
@@ -3762,17 +3895,39 @@ maps are virtual shadow maps by default (§8.32); `virtualShadows=0` takes the c
 - **Occlusion culling** (`rasterOcclusion`, on): two passes. The early pass draws the clusters in
   front of last frame's depth pyramid as last frame's camera saw it and defers the others; the
   pyramid of the early depth then tests the deferred ones, and the late pass draws those it does not
-  hide. A cluster's bound is its group's sphere (which holds every cluster of the group, dilated borders
-  included); the rectangle of its box is read at the mip whose texels cover it with 2 x 2 at most;
-  boxes reaching behind the camera or off the last frame's screen are drawn early. After the render origin
-  moved (§8.29) the early pass reads the pyramid through last frame's view moved with it (its clip rows' and
+  hide. A cluster's bound is its own sphere (`slots::kClusterSlotSpheres`, 16 bytes per slot: the centre of its
+  vertices' box and its farthest vertex, made by `ClusterUpdate` from the geometry pool when the slot is written, a
+  thread group per record). Its group's sphere, which holds every cluster of the group, dilated borders included,
+  hid less: the visibility passes (early and late) of `terrain_forest` took 6.6 ms with the groups' spheres and 5.0
+  with the clusters' own (moving 6.4 -> 4.7, `forest` 4.6 -> 3.8, Zorah 2.9 -> 1.5; the frames 0.9 - 1.8 ms shorter).
+  The image does not change: the forests' triangle ids are the same still, moving and flying, close to the foliage
+  and inside it (but for a pixel, a depth tie, which flips between two runs of one build too), and so is Zorah's
+  first-hit depth still and moving (its normals differ in 213 and 32 of 921 600 pixels, where coplanar surfaces tie
+  and are drawn in another order; two runs of one build: 187 and 3). Flying through Zorah at 30 m/s, the cut depends
+  on when the streamed groups arrive: runs with the spheres and without differ no more than runs of one build, and one
+  such pair had the same depth in all 39 frames compared. The early pass defers more of what shows through the leaves'
+  holes, which move with the jitter: the late pass took 0.3 -> 0.8 ms of that. The rectangle a bound's sphere covers on
+  the screen (exact: per clip row the roots of a quadratic, and its nearest depth likewise, where its box's corners
+  reached further) is read at the mip whose texels are a quarter of it at least, 5 x 5 of them at most: against the
+  box's corners on 2 x 2 texels as large as it, `terrain_forest`'s first surfaces took 5.4 -> 4.8 ms still and moving
+  (1920 x 1080, render scale 0.667; 4.9 with 3 x 3 texels half as large), the late pass 0.15 ms more of them, and the
+  frame 0.5 - 0.7 ms less; Zorah's 1.9 -> 1.4 ms moving (still 0 - 0.2 ms less), `prop_world`'s 0.02 ms more (the
+  culling's reads). The forests' first-hit normals stay the same, still and moving (but for 1 - 2 pixels of depth ties).
+  Bounds reaching behind the camera or off the last frame's screen are drawn early. After the render origin moved
+  (§8.29) the early pass reads the pyramid through last frame's view moved with it (its clip rows' and
   planes' offsets by the move), so the frame that moves it culls as well as the others (`terrain_forest` flown
   across a move of 1024 m: that frame's early and late passes took 7.6 ms without, every box then off last frame's
   screen and drawn early, and 5.5 ms with it, as the frames around). A list's entries of cutout
-  materials fill its room from its end, counted apart (`kRasterCounts`): the opaque draw and the alpha-tested
+  materials fill its room from its end, counted apart (`kRasterCounts`; the camera's cluster lists part theirs by
+  halves instead, above): the opaque draw and the alpha-tested
   one each launch only their own thread groups, where each launched every group of the list and those of the other
   kind output nothing: `terrain_forest`'s 674 000 clusters, mostly leaves, took 9.1 ms of the visibility pass at
-  1280 x 720, now 6.1 ms (`forest` 6.5 -> 4.3 ms). Only this frame's
+  1280 x 720, now 6.1 ms (`forest` 6.5 -> 4.3 ms). The culls launch a thread per entry of the lists they cull, as many
+  as the cuts hold (`PathTracer.RasterCullArgs` writes their dispatches from the cuts' counts, `RasterArgs` the late
+  cull's from the deferred count), where they launched the lists' room: some 131 000 groups each in `terrain_forest`,
+  nearly all of them empty, more than the 65 535 a dimension of a dispatch may hold (the Null device checks every
+  dispatch's group counts, `NullDevice_ValidatesDispatchGroupCounts`). The culls took 0.22 -> 0.14 ms there and the
+  late one 0.12 -> 0.045 ms, the triangle ids and normals the same. Only this frame's
   depth can hide a cluster, so the image does not change: Zorah's first-hit normals came out identical
   with the camera moving and turning (still: the same 6-7 of 2 million pixels that differ between any
   two runs, depth ties).
@@ -3828,6 +3983,10 @@ maps are virtual shadow maps by default (§8.32); `virtualShadows=0` takes the c
   about 1 ms of a frame, §8.14). What the mode buys is the sun's first-surface shadows without noise,
   at the cost of the maps' resolution. `sunset`: the mean of the image within 0.02% of the traced one
   (0.01% with the sun's shadows traced), the median 16 x 16 block within 0.07%.
+- **Tried and dropped** (`terrain_forest`, the visibility pass at 1280 x 720): culling back faces. Every back face
+  culled by the pipelines' cull mode (more than could be: the leaves' backs went missing too) took 6.12 ms against
+  6.13: the clusters of cutout materials (the leaves, double-sided) take 5.3 ms of the pass (without them it took
+  0.8 ms), so culling closed meshes' clusters that face away by cones of their normals could save little of the rest.
 - **Limits**: D3D12 (the raster shaders are DXIL only; mesh shaders for clusters); without the
   pipelines the first surface is traced. Shadow maps for the sun only; triangle lights keep their
   traced shadow rays. Small shadows far away are
@@ -3860,7 +4019,8 @@ the specular light is the usual split of a renderer without ray tracing hardware
   `maxRoughness` (0.6, fading over `roughnessFade` 0.15): a direction from the pixel's GGX lobe (visible
   normals; the mirror direction below 0.05), marched over the depth buffer in screen space (`steps` 32,
   growing towards the end, up to `reach` half the image's width; depth interpolated as 1 / z), the step that
-  went behind a surface refined by bisection. A hit within `thickness` (3% of the view depth) behind the
+  went behind a surface refined by bisection (the renderer's `ScreenMarch.hlsli`, which the hybrid's reflections
+  march with too, §8.35). A hit within `thickness` (3% of the view depth) behind the
   surface there, on its front, takes the light the frame shows there without its emission: this frame's
   direct light and diffuse GI (probe_gi has composed it; the specular light is not yet in). A ray that leaves
   the image, goes behind something or meets a back takes the fallback, the GI's irradiance / pi at the pixel,
@@ -4028,7 +4188,8 @@ again (dividing by `kExposure`) and exposes it anew, in place:
 
 Dry leaves that lie on a scene's ground, blown about by the wind and kicked aside by feet and thrown balls. They are
 instances of the scene (a mesh, a material, a transform): a simulation on the GPU moves their transforms every frame,
-tracing the scene for what holds them up, and the scene's TLAS is built again in every frame they may have moved.
+tracing the scene for what holds them up, and the scene's TLAS is built again (refit, §8.22) in every frame they may
+have moved.
 Files: `renderer/Dynamics.h` (the description, scene building), `renderer/Wind.h`, `shader/DynamicsShared.h`,
 `shader/DynamicsStep.hlsli` (the steps, C++ and HLSL alike), `shader/WindField.hlsli`, `src/renderer/src/Dynamics.cpp`,
 `DynamicScene.*` (the frame's passes), `shaders/DynamicsBodies.hlsl`, `DynamicsLeaves.hlsl`;
@@ -4489,7 +4650,8 @@ passes), `TerrainScenes.cpp`, `shaders/TerrainVertices.hlsl`, `TerrainBake.hlsl`
 - **Rasterized first surface** (§8.23): the cut is published on the blackboard (`slots::kTerrainDrawList`, count,
   capacity, the info buffer and the vertex pool); `PathTracer.RasterCull` culls it like the clustered meshes' cut
   (each slot's sphere in the info buffer, both passes of the occlusion culling, the sun's cascades) into the same
-  lists, and `RasterClusters.hlsl` draws a terrain entry from its vertices and template. The virtual shadow maps
+  lists, and `RasterClusters.hlsli` draws a terrain entry from its vertices and template (in halves for the camera: its
+  81 vertices in each). The virtual shadow maps
   (§8.32) draw the same cut into their pages: `PathTracer.VirtualShadowCull` culls each slot's sphere against the
   pages to render (`kVsmItemTerrain`), `VirtualShadowDraw` draws it from its vertices and template. In frames that
   compare the cut, a slot new to it (its word and sphere hashed as a cluster's group: a slot names no node for long)
@@ -4829,9 +4991,21 @@ micromaps on their cut out clusters) and stream with a world's cells (§8.29) ov
   average less, and the canopy sparkled), while the wood's own changed 1%. Tried and dropped: culling the triangles
   that cover no pixel's centre in the mesh shader (`SV_CullPrimitive`; the image did not change) made the pass
   slower, 9.1 to 18.8 ms, 16.7 with the test off (the vertices' clip positions in groupshared memory and a barrier:
-  fewer groups at once); a mesh shader for the opaque clusters without texture coordinates gained nothing. The frame
-  is the lighting's: the trace pass and ReSTIR GI through the canopies take 21.5 of the wood's 34.1 ms (on the
-  terrain alone 7.2), so with its first surfaces at the 4 ms aimed at, the wood's frame would still take 28.
+  fewer groups at once); a mesh shader for the opaque clusters without texture coordinates gained nothing. Leaf cards
+  trimmed to the smallest quadrilateral round what the alpha test can keep of each leaf (`build_trees.py --cards quad`,
+  `treephoto.fit_quad`: mip 0, bilinear, within a texel of a texel at the cutoff less a byte's rounding, the stalk left
+  out; in the rectangle's plane, texture mapping and normals: 0.88 of its area, hazel 0.95, oak 0.84 - 0.89; the same
+  two triangles; unclustered, `forest_mesh`, the image the rectangles' but for rounding at the outlines) took the
+  leaves' draws from 4.30 to 4.04 ms in the wood (3.22 to 3.08 in `forest`), the trace pass unchanged, but their
+  aggregates took the distant canopies further from full detail (a cut at 0.25 pixels, accumulated): local contrast
+  beyond 100 m +12.7% against the rectangles' +10.9% at the wood's edge (base colour; lit +36 and +32%), +6.2 and +5.9%
+  over the vista (lit +23 and +21%), its 16 x 16 blocks' error there 0.010 against 0.008 (lit); so the rectangles stay.
+  Cards cut closer with more corners were slower, the draws and the rays following the cards' triangles, not their area:
+  polygons of 5 - 6, 6 and 8 corners (0.69, 0.66, 0.63 of the rectangles' area, 1.5, 2 and 3 times their triangles) took
+  the draws to 5.2, 5.8 and 6.9 ms and the trace pass from 12.0 to 12.5, 13.1 and 13.7 (traced camera rays: 10.8 to
+  11.3, 11.8, 12.6). The frame is the lighting's: the trace pass and ReSTIR GI through the canopies take 21.5 of the
+  wood's 34.1 ms (on the terrain alone 7.2), so with its first surfaces at the 4 ms aimed at, the wood's frame would
+  still take 28.
 - **Validation**: `Vegetation_PlacementIsAPureFunctionOfItsInputs`, `Vegetation_SpacingAndClearanceHoldAcrossCells`,
   `Vegetation_DensitySlopeAndAltitudeRules`, `Vegetation_MeshGroundFindsTheHighestTriangle`,
   `Vegetation_TerrainGroundIsTheTerrains`, `Vegetation_PlacementIsTheSameEverywhere`,
@@ -4875,10 +5049,9 @@ arithmetic and where a lookup reads, shared with the CPU), `VirtualShadowSample.
 
 | Pass | What it does |
 |---|---|
-| `PathTracer.VirtualShadowReset` | when the cache starts again: the page table, the pool's free list, the cluster bits and spheres |
+| `PathTracer.VirtualShadowReset` | when the cache starts again: the page table, the pool's free list, the cluster bits |
 | `PathTracer.VirtualShadowShift` | frames the render origin moved (§8.29): where the camera was when each page was rendered follows the GPU's positions |
 | `PathTracer.VirtualShadowMark` | a thread per pixel of the visibility depth: the pages its lookup reads, from its footprint's level to the blocker search's, set in a bit array (a wave sets a page once) |
-| `PathTracer.VirtualShadowBounds` | frames that compare the shadow cut: its clusters' own spheres, where a slot holds a cluster not measured yet |
 | `PathTracer.VirtualShadowChanges` | frames that compare the shadow cut: its new clusters, and the terrain cut's new slots (§8.30), make the rendered pages under them dirty (one wider than 4096 pages of a level walks the pool's pages for it) |
 | `PathTracer.VirtualShadowCasting` | frames where streamed instances began or stopped casting (§8.29): the rendered pages under their boxes dirty in every level |
 | `PathTracer.VirtualShadowUpdate` | a thread per table entry: pages scrolled out of their window released, needed ones stamped with the frame, missing or dirty ones requested; the pool's ages counted |
@@ -4910,8 +5083,9 @@ arithmetic and where a lookup reads, shared with the CPU), `VirtualShadowSample.
   frames where the shadow cut may differ (the camera moved or turned, `geometryVersion`, the cut's error scale)
   each of its clusters sets two bits (hashes of instance, slot and group) in a bit array of 16 bits per cluster of
   the list's room; a cluster whose bits were not both set in the last compared frame's array is new. Its own sphere
-  (measured from its vertices once per slot by `VirtualShadowBounds` and kept, 16 bytes per slot; its group's sphere
-  is several times wider and dirtied 2.7 times the pages), grown by its group's error (what it replaced lies within
+  (`slots::kClusterSlotSpheres`, made with its slot, which the raster's culling takes too, §8.23; its group's sphere
+  is several times wider and dirtied 2.7 times the pages; a copy of their own, measured by a pass of theirs, cost 32
+  MiB and 0.05 - 0.09 ms a moving frame for the same image), grown by its group's error (what it replaced lies within
   it), makes the rendered pages under it dirty in the levels whose texels are at most that error over
   `virtualShadowCutTolerance` (6 texels): where the change shows. Removed clusters need no test: the new ones
   cover what they covered within that error. A page drawn from an earlier cut keeps its bias right: the cut's error
@@ -4989,8 +5163,8 @@ arithmetic and where a lookup reads, shared with the CPU), `VirtualShadowSample.
   casters: the marking (0.1 ms at this size) costs more there than drawing the cascades again. What a tolerance keeps
   (a moving camera's last frame against the same run at tolerance 1, direct light): pixels differing 0.03% at 4,
   walking and flying alike, 0.11 / 0.20% at 6 and 0.20 / 0.35% at 8, where the cascades differ from the pages in 1.3 -
-  1.5%. Memory: 216 MiB with clustered meshes (the atlas 132, the pairs 32, the clusters' spheres 32, the state and
-  the cluster bits 20), 167 MiB without, against the cascades' 64. Images: the accumulated direct light
+  1.5%. Memory: 184 MiB with clustered meshes (the atlas 132, the pairs 32, the state and the cluster bits 20; the
+  clusters' spheres are the slot table's), 167 MiB without, against the cascades' 64. Images: the accumulated direct light
   (`debugView=8`, 64 frames of 4 spp, a still camera) against traced shadows (`rasterShadows=0`), rmse and psnr:
   `sunset` cascades 0.00098 (60.2 dB), pages 0.00045 (66.9 dB); `textured` 0.00095 (60.5 dB), pages 0.00069 (63.3 dB);
   `zorah_courtyard` 0.0956 (20.4 dB), pages 0.0912 (20.8 dB) (both let through the light the bias for the shadow cut
@@ -4999,7 +5173,7 @@ arithmetic and where a lookup reads, shared with the CPU), `VirtualShadowSample.
   the first cascade has 9 mm) and keep far shadows' shapes. They are the default: closer to traced shadows in every scene measured, and where shadows
   cost (a large scene, a moving camera) a fifth to four fifths of the cascades; the cascades stay for small scenes and
   little memory (`virtualShadows=0`).
-- **Limits**: D3D12 (mesh shaders), as the cascades; 2.6 - 3.4 times their memory. The casters are the cascades'
+- **Limits**: D3D12 (mesh shaders), as the cascades; 2.6 - 2.9 times their memory. The casters are the cascades'
   shadow cut (4 pixels of the output height): pages are sharper than its geometry near the camera, and a fast camera
   changes the cut everywhere, so a flight draws half of its pages again every frame (its peaks 7.8 ms with the
   budget, 9.3 without, above the cascades' 6.9). Pages kept by the tolerance are up to that many texels off the
@@ -5101,6 +5275,1128 @@ Files: `rhi/RHIFileReads.h` (the reader and the codec), `src/rhi/src/d3d12/D3D12
   reader for the tasks). On the GPU, clustered sponza read by DirectStorage and by the tasks: 256 accumulated frames
   against a reference of 16384 samples per pixel, rmse 0.01644 and 0.01643, the means equal; debug views 1 and 2
   within 0.0008.
+
+### 8.34 Hybrid rendering: the rasterized frame's direct light
+
+`pathtracer.hybridDirect` (off; real time over the rasterized first surface, §8.23, D3D12 with ray queries) takes the
+first surface's direct light from the path tracer's next event estimation and computes it over the rasterized
+surfaces instead, deferred: the sun analytic over its disc, without noise, times its visibility, which rays across
+the disc measure and filters denoise as visibility; the emissive triangles' light stays ReSTIR DI's (§8.7). The
+indirect light stays the paths' (ReSTIR GI, the radiance cache) unless `hybridIndirect` (§8.35) takes it: the kernel
+then computes the first surface's emission and triangles' light alone, this the sun's over it, and §8.35's passes the
+indirect light, each part once. `pathtracer.hybrid` is the preset, the editor's default where the device can run it: in
+real time `raster`, `hybridDirect` and `hybridIndirect` on (§8.35's mode B, a frame of the hybrid's own), whatever they
+are set to (an OR in the frame's settings; accumulating, the path tracer stays the reference, its paths the indirect
+light too, and the status says so). The status's `hybridSupport` says whether the device can run it (ray queries, mesh
+shaders, which rasterize clustered meshes, terrain and the sea, and the passes' shaders); where it cannot, the editor
+starts with the paths and its Hybrid switch says why, as it says why a frame fell back. aircli and the parameters'
+defaults leave it off: tests, golden snapshots and the reference comparisons rely on them. Files:
+`src/features/pathtracer/src/HybridDirect.*` (the passes and their history), `shaders/HybridSurfaces.hlsli` (with
+`HybridSurfaces.hlsl` and its variants `HybridSurfacesNeural.hlsl`, coats and subsurface materials, and
+`HybridSurfacesVolume.hlsl`, real-time volumes' shadow maps), `HybridSunRays.hlsl`, `HybridShadowTemporal.hlsl`,
+`HybridShadowFilter.hlsl`, `HybridAirRays.hlsl`, `HybridAirTemporal.hlsl`, `HybridCompose.hlsl`, `HybridShared.h`, and
+`RasterHit.hlsli` (the camera ray's hit from the visibility buffer: one copy for the kernel and these passes).
+
+| Pass | What it does |
+|---|---|
+| `PathTracer.HybridSurfaces` | a thread per pixel: the camera ray's hit from the visibility buffer (`RasterHit`, traced where it is empty) and its surface (`LoadSurface`, the kernel's); the sun's light were nothing in its way, where its rays start, the filters' guides (view depth, the geometric normal, motion along the instance's own motion); in a frame of its own also what the kernel's first vertex writes |
+| `PathTracer.HybridSunRays` | `hybridSunRays` (1) rays per pixel across the sun's disc, accept-first-hit against the whole TLAS (cutouts, clustered cuts, the terrain, movers), and under grass a march through the frame for the blades' contact shadows; the fraction that saw the sun and the blockers' mean distance |
+| `PathTracer.HybridShadowTemporal` | the visibility accumulated along the surfaces' motion (a pixel at rest: over its footprint), its rays weighed by their samples' sun light; a history this frame's rays around the pixel depart from is clamped to them |
+| `PathTracer.HybridShadowFilter` | two passes: a disc over the surface as wide as the penumbra, taps weighed by how far their visibility is from the pixel's |
+| `PathTracer.HybridAirRays` | in a frame of its own under `airShadows` (§8.9): one pixel of each cell of `hybridAirCell` x `hybridAirCell` (4) pixels a frame, in turn, draws a point along its camera ray and traces the air's two rays from there, to the sun's disc (through the clouds' shadow) and to the sky |
+| `PathTracer.HybridAirTemporal` | the cells' visibilities of the sun and the sky over frames (64 still, 8 moving), along the surfaces' motion, where a cell's surface lay at the same depth |
+| `PathTracer.HybridDirectLight` | the sun's light times the visibility into the frame's samples: after the trace; in a frame of its own after ReSTIR DI, also the air's light where it is lit (its parts times the cells' visibilities) and writing the first surface's direct light whole (`PathTracer.DirectLight`) |
+| `PathTracer.HybridCompose` | in a frame of its own, last: `HybridIndirect`'s parts into the samples and the denoisers' signals (none without them) |
+
+- **The sun's light**: the kernel's BSDF (`EvaluateSurfaceBsdf`: every lobe, coats, flakes, a leaf's light from behind,
+  the surface of a subsurface material) over the disc, times the sun's radiance and solid angle, the clouds' shadow
+  (`CloudSunTransmittance`, §8.19), the real-time volumes' (`SunTransmittance`, §8.13), and the air and the cloud layer
+  between the camera and the surface. A mirror's lobe at one direction is a spike or nothing; over the disc it reflects
+  the disc's light. A surface of one specular lobe takes its BSDF at a representative point, the direction nearest its
+  mirror direction on a disc somewhat smaller than the sun's, its specular part scaled to the lobe's convolution with
+  the disc at the disc's middle; the smaller disc's radius makes up the energy GGX's falloff carries beyond its edge
+  (`HybridSunLight`). Against GGX's convolution with the disc (on the CPU: roughness 0.02 - 0.2, views at 0 and 70
+  degrees) the glint keeps its energy within 2.5%, its peak within 12%, and the light beyond two disc radii is 0.16 to
+  1.0 times the convolution's. On the pool's water under a low sun (`--sun 20,30`, `textureFilter=0`; 32 frames' mean
+  against the path tracer's accumulated direct light, view 0 less view 15) the light 3 - 10 pixels from the glints fell
+  from 11.5 to 1.2 times the reference's, 1 - 3 pixels from 3.9 to 0.5 times. Coats and their flakes, whose lobes
+  differ in roughness, take every lobe widened by the disc's angular radius at its centre (`WidenRoughness`): the same
+  peak and energy, but GGX's tails of the widened width, 4.6 - 10 times the convolution's light beyond two radii at
+  water's roughness (a halo about the glints) and 1.3 to 2 times at 0.05. Points facing away from the sun get none and
+  trace no ray; nor do the water kernel's pixels (water surfaces, every pixel with the camera in the water; §8.37).
+- **Visibility, not light**: the rays measure only whether the sun is seen (a Fibonacci lattice over the disc, shifted
+  per pixel and frame); only that fraction is filtered, so the textures, normal detail and highlights the light shows
+  stay sharp, and NRD and DLSS see a frame whose shadows are already smooth. The shift is an R2 sequence over the
+  pixel's frames (low discrepancy in both dimensions: its history covers the disc) plus interleaved gradient noise per
+  pixel in each dimension (neighbours sample other parts of the disc). One noise for both dimensions, as the kernel's
+  8 edge rays take it, puts the two shifts on a line through the unit square: one ray then samples a spiral over the
+  disc whose mean direction lies an eighth of the disc's radius off its centre, and a rim segment of the disc was
+  sampled from never to 1.7 times its share by its side; penumbrae came out shifted and lopsided.
+- **Over frames**: last frame's visibility is read where the pixel's point was, through Catmull-Rom's 4 x 4 taps where
+  all of them hold the same surface (the point's depth in that view, the normal; clamped to the 2 x 2 around it), else
+  through those of the bilinear 2 x 2 that do, and takes this frame's rays with weight 1 / n, up to
+  `hybridShadowHistory` (32) frames, 8 while the surface moves across the screen (more than 0.1 pixel a frame). A
+  history holds the mean of its pixel's jittered rays (over the pixel's footprint), so it is read along the motion
+  alone: read where each frame's jitter put the point, it would be resampled between texels every frame, a still
+  camera's too. Read between texels, a history loses detail every frame (bilinear taps spread it by f (1 - f) of a
+  pixel's variance; no interpolation keeps a shadow a pixel wide), which the rays make up only at the history's pace:
+  with 32 frames while moving, sponza's rod shadows faded during a move and they and the shadows' edges were still
+  soft 30 frames after it stopped (the visibility's 99th percentile difference from a still camera there 0.058; with
+  the cap and Catmull-Rom 0.026, bilinear 0.034; through dlss the worst 16 x 16 block 33.5 of 255, now 18.7, virtual
+  shadow maps 16.3). Whether the history still holds is a test: the 3 x 3 rays around the pixel on its
+  surface against last frame's histories where each of their points was. In a still scene the rays are draws of the
+  visibility those histories estimate, so their sum departs from the histories' by its deviation (the rays' binomial
+  spread, or the visibility's spread over the history's frames where that is larger, and the histories' own, a short
+  history's larger; never less than half a pixel's visibility: `HybridDepartureVariance`, `HybridIsStale`) at most 3
+  times; further, what casts the shadow moved (a leaf blown into the sun, the walker), and the history is clamped to the
+  rays' mean plus or minus 1.5 deviations and keeps 2 frames. The clamp alone, every frame, took a thin shadow away:
+  where a rod high above the floor halves the sun along a line a pixel wide, the 9 rays around a pixel of it all reach
+  the sun one frame in eight, the clamp's range shrank to 1, and the line's visibility rose from about 0.5 to 0.8
+  (sponza's rods). A pixel at rest (the camera where it was, its point moving less than a hundredth of a pixel a
+  frame) holds the mean over its footprint instead, whichever surface the frame's jitter puts its sample on: a tap
+  holds its surface where the two depths lie within a factor of two of each other, whichever came first
+  (`HybridSameFootprint`), or where its history was kept over the sky, and a sample on the sky or facing away from the
+  sun carries the history on. Measured against the frame's depth alone, a far sample went on with a near one's history
+  while a near one after a far one started again, and distant canopies before farther ones settled up to 6% darker
+  than their rays (16 x 16 blocks), 11% under a low sun. Tested sample by sample, the jitter moved a
+  still camera's samples across thin leaves', twigs' and blades' edges, the test failed, and the pixel started again
+  from one binary ray (terrain_forest flickered 9 points more than under the kernel's sun); moving, the strict test
+  stays, so nothing leaks between surfaces under motion. The surfaces in a footprint see different sun light (a sunlit
+  blade, the ground in its shade), and the frame shows each sample's light times the history's visibility, which is
+  on average the light the samples receive only if each ray counts by its sample's light: a ray's weight is that light
+  over n times the history's mean of it, at most 1 (`HybridRayWeight`; the light is the motion texture's w, the mean
+  part of the history), and a sample's light counts for at most twice that mean (`HybridCappedLight`): weighed by
+  their light alone, the slopes of a normal map turned towards a grazing sun, tens of times a roof's mean light, made
+  the history of a few binary rays, and prop_world's well speckled (0.40% of its pixels flickered with a cap of 4,
+  0.21 - 0.27% with 2 over runs). Unweighted, the meadow's 16 x 16 blocks came out up to 7% darker and 5% brighter; the
+  cap darkens it 0.1%. At rest the staleness test takes the rays over the footprint too, each counted by its share of
+  the history's light (`HybridLightShare`), of which the history is the expectation: one surface's plain rays against a
+  footprint's mean called still histories stale and clamped them towards the frame's blade or ground (the meadow 0.9%
+  darker). A stale history at rest is clamped within the spread of its own rays as well (`HybridClampDeviation`: the
+  nine rays of a frame can all land on the ground between the blades and agree), and starts again only where the clamp
+  moved it or the rays departed twice as far as the test asks (`HybridRestarts`). A history from before the camera
+  stopped that holds another surface than the frame's sample counts as many frames as the camera has stood still: kept
+  whole, a move's last rays stayed in a footprint's mean for tens of frames, and 30 frames after a flight the image
+  departed from a still camera's twice as far as with the strict test. A frame whose clustered or terrain cut changed
+  (`GpuScene::geometryVersion`) does not rest: the first frames of a still camera see coarse canopies, which let up to 7
+  times the light through to terrain_forest's meadow, and its footprints kept that for over 100 frames (the shade under
+  its trees 1.8 times its rays' light after the warm-up). The history's visibility and second moment are half floats
+  rounded at random (`HybridRoundToHalf`): rounded to the nearest, a 32-frame history's steps towards a ray of 1 were
+  lost within 2^-12 x 32 of 1, and a lit pixel whose rays now and then missed the sun (a blade's march) settled below
+  them, terrain_forest's meadow 0.7% darker than its rays after 256 frames.
+  `hybridShadowRate=2` traces one pixel of each 2 x 2 a frame, in turn: a quarter of the rays, the pixels between taking
+  their neighbours' until their own ray comes.
+- **Over the surface**: a disc of 12 and then 8 taps (Vogel, turned per pixel) whose radius is the penumbra's width,
+  the blockers' distance times the sun's angular radius over the cosine of its angle to the surface, in pixels at the
+  pixel's depth, times `hybridShadowFilter` (1; 0: none), narrowing to a third as the history fills; taps count by the
+  plane and normal of the pixel's surface and by how far their visibility is from the pixel's, in the deviations of the
+  pixel's estimate (its rays' spread over the rays in its history: noise is averaged, a feature is not). A contact
+  shadow stays sharp, a far blocker's penumbra smooth, and a settled pixel fully lit or in shadow is not filtered:
+  without the range weight a thin shadow's pixels took the light of their settled neighbours, which kept theirs, and
+  the shadow faded. The blockers' distance is the first hit a ray finds, not the nearest: over twice the nearest's for
+  7 - 13% of the blocked pixels (sponza, prop_world, terrain_forest), 82 - 100% of them in the umbra, which is not
+  filtered; the nearest (a closest-hit query) lowered the penumbra's error against 16 rays x 128 frames by 1.4% at
+  most, still or moving, and cost terrain_forest's rays 22% more.
+- **Over the paths' frame** (`hybridDirect` alone): the kernel runs with `kFlagHybridDirect`: no next event estimation
+  of the sun at the first vertex, and its BSDF sample that leaves towards the sun does not count the disc (the
+  analytic term has all of it); light that went beneath a subsurface surface keeps the kernel's estimate where it
+  leaves (§8.20). `PathTracer.HybridDirectLight` adds its light to the trace's samples, before ReSTIR DI adds the
+  triangles' light, the volumes' march attenuates it like the rest (`slots::kColorBeforeTransparency` holds it) and
+  the resolve.
+- **A frame of its own** (views 23 - 25; with `hybridIndirect` the lit view and views 26 - 28 too, §8.35's mode B): the
+  kernel does not run (but for water pixels in mode B, §8.35). The surface pass writes what its first vertex does (the
+  denoisers' guides, the emission guide, `PrimaryHit` for ReSTIR, the emission and the sky the camera sees through the
+  air and the cloud layer in front; without ReSTIR DI a light sample with its shadow ray, weight 1). The frame's order:
+  the surface pass, ReSTIR DI (the triangles' light into the samples), then `PathTracer.HybridDirectLight`, which adds
+  the sun's and writes the first surface's direct light whole as a texture, `PathTracer.DirectLight` (RGBA16F at the
+  render size: rgb the mean of the pixel's samples, emission, the sky where the camera ray left, the triangles' light
+  and the sun's, through the air and the cloud layer in front, times the exposure, a the exposure, so that rgb / a is
+  the light in nits as the frame's samples are read; in nits the sun's disc and its glints overflowed half floats), then
+  the indirect light's passes, which read it (the reflections take their hits' light from it: direct light plus their
+  diffuse GI), and last `PathTracer.HybridCompose`, which adds `HybridIndirect`'s parts (render-size textures per lobe,
+  exposed as the direct light's texture is: the light the first surface reflects of the sky and of other surfaces, as
+  `kDebugExternalGi` counts it) to the frame and, per lobe, to the signals (`kDiffuseSignal` / `kSpecularSignal`, §8.14;
+  a pixel without a part, the sky or water, keeps its signal's ray length). Under real-time volumes (no ReSTIR there)
+  the same before the march. Without the walk a subsurface material is lit as a Lambertian base of its subsurface colour
+  there.
+- **The air** (`airShadows`, §8.9): a frame of its own counts the air's light in front of its surfaces where the air is
+  lit, as the kernel's camera rays do, but traces the air's two rays at one pixel of each cell of `hybridAirCell` x
+  `hybridAirCell` pixels a frame (`HybridAirPixel`: the cells' pixels in turn, 4 x 4 over 16 frames), from a point
+  along its camera ray, with the numbers of a low-discrepancy sequence over the cell's frames (R5: the point, the
+  disc, the sky's direction; shifted per cell). The surface pass leaves the air out (`kHybridAirLater`; its share,
+  what the cloud layer in front lets through, in `sunLight`'s w: 0 for the sky, -1 for the water kernel's pixels,
+  whose paths take their own); `PathTracer.HybridAirTemporal` keeps the cells' visibilities over frames along the
+  surfaces' motion (a cell stands for its centre's surface, or where the centre takes no air's light for the first of
+  its pixels that does; a tap of last frame's counts where its cell's surface lay at the point's depth then, within
+  10%, and where none did the nearest of the 3 x 3 cells around that held it does; a ray where its pixel saw the cell's
+  surface); `PathTracer.HybridDirectLight` adds the tables' sun and sky parts times the
+  visibilities read bilinearly over the cells of the pixel's depth, into the samples and the direct light, and writes
+  what it added to `PathTracer.AirLight` for the reflections (§8.35) and probe_gi. The cells' visibility is smooth
+  over the ray and changes slowly: shafts of sunlight through a canopy keep a cell's size. Cost (as below, a still
+  camera): terrain_forest's rays 0.15 ms, their history 0.01 and `PathTracer.HybridDirectLight` 0.01 more (with cells
+  of 2: 0.32 and 0.04; the frame 13.2 ms against 13.0 without), sponza's 0.04, 0.01 and 0.005 (5.19 against 5.13).
+  The kernel's camera rays trace the air's two rays per sample: in its real-time frame 0.14 ms more on sponza, 1.35 on
+  terrain_forest (rays from the air through the canopies). Flicker (as below): sponza 0.21% of the pixels against 0.17%
+  before, terrain_forest 37.8% against 37.2%, of which the near field's correction (§8.9; `airShadows=0`: 0.20% and
+  37.6%) takes most: the tables' false veil over the far shade hid the noise that shows there now. After a stop (a
+  camera moving 200 frames and turning, then still, against a still camera there, the exposure on a fixed step and
+  its remaining difference taken out; the mean difference 1 and 8 frames after the stop, of 255): sponza 4.4 / 3.9
+  against 4.5 / 4.0 before, terrain_forest 9.3 / 6.6 against 9.2 / 6.5.
+- **Grass** (§8.31): the blades are hit in the visibility buffer (`RasterHit`, their triangles made again from their
+  ids, their motion from the wind's last phases) and lit as the kernel lights them, a blade with the sun behind it by
+  its diffuse transmission (`LeafTransmittance`, rays from its far side). They are in neither the TLAS nor any shadow
+  map, so the rays miss them: under grass the ray pass also marches from each ray's origin towards the sun's centre in
+  12 steps over twice the blades' mean height (longer under a low sun, up to five times that), each step's point
+  projected into the frame, and a blade's texel in front of it by less than a blade's thickness (twice its width, 1%
+  of its depth, 1.5 steps' depth) stops it; the pixel's own blade does not, and neither does anything else (the rays
+  see that). Its distance is the blocker's, so the filter keeps the shadow sharp. What the camera does not see of the
+  grass casts nothing.
+- **History**: its own (view depth, normal, visibility, its moments, the blockers' distance, the frames in it, the
+  mean sun light of its rays, twice: this frame's and last frame's), started again on `GpuScene::version` and on
+  settings that change the image, never on `geometryVersion` (streaming, the dynamics: the taps' tests decide per
+  pixel, a changed cut with the strict test); a moved render origin (§8.29) moves last frame's camera with it, so the
+  history follows. A frame without the hybrid lets it go.
+- **Shadow maps**: under `hybridDirect` the raster renders none for the sun (nothing reads them). For comparison:
+  `hybridDirect=0` gives the virtual shadow maps (§8.32), `hybridDirect=0 rasterShadows=0` the kernel's rays.
+- **Queues**: the passes run on the graphics queue. On the compute queue ahead of the trace (§5.4), the trace waited
+  for all of them (a submission waits for the other queue at its start, and the visibility buffer's handover from the
+  raster's state counts as the change of the compute submission that takes it, which the trace's read of the buffer
+  then waits for) and for two handovers between the queues, 0.2 - 0.4 ms each on a 5070 and several ms under CPU load:
+  frames took 0.5 - 0.8 ms longer than their passes. Beside the trace (the surface pass on the graphics queue, the
+  filter's second pass after the trace, so that the trace waited for nothing) the two traces slowed each other: three
+  alternating runs each, sponza's moving camera took 12.76 ms a frame against 12.75 on one queue, forest's 24.52
+  against 24.33. GPU-based validation (`--gpu-validation`) finds no error in the passes on either queue (sponza's and
+  terrain_forest's frames, the latter under dlss; the debug layer's synchronized queue validation, which hung the
+  first frame's submission on one queue, is off under it, §5.4).
+- **Cost** (RTX 5070, 1920 x 1080 at render scale 0.667 under dlss, spp 1; the mean of 120 frames after 100 with
+  `--profile`; a still camera / one moving at 3 m/s and turning): the hybrid's passes take, moving, 0.53 ms on sponza
+  (surfaces 0.29, rays 0.07, temporal 0.09, filter 0.04, light 0.04), 0.50 on prop_world, 0.52 on terrain_vista flown at
+  180 m/s, 0.94 on forest and 1.47 on terrain_forest (rays 0.61 with the grass's march), and 1.37 there with a still
+  camera (rays 0.50; the visibility's history 0.27 against 0.22 moving: at rest it weighs its footprint's rays by their
+  light). In a frame of its own (§8.35's mode B) the surface pass also writes what the kernel's first vertex does (0.12
+  ms more) and `PathTracer.HybridCompose` adds the indirect light's parts (0.04): terrain_forest 1.49 / 1.64 ms, its
+  whole frame 12.7 / 14.0 ms against 28.3 / 28.9 with the kernel's paths; sponza 0.66 ms moving, its frame 5.4 against
+  12.9. The trace gets 0.3 - 1.9 ms cheaper (no sun ray at its first vertex) and the virtual shadow maps' passes (0.1 -
+  1.1 ms) and memory (150 - 450 MiB) go: whole frames against `raster=1` alone, sponza 12.20 / 12.75 ms against 11.95 /
+  12.64, prop_world 8.11 / 8.80 against 8.10 / 9.10, forest 23.07 / 25.46 against 23.66 / 25.62, terrain_forest 33.52 /
+  35.98 against 34.03 / 37.21, terrain_vista 9.75 against 10.09, zorah settled 28.11 / 26.99 against 27.60 / 27.28 (its
+  passes 1.12 / 1.00 ms, the visibility buffer 8.3; a still camera's maps are cached and cost nothing there); no frame
+  over twice the mean, the CPU's frame 0.7 - 2.2 ms (zorah's 3.2 - 4.9, its streaming). At 2576 x 1683 and render scale
+  0.5, moving: terrain_forest 41.39 against 42.88, prop_world 10.58 against 10.75, zorah 30.33 against 30.45, and 130 -
+  460 MiB less video memory.
+- **Accuracy** (960 x 540, the mean of 256 real-time frames against 2048 accumulated ones, `--features pathtracer`):
+  the sun at the first surface (view 8 over the paths' frame) on sponza -0.18% (the kernel's traced shadows -0.15%,
+  the virtual shadow maps +0.56%: light through their edges), its 16 x 16 blocks within 3.6% at the 95th percentile
+  (traced 3.7%, the maps 7.1%); prop_world -0.08%, sunset 0.00%, terrain_vista -0.01%, cumulus -2.95% (as the traced
+  shadows: the clouds' map). The direct light alone in a frame of its own (view 25 against the accumulated view 0
+  minus view 15): sponza -0.21%, cornell_box -0.05%, many_lights -0.12%, sunset 0.00%. The lit frame: sponza -0.82%
+  against -0.30% with the virtual shadow maps, whose leaks make up part of the real-time indirect light's -1.48% (view
+  15, the same in both); sunset +0.02% against +0.07%. Under trees it is darker than the kernel's (32 real-time frames
+  each, the frame of `raster=1` with `hybridDirect=0` and `1`; `hybridGrassShadows=0`, since the kernel's sun casts no
+  grass shadows, which take 5.4% more): terrain_forest -2.5%, all of it on the foliage (its canopies -6%), the same
+  with 16 rays, no filter or a history of one frame; forest -2.3%, forest_mesh (its trees as plain meshes) -0.9%. The
+  kernel's rays from the same rasterized surfaces (`hybridDirect=0 rasterShadows=0`) are as dark to 0.01% (forest's
+  middle third -5.7% both), and so are the paths' own camera rays (`raster=0`) under terrain_forest's canopies: the
+  virtual shadow maps let light through the foliage, more on clustered trees, whose shadow cut is coarser
+  (`shadowLodPixels`, its error added to the maps' bias): with that cut at a pixel (`--lod-error 1,1`) forest's maps
+  leak 1.5% instead of 2.3%, the hybrid and the rays unchanged. Not self-intersection (rays started 2 cm out brighten
+  forest and forest_mesh alike, +0.5%), nor opacity micromaps (no change without them). Against the kernel's rays the
+  hybrid differs only by the grass's shadows. In the white furnace the hybrid stands aside. More rays (`hybridSunRays`):
+  on sponza the visibility's deviation from frame to frame in penumbrae falls from 0.019 (1 ray) to 0.015 (2) and 0.012
+  (4), its bias within 0.0004 for each. Under terrain_forest's wind 4 rays raised it from 0.022 to 0.099 while the
+  test's tolerance shrank with the rays: the grass's contact march decides all of a pixel's rays at once (a binary
+  visibility, jittered every frame), so the test called the march's flips stale and kept 2 frames of them. With the
+  visibility's own spread in its deviation and a floor of half a pixel's, 4 rays there deviate 0.018 from frame to frame
+  (1 ray 0.022), and a moving camera over sponza's shadows keeps its error against 16 raw rays of each frame within 6%
+  of before (0.040 against 0.038; 1 ray 0.041). Their cost, moving: sponza's passes 0.49 / 0.55 / 0.66 ms for 1 / 2 / 4
+  rays, terrain_forest's 1.47 / 3.19 ms for 1 / 4 (the rays 0.61 / 2.34); `hybridShadowRate=2` there 1.06 ms (rays
+  0.21). A still camera's history keeps its rays' light (the mean of the last 32 of 256 frames, against the same frames
+  with a history of one ray and no filter): terrain_forest -0.04% (its lowest third, the meadow, -0.18%; 16 x 16 blocks
+  within -2.1% / +1.7% at the 1st / 99th percentiles, and within -1.3% / +1.1% with a history tested sample by sample at
+  rest too), the filter another -0.05% (the meadow -0.13%); sponza +0.03% (blocks within -0.4% / +0.6%). The kernel's
+  sun against the same rays: terrain_forest +8.3% (the meadow +20%: the grass's shadows, which it does not cast; the
+  rest the maps' light through the canopies), sponza +0.42%.
+- **Flicker and trails** (`aircli flicker` over a still camera's 96 frames after 1304, through
+  `pathtracer,dlss,exposure,tonemap` at 1920 x 1080, render scale 0.667, spp 1; against the kernel's sun over the same
+  raster, the virtual shadow maps): terrain_forest 40.5% of the pixels flicker against 41.5% (the change's mean 0.43 of
+  255 against 0.45), sponza 0.40% against 0.40%, prop_world 0.26% against 0.13% (0.21 - 0.27% over runs; 0.079 / 0.056):
+  the rays resolve the shadowed joints between the paving stones and between the roofs' tiles, a pixel wide and less,
+  which the maps do not, and they shimmer under dlss. In a frame of its own with §8.35's indirect light (mode B):
+  terrain_forest 37.2% (the kernel's frame with that indirect light, §8.35's mode A, 38.9%), sponza 0.17%, prop_world
+  0.16%. Tested sample by sample (as while moving), the visibility's history gave terrain_forest 50.6%: the frame's
+  jitter moved a pixel's sample across thin leaves', twigs' and blades' edges, the test failed, and the pixel started
+  again from one binary ray, its grass march's flips included (a step meets a blade's texel in one frame and misses it
+  in the next); the footprint's mean at rest (Over frames) holds them. A moving camera's frame 30 frames after it
+  stopped, against a still camera's there (mean difference, worst 16 x 16 block, of 255): terrain_forest 3.6 / 9.2 (the
+  maps 3.0 / 8.1, mode B 4.7 / 10.8), sponza 8.3 / 17.9 (8.2 / 16.3, mode B 10.6 / 20.8).
+- **Falls back** to the path tracer, and the status's `hybrid.direct` says why: accumulating; no rasterized first
+  surface (`raster=0`, no D3D12 raster); volumes tracked by the paths (`volumeMarch=0`); a debug view of the paths';
+  no sun to light anything (the furnace, `nee=0`, no sun: the triangles' light is the same either way). `ownFrame`
+  says whether the kernel ran, `lightSample` whether the surface pass drew the triangles' light sample (a frame of its
+  own without ReSTIR DI, where §8.35's `PathTracer.Indirect.Light` does not), `historyResets` how often the visibility
+  started again.
+- **Debug views**: 23 the visibility the frame takes (denoised), 24 this frame's rays before denoising (black where a
+  pixel traced none: rate 2, or no sun on its side); both are display views (unjittered; a .pfm holds them decoded
+  from sRGB: encode it again), and the mean of view 24 over frames is view 23's reference. 25 the first surface's
+  direct light alone, in a frame of the hybrid's own (emission, the sky seen, the sun, the triangles), read back from
+  `PathTracer.DirectLight` as the indirect light's passes read it (rgb / a): its reference
+  is an accumulated view 0 minus an accumulated view 15 (the light reflected of the sky and other surfaces).
+  `debugView=8` with `hybridDirect` alone shows the sun over the paths' frame against an accumulated view 8.
+
+### 8.35 Ray-traced GI and reflections
+
+`pathtracer.hybridIndirect` (1: in real time, `accumulate=0`; 2: also when accumulating, to measure it): the first
+surface's indirect light from compute passes instead of the kernel's paths. The kernel computes the first surface's
+emission and direct light alone, as under an external GI (§8.21, `kFlagExternalGi`: the BSDF's ray from the first
+surface ends at its hit, where it only adds the emitters' and the sun's light under MIS), and stores every pixel's
+first surface (`PrimaryHit`, `kFlagPrimaryHits`); the passes (`TracedIndirect.h`) add the diffuse GI and the specular
+light and their lobes to the denoisers' signals. Real-time ReSTIR GI and the neural radiance cache stand aside under
+it. Paths spend the frame where it shows least: every pixel's bounces after the first, whose noise the reuse then
+fights. Here one ray per pixel carries the GI, its hit is shaded once (its own direct light, and a world-space
+radiance cache for the light beyond it), and the reflections of smooth surfaces come from the frame itself where the
+screen shows what they reflect. Under DLSS Ray Reconstruction no reservoir reuse (ReSTIR GI, §8.8): on terrain_forest
+the kernel's temporal and spatial passes alone took 3.5 + 5.8 ms, three times the GI's budget, and through Ray
+Reconstruction its correlated samples flickered where one independent sample per pixel did not (measured below).
+Without it (NRD, TAA alone, no denoiser) the GI's samples are resampled across frames and pixels by a pass of its own
+wherever every pixel traces, as with a still camera (Sample reuse below). The preset `pathtracer.hybrid` (§8.34) turns 1
+on with the hybrid's direct light: mode B below, the editor's default (its ReSTIR GI switch greyed out while it is on).
+
+- **Mode A and mode B**: with the hybrid's direct light on (`hybridDirect`, §8.34) the lit view and the views 26 - 28
+  are a frame of the hybrid's own (mode B): no kernel traces the first surface. The hybrid's surface pass writes the
+  guides, the emission and the sky and `PrimaryHit`, ReSTIR DI adds the emissive triangles' light (without it,
+  `restirDi=0`, `PathTracer.Indirect.Light`, below), and `PathTracer.HybridDirectLight` the sun's, writing the first
+  surface's direct light whole as `PathTracer.DirectLight` (rgb / a its mean in nits); then these passes, and last
+  `PathTracer.HybridCompose`, which adds their parts to the frame and the signals. The split is the same in both modes:
+  what comes straight from the emitters and the sun's disc at the first surface is the direct light's, everything else
+  these passes' (but the emitters a reflection ray reaches without ReSTIR DI, below). Water pixels stay the water
+  kernel's (§8.37): it runs for them alone (`kFlagWaterPixels`, without the plain kernel; its reflection paths in
+  `PathTracer.WaterBranch`) after the hybrid's surface pass and before ReSTIR DI, writing their light, guides and an
+  invalid `PrimaryHit`, so that ReSTIR DI and these passes leave them be and a reflection's screen hit on one takes its
+  whole light. Everywhere else mode A: the kernel traces the first surface (the hybrid's sun over it where the hybrid
+  runs) and these passes add to its samples, where the hybrid falls back (accumulating, no rasterized first surface,
+  volumes the paths track), in the paths' and the hybrid's debug views, and with the water kernel for every pixel
+  (`water=2`). The report's `hybrid.ownFrame` tells them apart. The preset (`pathtracer.hybrid`) turns both parts on:
+  mode B wherever neither falls back.
+- **Passes** (mode A: after the trace and ReSTIR DI; mode B: after `PathTracer.HybridDirectLight`; before
+  `PathTracer.Resolve`):
+  - `PathTracer.Indirect.Light` (mode B's lit view without ReSTIR DI, before `PathTracer.HybridDirectLight`, in place of
+    the hybrid's own light sample): one emissive triangle a pixel with a shadow ray, as the kernel's first vertex draws
+    it, into the frame's samples (its diffuse part into the diffuse signal where the emitters' diffuse light goes to the
+    denoisers). A light sample alone would leave mirrors without the emitters' reflections and glossy lobes with their
+    fireflies, which ReSTIR DI's BSDF candidates and in mode A the kernel's BSDF sample carry: its specular part is
+    weighed against the pixel's reflection ray by the power heuristic (0 for a mirror, 1 where no reflection ray goes,
+    `indirectMaxRoughness` and rougher), and `PathTracer.Indirect.Reflect` adds the emitters its ray reaches with the
+    other weight, into the frame's samples and not the signals, unclamped, as the kernel's direct light. Those
+    reflections are traced, never marched: the screen cannot tell the emitter a ray meets (the march's thickness let
+    rays that pass a small bright emitter take its light: veach_mis' smooth plates drew streaks below each light, 1.35
+    of the reference's mean; its steps passed over many_lights' small lights, whose reflections lacked their share:
+    0.965; traced, its reflections took 0.45 ms there, marched 0.65). Its diffuse part counts whole: the GI's rays leave
+    the emitters out. So a small emitter next to a surface (many_lights' lights on its floor) is the light sample's
+    alone there, which seldom draws it (the light tree clamps a node's distance to its size): the frames' mean converges
+    slowly, from below.
+  - `PathTracer.Indirect.Gi`: a ray from the first surface of every pixel (`indirectRate` 1; 2: one of each two side
+    by side, which one by frame and a hash of the pair; 4: one of each 2 x 2 in turn; 0, the default: 1 while the
+    camera stands still and 2 while it moves, Automatic rate below). A surface smoother than
+    `indirectMaxRoughness` (0.4) draws it from its diffuse lobe (cosine weighted; its specular lobes are the
+    reflections'), a rougher one from its whole BSDF (the kernel's `SampleSurfaceBsdf`), the light then split by lobe
+    as `TracePath` splits it. Each lobe's light is divided by its albedo (as views 16 / 17 divide it) and exposed; a
+    holds the ray's length.
+  - `PathTracer.Indirect.Continue` (`indirectDefer`, on): the GI hits' continuations (the rays that train their cells
+    and bring the light beyond a cell that does not know it yet), queued by the GI (an atomic per wave) and traced
+    together by an indirect dispatch. Inline, the few lanes of a wave that continued (11% of terrain_forest's hits with
+    a still camera, 33% moving) held up nearly every wave: deferred, terrain_forest's GI and its continuations take 5.0
+    ms instead of 5.8 with a still camera, 5.8 instead of 6.9 moving, with the same mean. Each adds its light to its
+    texel's outputs as the hit would have (the emitters it reaches weighed against the hit's next event estimation),
+    with a firefly clamp of its own. A queued continuation takes 64 bytes (`IndirectContinuation`, `kContinueStride`):
+    the hit's position and shading normal exact, its direction and geometric normal octahedral, the lobes' factors in
+    half floats. Exact, because the hit's next event estimation chose its emitter there: the light tree's probability
+    of the emitter a continuation reaches, which weighs it against that choice, is evaluated at the same point (from
+    the ray's offset origin it was another point's). The queue is the frame's (transient, aliased by the graph) and
+    holds half the traced texels (`IndirectFrame::continueCapacity`: 28 MiB at 1280 x 720, where an entry of 80 bytes
+    for every texel took 70 MiB); a continuation beyond it is traced by its GI lane at once (a start, a camera that
+    jumped: where every hit continues), so none is lost.
+  - `PathTracer.Indirect.Upsample` (rates 2 and 4): every pixel takes the mean of the traced texels of the 3 x 3
+    blocks around it, each weighed by how well its surface fits the pixel's (how far it lies from the pixel's plane,
+    how its normal leans), each lobe from the texels that estimated it (the diffuse one where their diffuse albedo is,
+    the specular one where their ray drew from the whole BSDF: the others' zeros darkened the pixels around them); a
+    pixel no texel fits takes the nearest's, a pixel without the lobe gets none (as at rate 1). Demodulated, so the
+    pixel's own albedo puts the textures back. No single texel drawn per pixel (the mean in expectation, with noise
+    from pixel to pixel): through DLSS it flickered far more than the mean, and so did a short history blended into
+    the mean (96% of sponza's pixels against 3.3%: DLSS took the two frames' blotches for detail). Interleaved
+    (`indirectInterleave`, on) a pixel takes its own ray alone, this frame's or the previous frame's nearest to it on
+    screen (within a pixel, through the motion vectors, its surface fitting and having the pixel's lobes), and the
+    mean only where it has neither: noise from pixel to pixel, as a ray per pixel at rate 1 gives (measured below).
+    The GI's light and its traced pixels' surfaces are kept a frame for it (a pair of textures each at the traced size,
+    the surfaces relative to the render origin, which it follows). A history at rest was tried and dropped: while the
+    camera stood still and the pixel's point did not move, a pixel showed the mean of its own rays over its footprint,
+    each weighed by its sample's albedo, up to 16 of them. It took terrain_forest's flicker at rate 2 from 51.8% to
+    35.5% (rate 1: 37.3%), but the noise its rays left changed slowly and DLSS kept it as detail (the slow changes,
+    `swing`, 1.76 against rate 1's 1.53), a stop left more behind (Measured, below), and with 32 rays a still camera's
+    frames 120 and 1000 on sponza differed by over 16 in 5.3% of their pixels (16 rays: 1.8%, rate 1: 0.3%).
+  - `PathTracer.Indirect.Keep` (the automatic rate's first frame of a moving camera, traced at rate 1): the upsample's
+    shader keeps the rays rate 2 would have traced this frame, with their pixels' surfaces, at rate 2's traced size as
+    the next frame's history.
+  - `PathTracer.Indirect.Reuse` (`indirectReuse`, without DLSS Ray Reconstruction, in frames at rate 1; in place of the
+    upsample and the interleaved history): every pixel's GI resampled from the GI's samples, the previous frame's
+    reservoirs and a partner's in its block (Sample reuse below).
+  - `PathTracer.Indirect.Reflect`: every pixel smoother than `indirectMaxRoughness` draws a direction from its GGX
+    lobe (visible normals; the mirror direction below 0.05). Below `indirectScreenRoughness` (0.4) it is marched over
+    the frame's depth first (`ScreenMarch.hlsli`, the march ssr uses, §8.24: `indirectScreenSteps` 24 steps up to half
+    the image's width): a hit on a surface's front takes the light the frame shows there (the surfaces' direct light,
+    `TracedIndirect::Frame::surfaceLight`: in mode A the frame's samples after the kernel and ReSTIR DI, in mode B
+    `PathTracer.DirectLight`, either's mean less the emission guide and the air in front, which `PathTracer.AirLight`
+    holds where the air is lit, §8.9; plus this frame's diffuse GI there); near the image's border it fades into a
+    traced ray. Rays the
+    screen has no answer for (off screen, behind something, a back face) are traced and shaded like the GI's hits.
+    Rougher pixels take their specular light from the GI ray, which drew from the whole BSDF
+    (`indirectRoughFromCache`: from the cache at the pixel instead). In mode B without ReSTIR DI it also adds the
+    emitters its ray reaches, weighed against the light sample (`PathTracer.Indirect.Light`).
+  - `PathTracer.Indirect.CacheUpdate`: folds the frame's samples into the cells they trained, and only those: the hits
+    append the cells to a list whose length sets an indirect dispatch.
+  - `PathTracer.Indirect.Composite`: both lobes times their albedos and what the air and the real-time clouds' layer in
+    front let through (as the kernel's camera rays, `AddCloudLayer`) into the frame's samples, their exposed light into
+    `kDiffuseSignal` / `kSpecularSignal` (a: the rays' lengths), so DLSS Ray Reconstruction and NRD denoise them as the
+    kernel's. In mode B's lit view it writes them as the hybrid's parts instead (`HybridIndirect`:
+    `PathTracer.Indirect.DiffusePart` / `SpecularPart`, RGBA16F, the exposed light and the ray's length; zero on the sky
+    and water), which `PathTracer.HybridCompose` adds to both.
+  - `PathTracer.Indirect.CacheClear`: when the cache starts afresh (a new scene, `GpuScene::version`; a new size).
+- **Queues**: every pass runs on the graphics queue. The GI needs the kernel's first surfaces and the reflections need
+  the GI, so on the compute queue (`indirectAsync=1`, the GI, the upsample and the cache's update) nothing ran beside
+  them, and the hand-overs between the queues left the GPU idle: frames 0.4 ms longer on sponza, 0.5 on forest, 0.7 on
+  zorah and 3.8 on terrain_forest, the GPU's busy time equal (interleaved runs, the image the same). Reading the first
+  surface from the visibility buffer instead would let the GI run beside the kernel's trace.
+- **Hit shading** (`HitShading.hlsli`; GI, reflections, and the water's refraction, §8.37): the light that leaves a hit
+  towards the ray, from the kernel's own functions as `TracePath` composes them after the first vertex: the surface
+  (`LoadSurface`, regularized by the first surface's lobe; clusters through the shared decoder), one emissive triangle
+  (from the light tree within `lightTreeBounces`, else from the table by power, as the kernel's second vertex) and a
+  direction in the sun's disc through the clouds' shadow, each with a shadow ray that tests cutouts as the kernel's does
+  (opacity micromaps where the scene has them, §8.31), the sun through a thin leaf from behind (§8.31's translucency),
+  and the sky and the clouds where a ray leaves the scene (`EscapeRadiance`, the sun's disc left to the kernel's direct
+  light). The hit's emission is left out: the first surface's direct light already holds it (but for the reflections'
+  share of it without ReSTIR DI in mode B, `PathTracer.Indirect.Light` above). `indirectTwoState` (off) has the GI's
+  rays and continuations (1: and the hits' shadow rays; 2: not those) take the opacity micromaps' two states
+  (`D3D12_RAY_FLAG_FORCE_OMM_2_STATE`): no alpha test where a micromap exists, its unknown micro-triangles as the bake
+  rounded them. On terrain_forest that takes 0.7 - 0.8 ms off its GI with 1 and 0.5 ms with 2, and darkens it, a bias:
+  0.7% (8 x 8 blocks 1.2% off on average, 2.7% at p90, against the passes without it; accumulated at 1280 x 720) with
+  1, 0.5% (0.8%, 2.0%) with 2. Next event estimation is
+  weighed against the hit's continuation (below) by the power heuristic, the continuation's density times the
+  probability that the hit traces one, and the emitters and the sun the continuation reaches by the same weights: with
+  light sampling alone a point next to a small bright emitter drew rare samples of unbounded value, which the passes'
+  half floats and the cache's fixed point clipped (many_lights' LEDs on its floor: its GI lost 19%). Now its GI is 0.973
+  of the reference's after 256 frames and 0.981 after 2048, the specular light 0.955 and 0.962, the lit frame 0.992:
+  what is left lies in its brightest blocks, where 7% of the GI's light comes in a thousand isolated pixels (a heavy
+  tail; with every hit continuing, `indirectCache=2`, 0.99).
+- **World radiance cache** (`WorldCache.hlsli`): the light arriving at the scene's surfaces in the cells of a hash table
+  (path space filtering, Binder, Fricke and Keller 2019; Gautron 2020) whose cells grow with their distance from the
+  camera (Boissé et al. 2023), `indirectCellPixels` 16 pixels across wherever they lie: the cost follows what the camera
+  sees, not the world's size. A key is the level, the normal's main direction of six and the cell's integer position,
+  anchored in the world (the render origin's whole steps added in integers, §8.29), so origin moves keep it; streaming
+  (`geometryVersion`) keeps it too, `GpuScene::version` empties it. Its bucket and its fingerprint come from two
+  independent hashes (`WorldCacheKey.hlsli`): a fingerprint made from the bucket's own hash told a bucket's cells apart
+  by that hash's other bits alone, 16 of them at 2^16 buckets, and a lookup took another cell's light about once in 8000
+  (`HybridIndirect_CacheKeysTellCellsApart`). A hit's direct light samples its cell's direct light, a continuation in a
+  cosine direction the light beyond it (`beyond`): the sky, or the cache's own light where the continuation lands, its
+  albedos times that cell's `total`, so every bounce after the first goes through the cache's feedback. The direct light
+  is two means: the hits' next event estimation, and the emitters their continuations reach (weighed against it as
+  above) over the frame's continuations. As a part of the continuing hit's own sample (times one over the share that
+  continues) the latter counted as often as a frame folds, which only frames with a continuation do: many_lights' GI was
+  5% too bright. Each cell keeps two running means (`CacheCell`): `beyond`, slow (up to `indirectCacheSamples` 512
+  samples, at least `indirectCacheBlend` 3% from every frame), which a hit shows (its albedos times `beyond`, plus its
+  own direct light), and `total` (direct + beyond), fast (64 samples, at least 25% a frame), which the bounces read.
+  With the slow mean alone every bounce waited for its blend: the white furnace in the closed box (each bounce keeps all
+  of the light but what leaves through the opening) still lacked 10% after 256 frames and 1.3% after 1024. Where a hit's
+  cell does not know its light yet, and for `indirectTraining` (a quarter) of the training hits, it traces the
+  continuation, whose light shades it where the cell is new (`indirectCache=2`: every hit continues, and the cache is
+  read a bounce later; 0: no light beyond the hits, to measure the cache's part). A lookup at a continuation's hit whose
+  cell does not know its light (not in the cache, new this frame, forgotten) takes the cell at the other of the two
+  levels the jitter picks between there (`CacheLookup`). With `indirectFallback` (on) a GI hit that does not train, in a
+  cell that does not know its light yet, does the same (the other level, else the next coarser one: twice the
+  distance) and traces its continuation only where neither knows it (`CacheLookupCoarser`): where the camera moves,
+  new cells everywhere, terrain_forest's GI took 0.3 ms less (5.8 to 5.5 ms with `indirectDefer`), its mean the same
+  (accumulated, 0.9999 of the plain passes'). As many hits train a frame at every rate (all at rate 4, a
+  quarter at rate 1: where every pixel traces, the training's atomics cost more than the rays). Whether a hit trains and
+  continues is its wave's choice (`WaveReadLaneFirst`; each hit's probabilities stay the same): a lane deciding alone
+  held its wave as long, and at rate 1, where one hit in 16 continues, 87% of the waves of 32 had one. That took
+  sponza's GI from 1.84 to 1.48 ms and terrain_forest's from 6.0 to 5.8, with the same means and flicker. 2^19 slots
+  (`indirectCacheSize`), 8 per bucket scanned by every lookup, 92 bytes each (46 MiB); fixed-point sums (next event
+  estimation, beyond, emitters) added by atomics, folded by the update pass over the list of the cells trained. A cell
+  not trained for `indirectMaxAge` (240) frames is forgotten, and its slot goes to the next new cell its bucket gets:
+  nothing sweeps the table.
+- **Speed** (RTX 5070; 1920 x 1080 output at render scale 0.667, so 1280 x 720 rendered, through
+  `pathtracer,dlss,exposure,tonemap` with the rasterized first surface and one sample per pixel; 100 frames' warm-up,
+  then 120 timed; from runs where the desktop's processes left the GPU and its memory alone: beside them the same run
+  took up to 50% longer, and zorah paged where they held 3 GB of video memory). A frame of the path tracer (its ReSTIR
+  GI on) against the hybrid at rate 1, still camera: sponza 12.6 against 7.6 ms, forest 23.4 against 17.6,
+  terrain_forest 34.1 against 24.8, zorah 28.9 against 21.1, prop_world 8.2 against 5.6, terrain_vista 9.1 against 5.3
+  (in flight at 240 m/s 10.1 against 5.9); prop_world 16 x 16 km (`--world-size 16`), the hybrid's moving frame 6.7 ms
+  (4 x 4 km: 6.4); no hitches. The GI at rate 1: sponza 1.8 ms, forest 3.4 (1.9 at rate 2), terrain_forest 6.0 (3.6
+  and 1.8 at rates 2 and 4, its frame 20.9 ms at rate 4), zorah 4.1 (2.3 and 1.2), prop_world and terrain_vista 0.7 -
+  0.9, prop_world 16 x 16 km too (the cost follows what the camera sees, not the world's size); a moving camera adds
+  0.2 - 0.7 ms (new cells trace their continuations). The reflections 0.1 - 0.3 ms, zorah's 1.0; the cache's update,
+  the composite and the upsample 0.05 - 0.15 each. At the maximized editor's 2576 x 1683 (render scale 0.5, 1288 x 842
+  rendered) sponza's GI took 2.4 ms and its reflections 0.3; zorah's 4.9 and 1.2, its frame 25.4 ms against the path
+  tracer's 30.3 (moving camera, the GI on the compute queue). The reflections keep their budget (1.5 ms at 1280 x 720)
+  everywhere; the GI's (3 ms) holds at rate 1 on sponza, prop_world and terrain_vista, at rate 2 on forest and zorah,
+  and on terrain_forest only at rate 4, where rates 2 and 4 flicker far more than the path tracer (below): rate 1
+  stays a still camera's rate (the automatic rate takes 2 while it moves, below), and the GI of dense vegetation stays
+  over its budget there. Its rays cross the canopies (opacity
+  micromaps on, §8.31), where the kernel's direct light at the first surface alone takes 5.7 ms. On the previous base,
+  before the vegetation's integration, zorah's trace, GI and reflections took 2.7, 3.2 and 0.7 ms: every ray grew
+  dearer with it, the kernel's too. Mode B (a frame of the hybrid's own, `hybridDirect=1`; `indirectDefer` and
+  `indirectFallback` on in both modes, interleaved runs): terrain_forest 15.2 ms with a still camera and 16.6 moving
+  against mode A's 18.9 and 20.6 with the hybrid's sun over the kernel's samples (19.6 and 21.9 with the kernel's own
+  sun, 20.0 and 23.3 before the deferred continuations), sponza 5.1 and 5.4 against 7.7 and 8.1. The kernel's trace
+  (4.1 - 4.3 ms on terrain_forest, 2.8 - 2.9 on sponza) is gone, the hybrid's passes take 0.15 - 0.2 ms more (1.4 -
+  1.6 and 0.7 ms: its surface pass writes the guides, the emission and the first surfaces too), and the GI with its
+  continuations (5.0 - 5.5 and 1.4 - 1.7 ms), the reflections (0.3) and the composite (0.1) cost what they cost in
+  mode A. At rate 2, interleaved, mode B takes 13.1 and 14.2 ms on terrain_forest (the GI 2.9 and 3.2 ms with its
+  upsampling; its flicker below).
+- **Cost in the canopy** (mode B at rate 1 on the base with §8.34's sun history, the same protocol, two rounds in
+  opposite orders): terrain_forest's GI takes 4.7 ms with a still camera and 5.1 - 5.2 moving, its continuations 0.27
+  and 0.44 (the frame 12.9 and 14.1 ms); zorah's 3.0 - 3.1 and 0.21 - 0.26. Of terrain_forest's GI the rays alone
+  take 1.45 ms; the hits' sun (its shadow ray through the canopy, the leaves' translucency) 1.1 - 1.25; the cache's
+  lookups and training 0.35; loading and shading the hits the rest, some 2 ms: clustered leaves scattered over the
+  scene, whose textures cost nothing measurable (all at mip 4, or none: the same time) and whose alpha tests are few
+  (opacity micromaps: 0.08 a GI ray, 0.04 a shadow ray). The budget of 3 ms (the GI with its continuations) holds at
+  rate 2 but for terrain_forest's moving camera: terrain_forest 2.5 + 0.23 ms still and 2.7 + 0.36 moving, zorah 1.65
+  + 0.20 and 1.66 + 0.24 (and the upsample's 0.1 - 0.2); at rate 1 on neither (terrain_forest 5.0 and 5.6 ms, zorah
+  3.25 - 3.3). Rate 2 flickers more (Measured), and the history at rest that took its flicker below rate 1's left
+  slow noise behind (`PathTracer.Indirect.Upsample` above): rate 1 stays a still camera's rate, over the budget where
+  rays cross canopies. Hits that neither train nor continue, lit by their cell (its fast
+  `total`, the direct light with what lies beyond) instead of their own next event estimation, took 0.65 ms off
+  terrain_forest's GI and 0.35 off zorah's (2.87 still, 2.92 moving), its pixels' error a quarter as large
+  (accumulated), the flicker about the same (terrain_forest 35.2% against 37.3%, zorah 1.11% against 0.96%), but the
+  cells keep neither the light through a leaf from behind nor where on a cell the sun falls: sponza's GI came out 1.2%
+  darker (8 x 8 blocks 5.3% off against 3.7%), many_lights' lit frame 1.9% brighter. Not taken.
+- **Automatic rate** (`indirectRate` 0, the default): a ray per pixel while the camera stands still, one of each two
+  (interleaved) while it moves. At the maximized editor's 2576 x 1683 (render scale 0.5, DLSS Performance: 1288 x 842
+  rendered) terrain_forest took 16.8 ms a moving frame at rate 1 (p95 18.2, its GI and continuations 6.75 ms) and 15.6
+  a still one (p95 16.8): the moving frames needed the time, where the image changes anyway and DLSS keeps a short
+  history. The camera moves once its motion in a frame (`CameraMotionPixels`, in pixels of the render height: its turn,
+  as the clusters' `motionPixels`, plus its translation as a point 5 m away sees it, plus a zoom's at the image's top
+  and bottom; the CPU knows no depths) exceeds `indirectMotionPixels` (1), and stands still again once that has stayed
+  under half of it for `indirectMotionHold` frames (8: the editor's mouse turns the camera in steps of some 4 pixels,
+  and a slow turn has frames without one; after a stop the hold made little difference, sponza's pixels off by over 16
+  30 frames after it 1.40% with 1, 1.46% with 4 and 1.51% with 8, at rate 1 1.04%). While accumulating, rate 1. The
+  first frame that moves stays at rate 1 and keeps the rays rate 2 would have traced, with their surfaces
+  (`PathTracer.Indirect.Keep`), so that the next frame's untraced pixels take their own rays from it, not their
+  neighbours' mean: the GI view's (`debugView=26`) detail from pixel to pixel (the mean difference from the 3 x 3 mean,
+  over the mean) in sponza's first frame at rate 2 is 1.31, as at rate 2 throughout; the neighbours' mean gives 0.33.
+  The history's textures stay allocated at rest (35 MB at 1288 x 842), so that a start allocates nothing. A still
+  camera's frames are rate 1's: the same passes and constants (the Null test compares their graphs); on the GPU they
+  differ from rate 1's as two runs of rate 1 differ (the order of atomics: sponza's frames before DLSS 0.0008% of their
+  pixels apart, two runs at rate 1 0.04%; DLSS spreads either over most pixels, within a level). Moving
+  (`--camera-motion 0,0,0.05,0.08,0`, two rounds of 120 frames after 100), at the maximized editor's size:
+  terrain_forest 16.76 -> 13.98 ms (p95 18.20 -> 15.27), its GI and continuations 6.75 -> 3.75 ms and the upsampling
+  0.24; zorah 12.95 -> 11.57 (14.79 -> 12.99), 3.91 -> 2.21 + 0.23. At 1920 x 1080 (render scale 0.667):
+  terrain_forest 14.21 -> 11.89 (15.50 -> 13.00), zorah 10.83 -> 9.52 (12.37 -> 10.83), sponza 5.50 -> 4.94 (6.26 ->
+  5.60). The price is noise while moving: half the fresh rays a frame, which DLSS turns into faint blotches. The
+  displayed frames of a moving camera, each reprojected onto the frame 8 later through the depth of the same path (16
+  x 16 blocks' mean signed change, less the frame's median, the exposure's drift; blocks whose pixels change little
+  among themselves, under 4 levels: walls, floors, trunks): sponza moving sideways 1.25 cm a frame at 1920 x 1080,
+  their change's deviation 0.80 levels against rate 1's 0.55, over a level in 15.4% of them against 6.2%;
+  terrain_forest at the maximized size (the motion above) 0.80 against 0.68, 16.6% against 11.9% (its foliage changes
+  by far more at either rate: 65% and 60% of its blocks over a level). The same structure as rate 1's, at 1.3 times its
+  amplitude in sponza (over all its blocks of 16, 32 and 64 pixels 1.01, 0.75 and 0.57 against 0.76, 0.57 and 0.46;
+  neighbouring blocks' changes correlated 0.40 against 0.41): blotches of a level or two that come and go in dim
+  regions. The last frame of a move against a still camera's at its place (1920 x 1080, the frames' brightness
+  matched): pixels off by over 16 5.3% against 4.3% in sponza, 21.5% against 20.4% in terrain_forest. After a stop
+  (§8.34's measure, as under Measured below, the exposure's time step fixed): sponza 6.9 / 19.5 / 1.50% against rate
+  1's 6.8 / 18.8 / 1.02%, 60 frames after it 0.45% against 0.33% of the pixels, 120 frames after 0.12% against 0.08%
+  (what DLSS keeps of the moving frames fades as at rate 1); terrain_forest 4.4 / 10.0 / 1.91% against 4.3 / 10.1 /
+  1.80%.
+- **Sample reuse** (`indirectReuse`: 0 off; 1, the default, in real time unless DLSS Ray Reconstruction denoises the
+  frame; 2 always, also while accumulating, to measure it): ReSTIR GI (§8.8's, after Ouyang et al. 2021) on the GI's
+  samples, for the chains without Ray Reconstruction (`pathtracer,nrd,taa,...`, TAA alone, none; DLSS missing or
+  switched off), whose denoisers keep less of a frame than DLSS does and left one independent sample per pixel noisy.
+  `dlss` declares that it denoises the frame (`slots::kRayReconstruction`, consumed while it runs): under it the graph
+  stays the one without reuse (the Null test compares them frame by frame) and so does its shaders' code (below), since
+  its correlated samples flickered through Ray Reconstruction (above). The GI writes each traced pixel's sample instead
+  of its light (`PathTracer.Indirect.Samples`, `IndirectReservoir`, 32 bytes): the point x2 its ray found relative to
+  the render origin, x2's normal, the light the hit shading found leaving x2 towards the pixel's surface in half floats
+  (a deferred continuation adds its part through the hit's BSDF), and W, one over the ray's density per unit area at x2
+  (a sky sample's x2 lies 100 km along its ray). The GI and its continuations write them from permutations of their
+  shaders (`IndirectGiSamples.hlsl`, `IndirectContinueSamples.hlsl`), so that the shaders that run without reuse compile
+  to the code they had (`dxc -dumpbin`; one field more in the hit's shading had changed the rounding of their light).
+  `PathTracer.Indirect.Reuse` (one thread a pixel, after the continuations) resamples them into every pixel's GI at the
+  render size, in place of the upsample and the interleaved history (in frames at rate 1: Rates below). Its target is
+  the GI's integrand at the pixel's surface (the BSDF towards x2, the diffuse lobe below `indirectMaxRoughness` and the
+  whole BSDF above, as the GI draws its rays, times x2's cosine over the squared distance times x2's light), its
+  luminance the weight. A sample moves to another surface by connecting it to the same x2 (in area measure: no
+  Jacobian), x2's light taken to leave it alike towards every surface that sees it; the sample of an x2 too smooth for
+  that (`RoughEnough`, as §8.8's) moves only to the same surface's point in the next frame (a pixel's footprint away,
+  which x2 sees under a sliver of an angle), never to a partner's.
+  - Temporal: the pixel's own sample (this frame's ray, below) and the previous frame's final reservoir of its surface:
+    in the pixel the motion vectors give, else the first of its 8 neighbours whose reservoir's surface lies at the
+    expected distance from the previous eye (within 10%), with a normal within 60 degrees, and drew its sample as this
+    one does (diffuse lobe or whole BSDF), its confidence capped at `indirectReuseHistory` (8) frames, its point moved
+    with the render origin, its light with the exposure. The generalized balance heuristic between the two surfaces
+    weighs them, as §8.8's temporal pass does: the history keeps each reservoir's surface (`IndirectHistory`, 48 bytes:
+    its point and geometric normal besides the reservoir and its receiver word), whose target the weights rebuild with
+    this surface's material (exact where it matters, the target's support: the hemisphere and what the surface sees; a
+    surface whose lobe reflects nothing keeps no history); the own sample's target there needs a visibility ray, and the
+    previous frame's sample moves here with one where it is chosen, so that a reservoir holds only samples its own
+    surface sees. A smooth hit's sample moves too (above): held back, such samples (2.6% of sponza's, x2 on smooth metal
+    mostly) kept their whole weight in every frame, fireflies that held 95% of a frame's squared error in 0.1% of its
+    pixels, and the raw frame's noise fell 1.7 times instead of 3.1 times (Measured below). Both samples taken as this
+    surface's (confidence weights) lost the light only this frame's point of the surface sees: the jittered camera puts
+    another point under the pixel every frame, far apart on distant surfaces, and an image accumulated with reuse
+    (`indirectReuse=2`, 2000 frames) fell 1.3% short of one without on sponza, a twentieth of its 16 x 16 blocks (its
+    far arcades) by more than 11%. Weighed as now, it holds 0.9998 of it (terrain_forest 1.0001), 90% of the blocks
+    within 0.8% (terrain_forest 0.4%), although accumulating leaves the hits unregularized and many more of their
+    samples smooth.
+  - Spatial: `indirectReuseRounds` (1) rounds in which the pixels of 8 x 8 blocks (moved by a random offset every frame)
+    meet in pairs, by a random XOR mask of their places, and trade their reservoirs through group shared memory. Each
+    traces one ray, its partner's sample's visibility, which both pixels' MIS weights need: the generalized balance
+    heuristic between the two surfaces then has the visibility in both targets, and the reuse stays unbiased at one ray
+    a pixel a round (§8.8's spatial pass traces one for every neighbour). Partners trade only where their surfaces are
+    alike (normals, distances, as §8.8's), both rough enough for the shift (a smooth surface's diffuse lobe always is),
+    x2 too (no smooth hit's sample) and x2's geometry terms towards them within a factor of 10 (`ShiftStableAt`).
+  - Shading: the last round's two candidates by their resampling weights (the choice's expectation), split by lobe,
+    demodulated and exposed as the GI writes its light (a: the chosen sample's distance), with the firefly clamp on
+    the sum (none while accumulating). The lobes go to `kDiffuseSignal` / `kSpecularSignal` as before; the reflections
+    are untouched (their rays are as many as the pixels that need them, and the screen answers most).
+  - Rates: the reuse runs in frames at rate 1 only, where every pixel traces its own ray: at rest under the automatic
+    rate (`indirectRate=0`), and every frame at `indirectRate=1`. A camera moving under the automatic rate pauses it for
+    rate 2 and its interleaved history, as without reuse (the reservoirs stay; the reuse starts afresh once the camera
+    stands still again, `indirectMotionHold` frames after it stopped), and the fixed rates 2 and 4 never reuse. A pixel
+    without a sample of its own has nothing that reaches the part of its hemisphere no other pixel's ray could (each
+    pixel's normal tilted by its normal map, its jittered point seeing past another edge): reused at rate 2 (the GI
+    tracing one pixel of each pair, the first round pairing it with the other), sponza accumulated to 0.993 of its image
+    without reuse (the temporal pass alone 0.994, the spatial pass alone 0.990, at rate 1 1.000), and the last frame of
+    a 90 frames' move (the raw frame against the paths' reference at its place) fell to 0.977 on sponza and 0.849 on
+    terrain_forest (0.996 and 0.892 without reuse). Reused at rate 1 while moving, that frame kept its light (0.995 and
+    0.892) and its error fell from 1.81 to 0.76 on sponza (rmse over the mean), from 0.79 to 0.76 on terrain_forest, but
+    terrain_forest's frame took 17.4 ms through NRD (11.5 ms at rate 2 without reuse), over 60 Hz's 16.7 ms: a fixed
+    `indirectRate=1` chooses that.
+  - Measured (1920 x 1080 at render scale 0.667, mode B, `spp=1`, a still camera): through
+    `pathtracer,nrd,taa,exposure,tonemap` (`aircli flicker` on the last 96 of 1400 frames) sponza's flickering pixels
+    fell from 3.11% to 2.74% (spots 1078 to 817, the slow swing's mean 0.65 to 0.56), terrain_forest's spots from 2469
+    to 2225 while its flickering pixels went from 47.7% to 49.1% (its canopies' and grass's, with or without reuse);
+    through `pathtracer,taa,exposure,tonemap`, where nothing else denoises the GI, the mean change from frame to frame
+    fell from 3.72 to 0.65 on sponza (frames 8 apart: 14.2 to 2.9) and from 1.28 to 1.07 on terrain_forest. The raw
+    frame (`--features pathtracer`, the last 32 of 400 frames): its noise (each frame against their mean, over the
+    reference's mean) fell from 1.71 to 0.55 on sponza and from 0.53 to 0.45 on terrain_forest, its error against the
+    paths' accumulated reference from 1.90 to 0.91 and from 0.63 to 0.55, and the mean of the 32 stayed (sponza 1.002,
+    terrain_forest 0.902, with and without: the hybrid's own shortfall there). On sponza `indirectReuseHistory` 4 and 16
+    left 2.59% and 3.03% of the pixels flickering (noise 0.59 and 0.54), `indirectReuseRounds` 0 and 2 3.57% and 2.64%
+    (0.59 and 0.54): a second round gains little for its visibility rays. After a stop (a camera moved for 90 frames,
+    then held for 30; the exposure fixed, `exposure.autoExposure=0`, `local=0`, whose adaptation after the move differed
+    between the runs) the frame stood as far from the still camera's converged one (1000 frames) as without reuse,
+    beyond what the still camera's own frame 120 lacked (mean differences of 255): through NRD 1.31 against 1.15 on
+    sponza (1.20 against 1.10 without reuse), 1.43 against 1.27 on terrain_forest (1.36 against 1.21); through TAA 4.81
+    against 4.53 on sponza (13.65 against 13.64, its noise), 2.04 against 1.94 on terrain_forest (2.06 against 1.97):
+    paused while the camera moved, the reuse starts afresh and keeps nothing from before. Cost through the NRD chain
+    (`--profile`): `PathTracer.Indirect.Reuse` 0.88 ms on sponza and 2.83 ms on terrain_forest, 2.4 ms of that its
+    visibility rays (0.50 ms without them; the spatial round 0.67 ms), where the kernel's ReSTIR GI took 3.5 + 5.8 ms;
+    the GI's rays cost as without reuse. terrain_forest's whole frame: 15.5 ms at rest (p95 16.8 ms; 12.6 ms without
+    reuse), 11.5 ms moving (the reuse paused, as without it), against 60 Hz's 16.7 ms; sponza's 5.5 ms at rest (4.6 ms).
+- **Views**: `pathtracer.debugView=26` the GI alone as diffuse irradiance / pi (`16` is its reference), `27` the
+  specular light over the specular albedo (`17`'s), `28` where the specular light came from: green the screen, blue a
+  traced hit, red the sky, yellow the GI's ray, magenta the cache. Accumulated over frames, so `hybridIndirect=2` with
+  `accumulate=1` compares them with the references.
+- **Stands aside** (status `hybridIndirectReason`) where its light would be wrong or counted twice: volumes in the
+  scene (the passes know no media), `nee=0`, `guides=0`, probe_gi (its own GI), another debug view; without ray
+  queries.
+- **Measured**: per lobe accumulated (`hybridIndirect=2`, `accumulate=1`, 640 x 360, 150 frames' warm-up, then 512 on
+  cornell_box and 256 on sponza): the GI (`26` against `16`) 1.009 and 0.995 of the reference's mean, the specular light
+  (`27` against `17`) 1.008 and 1.003 (8 x 8 blocks' mean relative error 2.4 - 2.5% on cornell_box, 3.7 - 4.7% on
+  sponza); the lit frame 1.002 and 1.001; the mean of 32 real-time frames (`hybridIndirect=1`) 0.999 and 1.002. At rates
+  2 and 4 (sponza) the GI 0.994 and 1.002, the specular light 0.986 and 0.994 (blocks: the GI 4.2 and 5.4%, the specular
+  light 6.0 and 7.3%), the real-time mean 1.003 and 1.001. Mode B (`hybridDirect=1`, the mean of 32 real-time frames
+  against the same references, 128 on many_lights): cornell_box 1.000, sponza 0.995, veach_mis 1.004, many_lights 0.989
+  (mode A without ReSTIR DI 0.987 and veach_mis 1.003), the white furnace on cornell_box 1.003 of the paths' light as in
+  mode A, and views 26 / 27 within 0.02% of mode A's (the screen's light read from `PathTracer.DirectLight`). Without
+  ReSTIR DI (`restirDi=0`): cornell_box 1.000, veach_mis 0.999, many_lights 0.979 over 128 frames and 0.981 over 512
+  (`PathTracer.Indirect.Light` above). The white furnace: cornell_box 0.1785 against the paths' 0.1784 once the cache
+  has settled (frames 256 - 384; 0.1748 over frames 128 - 256, 0.1681 over 64 - 192; with the slow mean alone 0.1605
+  over frames 256 - 384), the open `furnace` scene 0.1799 for both. Flicker (`aircli flicker` on the last 96 of 1400
+  frames, 1920 x 1080 at render scale 0.667, one sample per pixel, `--ignore-bottom 60`; share of the pixels
+  flickering): sponza through dlss 11.6% with the path tracer, 0.22% with the hybrid at rate 1, 3.4% at rate 2 and 7.6%
+  at rate 4 (one texel drawn per pixel instead of the mean: 3.7% and 85%; a running mean over frames: 1.6%, 81% and 35%
+  at rates 1, 2 and 4; interleaved, 0.56% at rate 2, where the same runs gave 3.30% without and 0.18% at rate 1; mode B
+  as mode A, both with the hybrid's sun: 0.19% and 0.20%); through `pathtracer,nrd,taa,exposure,tonemap` 3.51% and
+  3.53%; terrain_forest through dlss (its foliage flickers under both) 41.7% and 39.0% at rate 1, but 76% and 84% at
+  rates 2 and 4 (51% at rate 2 interleaved; with the hybrid's sun 48.0% in mode B, 48.1% in mode A; with its history,
+  §8.34, mode B 37.3% at rate 1, 51.8% at rate 2 interleaved and 35.5% with a history at rest): among leaves few
+  traced texels fit a pixel's surface, and the nearest one changes from frame to frame. Trails (a camera moving until
+  the last frame against a still camera at its `finalCamera`, 16 x 16 blocks off by more than 4 levels, exposure fixed):
+  sponza through dlss 3.0% with the hybrid against the path tracer's 0.6%, through nrd 3.1% against 2.8%, terrain_forest
+  through dlss 6.8% against 7.6%. No streaks: the hybrid's moving frame is 1.2% brighter on the whole through dlss (the
+  path tracer's 0.4%), where before the denoiser both lie within 0.3% of the still frame. After a stop (§8.34's
+  measure: the frame 30 frames after a move of 90 against a still camera's frame 120 there; the mean difference, the
+  worst 16 x 16 block and the share of the pixels off by more than 16, of 255), the exposure's adaptation advanced by
+  1/60 s a frame (`exposure.timeStep`): sponza 6.7 / 18.5 / 1.06% in mode B, 7.9 / 17.7 / 1.09% in mode A, 8.0 / 15.9
+  / 1.02% with the kernel; terrain_forest 4.3 / 9.9 / 1.81%, 4.4 / 9.7 / 1.85% and 3.9 / 8.5 / 1.04%. By default the
+  adaptation advances by the time between frames, so that in 30 of mode B's faster frames it went less of the way
+  (sponza: 0.48 stops from its target there, mode A 0.37), and mode B seemed to leave more behind (10.6 / 20.8 / 4.1%
+  against 8.3 / 17.9 / 1.3%). At rate 2 7.1 / 23.1 / 2.1% and 4.4 / 10.1 / 1.93%; with the history at rest that was
+  tried (Upsample above) 7.7 / 18.9 / 4.2% and 6.0 / 12.7 / 5.0%: 30 frames after the stop a pixel held 15 rays, whose
+  noise DLSS kept, as it kept what a still camera's history held (its frames 120 and 1000 differed by over 16 in 1.8%
+  and 2.9% of their pixels, at rate 1 in 0.3% and 1.5%).
+- **Limits**: one bounce of rays, the rest through the cache, which is coarse where cells are large and settles over
+  frames (each bounce through it waits for a blend of the fast mean: a closed white box takes some 256 frames, a scene
+  of ordinary albedos a few dozen; sponza's white furnace, whose galleries the sky lights through many bounces, holds
+  0.56 of the paths' light after 400 frames and 0.91 after 1600, 0.87 after 400 with every hit continuing,
+  `indirectCache=2`, where the real-time paths hold 0.98; lit, its mean is the paths'); the GI ray of a rough pixel
+  carries its specular light, so rough reflections are as noisy as the GI; the screen's answer is the frame's light
+  without its own specular part (a mirror in a mirror shows the second without its reflection); grass blades are not in
+  the TLAS (§8.31): rays see the ground's proxy material under them. Where rays cross canopies the GI at rate 1 costs
+  more than its budget; the automatic rate follows the camera's motion, not the frame's cost. The passes are built
+  without the neural kernels' code (`AIR_PT_NEURAL`): a coat is its base (§8.17) and a subsurface material the plain
+  dielectric (§8.20), at the first surface and at the hits alike; `coated` keeps its means (the GI 1.002, the specular
+  light 1.009) but its coated objects' 8 x 8 blocks are 12% off, and `subsurface` loses light (the GI 0.74, the specular
+  light 0.87, the lit frame 0.975 of the reference's). In mode B without ReSTIR DI the diffuse light of a small emitter
+  next to a surface is the light sample's alone (`PathTracer.Indirect.Light`): many_lights holds 0.98 of the paths'
+  light; the GI's ray could share it by MIS at rate 1, as the kernel's BSDF sample does.
+- **Validation**: `HybridIndirect_*` (Null backend: the passes, the rates, cache modes and queues, the views, the
+  signals, where it stands aside, the furnace, the real-time clouds' maps, modes A and B and the water kernel's pixels
+  in mode B, the light sample without ReSTIR DI, the deferred continuations and the options, the interleaved history,
+  the automatic rate's switch; the sample reuse: its passes, permutations and buffers, the history from frame to frame
+  and its resets, every rate setting and round count, mode B, and under DLSS Ray Reconstruction the graph and the
+  command stream of reuse off, frame by frame, still and moving; on the CPU the cache's keys); on the GPU `debugView=26`
+  / `27` with `hybridIndirect=2` accumulated against `16` / `17`, the lit frame's mean against `hybridIndirect=0`
+  accumulated, and the white furnace; mode B (accumulating, the hybrid falls back) by the mean of real-time frames with
+  `hybridDirect=1` against the same references, in real lighting and in the furnace, beside mode A's (`hybridDirect=0`);
+  the sample reuse forced while accumulating (`indirectReuse=2`, 2000 frames) against `indirectReuse=0`, 16 x 16 block
+  by block, and the shaders that run without it against their code before it (`dxc -dumpbin`: the same).
+
+### 8.36 The sea: waves from a spectrum, a surface to the horizon, coasts and what floats
+
+An ocean from the camera to the horizon: waves made on the GPU every frame from a directional spectrum, a surface of
+clusters made from them every frame (the terrain's templates and cut, §8.30), the same for raster and rays, and a CPU
+twin of both. Files: `renderer/Ocean.h` (the spectrum, the cascades, the CPU twin, `CheckOcean`), `OceanSettings.h`
+(`OceanDesc`, `OceanSettings`, `OceanStats`), `OceanSurface.h` (the surface's quadtree and its vertices' twin),
+`QuadtreeCut.h` (the cut, the terrain's generalised), `TerrainCoast.h` (the coast of the procedural world),
+`shader/OceanShared.h`, `shader/OceanSurface.hlsli` (the vertices' filtering), `shader/OceanSample.hlsli` (the sea at a
+hit or a point); `src/renderer/src/Ocean.cpp`, `OceanSurface.cpp`, `QuadtreeCut.cpp`, `TemplateSurface.*` (templates,
+slots, CLAS, BLAS, draw list and TLAS shared with the terrain), `OceanScene.*` (the frame's passes), `OceanScenes.cpp`,
+`OceanCheck.cpp`, `TerrainCoast.cpp`; `shaders/OceanSpectrum.hlsl`, `OceanFft.hlsl`, `OceanFoam.hlsl`, `OceanMips.hlsl`,
+`OceanVertices.hlsl`, `OceanDepth.hlsl`, `OceanCheck.hlsl`; tests `tests/OceanTests.cpp`, `tests/DynamicsTests.cpp`.
+
+- **A sea** (`SceneDesc::sea`, `OceanDesc`): its mean level, its waves (`OceanWaves`: the wind 10 m above the sea and
+  where it blows, the fetch, the depth the cascades are made for, the choppiness, the seed, a swell), its cascades
+  and material. The scene's wind (`SceneDesc::dynamics.wind`, `--wind`, §8.28, at 2 m) sets the waves' wind where it
+  blows (`OceanWindAt10m`: the log profile over the sea, about 1.17 times). `Scene::SetOceanSettings` (`--sea-time`)
+  and `GetOceanStats` (the report's `ocean` and every frame's).
+- **Spectrum** (`OceanSpectrum`): fetch-limited JONSWAP (the peak frequency and Phillips' alpha from the wind and the
+  fetch, gamma 3.3), times the directional spreading cos^2s((theta - heading) / 2) normalised over theta (Mitsuyasu's
+  s, peaking at the spectrum's peak, Hasselmann's beyond), the TMA depth factor for a finite depth, and a swell: a
+  narrow JONSWAP of its own height, period, heading and spread. Dispersion with depth and capillarity,
+  w^2 = (g k + sigma / rho k^3) tanh(k d), its frequencies rounded to multiples of 2 pi / 4096 s so that a phase is
+  frac(n frac(t / 4096)) and time never loses precision (`TimeParts`; the sea repeats after 68 minutes).
+  `Ocean_SpectrumFollowsItsFormulas` and `Ocean_SpreadingIntegratesToOneAboutItsHeading` check both against their
+  formulas, `Ocean_ModesHoldTheSpectrumsEnergyInItsDirection` the modes against the spectrum.
+- **Cascades** (`OceanCascades`): four tiles, 503, 85.7, 17.3 and 3.71 m, sharing no period, of 256 x 256 modes each
+  (a parameter, 16 - 512). Each holds a band of wave numbers (from where the finer one holds 6 waves a tile): no wave
+  is counted twice. The amplitudes come from the seed by counter-based hashing and PortableMath's logarithm and sines
+  (`Ocean_AmplitudesAreTheSameEverywhere` holds their hash), uploaded once, again when the wind changes.
+- **The GPU's passes**, every frame the sea's time moves (`Scene::SetTimeStep`, `--sim-step`; 0: the sea stands still
+  and nothing is made again): `Ocean.Spectrum` (the modes at the frame's time: four complex signals a cascade, two real
+  fields each: the displacement in x, y and z, the slopes, the Jacobian's terms), `Ocean.FftRows` and
+  `Ocean.FftColumns` (inverse FFTs in groupshared memory, radix-2 stages over a twiddle table: a group a row of a
+  cascade's four signals, or four adjacent columns, two signals at a time, whose loads fill whole 32-byte sectors where
+  one column's used an eighth of each), `Ocean.Foam` (the Jacobian; foam grows where the crests fold below a threshold,
+  each cascade's steepest share of the sea: Monahan's whitecap coverage at the wind's speed, split among the cascades
+  by how much of their bands is longer than 1 m, as shorter waves break without air, so that the last, under 0.62 m,
+  makes none; at `foamRate` per second for each of the cascade's spreads of the Jacobian below it, fading over
+  `foamLifetime`, 2 s: whitecaps then cover the share of the sea observed at 7 to 12 m/s within a factor of 1.4,
+  `Ocean_WhitecapsCoverTheShareTheWindBreaks`), `Ocean.Mips` (box mips
+  of every field). Textures: a slice a cascade, every mip: the displacement (two, this frame's and the last's: the
+  motion), the derivatives, the shading (the slopes' moments, the foam). The CPU twin (`Ocean::Evaluate`, `StepFoam`)
+  does the same arithmetic in the same order: `aircli ocean-check` compares every texel of every mip of every cascade,
+  the foam made over its frames included, and every vertex of the cut (`Ocean_InverseFftMatchesADirectTransform`
+  checks the FFT against a direct transform, `Ocean_FieldsAreTheSumOfTheirWaves` the fields against the sum of their
+  waves).
+  `Ocean::DisplacementAt`, `HeightAt` and `NormalAt` answer at any world point (doubles), for tests and placement.
+- **The surface** (`OceanSurface`, a `QuadtreeField`): a quadtree of 24 levels over nodes of 8 x 8 quads of 0.25 m,
+  33 500 km a side: the cut reaches every horizon and never meets its edge. The cut is the terrain's, generalised
+  (`QuadtreeCut`, `TerrainCut` now an alias): the coarsest nodes whose error the camera cannot see (the RMS
+  displacement of the waves too short for the node's spacing: monotone up the tree), restricted, stitched with the
+  same 16 templates; its split nodes kept as a set beyond 13 levels, so that a cut costs what it holds. Levels past
+  the waves' reach are flat (`flatLevel`): their nodes are made when they enter the cut and kept; only waving nodes
+  are made again every frame (`madeThisFrame`). Positions are relative to an anchor on a 4096 m grid near the camera:
+  node origins and grid points are exact floats, so neighbours make a shared vertex alike.
+- **Vertices** (`Ocean.Vertices`, a group a node, its twin `OceanSurface::MakeVertices`): the grid point displaced by
+  every cascade its spacing can show, filtered to the mip of the coarsest node of the cut that shares the vertex (the
+  corners' levels come from the cut, `Corners`), so that the far sea does not alias and shared vertices match bit for
+  bit (`Ocean_SurfaceCutsAreRestrictedAndWatertight`: every pair of neighbouring clusters of random cuts, across
+  levels); the normal from the summed slopes and Jacobian. Between levels a vertex moves towards the coarser level's
+  surface as the camera's distance to it grows (the geomorph, `OceanMorph`: a grid point of that level to its
+  displacement there, a point between two of them to the middle of their edge or diagonal), from a node's diameter past
+  where its node splits to where its parent does: a node splits and its children merge as they look alike, and a moving
+  camera sees no jump (`Ocean_CutChangesDoNotMoveTheSurface`). A vertex's move depends on its grid point, filter level
+  and the camera alone, so neighbours still make it alike; nodes with waves are made again when the camera moves. Splits
+  the restriction forces and those of nodes outside the view (coarser) still change the surface. Then `Ocean.Clas`
+  instantiates each made node's CLAS and `Ocean.Blas` builds one cluster BLAS (`TemplateSurface`, shared with the
+  terrain).
+- **In the scene**: one instance after the terrain's (`kInstanceTerrain | kInstanceOcean`: a hit's triangle is found as
+  the terrain's, its rest point from the slot's node, `OceanTriangleRest`), a water surface (§8.37) of mask
+  `kInstanceMaskWater`: water's rays find it as they find any water (the camera's water, the shadow rays that cross it),
+  it is among `kInstanceMaskMovers`, and the grass maps trace it (no grass under the sea). A water surface carries no
+  other bit (water's shadow rays leave it out by `0xFF & ~kInstanceMaskWater`), and the dynamics' static rays take
+  water, where bodies land as on a pond: theirs go on past the sea's instance (`DynamicsTrace`, at most 4 crossings),
+  and the bodies float on its own surface (`DynamicsFrame::sea`). Its TLAS instance goes with the regular ones', built
+  by whoever builds the TLAS (the clustered meshes, the dynamics, the terrain, else `Ocean.BuildTlas`), a refit of the
+  last build's tree in the frames only its BLAS changed (§8.22, "TLAS refits"); `Ocean.Ready` writes the TLAS's token.
+  The visibility buffer (§8.23) draws its cut with the terrain's mesh shaders (in halves, its cull over the entries its
+  cut holds, `kRasterCullSea`), for the camera alone: as a mover it casts into no shadow map, cascades or virtual pages
+  (it would dirty every page over it every frame), and its shadows are traced (`GpuScene::movers`). It does not take
+  part in the partitioned TLAS.
+- **Large worlds**: each cascade's phase at the anchor is reduced per tile in double precision (`SetAnchor`): the sea
+  is right anywhere in a world. A move of the render origin (§8.29) changes the instance's translation (the anchor less
+  the origin) alone: no vertex, CLAS or BLAS is made again (`Ocean_RenderOriginMovesOnlyItsInstanceOnNull`). Only an
+  origin more than 4096 m from the anchor along x or z moves the anchor to the grid point nearest it, and every node is
+  made again there (the same waves: their phases are the scene's). The anchor is in the scene's coordinates, so that
+  `--world-offset` moves the sea with the scene, the same waves (`Ocean_WorldOffsetKeepsTheWavesOnNull`). The sea's
+  level is the scene's (`OceanDesc::level`).
+- **Shallow water**: over a terrain the sea bakes the seabed's depth around the camera (`Ocean.Depth`: two levels of 512
+  x 512, 8 times apart, from the terrain's height pages, again when the camera moves a level's texels or pages arrive).
+  Every vertex and shaded point scales its cascades by its depth: shoaling (Green's law through the group velocity), the
+  horizontal motion growing against the vertical (coth k d, at most 2.5 times: steeper crests), and the significant
+  height held to half the depth (breaking), the long waves first; the surf and the swash add foam
+  (`Ocean_ShallowWaterCalmsAndSteepensTheWaves`). The nodes' culling spheres take the most these factors raise the
+  displacement (`OceanSurface::SetSeabed`): 5 times the deep water's RMS fell to 2 - 2.5 near the shore.
+- **Coasts** (`TerrainCoast`, `ProceduralTerrain::coast`): the procedural world falls to the sea along a wandering
+  coastline (and near its edges: an island), beaches with a sandbar and a bank where the land is low, cliffs over a
+  rocky platform where hills meet the sea, the shelf's shallows falling to the seabed. Its look: sand below the shore
+  line (a sixth layer, `TerrainLayerKind::Sand`: grains, ripples, shells), the ground wet near the sea's level.
+- **Floating** (`DynamicsStep.hlsli`'s `DynamicsWater`, its includer's: the sea's fields on the GPU, any function in
+  `tests/DynamicsTests.cpp`): a leaf on the water takes its motion (4 a second) and drifts at 3% of the wind, lies on
+  the surface and turns flat on the waves; a ball floats by the buoyancy of its cap under the surface and the water's
+  drag on its wetted section. The bodies step before the sea's passes, on the fields of the frame before, the surface
+  carried forward by its motion over the step; their ground rays go on past the sea (they rest on the seabed only where
+  it is dry). `Dynamics_BallFloatsAtItsBuoyancyDepthAndDriftsWithTheWater`,
+  `Dynamics_LeavesFloatFlatAndDriftWithTheWaterAndTheWind`, `Dynamics_LeavesRideTheWaves`; `aircli ocean-check` reads
+  the bodies' surface on the GPU with the render origin 2.3 km from the anchor against `Ocean::HeightAt`.
+- **Shading** (`OceanMaterialSample`, `SceneAccess.hlsli`): at the hit's rest point, over the pixel's footprint in real
+  time, the normal of the waves, the slopes the footprint averages away widening the lobe (a share of their variance,
+  `pathtracer.seaLobe` 0.42, adds to GGX's alpha^2: the far sea's glitter stays bright rather than aliasing; GGX's tails
+  see steeper facets at grazing views than the waves' Gaussian slopes do, and larger shares darken the far sea, below),
+  and the foam: its coverage (`OceanFoamCoverage`: fresh foam covers all of a texel; fading, it breaks up into patches
+  fixed to the water, two octaves of noise over cascades 1 and 2's texels, rather than turning grey; over a footprint
+  wider than the patches, its mean) and its albedo by its amount, which falls as it ages (`OceanFoamAlbedo`: thick fresh
+  foam 0.55, thin aged streaks 0.15; a whitecap reflects 0.4 - 0.55 fresh and 0.22 over its life, Whitlock et al. 1982,
+  Koepke 1984). Motion vectors follow the waves (`OceanHitPreviousPosition`). Debug views 31 (the cascades' heights and
+  the foam) and 32 (the cut's levels).
+- **Facets** (`OceanFacets.hlsli`): the triangles show the waves down to their spacing, the shading normals down to the
+  footprint (the finest when accumulating). A ray meets a triangle by the area it sees of it (the geometry masks the
+  waves it shows) but a point of it by area: the shading normal there is the waves' as they lie, not as the ray sees
+  them. `OceanFacetWeight` weighs the hit by the share in which the ray sees that normal: microfacet theory's visible
+  normals (Heitz 2014) of the slopes the triangle does not show (`OceanSlopeVariance` over two spacings of its level;
+  Gaussian, with Smith's masking of Beckmann's distribution of their variance), whose mean over the triangle's points is
+  1 (`Ocean_SeaFacetsWeighTheirVisibleShare`). A normal facing the ray counts more; one facing away counts what of its
+  lobe still faces the ray, the lobe taken about a normal bent towards it, and without a lobe (accumulating) nothing:
+  the path ends. Before, a normal facing away fell back to the triangle's, a grazing mirror reflecting about 0.9: a
+  quarter of the far sea's samples and a third of its light, and the light changed with the cut (a cut twice as coarse
+  25% brighter 31 - 110 m out). Real time leaves the weight out (a path's further hits meet the sea at steep angles,
+  where it is near 1; at the camera's hit it changes with the jitter's hit) and gives the lobe 0.42 of the variance
+  instead of a quarter: the weight's darkening of the far sea is the wider lobe's. Under DLSS (`aircli flicker`, mode B,
+  96 frames after 1400 of a still camera, the waves held) the pixels of `ocean`'s sea that flicker are 1.62 times what
+  they were with the whole variance in the lobe and no weight (94076 against 58094), where the weight and a quarter of
+  it, before, flickered 2.93 times; with the weight 2.27 times at the same lobe (the weight alone 1.29 - 1.4 times: a
+  narrower lobe's glitter flickers, the weight's changing hit on it more), half the variance without it 1.44 times, and
+  a weight clamped to 2 or to 0.5 - 1.5 flickered as much as the weight (2.79, 2.74). Carried in the denoisers' albedos,
+  as a texture's are, it made fewer of them flicker but the far sea more, and the coast's horizon far more. `coast`'s
+  flicker (its sea's last row against the sky, some 350 pixels; 107 in the build before the weight) is the same without
+  the weight at any lobe, the normal facing away bent or not; the weight raised it 1.5 - 2 times. On `ocean` (640 x 360,
+  the waves held, linear values; bands below the horizon: far 0 - 3% of the height, mid 3 - 10%, glitter 10 - 60%, near
+  60 - 95%; the sun's glitter holds most of the far, mid and near bands' light) the reference's bands lost 53%, 34%, 12%
+  and 1.5% of their light. A cut twice as fine or as coarse (`--lod-error 0.5`, `2`) changes its far and mid bands by -9
+  / +17% and -18 / +17% (before: -9 / +10%, -25 / +41%), their sky's reflection alone by -7 / +12% and -5 / +7% (before:
+  -12 / +19%, -9 / +13%): what is left is the two scales' masking taken one after the other (Smith's, nested), 3 - 8%
+  there in a model of Gaussian slopes. Real time (32 frames, no denoiser) against it: far +2%, mid -3%, glitter -4%,
+  near +2% (the sky's reflection -7%, -2%, +1%, +1%, the sun's glitter in its band -15%; with half the variance -9%,
+  -11%, -7%, -2%, the far sea darker again; with the weight and a quarter of the variance, as before, far +24%, mid +1%,
+  glitter -5%, near 0%, the excess the sun's glitter at the horizon; with the weight and half, -21%, -25%, -15%, -11%;
+  before the weight, with the whole variance in the lobe against the reference of the fallback: -66%, -53%, -28%, -20%).
+- **Water** (§8.37): the sea's material is water of the open sea (`WaterKind::Sea`, `AddSea`), so the water kernels
+  render its pixels: refraction through the waves, the medium over the seabed, Snell's window and the medium seen from
+  under the sea, the sun on and in the water by §8.37's rules (the hybrid's frame lights no water pixel itself), the
+  reflections' paths in `PathTracer.WaterBranch`, and in mode B (§8.35) the water kernel alone for the pixels that see
+  the sea. The foam is water's translucent layer: it reflects its albedo on the lit side and lets the rest through
+  diffusely (`Water.hlsli`), and the straight shadow rays that cross the sea pass 1 - its coverage (`LoadWaterHit` reads
+  the sea's foam). Where the water kernels do not run (`pathtracer.water=0`, tracked volumes) and for the rays of the
+  other passes (the hybrid's GI and reflections), the sea is water's stand-in (`WaterBodyColor` of its medium), its foam
+  mixed in as a rough layer of that albedo; the radiance cache does not run with it (as with any water).
+- **Performance** (RTX 5070; `coast`, 1920 x 1080 output at `--render-scale 0.667`, `raster=1`, `spp=1`, DLSS, mode B
+  (§8.35), `--profile`, the means of 200 frames after 100; `--sea off` for the difference): the sea adds 1.38 ms to the
+  GPU's frame, 5.78 against 4.39 ms: the water kernel's paths on its pixels 0.55 ms (`PathTracer.Trace`), their
+  reflections' 0.30 ms (`PathTracer.WaterBranch`), its own passes 0.46 ms (`Ocean.Blas` 0.19, `Ocean.Vertices` 0.09, the
+  FFTs 0.08, `Ocean.Clas` 0.05, the rest 0.05), `Clusters.BuildTlas` 0.06 ms (the sea moves: the TLAS was built every
+  frame, 0.25 ms; refit since, §8.22, 0.07 ms still and 0.08 moving, in 117 of 120 frames a refit) and 0.06 ms of the
+  hybrid's sun rays, less the hybrid's reflections of the pixels the water kernel takes (0.11 ms). The water's paths
+  cost by the pixels that see the sea close by: a sea over half the image adds 5.1 ms, `coast_vista` (all of its sea
+  beyond 25 m) 2.3 ms, and under the sea, where every pixel is the water kernel's, `coast` takes 20.6 ms (the paths
+  16.5; a known limit, §8.37). Real time's levers: `pathtracer.waterRoulette` 1 (§8.37; 0.32 ms less on `coast` than 4,
+  1.4 ms on `coast_vista`), the body's term beyond 25 m (`pathtracer.waterBody`, §8.37: 0.82 ms less on `coast`), the
+  sun at one event of a walk in water (`pathtracer.waterSunOnce`, §8.37: 4.3 ms less under the sea) and no split under
+  it (2.6 ms; before them the sea added 2.45 ms to `coast`, 6.2 to `coast_vista` and under the sea took 27.3 - 28.5 ms).
+  The simulation (0.12 ms: the spectrum, the FFTs, the mips) stays on the graphics queue: the same frame's vertices,
+  CLAS and BLAS need it before anything is traced, so on the compute queue it would overlap only the frame's start. On
+  the CPU its work (the report's `ocean.cpuMs`: the cut, the slots, the jobs) takes 0.55 ms a frame, the frame thread's
+  1.0 ms more than without it. The columns' FFT groups of four columns took `Ocean.FftColumns` from 0.137 to 0.044 ms on
+  `ocean` (`aircli ocean-check`: every texel within 2e-6 of its field's largest value of the CPU's).
+- **Scenes** (test scenes): `ocean` (the open sea at Beaufort 5 under a low sun, 2.5 m above the water), `ocean_vista`
+  (120 m up), `coast` (on a beach of the island world, the terrain's forest behind it), `coast_cliff` (on the edge of a
+  high cliff whose camera sees the sea over it, looking down at the water 150 m out), `coast_vista` (250 m above the
+  sea, looking back at the island). `--sea LEVEL[,FETCH_KM[,CHOPPINESS [,DEPTH]]]` gives any scene a sea (`--sea off`
+  takes a scene's away), `--swell HEIGHT,PERIOD[,HEADING[,SPREAD]]` a swell; `aircli reference` refuses a sea.
+
+### 8.37 Water: a rough interface over an absorbing, scattering medium
+
+Water is a material (`Material::water`, made by `renderer/Water.h`): a surface whose triangles wind towards the air, a
+rough dielectric interface of relative index `waterIor` (1.33) and the material's roughness, over the water behind its
+front face, which absorbs and scatters per channel (`waterAbsorption`, `waterScattering`, 1/m) with Henyey-Greenstein's
+`waterAnisotropy`, under foam of coverage `foam` and colour `foamColor`. A water body is its surface: a closed mesh, or
+a sheet over its bed spanning the water (the pool's quad: a ray inside meets it before anything above). A texture set
+works as for any material: the normal map ripples the surface, roughness scales, the colour texture's alpha scales the
+foam's coverage and its rgb the foam's colour. The path tracer's water kernels render it (`AIR_PT_WATER`), the CPU
+reference runs the same code (`Water.hlsli`, `WaterTransport.hlsli`, `WaterScene.hlsli`). The sea (§8.36) is water of
+the open sea's kind: its waves and geometry are the ocean's, its foam's coverage and albedo come per hit through the
+material hook in `LoadSurface` (and `LoadWaterHit` for the shadow rays that cross it).
+
+- **Kinds of water** (`WaterKind`: `clear`, `sea`, `coastal`, `murky`): coefficients per linear sRGB channel from
+  spectra (pure water's absorption, Pope and Fry 1997 and Smith and Baker 1981; molecular scattering, Morel 1974;
+  dissolved organic matter and particles), each channel's the exponential that best matches the transmittance of
+  daylight through 0 - 10 m weighted by the colour matching functions: red is gone within a few metres of clear water
+  (0.33 per metre), blue travels tens of metres. `g` matches the particles' backscattered share (Mobley 1994).
+- **On the GPU** `MaterialData` grows by 48 bytes to 160: `waterIor` (> 0 marks water), the coefficients, `foam`,
+  `foamColor`. Every instance of a water material carries the instance mask `kInstanceMaskWater` (0x10, `SceneShared.h`;
+  set by `Scene.cpp`, the sea's by `OceanScene`, the CPU reference's BVH likewise): rays that look for water find it
+  alone (`TraceClosestMasked`), every other ray sees it (0xFF; grass maps trace static and water: no grass on water).
+- **The interface** is pbrt-v4's rough dielectric that the clear coats use (§8.17; `Bsdf.hlsli`, with `eta` a
+  parameter): GGX with visible-normal sampling, exact Fresnel, either side (seen from the water, total internal
+  reflection beyond the critical angle), radiance transport (light entering the water gains eta^2 in radiance, and loses
+  it leaving). **Foam** is a white diffuse layer over a share `c` of the surface: `f = (1 - c) f_interface + c f_foam`;
+  it reflects its albedo on the side light comes from and passes the rest diffusely, which crossing up from the water is
+  `(1 - A) / eta^2` and the rest reflected back down (trapped like total internal reflection): energy conserving and
+  reciprocal in Veach's sense, so a white furnace stays uniform. Sampling picks foam by `c`, else the interface
+  (reflection or transmission by Fresnel at the sampled microfacet); the pdf is the mixture's.
+- **The medium**: a path knows the water it is in (`kInvalidIndex`: the air); crossing a surface's front enters its
+  water, its back leaves it. Along a segment in water a free flight is drawn with one coefficient for every channel,
+  `min(min sigma_t, max sigma_s)` (`WaterMajorant`), the channels' differences carried by weights that never grow;
+  without scattering it is 0 and absorption is the analytic `exp(-sigma_a t)` (no noise from strongly coloured
+  absorption). A scattering event is a vertex: next event estimation of the emitters and the sun, and the phase function
+  sampled, weighed by MIS; counted like the volumes' events, not as bounces. Past the segments whose hits the guides
+  describe, the flight is drawn first and the ray traced only that far (the same flights and hits, shorter rays). After
+  a scattering event Russian roulette keeps a path with probability min(1, `pathtracer.waterRoulette` times its
+  throughput's largest component): 4 accumulating, 1 in real time (deep water's long walks end sooner; the sea's frame
+  on `coast` 0.32 ms shorter in mode B, `coast_vista`'s 1.4 ms, its frames under DLSS flickering within 6% as much), 4
+  again with the camera under water (1.5 ms more on `coast`), where every path walks the medium from its start (there 1
+  left `still_sea`'s means of 31 frames 1.9 times the image's mean from 4's per pixel).
+- **The camera's water**: `PathTracer.WaterCamera`, one thread before the trace while the scene has water, traces a ray
+  up from the camera among the water surfaces alone: hit from behind, the camera is under water
+  (`TraceConstants::waterCamera`). Floating leaves, pads and boats above it do not hide its water; a point in a cave
+  under a sheet body's bed counts as in the water. The CPU reference asks the same function once per render.
+- **Lights seen from under water** (`pathtracer.waterShadows`, `aircli reference --water-shadows`): light from above
+  reaches a point in the water only across the surface, where refraction bends it: no straight shadow ray reaches an
+  emitter there, and paths that find it by sampling the BSDFs through a smooth surface are rare. 1 (default), straight
+  lines: a shadow ray from inside water crosses water surfaces as if they were not there but for their Fresnel
+  transmittance at the line's angle and the foam, dimmed by the water along the path refraction takes; anything else
+  blocks it. For a light far above level water this gives a level diffuse floor exactly its light (refracted, radiance
+  grows by eta^2 and the solid angle shrinks by `cos_air / (eta^2 cos_water)`, the floor's cosine is `cos_water`: the
+  product is the line's); walls, glossy floors, the medium and lights close to the surface see a light without
+  refraction's magnification and from the wrong direction. The sun is refracted exactly through level water
+  (`WaterSun`: its disc compressed, its Fresnel transmittance and radiance): exact at any depth on any receiver. Waves
+  focus light into caustics, which neither has. 0, blocked: water surfaces stop shadow rays from inside, light comes
+  only by the paths sampled through the surface: unbiased, with caustics, noisy where the surface is smooth; it is the
+  reference the straight lines are measured against. Only vertices in the water take light in straight lines (surfaces
+  under it, its scattering events), and a path leaves out what it finds itself across the surface right after such a
+  vertex (but the foam's share). A water surface's own vertex takes the lights on either side that no other water
+  surface hides, by MIS against its BSDF, and leaves those beyond the next surface to that surface's vertex: straight
+  lines from it met its sharp lobes at random and without MIS, and took the light through a closed body's far side
+  that the far side's vertex then left out (a ball of clear water under a lamp came 1 - 8% off its paths' estimate
+  from 256 to 32768 samples a pixel; `WaterRender_ClosedWaterTakesNoStraightLines`).
+- **Kernels**: `PathTracerWater.lib` and `PathTracerGiWater.lib` (ReSTIR GI's recording), used while the scene has water
+  materials (`GpuScene::waterMaterials`), over the neural kernels (coats then approximated); not with tracked volumes
+  nor the radiance cache, which draw water as its still water, as `pathtracer.water=0` does for comparison: a smooth
+  surface over `baseColor`, what the water body sends back up (`WaterBodyColor`: a deep body's, or a shallow one's over
+  its floor, Maritorena et al. 1994, as the pool's tiles through its steps' depths). Scenes without water run unchanged
+  kernels: their DXIL differs only by `MaterialData`'s stride and the new root constant (sponza's trace pass 5.30 ms
+  before, 5.29 after). The water kernels have no shader execution reordering variant: an accumulating scene with water
+  loses it.
+- **Which pixels** (`pathtracer.water`, 1): the water kernels traced every pixel half as long again as the plain ones,
+  even with no water in view (the pool from its far end at 1280 x 720 on an RTX 5070: 3.80 ms against 2.49; their
+  registers, and the reflection's path, a second inlined `TracePath`, 0.53 ms of it; both paths from one call in a
+  loop, half the code, traced the pool's water pixels 4% faster but the sea 15% and `water=2` 11% slower). In real
+  time the plain kernel and then the water kernel trace the frame, two dispatches of `PathTracer.Trace` sharing its
+  pixels by what the first sample's camera ray meets (`kFlagWaterPixels`, `IsWaterPixel`; under `raster=1` the
+  visibility buffer's surface): a water surface, or anything while the camera is under water, makes the pixel the
+  water kernel's; the plain kernel takes the rest at its own cost (2.59 ms there), its paths seeing water further
+  along as still water. Their writes never meet, so no barrier parts the dispatches. Accumulating, and with `water=2`,
+  the water kernel takes every pixel: the reference for that approximation, which shows where water lights what is
+  round it (a pool's walls above the water line, lit by its floor through the water: with the pool's shallow-body
+  colour they came 0.91, 0.98 and 1.0 of their display values under the water kernels everywhere, black before it;
+  over the whole image 39.4 dB for the pool, 48.9 dB for the sea, means of 16 frames).
+- **Cost** (RTX 5070; 1280 x 720 rendered for 1920 x 1080 under DLSS Ray Reconstruction, one sample a pixel; the trace
+  pass's mean over 300 frames after 100 of warm-up): the pool 5.79 ms (2.76 as still water), the still sea 4.29 (2.69);
+  at 2576 x 1683 rendered at half size 7.56 and 4.78. A moving camera costs no more (no frame over twice the mean).
+  `PathTracer.WaterCamera` 0.004 ms. A pixel of water costs about 2.4 plain ones: its path crosses the surface and a
+  second takes the reflection (`waterSplit`, 0.9 ms of the pool's).
+- **Reflection pass** (`pathtracer.waterBranchPass`, on): at one sample a pixel without a debug view the water kernel
+  does not trace the reflection's path after the path across. `PathTracerWaterDefer.lib` / `PathTracerGiWaterDefer.lib`
+  append it (`WaterBranch`, 64 bytes: origin, direction, the density that chose it, the surface's point and whether its
+  lights came from the light tree, the water it starts in, its weight times what the air and the clouds in front of the
+  surface let through, and the pixel's random sequence where the trace left it) to `PathTracer.WaterBranches`
+  (`WaterShared.h`, a slot a pixel, its header reset by `PathTracer.WaterCamera`), and `PathTracer.WaterBranch`
+  (`PathTracerWaterBranch.cs`: the kernel as a compute shader, one thread a path, `DispatchIndirect` over the count the
+  trace appended) traces them and adds their light to their pixels' samples before ReSTIR's passes. The buffer takes 59
+  MB at 1280 x 720, but only from `PathTracer.WaterCamera` to `PathTracer.WaterBranch`: it shares the transient heap
+  with later passes' resources (`pathtracer,dlss,tonemap` at 1920 x 1080, render scale 0.667: a 143 MB heap with it and
+  without, the pool seen from above and from under water). The trace's kernel no longer inlines a second path (DXIL 784
+  KB to 446 KB): the pool's trace 5.78 ms became 4.65 + 0.60, the still sea's 4.25 became 3.76 + 0.16 (GPU frame 9.71 to
+  9.14 and 9.21, 7.95 to 7.61; two pairs each in alternating order), and it is the same estimator with the same random
+  numbers: through DLSS no 16 x 16 block apart by more than 0.3 of 255; accumulated with the split forced
+  (`waterSplit=2`, `spp=1`, 512 frames at 320 x 180) the pool and the still sea seen from above and from under water,
+  and the furnace from below, have means within 4e-5 of the kernel's. From above the images are equal but for a few
+  pixels; under water the two compilations' rounding sends about 1% of a frame's paths another way, so their pixels
+  differ while their means do not. More samples a pixel or a debug view keep the path in the kernel (`waterSplit=0`, and
+  accumulating unless `waterSplit=2`, split off none). Both weigh it alike (`WeighWaterBranch`): what the air and clouds
+  in front let through, and `fireflyClamp` on the reflection's own path, apart from the path across (the kernel clamped
+  the two together, 0.2 - 0.4% darker than the pass at `fireflyClamp=0.25`).
+- **Refraction pass** (`pathtracer.waterRefract`, on): under the hybrid's traced indirect light (`hybridIndirect`,
+  §8.35), at one sample a pixel without a debug view, the water kernel ends a camera's path at its first vertex in clear
+  water: x2 behind the camera's water surface, or x1 when the camera is in water (a surface, or a point of the medium
+  where the path scattered; its emission and the guides already taken). `PathTracerWaterDefer.lib` appends it
+  (`WaterRefraction`, 64 bytes: the ray that reached it, the point or the hit, the water, the path's roughness, its
+  weight times what the air and the clouds in front let through, a random sequence of its own) after the reflection
+  paths in `PathTracer.WaterBranches`, and `PathTracer.WaterRefract` (`WaterRefract.cs`, `DispatchIndirect` over their
+  count) shades them between the GI and the reflections, with the world radiance cache bound (`TracedIndirect`'s
+  `IndirectCacheUser`; `WaterHitShading.hlsli`): the vertex's next event estimation as the kernel's (straight lines
+  through the water and its surface), and the light beyond as `ShadeHit` takes it: x2's cell, which x2 trains, or a
+  continuation where the cell does not know it yet; x1's and a point of the medium's from a continuation every time. A
+  continuation is a walk in the water (`TraceWaterWalk`: free flights with the sun and an emitter at each point where it
+  scatters, the surface's reflection from below, across it the sky or a cached surface above) to the first surface it
+  reaches, x3, which its cell lights (cells of their own, apart from x2's: each learns its light where it is read): its
+  diffuse lobe takes the cell's light, its specular lobe its own next event estimation and the cell's light beyond.
+  Taken whole from the cell, a glossy tile's light had the sun's highlight in every direction (its albedo times the
+  light arriving): the pool's water read 1.9% too bright (2.5% with x2's cells shared, which the camera trains where it
+  sees). The highlight's shadow rays are traced in proportion to its share of x3's light (always from a quarter of it
+  on: Russian roulette, the same estimate). Where x3's cell does not know its light (`kWaterLearnedSamples`, 8 samples;
+  x2's, 8 of its slow mean's), x3 is shaded as `ShadeHit` shades a hit that continues, which trains its cell (walls the
+  camera does not see through the surface learn their light that way), and the walk goes on past it to the first cell
+  that knows its light, which lights its surface as x3's would (by lobe, as above: that cell's light taken whole read
+  1.6% too bright from above and 2.1% under water): every sample of a cell is a whole path's light, so that the water's
+  light is right from the first frame after a start and where a moving camera brings new cells, and the walks are long
+  only while the cells learn. Read as none, the cells the cache had not learned darkened the water frame after frame,
+  until their light had come through their bounces one at a time: from a start the pool's water was at 0.84 of its
+  converged mean from above and 0.60 - 0.75 under water over the first 8 frames, 0.93 and 0.98 at frame 70. Under the
+  water the cells of the surfaces above it, which nothing else trains there (the GI's rays leave the camera's first
+  surfaces, all the water kernel's), learn their light from the walks that cross the surface (read as none, the pool
+  seen from below was 3% dark after a start). A quarter of the known cells' waves train them all the same (the wave's
+  choice, as `ShadeHit`'s; their light stays the cell's, so that which waves train does not show): one lane in four
+  choosing for itself held nearly every wave of 32, and the pool's frame under water took 1.4 ms more. The walk's two
+  legs share one loop: as four inlined copies (1.09 MB of DXIL) a wave ran each kind of vertex after the other (the
+  pool's frame under water 13.90 ms, 11.15 with one copy). Clear water only (`WaterRefracts`: its scattering coefficient
+  times `kWaterRefractFreePath`, 25 m, under 1; a scene without clear water does not set the flag): in the sea the walks
+  end in the water or across its surface, where the cache shortens nothing, and the pass only added its own cost (the
+  still sea's frame 0.3 ms longer from above, 0.5 ms under it; with its surfaces alone, 1.5 ms under it). At 1920 x
+  1080, render scale 0.667, `pathtracer,dlss,tonemap` in mode A (two runs each in alternating order): the pool's GPU
+  frame 8.01 to 6.93 ms from above (Trace + WaterBranch + WaterRefract 4.55 to 3.43) and 17.05 to 11.51 under water
+  (14.19 to 8.56, the pass 3.26); the still sea's, which keeps its paths, 6.30 to 6.35 and 13.29 to 13.39 (the kernel's
+  larger code). The walks past the cells the cache has not learned left that as it was (7.21 against 7.40 ms from above,
+  12.41 against 12.37 under water, in one call before mode B). In mode B (§8.35) the pool's frame takes 5.99 ms from
+  above and 12.86 under water (WaterRefract 0.58 and 4.19), the still sea's 5.45 and 13.99; after a start, while the
+  cells learn, the pool's frames 4 - 7 take 8.2 ms from above and 13.1 under water (6.3 and 12.9 from frame 8 on). The
+  water pixels' mean of 512 real-time frames at 320 x 180 against the reference, in mode B: the pool 1.0098 from above
+  and 1.0079 under water (with the kernel's paths 0.9987 and 0.9998), and 0.998 and 1.003 at 1280 x 720 after 640
+  frames. From a start each frame's water is within 2% of its converged mean (0.984 - 0.997 from above and 0.980 - 1.006
+  under water over frames 1 - 16, 0.995 and 1.003 at frame 70); a camera moving along the pool, across it under water or
+  down through its surface stays within 1.5% of the kernel's paths on the same path, and where it stops within 2% of a
+  still camera there (single frames to 1.047). In the white furnace, where the light stays in the water, the pool's
+  water is at 0.994 of the reference from above and 0.989 under water after 640 frames, 1.007 and 0.994 after 2000. In
+  mode B (a frame of the hybrid's own, §8.35) the pass adds its light to the frame the hybrid composes and to
+  `PathTracer.DirectLight`, so that the reflections' screen hits on the water take it too. `waterRefract=0` keeps the
+  paths whole for comparison; `WaterRender_RefractionThroughTheCache` holds the passes' order.
+- **ReSTIR**: DI and GI do not model the interface or the medium: pixels whose first surface is water, and every pixel
+  while the camera is under water, are the kernel's own (their `PrimaryHit` is invalid: ReSTIR leaves them; the path
+  does next event estimation at the first surface itself and records no GI candidate).
+- **Hybrid frame** (§8.34): those pixels stay the kernel's under `hybridDirect` too. `HybridSurfaces` gives them no sun
+  and traces them no shadow rays while the water kernels run (it reads `PathTracer.WaterCamera`: a water surface, and
+  every pixel while the camera is in the water, whose shadow rays would all end at the surface); their paths, the
+  reflection's included (`TraceWaterBranchPath` clears `kFlagHybridDirect`), count the sun whole, by next event
+  estimation at the surface and by the BSDF's rays that reach the disc, which elsewhere the hybrid's light replaces.
+  Before, the hybrid lit a water surface as the plain BSDF over the water's stand-in colour, on top of the paths' sun:
+  the sunlit pool's water pixels came out at 1.82 times the reference's mean, the sea's at 1.023. Now they are the
+  paths' as without the hybrid (0.998 and 0.999 of the reference with `regularize` and `textureFilter` off, which trade
+  bias for noise in real time), and the hybrid's passes take 0.08 - 0.1 ms less (1280 x 720).
+  `WaterRender_HybridSunLeavesWaterPixelsToThePaths` holds the paths of water pixels to the same bits with and without
+  `kFlagHybridDirect` on the CPU. With the water kernels off (`pathtracer.water=0`) the plain kernels leave a water
+  surface's sun to the frame like any other's, and `HybridSurfaces` takes it (it had kept the sun off water surfaces
+  whether the water kernels ran or not, and with them off those had none: the sunlit pool's water pixels came out at
+  0.20 of the reference's mean, the sea's at 0.98; now 1.005 and 1.000).
+- **Real time**: one sample a pixel choosing the reflection or the transmission by Fresnel showed the sky's reflection
+  in 2 - 5% of frames, which no denoiser averages. `pathtracer.waterSplit` (1, when not accumulating): at the camera's
+  water surface seen from the air the path goes across and a second path, which the kernel runs after it (or
+  `PathTracer.WaterBranch`, above), takes the reflection (`kFlagWaterSplit`, `TraceWaterBranch`). The reflection passes
+  the denoiser as the direct light does; the surface behind takes the first vertex's part in the signals. Seen from
+  below, the reflection is total outside Snell's window and the dim water's inside it: the path chooses as without the
+  split, which took 2.6 ms off `coast`'s frame under the sea (mode B), its mean the same within 0.1% (32 frames, linear,
+  against the accumulated reference: x1.0058 against x1.0064) and 295 pixels flickering under DLSS against 219.
+- **The sun at one event** (`pathtracer.waterSunOnce`, real time; accumulating, every event takes it): a walk's
+  scattering events in water take the sun in straight lines (above) at one of them, not each its own. Each event draws
+  its direction to the sun and weighs it by what it would take unshadowed (the luminance of its throughput times the
+  phase function, times the refraction's factor); weighted reservoir sampling keeps one, and after the walk the kept
+  one's straight line (three rays: to the water's surface, the blockers before it, the air above) brings its light
+  over the probability it was kept: unbiased (`WaterRender_SunAtOneEventOfAWalkKeepsTheMean`), one shadow test a walk
+  instead of one an event. Events beyond ReSTIR GI's second vertex keep their own. Under `coast`'s sea in mode B the
+  frame went from 28.5 to 24.2 ms; against the accumulated reference (640 x 360, 32 frames, linear, no denoiser) its
+  mean is x1.0064 where every event's own is x1.0071 (under `ocean`'s x0.9830 against x0.9826), the shafts' contrast
+  (the image's structure between 2 and 24 pixels) and each frame's noise within 1.5% of theirs, and 219 pixels
+  flicker under DLSS against 287.
+- **The body's term** (`pathtracer.waterBody`, 25 m in real time, off when accumulating: the reference stays
+  unbiased): where the camera's ray meets water from the air farther away than that, the light the water sends back up
+  is the body's term instead of the paths through it (`WaterBodyLight`: the deep water's irradiance reflectance, Gordon's
+  `0.33 b_b / (a + b_b)`, over the bed seen through 2 x 1.2 times its depth, times the irradiance of the sun across the
+  surface and of the sky over it, shadowed by what lies over the water, over pi), the guides as the paths would leave
+  them. It is the sea's biased term, as the radiance cache's is the indirect light's: on `coast` its sea beyond 25 m is
+  0.5 - 1.3% darker by rows than the paths', and 4% darker in 1% of the image's 8 x 8 blocks, for 0.82 ms less in mode
+  B (the distant sea's walks are long and their light varies little).
+- **Guides**: where the camera sees water and the surface behind it carries most of the pixel's light (the share
+  through, `(1 - foam)(1 - F)` times the water's transmittance, at least 0.5) the guides describe that surface: its
+  normal, roughness and albedos times what reaches the camera, at its image's depth along the camera ray (its distance
+  behind the water's surface over the index), moving as that image moves; elsewhere the water's surface. Debug view 29
+  shows the water's transmittance from the camera to the first surface behind it, 30 which layer the guides describe
+  (green the surface behind, blue the water's surface, brighter with the share through).
+- **Under water** the camera's water attenuates and scatters every camera ray; the surface seen from below shows the sky
+  through Snell's window (compressed into 2 x 48.8 degrees) and reflects the water below totally outside it. A white
+  furnace under water is `0.18 eta^2` everywhere (radiance in a medium of index n is n^2 L in equilibrium). A known
+  limit: in mode B (§8.35; 1920 x 1080 at `--render-scale 0.667`) the camera under `coast`'s sea takes 20.6 ms a frame,
+  over the 16.7 of 60 frames a second (the water kernel's paths 16.5 ms, its walks' events and bounces; 28.5 with the
+  sun at every event, the split and the facet weight). What would bring it under are coarser or biased: `--render-scale
+  0.5` 12.8 ms, `volumeEvents=2` 18.3 ms and `maxBounces=2` 18.5, both darker (from 21.6 ms, before real time left the
+  facet weight out).
+- **Scenes** (test scenes, by name): `pool`, a sunlit pool whose floor steps 0.25, 0.5, 1, 1.5, 2.5 and 4 m below clear
+  water (mosaic tiles, lane lines, rippled surface); `still_sea`, a calm sea over a sandy beach sloping into deep water,
+  boulders, foam along the waterline (shore foam texture's alpha). Zorah's ponds stay still water (`ZorahWater`): as
+  real water (coastal, some 10 - 20 cm over their pale stone) they showed their floors milky through it where the demo's
+  ponds are dark mirrors, for 1.2 ms more a frame (trace 13.3 ms against 12.1 at 1280 x 720, `raster=1`); its fountains
+  are clustered meshes, which the water's instance mask does not reach.
+- **Checks**: the GPU's accumulated images against `aircli reference` on the same camera (the same code): means within
+  0.1% (the pool 0.5948 against 0.5950, the still sea, both seen from under water, the white furnace 0.1784 above the
+  water and 0.3007 against 0.3008 under the pool's rippled surface). A white furnace is 0.18 above the water and 0.18 x
+  1.33^2 = 0.318 under it. Under the pool 5.5% is missing, none of it the water's: shading normals that are not their
+  geometry's lose a little at every bounce, and light under a surface that reflects it back totally takes many (the
+  tiles' and paving's normal maps about 3 points, the water's ripples 1), and the 32 bounces cut off 1.4 points; without
+  textures and with `--bounces 256` the CPU reference gives 0.3176 (0.24% short). In the furnace water is grey
+  (`LoadWaterMedium`: no absorption, every channel its scattering's mean): coloured, its flights are drawn by its least
+  coefficient and the other channels carried by weights above 1 (1.5 an event for the sea's blue), products over a deep
+  sea's long walks that spread beyond what any sample keeps: under the open sea (`ocean`, 512 frames) the furnace was
+  12% short in green and 30% in blue, unbiased as it was, and a walk the generator's short cycle locked (§8.2)
+  overflowed. Grey, it is 0.1748 above the open sea and 0.2994 under it in every channel, red's before, with no
+  non-finite pixel. Straight-line shadow rays against blocked ones (`waterShadows=0`, unbiased): the means within 2%
+  (the pool's blue 1.7% brighter, the sea's within 0.5%). Real time: through `pathtracer,dlss,tonemap` after 1400
+  frames, 96 frames of a still camera: the sea 1 flickering spot (7 pixels; as still water 5, 87 pixels), the pool 24
+  (333 pixels, where the lane line shows through the ripples); a camera that moved for 60 frames, 40 frames after it
+  stopped, against a still one there: 46.7 dB (the pool), 52.9 dB (the sea), no trails.
+- **Against photographs** (chromaticity and ratios inside one image: a photograph's exposure and processing are
+  unknown): over sand the still sea goes as a tropical lagoon does, the sand tinted green in the shallows, turquoise at
+  1 - 2 m, teal at 2 - 4 m (0.096, 0.431, 0.473 of r + g + b; a Maldives lagoon 0.058, 0.443, 0.498), then blue; the
+  open sea from above at 36 degrees (0.055, 0.235, 0.710) as a photograph of the Mediterranean (0.045, 0.242, 0.713),
+  with eye adaptation 0.10 against the photograph's 0.14. The Clear preset's deep water is pure water's violet-blue
+  (blue 12 times green), for pools and lakes, not the sea. The calm still sea mirrors the sky at the horizon more than a
+  sea with waves (0.75 of the sky above it against 0.38).
 
 ---
 
@@ -5219,6 +6515,11 @@ few frames later (`GpuFrameTimings::frameIndex == capture->deviceFrame`; aircli 
 (`#pass=3&theme=light`). Tools read the data from the page's `<script id="report-data">` element.
 To change the page, edit the HTML and rebuild; the data contract is `ProfileReport.h`.
 
+The JSON report's frame records (`aircli render --profile --report r.json`) are as late: a record's
+`gpu` times the frame its `gpu.frame` names, mostly 2 frames before the record's own `frame` (the
+frames in flight; a record may also be 1 frame behind, or repeat the last timings). Join a frame's
+statistics (`clusters`, `terrain`, `dynamics`, ...) with its GPU timings through `gpu.frame`.
+
 Inside the editor, the **Profiler (HTML)** panel shows the same page live. `EditorOptions::
 createHtmlView` supplies an `HtmlView` (`apps/aireditor/HtmlView.h`); on Windows that is
 `WebViewHost.cpp`, a WebView2 control (the runtime is part of Windows 11; the SDK is downloaded,
@@ -5286,6 +6587,14 @@ JSON, Markdown) and `DxDmpMcp.exe` serves the same as MCP tools.
   (`DeviceCaps::crashDumps`; the device logs whether it does), any driver; the driver's own data needs
   its support (`DeviceCaps::crashDumpDriverTier`: NVIDIA from Turing with R620 drivers, AMD RX 7000 and
   9000). Removals the runtime detects itself (invalid API use), not the OS, write no dump yet.
+- **CPU crashes** (`air/core/CrashHandler.h`, installed first thing by aircli and the editor): an unhandled
+  exception, `abort()` (`AIR_CHECK`, `std::terminate`), a pure virtual call or an invalid C runtime parameter
+  writes a minidump to `out/crashes/<exe>-<date>-<time>-<pid>.dmp` (every thread's stack and the memory it
+  points to, the executable's globals), names it in one stderr line and ends the process with its own exit
+  code, also while it exits: a thread made at start writes it while the crashed thread waits, or the crashed
+  thread itself where the loader lock or the loader's shutdown rules the writer out (Windows Error Reporting
+  writes nothing for processes started with its dialog off, as Git Bash starts them). Open it with WinDbg
+  (`cdbX64 -z FILE -c ".ecxr;kn"`) or Visual Studio: Release builds put a PDB next to every executable.
 
 ---
 

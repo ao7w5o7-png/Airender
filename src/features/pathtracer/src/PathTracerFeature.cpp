@@ -57,6 +57,10 @@ public:
         mParameters.Group("Sampling");
         mParameters.Add("nee", &mSettings.nextEventEstimation,
                         "Next event estimation with MIS (off: BSDF sampling only, for comparison)");
+        mParameters.Add("airShadows", &mSettings.airShadows,
+                        "The air's light in front of the surfaces only where the air is lit: its sun's part where "
+                        "the sun reaches a point drawn along the camera ray, its sky's part where the sky does (two "
+                        "rays a pixel); off: the physical sky's tables everywhere, as if nothing shaded the air");
         mParameters.Add("lightTreeBounces", &mSettings.lightTreeBounces,
                         "Path vertices whose NEE chooses lights with the light tree (power, distance, orientation); "
                         "deeper ones choose by power. 0: by power only",
@@ -174,6 +178,84 @@ public:
                         1, 254);
         mParameters.Add("restirUnbiased", &mSettings.restir.unbiased,
                         "ReSTIR MIS weights trace the visibility they need (off: fewer rays, darker penumbrae)");
+        mParameters.Group("Hybrid indirect light");
+        HybridIndirectSettings& hybrid = mSettings.hybridIndirect;
+        mParameters.Add("hybridIndirect", &hybrid.mode,
+                        "Ray-traced GI and reflections from the first surfaces, their hits lit by their own direct "
+                        "light and a world-space radiance cache, instead of the kernel's paths (0 off, 1 when not "
+                        "accumulating, 2 always; the hybrid preset turns 1 on)",
+                        0, kHybridIndirectAlways);
+        mParameters.Add("indirectRate", &hybrid.rate,
+                        "Hybrid GI rays: 1 every pixel, 2 every other, 4 one of each 2 x 2 (the others upsampled); 0 "
+                        "automatic: 1 while the camera stands still, 2 while it moves (indirectReuse runs at 1 only)",
+                        0, 4);
+        mParameters.Add("indirectMotionPixels", &hybrid.motionPixels,
+                        "Hybrid GI at indirectRate 0: the camera's motion in a frame (pixels of the render height: its "
+                        "turn, its translation as seen 5 m away) above which it moves",
+                        0.0f, 1000.0f);
+        mParameters.Add("indirectMotionHold", &hybrid.motionHold,
+                        "Hybrid GI at indirectRate 0: frames the camera's motion stays under half of "
+                        "indirectMotionPixels before it stands still again (rate 1)",
+                        0, 1000);
+        mParameters.Add("indirectMaxRoughness", &hybrid.maxRoughness,
+                        "Hybrid: rougher surfaces take their specular light from their GI ray (no reflection ray)",
+                        0.0f, 1.01f);
+        mParameters.Add("indirectScreenRoughness", &hybrid.screenRoughness,
+                        "Hybrid reflections: below this roughness the screen is marched first (0: every one traced)",
+                        0.0f, 1.0f);
+        mParameters.Add("indirectRoughFromCache", &hybrid.roughFromCache,
+                        "Hybrid: rough surfaces' specular light from the radiance cache at the surface (no GI ray)");
+        mParameters.Add("indirectScreenSteps", &hybrid.screenSteps, "Hybrid reflections: depth samples a march takes",
+                        4, 256);
+        mParameters.Add("indirectCache", &hybrid.cache,
+                        "Hybrid: the light beyond the rays' hits (0 none, 1 the radiance cache at the hit, 2 a "
+                        "continuation from every hit and the cache where it lands)",
+                        0, kIndirectCacheDeep);
+        mParameters.Add("indirectCacheSize", &hybrid.cacheSizeLog2,
+                        "Hybrid radiance cache: log2 of its slots (92 bytes each)", 12, 21);
+        mParameters.Add("indirectCellPixels", &hybrid.cellPixels,
+                        "Hybrid radiance cache: a cell's size in pixels at its distance from the camera", 1.0f, 256.0f);
+        mParameters.Add("indirectTraining", &hybrid.training,
+                        "Hybrid radiance cache: share of the hits in known cells that trace a continuation to train "
+                        "them",
+                        0.0f, 1.0f);
+        mParameters.Add("indirectMaxAge", &hybrid.maxAge,
+                        "Hybrid radiance cache: frames after which a cell not trained since is forgotten", 1, 100000);
+        mParameters.Add("indirectCacheSamples", &hybrid.sampleCap,
+                        "Hybrid radiance cache: samples the slow running mean a hit shows counts at most", 1.0f,
+                        65535.0f);
+        mParameters.Add("indirectCacheBlend", &hybrid.minBlend,
+                        "Hybrid radiance cache: a frame's least weight in the slow running mean a hit shows (how fast "
+                        "light that changes comes through)",
+                        0.0f, 1.0f);
+        mParameters.Add("indirectAsync", &hybrid.asyncCompute,
+                        "Hybrid: the GI rays and the cache's update on the compute queue (off: nothing runs beside "
+                        "them, and the queues' hand-overs left the GPU idle)");
+        mParameters.Add("indirectDefer", &hybrid.deferContinuations,
+                        "Hybrid GI: the hits' continuations queued and traced together after the GI (inline, a few "
+                        "lanes continuing held up whole waves)");
+        mParameters.Add("indirectFallback", &hybrid.coarseFallback,
+                        "Hybrid GI: a hit that does not train, in a cell that does not know its light yet, takes a "
+                        "coarser cell's light instead of continuing");
+        mParameters.Add("indirectTwoState", &hybrid.twoState,
+                        "Hybrid GI: the opacity micromaps' two states, no alpha tests (0 off, 1 the rays and the hits' "
+                        "shadow rays, 2 not the shadow rays; the GI slightly darker in dense foliage)",
+                        0, 2);
+        mParameters.Add("indirectInterleave", &hybrid.interleave,
+                        "Hybrid GI at rates 2 and 4: a pixel not traced this frame takes the previous frame's ray "
+                        "nearest to it before its neighbours' mean (noise from pixel to pixel, as at rate 1)");
+        mParameters.Add("indirectReuse", &hybrid.reuse,
+                        "Hybrid GI: its samples resampled across frames and pixels (ReSTIR GI) in frames at "
+                        "indirectRate 1: 0 off, 1 in real time unless DLSS Ray Reconstruction denoises the frame, 2 "
+                        "always",
+                        0, kIndirectReuseAlways);
+        mParameters.Add("indirectReuseHistory", &hybrid.reuseHistory,
+                        "Hybrid GI reuse: frames' worth of samples the previous frame's reservoirs count at most", 1,
+                        64);
+        mParameters.Add("indirectReuseRounds", &hybrid.reuseRounds,
+                        "Hybrid GI reuse: spatial rounds (pixels of 8 x 8 blocks trade samples in pairs; a visibility "
+                        "ray per pixel each)",
+                        0, 4);
         mParameters.Group("Neural radiance cache");
         mParameters.Add("nrc", &mSettings.nrc.mode,
                         "Neural radiance cache: paths end where their footprint has spread and take the reflected "
@@ -200,6 +282,44 @@ public:
                         "Subsurface scattering: where the light beneath leaves (0 the neural profile, 1 the "
                         "random walk, the reference, 2 Burley's profile)",
                         0, 2);
+        mParameters.Add("waterSplit", &mSettings.waterSplit,
+                        "Water: the camera's water surface seen from the air leaves its reflection to a second path "
+                        "and the first goes across, against the noise of choosing one by its Fresnel reflectance (0 "
+                        "off, 1 when not accumulating, 2 always)",
+                        0, kReSTIRAlways);
+        mParameters.Add("waterShadows", &mSettings.waterShadows,
+                        "Water: points under water see the light above it in straight lines through the surface "
+                        "(smooth, no caustics); off: only by the paths sampled through it (unbiased, noisy)");
+        mParameters.Add("waterSunOnce", &mSettings.waterSunOnce,
+                        "Water in real time: a walk in water takes the sun in straight lines at one of its scattering "
+                        "events, chosen by what each would take unshadowed, not at every one (unbiased, cheaper; "
+                        "accumulating: every one)");
+        mParameters.Add("water", &mSettings.water,
+                        "Water materials: 0 still water, a smooth surface over their colour (the plain kernels, to "
+                        "compare looks and cost), 1 water (the water kernels; in real time only where the camera "
+                        "sees water), 2 water by the water kernels everywhere",
+                        0, 2);
+        mParameters.Add("waterRoulette", &mSettings.waterRoulette,
+                        "Water in real time: after a scattering event in water a path goes on with probability min(1, "
+                        "this times its throughput's largest component): lower ends deep water's long walks sooner "
+                        "(unbiased, noisier; accumulating and under water: 4)",
+                        0.25f, 64.0f);
+        mParameters.Add("waterBody", &mSettings.waterBody,
+                        "Water in real time: where the camera's ray meets water farther than this (metres), the light "
+                        "the water sends back up is the body's term (its reflectance over the bed, lit by the sun and "
+                        "the sky above) instead of the paths through it: biased, cheap; 0 off; accumulating: off",
+                        0.0f, 1e5f);
+        mParameters.Add("seaLobe", &mSettings.seaLobe,
+                        "The sea in real time: the share of the slope variance a pixel's footprint averages away that "
+                        "the waves' GGX lobe takes as alpha^2 (less: a brighter far sea and a narrower glitter)",
+                        0.0f, 2.0f);
+        mParameters.Add("waterBranchPass", &mSettings.waterBranchPass,
+                        "Water: at one sample a pixel the reflection paths the water kernel splits off are traced by "
+                        "a pass of their own (PathTracer.WaterBranch) instead of after the paths across");
+        mParameters.Add("waterRefract", &mSettings.waterRefract,
+                        "Water: in real time with hybridIndirect, the camera's paths end at their first vertex in "
+                        "clear water, which PathTracer.WaterRefract shades with the world radiance cache (needs "
+                        "waterBranchPass and waterShadows)");
         mParameters.Add("coatModel", &mSettings.coatModel,
                         "Clear coats: 0 neural (an MLP trained for the scene's coated materials), 1 random walk "
                         "(the reference, noisy), 2 analytic approximation",
@@ -273,6 +393,32 @@ public:
                         "Real-time volumes: filter their light over frames when no denoiser of the whole frame does");
         mParameters.Add("volumeTemporalBlend", &march.temporalBlend,
                         "Real-time volumes: the weight of a frame in that filter", 0.01f, 1.0f);
+        mParameters.Group("Hybrid");
+        mParameters.Add("hybrid", &mSettings.hybrid.preset,
+                        "The hybrid frame (real time): the first surface rasterized, its direct light computed over "
+                        "it with ray traced shadows, its GI and reflections ray traced (raster, hybridDirect and "
+                        "hybridIndirect on, whatever they are set to; accumulating, the paths light every surface)");
+        mParameters.Add("hybridDirect", &mSettings.hybrid.direct,
+                        "Real time over the rasterized first surface: the sun's light there computed over the "
+                        "sun's disc, times its visibility from rays across the disc denoised as visibility");
+        mParameters.Add("hybridSunRays", &mSettings.hybrid.sunRays,
+                        "Hybrid direct light: rays across the sun's disc per pixel and frame", 1, 16);
+        mParameters.Add("hybridShadowRate", &mSettings.hybrid.rate,
+                        "Hybrid direct light: 1 every pixel traces every frame, 2 one pixel of each 2 x 2 in turn", 1,
+                        2);
+        mParameters.Add("hybridShadowHistory", &mSettings.hybrid.history,
+                        "Hybrid direct light: frames the sun's visibility is averaged over at most", 1, 255);
+        mParameters.Add("hybridShadowFilter", &mSettings.hybrid.filter,
+                        "Hybrid direct light: the visibility filter's radius as a share of the penumbra's width "
+                        "(0: none)",
+                        0.0f, 4.0f);
+        mParameters.Add("hybridAirCell", &mSettings.hybrid.airCell,
+                        "Hybrid direct light under airShadows: one pixel of each cell of this many pixels on a side "
+                        "traces the air's rays a frame, in turn (1, 2 or 4), and the cells keep them over frames",
+                        1, 4);
+        mParameters.Add("hybridGrassShadows", &mSettings.hybrid.grassShadows,
+                        "Hybrid direct light: the grass blades shade the ground and each other, marched through the "
+                        "frame (they are in no TLAS: the sun's rays miss them)");
         mParameters.Group("Debug");
         mParameters.Add("furnace", &mSettings.furnace,
                         "White furnace: white materials, lights off; energy conservation shows as a flat grey image");
@@ -288,7 +434,15 @@ public:
                         "detail (blue the original triangles, to red 8 levels coarser), 20 triangles, 21 the sun's "
                         "virtual shadow pages (the level read, blue the finest; rendered this frame bright, missing "
                         "magenta), 22 alpha tests of the camera ray and its ray to the sun / debugScale (raw: opacity "
-                        "micromaps' gain)",
+                        "micromaps' gain), 23 the hybrid's sun visibility (denoised), 24 its rays this frame, "
+                        "25 the hybrid's direct light alone (with emission and the sky; without hybridDirect the "
+                        "paths'), 26 / 27 the traced GI / specular light (pathtracer.hybridIndirect; 16 / 17 show "
+                        "their references), 28 where its specular light came from (green the screen, blue a traced "
+                        "hit, red the sky, yellow the GI's ray, magenta the cache), 29 the water's transmittance from "
+                        "the camera to the first surface behind its surface, 30 the layer the denoisers' guides "
+                        "describe where the camera sees water (green the surface behind, blue the water's surface), "
+                        "31 the sea's cascades' heights (red, green, blue: longest to shortest) and foam (white), 32 "
+                        "its cut's levels (blue the finest, to red 12 coarser; dark grey: flat)",
                         0, gpu::kDebugViewCount - 1);
         mParameters.Add("debugScale", &mSettings.debugScale,
                         "Full scale of the depth (metres) and intersection heatmap views", 1e-3f, 1e6f);
@@ -319,18 +473,32 @@ public:
         live.width = width;
         live.height = height;
         live.jitterPhases = phases;
+        // The hybrid preset turns its parts on without changing what they are set to: the rasterized first surface,
+        // its direct light, and its GI and reflections ray traced, all in real time; accumulating, the path tracer
+        // stays the reference (its camera rays traced, its paths the indirect light).
+        const bool preset = mSettings.hybrid.preset;
+        live.raster.enabled = mSettings.raster.enabled || (preset && !mSettings.accumulate);
+        live.hybrid.direct = mSettings.hybrid.direct || preset;
+        live.hybridIndirect.mode =
+            preset ? std::max(mSettings.hybridIndirect.mode, kHybridIndirectRealTime) : mSettings.hybridIndirect.mode;
         // The guides cost about a tenth of the trace: only write them for a consumer (a denoiser, TAA).
         namespace slots = renderer::slots;
-        live.guides =
-            mSettings.guides && (context.Consumes(slots::kDiffuseAlbedo) || context.Consumes(slots::kSpecularAlbedo) ||
-                                 context.Consumes(slots::kNormalRoughness) || context.Consumes(slots::kViewDepth) ||
-                                 context.Consumes(slots::kMotionVectors) || context.Consumes(slots::kEmission));
+        // The hybrid's GI and reflections read them, and the emission guide.
+        const u32 hybridMode = live.hybridIndirect.mode;
+        const bool hybrid =
+            hybridMode == kHybridIndirectAlways || (hybridMode == kHybridIndirectRealTime && !mSettings.accumulate);
+        live.guides = mSettings.guides &&
+                      (context.Consumes(slots::kDiffuseAlbedo) || context.Consumes(slots::kSpecularAlbedo) ||
+                       context.Consumes(slots::kNormalRoughness) || context.Consumes(slots::kViewDepth) ||
+                       context.Consumes(slots::kMotionVectors) || context.Consumes(slots::kEmission) || hybrid);
         live.signals = live.guides && context.Consumes(slots::kDiffuseSignal);
         live.transparencyGuides = live.guides && context.Consumes(slots::kColorBeforeTransparency);
-        live.emissionGuide = live.guides && context.Consumes(slots::kEmission);
+        live.emissionGuide = live.guides && (context.Consumes(slots::kEmission) || hybrid);
+        live.airLightGuide = live.guides && context.Consumes(slots::kAirLight);
         live.externalGi = context.Consumes(slots::kExternalGi);
         live.mirrorElsewhere = context.Consumes(slots::kMirrorSurfaces);
         live.auxView = context.Consumes(slots::kAuxView);
+        live.rayReconstruction = context.Consumes(slots::kRayReconstruction);
         mTracer->AddPasses(context.graph, context.scene, context.camera, context.blackboard, context.sceneColor);
         // Real-time frames advance the clouds' clock.
         mSettings.cloudMarch.time = live.cloudMarch.time;
@@ -347,13 +515,34 @@ public:
         status["restirDi"] = mTracer && mTracer->UsesReSTIRDI();
         status["restirGi"] = mTracer && mTracer->UsesReSTIRGI();
         status["neuralKernels"] = mTracer && mTracer->UsesNeuralKernels(); // AIR_PT_NEURAL
+        status["waterKernels"] = mTracer && mTracer->UsesWaterKernels();   // AIR_PT_WATER
+        status["waterRefract"] = mTracer && mTracer->UsesWaterRefract();
         status["neuralCoatLoss"] = mTracer ? mTracer->GetNeuralCoatLoss() : 0.0f;
         status["nrc"] = mTracer && mTracer->UsesRadianceCache();
         status["cloudMarch"] = mTracer && mTracer->UsesCloudMarch();
+        status["hybridIndirect"] = mTracer && mTracer->UsesHybridIndirect();
+        status["hybridIndirectReason"] = std::string(mTracer ? mTracer->GetHybridIndirectReason() : "");
+        status["hybridIndirectRate"] = mTracer ? mTracer->GetHybridIndirectRate() : 0u; // the last frame's
+        status["hybridIndirectReuse"] = mTracer && mTracer->UsesHybridIndirectReuse();  // the last frame's
+        // Whether this device can run the hybrid frame (pathtracer.hybrid): "yes", or "no: " and why (the editor
+        // starts with it where it can).
+        const char* unsupported = mTracer ? mTracer->GetHybridUnsupportedReason() : "no path tracer";
+        status["hybridSupport"] = unsupported[0] == 0 ? std::string("yes") : std::string("no: ") + unsupported;
         status["nrcLinearAlgebra"] = mTracer && mTracer->RadianceCacheUsesLinearAlgebra();
         status["nrcSteps"] = mTracer ? mTracer->GetRadianceCacheSteps() : 0u;
         status["volumeMarch"] = mTracer && mTracer->UsesVolumeMarch();
         status["volumeMarchLights"] = mTracer ? mTracer->GetVolumeMarchLights() : 0u;
+        if (mTracer && (mSettings.hybrid.preset || mSettings.hybrid.direct))
+        {
+            // What ran of the hybrid frame, and why a part asked for did not.
+            const HybridStatus& h = mTracer->GetHybridStatus();
+            json::Value hybrid = json::Value::MakeObject();
+            hybrid["direct"] = h.direct ? std::string("on") : std::string("off: ") + h.fallback;
+            hybrid["ownFrame"] = h.ownFrame;
+            hybrid["lightSample"] = h.lightSample;
+            hybrid["historyResets"] = h.historyResets;
+            status["hybrid"] = std::move(hybrid);
+        }
         if (mTracer && mTracer->GetVirtualShadowStats().active)
         {
             status["virtualShadows"] = DescribeVirtualShadows(mTracer->GetVirtualShadowStats());

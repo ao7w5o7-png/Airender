@@ -1,7 +1,8 @@
 // A scene's dynamics (docs/architecture.md §8.28): shader/DynamicsStep.hlsli stepped on the CPU over analytic shapes
 // (as the GPU steps it over the TLAS): leaves fall, flutter and settle flat, stir only once the wind beats their
 // friction, slide off what is too steep to rest on, come to rest on a grate in still air, get kicked aside by a passing
-// foot, and are lost once they fall into the void; balls bounce, roll and stop.
+// foot, and are lost once they fall into the void; balls bounce, roll and stop. On the sea (§8.36) leaves and balls
+// float, drift with the water and ride its waves.
 // The wind field is divergence-free and blows at the speed asked for. The passes record on the Null device, and the
 // scenes' descriptions are validated.
 
@@ -45,6 +46,9 @@ struct World
     std::vector<float4> spheres; // centre, radius
     std::vector<Box> boxes;
     std::array<Collider, kMaxColliders> colliders{};
+    // The sea (DynamicsWater): its surface's height, velocity and normal at a point `back` seconds before the frame's
+    // end; none by default.
+    std::function<bool(float3 p, float back, float& surface, float3& flow, float3& normal)> water;
 };
 
 World* gWorld = nullptr;
@@ -163,6 +167,14 @@ bool DynamicsTrace(float3 origin, float3 direction, float tMax, float& t, float3
 Collider LoadCollider(uint index)
 {
     return gWorld->colliders[index];
+}
+
+bool DynamicsWater(float3 p, float back, float& surface, float3& flow, float3& normal)
+{
+    surface = 0.0f;
+    flow = float3(0.0f);
+    normal = float3(0.0f, 1.0f, 0.0f);
+    return gWorld->water && gWorld->water(p, back, surface, flow, normal);
 }
 
 #include "air/renderer/shader/DynamicsStep.hlsli"
@@ -631,6 +643,145 @@ TEST(Dynamics_BallBouncesRollsAndStops)
     EXPECT(s.position.x > 1.0f);
 }
 
+namespace
+{
+
+// A still sea at y = 0, flowing at `flow`, over a seabed 3 m down.
+World Sea(float3 flow)
+{
+    World w;
+    w.rects.push_back({float3(0.0f, -3.0f, 0.0f), float3(50.0f, 0.0f, 0.0f), float3(0.0f, 0.0f, -50.0f)});
+    w.water = [flow](float3, float, float& surface, float3& velocity, float3& normal)
+    {
+        surface = 0.0f;
+        velocity = flow;
+        normal = float3(0.0f, 1.0f, 0.0f);
+        return true;
+    };
+    return w;
+}
+
+} // namespace
+
+TEST(Dynamics_BallFloatsAtItsBuoyancyDepthAndDriftsWithTheWater)
+{
+    // A football (0.45 kg, 0.11 m) floats where the water it displaces weighs as much as it: a cap 3.8 cm deep.
+    World world = Sea(float3(0.3f, 0.0f, -0.1f));
+    dynamics_cpu::gWorld = &world;
+    BallState s{};
+    s.position = float3(0.0f, 1.0f, 0.0f);
+    s.radius = 0.11f;
+    s.orientation = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    const WindData calm = renderer::MakeWindData({}, {});
+    float lowest = 1.0f;
+    for (u32 frame = 0; frame < 60 * 20; ++frame)
+    {
+        dynamics_cpu::BallFrameStep(s, 0.45f, calm, 4, 1.0f / 240.0f, -10.0f);
+        lowest = std::min(lowest, s.position.y);
+    }
+    dynamics_cpu::gWorld = nullptr;
+    std::fprintf(stderr, "  centre %.4f m above the water (lowest %.3f), drifting at (%.4f, %.4f, %.4f) m/s\n",
+                 s.position.y, lowest, s.velocity.x, s.velocity.y, s.velocity.z);
+    EXPECT((s.flags & kBodyAfloat) != 0u);
+    EXPECT((s.flags & (kBodyAsleep | kBodyLost)) == 0u);
+    EXPECT(std::abs(s.position.y - (0.11f - 0.038f)) < 0.004f); // its centre above the water
+    EXPECT(lowest > -0.25f);                                    // the fall from 1 m dips it under, not to the seabed
+    // It drifts with the water, held back a little by the still air: the air's drag on the whole ball against the
+    // water's on its wet cap, (1 - k) / k = sqrt(1.2 * 0.47 * pi r^2 / (1025 * 0.5 * pi h (2r - h))), k = 0.958.
+    const float3 drift = float3(0.3f, 0.0f, -0.1f) * 0.958f;
+    EXPECT(std::abs(s.velocity.x - drift.x) < 0.004f && std::abs(s.velocity.z - drift.z) < 0.004f);
+    EXPECT(std::abs(s.velocity.y) < 0.01f);
+}
+
+TEST(Dynamics_LeavesFloatFlatAndDriftWithTheWaterAndTheWind)
+{
+    LeafRun run;
+    run.world = Sea(float3(0.4f, 0.0f, 0.0f));
+    run.shapes = LeafShapes();
+    for (u32 i = 0; i < 16; ++i)
+    {
+        run.leaves.push_back(LeafAt(float3(0.0f, 1.0f, 0.1f * float(i)), 0.3f + 0.17f * float(i), i));
+    }
+    run.Step(60 * 8);
+    for (u32 i = 0; i < u32(run.leaves.size()); ++i)
+    {
+        const LeafState& s = run.leaves[i];
+        EXPECT((s.flags & kBodyAfloat) != 0u);
+        EXPECT((s.flags & (kBodyAsleep | kBodyLost | kBodyContact)) == 0u);
+        EXPECT(std::abs(s.position.y - 0.5f * run.Body(i).layer) < 1e-3f);
+        EXPECT(std::abs(LeafNormal(s).y) > 0.98f);
+        EXPECT(std::abs(s.velocity.x - 0.4f) < 0.01f && std::abs(s.velocity.z) < 0.01f);
+    }
+    // A wind of 8 m/s along +z adds kWindDrift of it (the air's speed a centimetre above the water, a little less).
+    LeafRun windy = run;
+    windy.wind = {.speed = 8.0f, .heading = 90.0f, .gustiness = 0.0f, .turbulence = 0.0f};
+    windy.Step(60 * 4);
+    for (const LeafState& s : windy.leaves)
+    {
+        EXPECT((s.flags & kBodyAfloat) != 0u);
+        EXPECT(s.velocity.z > 0.05f && s.velocity.z < 0.03f * 8.0f + 0.01f);
+        EXPECT(std::abs(s.velocity.x - 0.4f) < 0.02f);
+    }
+}
+
+TEST(Dynamics_LeavesRideTheWaves)
+{
+    // A deep-water wave 20 m long and 0.3 m high (its amplitude): the leaves stay on its surface, tilt with it and
+    // circle with the water at its crests and troughs, going nowhere on the whole.
+    LeafRun run;
+    run.world.rects.push_back({float3(0.0f, -30.0f, 0.0f), float3(80.0f, 0.0f, 0.0f), float3(0.0f, 0.0f, -80.0f)});
+    const float amplitude = 0.3f;
+    const float k = 2.0f * std::numbers::pi_v<float> / 20.0f;
+    const float omega = std::sqrt(9.81f * k);
+    const double* now = &run.time;
+    auto wave = [=](float3 p, double t, float& surface, float3& velocity, float3& normal)
+    {
+        const float phase = k * p.x - omega * float(t);
+        surface = amplitude * std::cos(phase);
+        velocity = float3(amplitude * omega * std::cos(phase), amplitude * omega * std::sin(phase), 0.0f);
+        normal = normalize(float3(amplitude * k * std::sin(phase), 1.0f, 0.0f));
+    };
+    run.world.water = [=](float3 p, float back, float& surface, float3& velocity, float3& normal)
+    {
+        wave(p, *now - double(back), surface, velocity, normal);
+        return true;
+    };
+    run.shapes = LeafShapes();
+    for (u32 i = 0; i < 8; ++i)
+    {
+        run.leaves.push_back(LeafAt(float3(2.5f * float(i), 0.5f, 0.0f), 0.2f * float(i), i));
+    }
+    run.Step(60 * 3);
+    std::vector<float3> start;
+    for (const LeafState& s : run.leaves)
+    {
+        start.push_back(s.position);
+    }
+    float worst = 0.0f;
+    float tilt = 1.0f;
+    for (u32 f = 0; f < 60 * 12; ++f)
+    {
+        run.Step(1);
+        for (u32 i = 0; i < u32(run.leaves.size()); ++i)
+        {
+            const LeafState& s = run.leaves[i];
+            EXPECT((s.flags & kBodyAfloat) != 0u);
+            float surface = 0.0f;
+            float3 velocity;
+            float3 normal;
+            wave(s.position, run.time, surface, velocity, normal);
+            worst = std::max(worst, std::abs(s.position.y - surface - 0.5f * run.Body(i).layer));
+            tilt = std::min(tilt, std::abs(dot(LeafNormal(s), normal)));
+        }
+    }
+    EXPECT(worst < 0.01f);
+    EXPECT(tilt > 0.98f);
+    for (u32 i = 0; i < u32(run.leaves.size()); ++i)
+    {
+        EXPECT(length(run.leaves[i].position - start[i]) < 1.0f);
+    }
+}
+
 TEST(Wind_IsDivergenceFreeAndBlowsAtItsSpeed)
 {
     renderer::Wind wind;
@@ -882,6 +1033,48 @@ TEST(Dynamics_PassesRecordOnTheNullDevice)
         }
         EXPECT(scene.GetDynamicsStats().simulated);
         EXPECT(scene.GetDynamicsStats().leaves == 100);
+    }
+    device->WaitIdle();
+}
+
+// Frames that move bodies change transforms, never which instances the TLAS holds (a hidden body keeps its BLAS, its
+// mask 0): they refit the TLAS between builds anew (ClusterSettings::tlasRefits), at most that many in a row, each of
+// as many instances as the build before it (which the Null device checks).
+TEST(Dynamics_MovingBodiesRefitTheTlasOnNull)
+{
+    auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
+    TaskSystem tasks(2);
+    renderer::SceneDesc desc = renderer::MakeCornellBox();
+    const renderer::LeafKinds kinds = renderer::MakeLeafKinds(desc);
+    renderer::ScatterLeaves(desc, kinds, {0.0f, 1.5f, 0.0f}, 0.8f, 100, 3);
+    renderer::AddBalls(desc, 2);
+    desc.dynamics.wind.speed = 5.0f;
+    EXPECT(renderer::Validate(desc).empty());
+    for (const u32 refits : {0u, 2u})
+    {
+        renderer::Scene scene(*device, desc, renderer::ClusterSettings{.tlasRefits = refits});
+        renderer::FeatureRegistry registry;
+        renderer::RegisterBuiltinFeatures(registry);
+        renderer::FrameRunner runner(*device, tasks, {.width = 64, .height = 32, .captureCommands = true});
+        EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
+        EXPECT(scene.Throw(float3(0.0f, 1.0f, 2.0f), float3(0.0f, 1.0f, -3.0f), 0.11f));
+        std::string builds;
+        for (u32 frame = 0; frame < 8; ++frame)
+        {
+            scene.Update();
+            const renderer::FrameResult result = runner.RenderFrame(scene.Get(), scene.Desc().camera);
+            EXPECT(result.validationErrors.empty());
+            builds += airtest::TlasBuilds(result.commands);
+        }
+        EXPECT(builds.size() >= 4 && builds[0] == 'B');
+        if (refits == 0)
+        {
+            EXPECT(builds.find('R') == std::string::npos);
+        }
+        else
+        {
+            EXPECT(builds.starts_with("BRRB") && builds.find("RRR") == std::string::npos);
+        }
     }
     device->WaitIdle();
 }

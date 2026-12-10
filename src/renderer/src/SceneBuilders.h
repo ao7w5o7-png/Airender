@@ -54,6 +54,9 @@ SceneDesc MakeBraziers();
 SceneDesc MakeTextured();
 SceneDesc MakeCoated();
 SceneDesc MakeSubsurface();
+// The water's (WaterScenes.cpp, docs/architecture.md §8.37).
+SceneDesc MakePool();
+SceneDesc MakeStillSea();
 // The terrain's (TerrainScenes.cpp, docs/architecture.md §8.30).
 SceneDesc MakeTerrain();
 SceneDesc MakeTerrainRidge();
@@ -67,5 +70,14 @@ SceneDesc MakeForestMesh();
 SceneDesc MakeTerrainForest();
 SceneDesc MakeTerrainForestEdge();
 SceneDesc MakeTerrainForestVista();
+// The forest of terrain_forest on scene.terrain (VegetationScene.cpp), its plants on ground above `shore` metres (a
+// sea's beaches stay bare); without the vegetation assets, none.
+void AddTerrainForest(SceneDesc& scene, float shore);
+// The sea's scenes (OceanScenes.cpp, docs/architecture.md §8.36).
+SceneDesc MakeOcean();
+SceneDesc MakeOceanVista();
+SceneDesc MakeCoast();
+SceneDesc MakeCoastCliff();
+SceneDesc MakeCoastVista();
 
 } // namespace air::renderer::detail

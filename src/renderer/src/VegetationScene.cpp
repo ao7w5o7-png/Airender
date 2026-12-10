@@ -209,7 +209,8 @@ constexpr u64 kTerrainForestSeed = 8031u;
 // and along their edges, keeping off the trunks; none on ground steeper than the terrain's scree and rock begin
 // (TerrainBake.hlsl), and thinning out over the 140 m below the tree line's approach. `terrain` stays alive with the
 // rules (their density function asks it for heights).
-BiomeRules TerrainForestRules(std::shared_ptr<const Terrain> terrain)
+// `shore`: the lowest ground they grow on (above a sea's beaches).
+BiomeRules TerrainForestRules(std::shared_ptr<const Terrain> terrain, float shore)
 {
     const float treeLine = terrain->Look().treeLine;
     BiomeRules rules;
@@ -238,10 +239,12 @@ BiomeRules TerrainForestRules(std::shared_ptr<const Terrain> terrain)
                              .minScale = 0.8f,
                              .maxScale = 1.25f,
                              .sink = 0.05f});
-    rules.density = [terrain = std::move(terrain), treeLine](u32 species, double x, double z)
+    rules.density = [terrain = std::move(terrain), treeLine, shore](u32 species, double x, double z)
     {
         const float top = treeLine - (species == 0 ? 200.0f : 170.0f);
-        return SmoothStep(top, top - 140.0f, terrain->HeightAt(float(x), float(z)));
+        const float height = terrain->HeightAt(float(x), float(z));
+        const float above = shore > -1e8f ? SmoothStep(shore, shore + 6.0f, height) : 1.0f;
+        return SmoothStep(top, top - 140.0f, height) * above;
     };
     return rules;
 }
@@ -249,7 +252,7 @@ BiomeRules TerrainForestRules(std::shared_ptr<const Terrain> terrain)
 // The plants as a world of cells over the terrain: level 0's cells (256 m) hold the hazels, loaded within 600 m, level
 // 1's (512 m) the oaks, within 2.4 km. Nothing is placed before a cell is made.
 std::shared_ptr<WorldDesc> TerrainForestWorld(const SceneDesc& scene, const Terrain& terrain,
-                                              std::shared_ptr<const VegetationLibrary> library)
+                                              std::shared_ptr<const VegetationLibrary> library, float shore)
 {
     auto world = std::make_shared<WorldDesc>();
     world->name = scene.name;
@@ -264,8 +267,8 @@ std::shared_ptr<WorldDesc> TerrainForestWorld(const SceneDesc& scene, const Terr
     world->materialBase.assign(scene.clusterGeometry->meshes.size(), library->clusterMaterialBase);
     world->instanceCapacity = 96 * 1024; // the cells' average fill, not their most (far cells wait for room)
     world->source = std::make_shared<VegetationCellSource>(
-        library, TerrainForestRules(scene.terrain), kTerrainForestSeed, std::make_shared<TerrainGround>(scene.terrain),
-        std::vector<std::vector<u32>>{{1u}, {0u}}, world->cellSize);
+        library, TerrainForestRules(scene.terrain, shore), kTerrainForestSeed,
+        std::make_shared<TerrainGround>(scene.terrain), std::vector<std::vector<u32>>{{1u}, {0u}}, world->cellSize);
     return world;
 }
 
@@ -288,19 +291,24 @@ SceneDesc MakeTerrainForestScene(const char* name, float3 eye, float lift, float
     scene.camera.verticalFov = fov;
     scene.camera.ev100 = 14.0f;
 
+    AddTerrainForest(scene, -1e9f);
+    return scene;
+}
+
+} // namespace
+
+void AddTerrainForest(SceneDesc& scene, float shore)
+{
     auto library = std::make_shared<VegetationLibrary>();
     std::string problem;
     if (!LoadVegetation(scene, *library, &problem) ||
         !ClusterVegetation(scene, *library, VegetationClusterCache(), &problem))
     {
-        AIR_LOG(Warning, "Scene", "{}: the terrain without its forest: {}", name, problem);
-        return scene;
+        AIR_LOG(Warning, "Scene", "{}: the terrain without its forest: {}", scene.name, problem);
+        return;
     }
-    scene.world = TerrainForestWorld(scene, *terrain, std::move(library));
-    return scene;
+    scene.world = TerrainForestWorld(scene, *scene.terrain, std::move(library), shore);
 }
-
-} // namespace
 
 SceneDesc MakeForest()
 {

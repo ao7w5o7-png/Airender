@@ -89,6 +89,11 @@ inline constexpr std::string_view kSurfaceTransmittance = "signal.surfaceTransmi
 // RGBA16F, exposed and dimmed by the air like sceneColor: the light the first surface emits towards the
 // camera (0 where the camera ray meets nothing).
 inline constexpr std::string_view kEmission = "guide.emission";
+// RGBA16F, exposed: the air's light sceneColor holds in front of the first surface where the producer counts it only
+// where the air is lit (the path tracer's airShadows, docs/architecture.md §8.9), a 1; a pixel whose a is 0, or all of
+// them when it is absent, holds the aerial perspective's tables' light (SkyLookup.hlsli). A consumer that takes the
+// air out of sceneColor takes this.
+inline constexpr std::string_view kAirLight = "guide.airLight";
 // Consumed by a feature that adds the first surface's indirect light itself (probe_gi, docs/architecture.md
 // §8.21): the light of the sky and the light other surfaces reflect, but not what they emit. The producer
 // of sceneColor then leaves it out and sets this value to 1: sceneColor holds the emission and the direct
@@ -104,6 +109,11 @@ inline constexpr std::string_view kExternalSpecular = "gi.externalSpecular";
 // docs/architecture.md §8.26): the producer of sceneColor then leaves the first surface's specular lobes out where it
 // is a mirror (its diffuse base stays), and its specular albedo guide there is 0.
 inline constexpr std::string_view kMirrorSurfaces = "mirror.surfaces";
+// Consumed by DLSS Ray Reconstruction, a denoiser of the whole frame that tells noise from detail best on samples drawn
+// independently from pixel to pixel and from frame to frame: a producer that would reuse its samples across pixels and
+// frames (the hybrid's GI, docs/architecture.md §8.35) leaves them independent, as correlated noise flickered through
+// it. Without it, the producer reuses them (NRD, TAA or no denoiser show the independent samples' noise).
+inline constexpr std::string_view kRayReconstruction = "denoiser.rayReconstruction";
 inline constexpr std::string_view kIndirectIrradiance = "gi.irradiance";
 inline constexpr std::string_view kIndirectIrradianceScale = "gi.irradianceScale";
 // An auxiliary view (docs/architecture.md §8.21, probe_gi's depth source): consumed by a feature that wants to see
@@ -184,6 +194,10 @@ inline constexpr std::string_view kClusterGroups = "clusters.groups";
 inline constexpr std::string_view kClusterSlots = "clusters.slots";
 inline constexpr std::string_view kClusterGeometry = "clusters.geometry";
 inline constexpr std::string_view kClusterSlotCapacity = "clusters.slotCapacity"; // value: the slot table's elements
+// Per slot, the sphere around its cluster's vertices in object space (StructuredBuffer<float4>: centre, radius),
+// written with the slot (ClusterUpdate.hlsl) and declared like the tables above: a group's sphere bounds all of its
+// clusters, several times wider than one.
+inline constexpr std::string_view kClusterSlotSpheres = "clusters.slotSpheres";
 // The streamed clustered instances (docs/architecture.md §8.29) that began or stopped casting this frame: given a slot
 // or giving it back, dropped or shown again (a cell's instances coming and going, an HLOD taking their place or
 // leaving it), for caches of what the geometry casts (shadow pages) to make the places they covered dirty: a box each
@@ -204,6 +218,20 @@ inline constexpr std::string_view kTerrainVertices = "terrain.vertices";
 // Value: how far the terrain's surface in a page drawn from an earlier cut and this cut's receivers may lie apart at a
 // metre from the camera, in metres (the sum of both cuts' errors; the shadow maps' bias, as kClusterShadowError).
 inline constexpr std::string_view kTerrainShadowError = "terrain.shadowError";
+// Buffers, of a scene with a terrain: its height pages (ByteAddressBuffer of kTerrainPageBytes pages) and their table
+// (StructuredBuffer<uint>), Access::SRVCompute, set by the terrain's passes (the sea's depth map is baked from them).
+inline constexpr std::string_view kTerrainPagePool = "terrain.pagePool";
+inline constexpr std::string_view kTerrainPageTable = "terrain.pageTable";
+// Buffers, of a scene with a sea (docs/architecture.md §8.36), as the terrain's: its cut's clusters for raster views
+// (StructuredBuffer<uint2>: the sea's instance, slot; StructuredBuffer<uint>: [0] the count, at most the capacity
+// value), its info buffer (InstanceData::indexBuffer: OceanHeader in TerrainHeader's place, templates, slot words, the
+// slots' spheres) and its vertex pool (InstanceData::vertexBuffer), Access::SRVCompute. The sea moves: raster views
+// draw it into the visibility buffer, never into cached shadow pages (it is a mover, kInstanceMaskMovers).
+inline constexpr std::string_view kOceanDrawList = "ocean.drawList";
+inline constexpr std::string_view kOceanDrawCount = "ocean.drawCount";
+inline constexpr std::string_view kOceanDrawCapacity = "ocean.drawCapacity"; // value: the list's elements
+inline constexpr std::string_view kOceanInfo = "ocean.info";
+inline constexpr std::string_view kOceanVertices = "ocean.vertices";
 } // namespace slots
 
 // Per-frame named exchange between features: what is set holds for one RenderFrame(). FrameRunner keeps

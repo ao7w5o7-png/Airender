@@ -42,8 +42,14 @@ struct SkyReader
         return renderer::SampleTexture3DClamped(table.aerialTransmittance.data(), table.aerialWidth, table.aerialHeight,
                                                 s.aerialSlices, uvw.x, uvw.y, uvw.z);
     }
+    float4 AerialMultipleSample(SkyData s, float3 uvw) const
+    {
+        return renderer::SampleTexture3DClamped(table.aerialMultiple.data(), table.aerialWidth, table.aerialHeight,
+                                                s.aerialSlices, uvw.x, uvw.y, uvw.z);
+    }
 
 // NOLINTBEGIN(readability-identifier-naming)
+#define AIR_SKY_AERIAL_PARTS 1
 #include "air/renderer/shader/SkyLookup.hlsli"
     // NOLINTEND(readability-identifier-naming)
 };
@@ -279,6 +285,73 @@ TEST(Sky_AerialTablesStayFiniteForLowSuns)
         const auto finite = [](const std::vector<u16>& texels)
         { return std::none_of(texels.begin(), texels.end(), [](u16 h) { return (h & 0x7C00u) == 0x7C00u; }); };
         EXPECT(finite(table.aerialInscatter));
+        EXPECT(finite(table.aerialMultiple));
         EXPECT(finite(table.aerialTransmittance));
+    }
+}
+
+// The air's light splits into the sun's light scattered once and the light scattered more than once (the sky's, which
+// the renderers weigh by the sky's visibility, pathtracer.airShadows): the parts add up to the whole, neither is
+// negative, and the second is a part of the whole. Below the tables' first slice (104 m) the light and the extinction
+// grow in proportion to the distance: read between slices whose spacing follows the distance's square root they came
+// out 3.2 times too large at 10 m.
+TEST(Sky_AerialLightSplitsIntoTheSunsAndTheSkys)
+{
+    const auto share = [](float elevation)
+    {
+        const renderer::SkyTable table =
+            renderer::BuildSkyTable({.physical = true, .sunElevation = elevation, .sunAzimuth = 20.0f}, float3(0.0f));
+        SkyReader reader{table};
+        EXPECT(table.aerialMultiple.size() == table.aerialInscatter.size());
+        double sky = 0.0;
+        double all = 0.0;
+        for (double elevationView : {-5.0, 0.0, 10.0, 40.0})
+        {
+            for (double azimuth : {20.0, 110.0, 200.0})
+            {
+                const float3 d = Direction(elevationView, azimuth);
+                for (float distance : {30.0f, 500.0f, 5000.0f, 50000.0f})
+                {
+                    const auto whole = reader.AerialPerspective(table.data, d, distance);
+                    const auto parts = reader.AerialPerspectiveParts(table.data, d, distance);
+                    const float3 sum = parts.sun + parts.sky;
+                    EXPECT(std::min({parts.sun.x, parts.sun.y, parts.sun.z, parts.sky.x, parts.sky.y, parts.sky.z}) >=
+                           0.0f);
+                    EXPECT(std::abs(sum.x - whole.inscatter.x) <= 1e-5f * whole.inscatter.x + 1e-9f &&
+                           std::abs(sum.y - whole.inscatter.y) <= 1e-5f * whole.inscatter.y + 1e-9f &&
+                           std::abs(sum.z - whole.inscatter.z) <= 1e-5f * whole.inscatter.z + 1e-9f);
+                    EXPECT(parts.transmittance.x == whole.transmittance.x &&
+                           parts.transmittance.y == whole.transmittance.y &&
+                           parts.transmittance.z == whole.transmittance.z);
+                    sky += Luminance(parts.sky);
+                    all += Luminance(whole.inscatter);
+                }
+            }
+        }
+        return sky / all;
+    };
+    // (Over these views 40% with the sun at 60 degrees, 6% at 5: under a high sun the views across the sunlight see
+    // Rayleigh's weakest single scattering, a low sun's forward scattering outshines the rest.)
+    EXPECT(InRange(share(60.0f), 0.2, 0.6, "share of the air's light scattered more than once, sun at 60 degrees"));
+    EXPECT(InRange(share(5.0f), 0.02, 0.2, "share of the air's light scattered more than once, sun at 5 degrees"));
+
+    const renderer::SkyTable table =
+        renderer::BuildSkyTable({.physical = true, .sunElevation = 35.0f, .sunAzimuth = 20.0f}, float3(0.0f));
+    SkyReader reader{table};
+    const float3 d = Direction(2.0, 110.0);
+    const float first =
+        table.data.aerialDistance / float((table.data.aerialSlices - 1) * (table.data.aerialSlices - 1));
+    const auto slice = reader.AerialPerspective(table.data, d, first);
+    for (float distance : {0.5f, 10.0f, 50.0f})
+    {
+        const auto air = reader.AerialPerspective(table.data, d, distance);
+        const float ratio = distance / first;
+        EXPECT(InRange(Luminance(air.inscatter), 0.999 * ratio * Luminance(slice.inscatter),
+                       1.001 * ratio * Luminance(slice.inscatter), "the near air's light, in proportion"));
+        if (distance >= 10.0f) // (closer, 1 - T is too small for a float's precision)
+        {
+            EXPECT(InRange(1.0f - air.transmittance.y, 0.999 * ratio * (1.0f - slice.transmittance.y),
+                           1.001 * ratio * (1.0f - slice.transmittance.y), "the near air's extinction, in proportion"));
+        }
     }
 }

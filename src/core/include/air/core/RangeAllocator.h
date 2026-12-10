@@ -2,12 +2,16 @@
 
 // Ranges of a linear space (bytes of a GPU buffer, slots of a table) handed out and taken back in any
 // order: best fit among the free ranges, neighbours merged when freed. O(log n) per call. Not
-// thread-safe: one owner (the frame thread of whoever streams into the space).
+// thread-safe: one owner (the frame thread of whoever streams into the space). The free ranges' map nodes are
+// used again: once the ranges have been as many as they get, calls allocate nothing (a streaming frame of Zorah
+// allocated and freed hundreds of ranges, each a node in both maps).
 
 #include "air/core/Types.h"
 
 #include <iterator>
 #include <map>
+#include <utility>
+#include <vector>
 
 namespace air
 {
@@ -100,18 +104,43 @@ public:
 private:
     void Insert(u64 offset, u64 size)
     {
-        mByOffset.emplace(offset, size);
-        mBySize.emplace(size, offset);
+        if (mSpareOffsets.empty())
+        {
+            mByOffset.emplace(offset, size);
+        }
+        else
+        {
+            std::map<u64, u64>::node_type node = std::move(mSpareOffsets.back());
+            mSpareOffsets.pop_back();
+            node.key() = offset;
+            node.mapped() = size;
+            mByOffset.insert(std::move(node));
+        }
+        if (mSpareSizes.empty())
+        {
+            mBySize.emplace(size, offset);
+        }
+        else
+        {
+            std::multimap<u64, u64>::node_type node = std::move(mSpareSizes.back());
+            mSpareSizes.pop_back();
+            node.key() = size;
+            node.mapped() = offset;
+            mBySize.insert(std::move(node));
+        }
     }
     void Erase(u64 offset, u64 size)
     {
-        mByOffset.erase(offset);
+        if (std::map<u64, u64>::node_type node = mByOffset.extract(offset))
+        {
+            mSpareOffsets.push_back(std::move(node));
+        }
         auto [first, last] = mBySize.equal_range(size);
         for (auto it = first; it != last; ++it)
         {
             if (it->second == offset)
             {
-                mBySize.erase(it);
+                mSpareSizes.push_back(mBySize.extract(it));
                 break;
             }
         }
@@ -121,6 +150,9 @@ private:
     u64 mUsed = 0;
     std::map<u64, u64> mByOffset;    // free ranges: offset -> size
     std::multimap<u64, u64> mBySize; // the same: size -> offset
+    // Nodes of erased ranges, for the next ranges inserted.
+    std::vector<std::map<u64, u64>::node_type> mSpareOffsets;
+    std::vector<std::multimap<u64, u64>::node_type> mSpareSizes;
 };
 
 } // namespace air

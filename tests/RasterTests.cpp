@@ -133,6 +133,7 @@ TEST(Raster_MeshInstancesDrawAsMeshletsHeadless)
     const std::string cutoutDraw = DispatchMeshAfter(frame.commands, "PathTracer.VisibilityMeshletsCutout");
     EXPECT(!opaqueDraw.empty() && !cutoutDraw.empty() && opaqueDraw != cutoutDraw);
     EXPECT(!ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.VisibilityClusters'"));
+    EXPECT(!ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.VisibilityHalves'"));
     EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.SunShadowsInstances'"));
     frame = h.Frame(); // the early pass culls by the last frame's pyramid
     EXPECT(frame.validationErrors.empty());

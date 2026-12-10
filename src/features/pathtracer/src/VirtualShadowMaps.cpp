@@ -55,7 +55,10 @@ void DispatchThreads(rhi::CommandList& cmd, u64 threads)
     cmd.Dispatch(std::min(groups, gpu::kVsmGroupsX), (groups + gpu::kVsmGroupsX - 1) / gpu::kVsmGroupsX, 1);
 }
 
-// A cache key's words: floats by their bits (a NaN still equals itself), 64-bit values in halves.
+// A cache key's words: floats by their bits (a NaN still equals itself), 64-bit values in halves. Room for the longest
+// key (the frame's, 25 words) in every vector the keys are made in.
+constexpr size_t kKeyWords = 32;
+
 void AddKey(std::vector<u32>& key, std::initializer_list<float> values)
 {
     for (float v : values)
@@ -161,12 +164,9 @@ VirtualShadowMaps::VirtualShadowMaps(rhi::Device& device) : mDevice(device) {}
 VirtualShadowMaps::~VirtualShadowMaps()
 {
     Release();
-    for (rhi::BufferHandle b : {mChunkBuffer, mBounds})
+    if (mChunkBuffer.IsValid())
     {
-        if (b.IsValid())
-        {
-            mDevice.DestroyBuffer(b);
-        }
+        mDevice.DestroyBuffer(mChunkBuffer);
     }
     for (const Readback& r : mReadbacks)
     {
@@ -209,12 +209,6 @@ void VirtualShadowMaps::SetInactive()
     if (mState.IsValid())
     {
         Release();
-    }
-    if (mBounds.IsValid())
-    {
-        mDevice.DestroyBuffer(mBounds);
-        mBounds = {};
-        mBoundsCapacity = 0;
     }
 }
 
@@ -336,9 +330,12 @@ VirtualShadowMaps::Output VirtualShadowMaps::AddPasses(rdg::RenderGraph& graph, 
     const std::optional<rdg::BufferRef> clusterGeometry = blackboard.FindBuffer(slots::kClusterGeometry);
     const u32 capacity = u32(blackboard.GetValue(slots::kClusterDrawCapacity, 0.0));
     const bool clusters = shadowList && shadowCount && clusterGroups && clusterSlots && clusterGeometry && capacity > 0;
-    // The clusters' own spheres, per slot of their slot table (VirtualShadowShared.h): a cluster's group's sphere
-    // is several times wider than the cluster, and took it into as many more pages to draw and to make dirty.
-    const u32 slotCapacity = clusters ? u32(blackboard.GetValue(slots::kClusterSlotCapacity, 0.0)) : 0u;
+    // The clusters' own spheres, per slot of their slot table (slots::kClusterSlotSpheres, written with the slot): a
+    // cluster's group's sphere is several times wider than the cluster, and took it into as many more pages to draw and
+    // to make dirty.
+    const std::optional<rdg::BufferRef> clusterSpheres =
+        clusters ? blackboard.FindBuffer(slots::kClusterSlotSpheres) : std::nullopt;
+    const u32 slotCapacity = clusterSpheres ? u32(blackboard.GetValue(slots::kClusterSlotCapacity, 0.0)) : 0u;
     // The streamed instances that began or stopped casting this frame (slots::kClusterCasterChanges): the pages
     // under them become dirty (what vanished leaves no new cluster in the cut behind), and the cut is compared.
     const std::optional<rdg::BufferRef> casterChanges = blackboard.FindBuffer(slots::kClusterCasterChanges);
@@ -396,25 +393,6 @@ VirtualShadowMaps::Output VirtualShadowMaps::AddPasses(rdg::RenderGraph& graph, 
         mArgsAccess = Access::None;
         reset = true;
         clearAtlas = true;
-    }
-    if (slotCapacity != mBoundsCapacity)
-    {
-        if (mBounds.IsValid())
-        {
-            mDevice.DestroyBuffer(mBounds);
-            mBounds = {};
-        }
-        mBoundsCapacity = slotCapacity;
-        mBoundsAccess = Access::None;
-        if (slotCapacity > 0)
-        {
-            mBounds = mDevice.CreateBuffer({.size = u64(slotCapacity) * 16,
-                                            .stride = 16,
-                                            .usage = BufferUsage::ShaderResource | BufferUsage::UnorderedAccess,
-                                            .debugName = "PathTracer.VirtualShadowBounds"});
-            AIR_CHECK(mBounds.IsValid(), "PathTracer: out of video memory for the virtual shadow maps' bounds");
-        }
-        reset = true; // clears them
     }
     if (mReadbacks.empty())
     {
@@ -494,7 +472,9 @@ VirtualShadowMaps::Output VirtualShadowMaps::AddPasses(rdg::RenderGraph& graph, 
 
     // Every page starts again with another sun, scene or depth range, or after frames without the cache (its
     // pages missed what changed meanwhile, its cluster bits are not last frame's).
-    std::vector<u32> key;
+    std::vector<u32>& key = mScratchKey;
+    key.clear();
+    key.reserve(kKeyWords);
     AddKey(key, {toSun.x, toSun.y, toSun.z});
     AddKey(key, std::bit_cast<u64>(mDepthLo));
     AddKey(key, std::bit_cast<u64>(mDepthHi));
@@ -505,7 +485,7 @@ VirtualShadowMaps::Output VirtualShadowMaps::AddPasses(rdg::RenderGraph& graph, 
     {
         reset = true;
     }
-    mKey = std::move(key);
+    mKey.swap(key);
     mLastDeviceFrame = deviceFrame;
     if (reset)
     {
@@ -536,11 +516,13 @@ VirtualShadowMaps::Output VirtualShadowMaps::AddPasses(rdg::RenderGraph& graph, 
     bool compare = false;
     if (clusters || terrain)
     {
-        std::vector<u32> cut;
+        std::vector<u32>& cut = mScratchKey;
+        cut.clear();
+        cut.reserve(kKeyWords);
         AddKey(cut, {eye.x, eye.y, eye.z, camera.forward.x, camera.forward.y, camera.forward.z, casterError});
         AddKey(cut, scene.geometryVersion);
         compare = reset || cut != mCutKey || casterChangeCount > 0;
-        mCutKey = std::move(cut);
+        mCutKey.swap(cut);
     }
     if (compare)
     {
@@ -554,7 +536,9 @@ VirtualShadowMaps::Output VirtualShadowMaps::AddPasses(rdg::RenderGraph& graph, 
     // kept; they only hide and uncover receivers, which read the pages their neighbours marked (the marks reach 19
     // texels, 9.5 - 19 pixels' footprints at the receiver's level and twice that at the next) and where those miss
     // one, a coarser level's or the sun's rays (kSunShadowUncovered): never a wrong page, at most a coarser one.
-    std::vector<u32> frameKey;
+    std::vector<u32>& frameKey = mScratchKey;
+    frameKey.clear();
+    frameKey.reserve(kKeyWords);
     AddKey(frameKey, {camera.position.x, camera.position.y, camera.position.z, camera.position.w, camera.forward.x,
                       camera.forward.y, camera.forward.z, camera.forward.w, camera.right.x, camera.right.y,
                       camera.right.z, camera.up.x, camera.up.y, camera.up.z, casterError, sky.sunCosRadius,
@@ -564,7 +548,7 @@ VirtualShadowMaps::Output VirtualShadowMaps::AddPasses(rdg::RenderGraph& graph, 
     AddKey(frameKey, u64(settings.traceShadowEdges ? 1u : 0u) | (u64(budget) << 32));
     if (reset || frameKey != mFrameKey)
     {
-        mFrameKey = std::move(frameKey);
+        mFrameKey.swap(frameKey);
         mSteadyFrom = mFrame;
     }
     const VirtualShadowStats& last = mStats;
@@ -611,10 +595,8 @@ VirtualShadowMaps::Output VirtualShadowMaps::AddPasses(rdg::RenderGraph& graph, 
     mArgsAccess = Access::IndirectArgs;
     const rdg::BufferRef chunks = graph.ImportBuffer(mChunkBuffer, mChunkAccess, Access::SRVCompute);
     mChunkAccess = Access::SRVCompute;
-    const bool tightBounds = mBounds.IsValid();
-    const rdg::BufferRef bounds =
-        tightBounds ? graph.ImportBuffer(mBounds, mBoundsAccess, Access::SRVCompute) : rdg::BufferRef{};
-    mBoundsAccess = tightBounds ? Access::SRVCompute : Access::None;
+    const bool tightBounds = slotCapacity > 0;
+    const rdg::BufferRef bounds = tightBounds ? *clusterSpheres : rdg::BufferRef{};
     if (!mChunksUploaded && chunkCount > 0)
     {
         std::vector<gpu::VirtualShadowChunk> placed(mChunks);
@@ -630,8 +612,7 @@ VirtualShadowMaps::Output VirtualShadowMaps::AddPasses(rdg::RenderGraph& graph, 
     mStats.idle = idle;
     mStats.levels = levels;
     mStats.poolPages = poolPages;
-    mStats.memoryBytes = layout.bytes + u64(mAtlasWidth) * mAtlasHeight * 4 + u64(mPairCapacity) * 8 + mChunkBytes +
-                         u64(mBoundsCapacity) * 16;
+    mStats.memoryBytes = layout.bytes + u64(mAtlasWidth) * mAtlasHeight * 4 + u64(mPairCapacity) * 8 + mChunkBytes;
     Output out;
     out.atlas = atlas;
     out.state = state;
@@ -665,7 +646,7 @@ VirtualShadowMaps::Output VirtualShadowMaps::AddPasses(rdg::RenderGraph& graph, 
     base.pairCapacity = mPairCapacity;
     base.casting = air::gpu::kInvalidIndex;
     base.bounds = air::gpu::kInvalidIndex;
-    base.slotCapacity = mBoundsCapacity;
+    base.slotCapacity = slotCapacity;
     base.shift = shift;
     base.terrain = air::gpu::kInvalidIndex;
     base.terrainCount = air::gpu::kInvalidIndex;
@@ -769,24 +750,16 @@ VirtualShadowMaps::Output VirtualShadowMaps::AddPasses(rdg::RenderGraph& graph, 
     if (reset)
     {
         const rhi::PipelineHandle pipeline = pagesPipeline;
-        const u64 threads = std::max<u64>({entries, poolPages, u64(bloomWords) * 2, mBoundsCapacity,
-                                           gpu::kVsmCounterWords + gpu::kVsmHistogramWords});
+        const u64 threads =
+            std::max<u64>({entries, poolPages, u64(bloomWords) * 2, gpu::kVsmCounterWords + gpu::kVsmHistogramWords});
         graph.AddPass(
             "PathTracer.VirtualShadowReset", rdg::PassFlags::Compute,
-            [&](rdg::PassBuilder& b)
-            {
-                b.Write(state, Access::UAVCompute);
-                if (tightBounds)
-                {
-                    b.Write(bounds, Access::UAVCompute);
-                }
-            },
+            [&](rdg::PassBuilder& b) { b.Write(state, Access::UAVCompute); },
             [=](rdg::PassContext& ctx)
             {
                 gpu::VirtualShadowConstants c = base;
                 c.mode = gpu::kVsmModeReset;
                 c.state = ctx.UAV(state);
-                c.bounds = tightBounds ? ctx.UAV(bounds) : air::gpu::kInvalidIndex;
                 ctx.cmd.SetPipeline(pipeline);
                 ctx.cmd.PushConstants(&c, sizeof(c));
                 DispatchThreads(ctx.cmd, threads);
@@ -816,30 +789,7 @@ VirtualShadowMaps::Output VirtualShadowMaps::AddPasses(rdg::RenderGraph& graph, 
                 ctx.cmd.Dispatch((width + 7) / 8, (height + 7) / 8, 1);
             });
     }
-    // The cut's clusters' own spheres where their slots hold others (the cut and the slots change only in frames
-    // that compare it), then its new clusters make the pages under them dirty.
-    if (compare && tightBounds)
-    {
-        const rhi::PipelineHandle pipeline = mChanges.Get(mDevice);
-        graph.AddPass(
-            "PathTracer.VirtualShadowBounds", rdg::PassFlags::Compute,
-            [&](rdg::PassBuilder& b)
-            {
-                declareClusters(b);
-                b.Read(geometry, Access::SRVCompute);
-                b.Write(bounds, Access::UAVCompute);
-            },
-            [=](rdg::PassContext& ctx)
-            {
-                gpu::VirtualShadowConstants c = base;
-                c.mode = gpu::kVsmChangesBounds;
-                c.bounds = ctx.UAV(bounds);
-                bindClusters(ctx, c);
-                ctx.cmd.SetPipeline(pipeline);
-                ctx.cmd.PushConstants(&c, sizeof(c));
-                DispatchThreads(ctx.cmd, capacity);
-            });
-    }
+    // The cut's new clusters make the pages under them dirty.
     if (compare)
     {
         const rhi::PipelineHandle pipeline = mChanges.Get(mDevice);

@@ -7,7 +7,8 @@
 // in the whole world, so a window of it has the same heights.
 //
 // The noise: ridged octaves for the ranges (warped, rounded over tens of metres), finer octaves weakened where the
-// ones before them slope and on the rivers' floors.
+// ones before them slope and on the rivers' floors. A coast (TerrainCoast.h) shapes the last pass's heights: its shape
+// computed on the first pass's grid, interpolated for every sample.
 
 #include "PortableMath.h"
 #include "TerrainNoise.h"
@@ -15,6 +16,7 @@
 #include "air/core/Assert.h"
 #include "air/core/TaskSystem.h"
 #include "air/renderer/Terrain.h"
+#include "air/renderer/TerrainCoast.h"
 #include "air/renderer/TerrainErosion.h"
 
 #include <cmath>
@@ -431,6 +433,26 @@ std::shared_ptr<const Terrain> Generate(const ProceduralTerrain& desc)
                               out[ax] = FirstPass(world(ax * kStrideA), world(az * kStrideA), half, spacing, seed);
                           }
                       });
+    // The coast's shape on the first pass's grid (bilinear for every sample).
+    Grid<CoastPlace> c;
+    if (desc.coast.enabled)
+    {
+        c.firstX = FloorDiv(x0, kStrideA);
+        c.firstZ = FloorDiv(z0, kStrideA);
+        c.count = i32(windowQuads) / kStrideA + 2;
+        c.points.resize(size_t(c.count) * size_t(c.count));
+        tasks.ParallelFor(u32(c.count),
+                          [&](u32 row)
+                          {
+                              const i32 cz = c.firstZ + i32(row);
+                              CoastPlace* out = c.Row(cz);
+                              for (i32 cx = c.firstX; cx < c.firstX + c.count; ++cx)
+                              {
+                                  out[cx] = CoastPlaceAt(desc.coast, world(cx * kStrideA), world(cz * kStrideA),
+                                                         2.0f * half, seed);
+                              }
+                          });
+    }
     // Second pass.
     Grid<Detail> b;
     b.firstX = FloorDiv(x0, kStrideB) - 2;
@@ -541,7 +563,19 @@ std::shared_ptr<const Terrain> Generate(const ProceduralTerrain& desc)
                     rough +=
                         OctaveAmplitude(fine[o]) / OctaveAmplitude(7) * MountainOctave(m, fine[o], world(gx), z, seed);
                 }
-                const float h = base + gain * m.sum + plains * rough;
+                float h = base + gain * m.sum + plains * rough;
+                if (desc.coast.enabled)
+                {
+                    const i32 cx = FloorDiv(gx, kStrideA);
+                    const i32 cz = FloorDiv(gz, kStrideA);
+                    const float ux = float(gx - cx * kStrideA) / float(kStrideA);
+                    const float uz = float(gz - cz * kStrideA) / float(kStrideA);
+                    const CoastPlace* c0 = c.Row(cz);
+                    const CoastPlace* c1 = c.Row(cz + 1);
+                    const CoastPlace place =
+                        CoastMix(CoastMix(c0[cx], c0[cx + 1], ux), CoastMix(c1[cx], c1[cx + 1], ux), uz);
+                    h = CoastHeight(desc.coast, place, h);
+                }
                 const float value = std::floor((h - terrainDesc.heightBase) * inverseStep + 0.5f);
                 line[i] = u16(std::clamp(value, 0.0f, 65535.0f));
             }
@@ -552,7 +586,13 @@ std::shared_ptr<const Terrain> Generate(const ProceduralTerrain& desc)
     {
         layers = MakeTerrainLayers(desc.textureSize, desc.seed);
     }
-    return std::make_shared<const Terrain>(terrainDesc, std::move(heights), std::move(layers), desc.look);
+    TerrainLook look = desc.look;
+    if (desc.coast.enabled)
+    {
+        look.shoreLine = desc.coast.seaLevel + 2.5f;
+        look.seaLevel = desc.coast.seaLevel;
+    }
+    return std::make_shared<const Terrain>(terrainDesc, std::move(heights), std::move(layers), look);
 }
 
 } // namespace

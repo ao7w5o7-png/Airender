@@ -331,7 +331,7 @@ public:
         }
         std::vector<std::string_view> consumed = {
             slots::kExternalGi,    slots::kNormalRoughness, slots::kViewDepth, slots::kMotionVectors,
-            slots::kDiffuseAlbedo, slots::kSpecularAlbedo,  slots::kEmission};
+            slots::kDiffuseAlbedo, slots::kSpecularAlbedo,  slots::kEmission,  slots::kAirLight};
         if (mVoxel.source == kSourceDepth && mAuxView)
         {
             consumed.push_back(slots::kAuxView);
@@ -618,6 +618,7 @@ public:
                                  .emission = emission.value_or(rdg::TextureRef{}),
                                  .transmittance =
                                      bb.FindTexture(slots::kSurfaceTransmittance).value_or(rdg::TextureRef{}),
+                                 .airLight = bb.FindTexture(slots::kAirLight).value_or(rdg::TextureRef{}),
                                  .exposure = frame.exposure};
             observed.viewCount = 1;
             const u32 face = u32(bb.GetValue(slots::kAuxView));
@@ -782,6 +783,8 @@ public:
         const rdg::TextureRef emissionRef = emission.value_or(rdg::TextureRef{});
         const auto transmittance = bb.FindTexture(slots::kSurfaceTransmittance);
         const rdg::TextureRef transmittanceRef = transmittance.value_or(rdg::TextureRef{});
+        // The air's light the frame holds where the producer counts it only where the air is lit (none: the tables').
+        const rdg::TextureRef airLightRef = bb.FindTexture(slots::kAirLight).value_or(rdg::TextureRef{});
         // Last frame's reflected light, for the screen traces.
         const rdg::TextureRef reflected = graph.ImportTexture(mReflected, mReflectedAccess, Access::SRVCompute);
         mReflectedAccess = Access::SRVCompute;
@@ -1308,6 +1311,10 @@ public:
                 {
                     b.Read(transmittanceRef, Access::SRVCompute);
                 }
+                if (airLightRef.IsValid())
+                {
+                    b.Read(airLightRef, Access::SRVCompute);
+                }
                 if (pixelIrradiance.IsValid())
                 {
                     b.Write(pixelIrradiance, Access::UAVCompute);
@@ -1339,6 +1346,7 @@ public:
                 base.input8 = occlusionShown.IsValid() ? ctx.SRV(occlusionShown) : air::gpu::kInvalidIndex;
                 base.input9 = ctx.SRV(gradientOut);
                 base.input10 = pixelIrradiance.IsValid() ? ctx.UAV(pixelIrradiance) : air::gpu::kInvalidIndex;
+                base.input11 = airLightRef.IsValid() ? ctx.SRV(airLightRef) : air::gpu::kInvalidIndex;
                 ctx.cmd.SetPipeline(composite);
                 ctx.cmd.PushConstants(&base, sizeof(base));
                 ctx.cmd.Dispatch((width + 7) / 8, (height + 7) / 8, 1);

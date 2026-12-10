@@ -1,11 +1,15 @@
 // A cut's clusters (slots::kClusterDrawList for the camera, kClusterShadowDrawList for the sun's cascades)
-// culled into views' lists (PrimaryRaster), one thread per cluster, by the sphere of its group (the mesh instances'
-// meshlets, RasterMeshlets.h, by their own, into the camera's lists of meshlets):
+// culled into views' lists (PrimaryRaster), one thread per cluster (rows of thread groups as many as the list holds,
+// kRasterCullThreads), by its own sphere (slots::kClusterSlotSpheres;
+// without them its group's, which bounds all of the group's clusters) (the mesh instances' meshlets, RasterMeshlets.h,
+// by their own, into the camera's lists of meshlets):
 //   kRasterCullFrustum  into every view firstView .. + viewCount - 1 whose frustum it touches;
 //   kRasterCullEarly    into the camera's if in its frustum and not behind last frame's depth pyramid (as last
 //                       frame's camera saw it), else deferred;
 //   kRasterCullLate     the deferred ones not behind this frame's pyramid (of the early ones' depth), into
 //                       the late list: disoccluded clusters, which the early pass's guess missed.
+// The camera's cluster lists take those that split in halves from their start, the others from their end; the
+// cascades' and the meshlets' lists their cutouts from their end (kRasterCounts).
 
 #include "air/renderer/shader/SceneShared.h"
 #include "air/renderer/shader/TerrainAccess.hlsli"
@@ -33,30 +37,37 @@ bool InFrustum(RasterView view, float3 centre, float radius)
     return true;
 }
 
-// Whether the sphere lies wholly behind the depth pyramid as `view` saw it: the rectangle of its bounding box
-// on the screen and the box's nearest depth against the farthest depth there, read at the mip whose texels
-// are at least as large as the rectangle (it then spans 2 x 2 of them at most). Off the screen, or reaching
-// behind the camera, the pyramid knows nothing of it.
+// The range over the sphere (c, r) of a clip row's value over w (the sphere wholly in front of the camera): the
+// values t at which the plane (row - t w) . p = 0 touches it, the roots of a t^2 - 2 b t + k = 0.
+float2 ProjectedRange(float4 row, float4 w, float3 c, float r)
+{
+    float value = dot(row.xyz, c) + row.w;
+    float depth = dot(w.xyz, c) + w.w;
+    float r2 = r * r;
+    float a = depth * depth - r2 * dot(w.xyz, w.xyz);
+    float b = value * depth - r2 * dot(row.xyz, w.xyz);
+    float k = value * value - r2 * dot(row.xyz, row.xyz);
+    float d = sqrt(max(b * b - a * k, 0.0f));
+    return float2(b - d, b + d) / a;
+}
+
+// Whether the sphere lies wholly behind the depth pyramid as `view` saw it: the rectangle of its projection on the
+// screen and its nearest depth against the farthest depth there, read at the mip whose texels are at least a quarter as
+// large as the rectangle (it then spans 5 x 5 of them at most: finer texels hide more than they cost). Off the screen,
+// or reaching behind the camera, the pyramid knows nothing of it.
 bool Occluded(RasterView view, float3 centre, float radius)
 {
-    float2 lo = float2(1e30f, 1e30f);
-    float2 hi = float2(-1e30f, -1e30f);
-    float nearest = 0.0f; // reversed depth: the largest is the nearest
-    for (uint k = 0u; k < 8u; ++k)
+    if (dot(view.clip[3].xyz, centre) + view.clip[3].w - radius * length(view.clip[3].xyz) <= 1e-4f)
     {
-        float3 corner = centre + radius * float3((k & 1u) != 0u ? 1.0f : -1.0f, (k & 2u) != 0u ? 1.0f : -1.0f,
-                                                 (k & 4u) != 0u ? 1.0f : -1.0f);
-        float4 p = float4(corner, 1.0f);
-        float4 clip = float4(dot(view.clip[0], p), dot(view.clip[1], p), dot(view.clip[2], p), dot(view.clip[3], p));
-        if (clip.w <= 1e-4f)
-        {
-            return false;
-        }
-        float3 ndc = clip.xyz / clip.w;
-        lo = min(lo, ndc.xy);
-        hi = max(hi, ndc.xy);
-        nearest = max(nearest, ndc.z);
+        return false;
     }
+    // A thousandth of the extents more, for the roots' rounding.
+    float2 rangeX = ProjectedRange(view.clip[0], view.clip[3], centre, radius);
+    float2 rangeY = ProjectedRange(view.clip[1], view.clip[3], centre, radius);
+    float2 margin = 1e-3f * float2(rangeX.y - rangeX.x, rangeY.y - rangeY.x) + 1e-6f;
+    float2 lo = float2(rangeX.x, rangeY.x) - margin;
+    float2 hi = float2(rangeX.y, rangeY.y) + margin;
+    float nearest = ProjectedRange(view.clip[2], view.clip[3], centre, radius).y; // reversed depth: the largest
     if (any(hi < -1.0f) || any(lo > 1.0f))
     {
         return false;
@@ -66,32 +77,60 @@ bool Occluded(RasterView view, float3 centre, float radius)
     float2 pixelLo = saturate(float2(lo.x, -hi.y) * 0.5f + 0.5f) * size;
     float2 pixelHi = saturate(float2(hi.x, -lo.y) * 0.5f + 0.5f) * size;
     float2 extent = pixelHi - pixelLo;
-    uint level = uint(max(ceil(log2(max(max(extent.x, extent.y), 1.0f))) - 1.0f, 0.0f));
+    uint level = uint(max(ceil(log2(max(max(extent.x, extent.y), 1.0f))) - 3.0f, 0.0f));
     level = min(level, g.hzbMips - 1u);
     uint2 levelSize = ((uint2(g.hzbWidth, g.hzbHeight) - 1u) >> (level + 1u)) + 1u;
     uint2 t0 = min(uint2(pixelLo) >> (level + 1u), levelSize - 1u);
     uint2 t1 = min(uint2(pixelHi) >> (level + 1u), levelSize - 1u);
     Texture2D<float> hzb = ResourceDescriptorHeap[g.hzb];
-    float farthest = min(min(hzb.Load(int3(t0, level)), hzb.Load(int3(uint2(t1.x, t0.y), level))),
-                         min(hzb.Load(int3(uint2(t0.x, t1.y), level)), hzb.Load(int3(t1, level))));
+    float farthest = 1.0f; // reversed depth: the smallest is the farthest
+    for (uint y = t0.y; y <= t1.y; ++y)
+    {
+        for (uint x = t0.x; x <= t1.x; ++x)
+        {
+            farthest = min(farthest, hzb.Load(int3(x, y, level)));
+        }
+    }
     return nearest < farthest;
 }
 
-// Into a list of `capacity` entries from `first`: a cutout's from its end (kRasterCounts).
-void Append(RWStructuredBuffer<uint> counts, uint list, uint first, uint capacity, uint2 entry, bool cutout)
+// Into a list of `capacity` entries from `first`: from its end where `fromEnd` (kRasterCounts).
+void Append(RWStructuredBuffer<uint> counts, uint list, uint first, uint capacity, uint2 entry, bool fromEnd)
 {
     RWStructuredBuffer<uint2> culled = ResourceDescriptorHeap[g.culled];
     uint at;
-    InterlockedAdd(counts[cutout ? kRasterCounts + list : list], 1u, at);
+    InterlockedAdd(counts[fromEnd ? kRasterCounts + list : list], 1u, at);
     if (at < capacity)
     {
-        culled[cutout ? first + capacity - 1u - at : first + at] = entry;
+        culled[fromEnd ? first + capacity - 1u - at : first + at] = entry;
     }
 }
 
-[numthreads(64, 1, 1)]
-void Main(uint3 id : SV_DispatchThreadID)
+// Into one of the camera's cluster lists: from its start if the cluster splits in halves (the first kRasterMaxHalves
+// of them), else from its end.
+void AppendCamera(RWStructuredBuffer<uint> counts, uint list, uint first, uint capacity, uint2 entry, bool halves)
 {
+    RWStructuredBuffer<uint2> culled = ResourceDescriptorHeap[g.culled];
+    uint at = 0u;
+    if (halves)
+    {
+        InterlockedAdd(counts[list], 1u, at);
+        halves = at < kRasterMaxHalves;
+    }
+    if (!halves)
+    {
+        InterlockedAdd(counts[kRasterCounts + list], 1u, at);
+    }
+    if (at < capacity)
+    {
+        culled[halves ? first + at : first + capacity - 1u - at] = entry;
+    }
+}
+
+[numthreads(64, 1, 1)] // kRasterCullThreads
+void Main(uint3 groupId : SV_GroupID, uint thread : SV_GroupIndex)
+{
+    uint index = (groupId.y * kRasterGroupsX + groupId.x) * kRasterCullThreads + thread; // rows of groups
     RWStructuredBuffer<uint> counts = ResourceDescriptorHeap[g.counts];
     // The late pass's list is the early pass's deferred clusters, counted in `counts`.
     uint listCount;
@@ -104,18 +143,19 @@ void Main(uint3 id : SV_DispatchThreadID)
         StructuredBuffer<uint> cutCount = ResourceDescriptorHeap[g.listCount];
         listCount = cutCount[0];
     }
-    if (id.x >= min(listCount, g.capacity))
+    if (index >= min(listCount, g.capacity))
     {
         return;
     }
     StructuredBuffer<uint2> list = ResourceDescriptorHeap[g.list];
-    uint2 entry = list[id.x];
+    uint2 entry = list[index];
     StructuredBuffer<InstanceData> instances = ResourceDescriptorHeap[g.instances];
     InstanceData instance = instances[entry.x];
     float3 centre;
     float radius;
     bool meshlet = (instance.flags & (kInstanceClustered | kInstanceTerrain)) == 0u; // into lists of their own
     bool cutout = meshlet && (entry.y & kRasterMeshletCutout) != 0u; // a terrain's never
+    bool halves = true; // a terrain's always (kClusterHalves: 81 vertices)
     if ((instance.flags & kInstanceTerrain) != 0u)
     {
         // The terrain's slot: its node's sphere (TerrainHeader::boundsOffset), moved by the instance's translation.
@@ -126,17 +166,26 @@ void Main(uint3 id : SV_DispatchThreadID)
     }
     else
     {
-        // A cluster: its group's sphere. A mesh instance's meshlet (RasterMeshlet): its own; a hidden instance's (a
-        // dropped leaf before its first step, a ball not thrown) none.
+        // A cluster: its own sphere (else its group's). A mesh instance's meshlet (RasterMeshlet): its own; a hidden
+        // instance's (a dropped leaf before its first step, a ball not thrown) none.
         float4 sphere;
         if (!meshlet)
         {
             StructuredBuffer<ClusterSlotData> slots = ResourceDescriptorHeap[g.slots];
-            StructuredBuffer<ClusterGroupData> groups = ResourceDescriptorHeap[g.groups];
             ClusterSlotData slot = slots[entry.y];
-            ClusterGroupData group = groups[slot.group];
-            sphere = float4(group.center, group.radius);
+            if (g.spheres != kInvalidIndex)
+            {
+                StructuredBuffer<float4> spheres = ResourceDescriptorHeap[g.spheres];
+                sphere = spheres[entry.y];
+            }
+            else
+            {
+                StructuredBuffer<ClusterGroupData> groups = ResourceDescriptorHeap[g.groups];
+                ClusterGroupData group = groups[slot.group];
+                sphere = float4(group.center, group.radius);
+            }
             cutout = ClusterIsCutout(slot.counts);
+            halves = ClusterSplitsInHalves(slot.counts);
         }
         else
         {
@@ -168,7 +217,7 @@ void Main(uint3 id : SV_DispatchThreadID)
             }
             else
             {
-                Append(counts, kRasterLateList, g.lateFirst, g.viewCapacity, entry, cutout);
+                AppendCamera(counts, kRasterLateList, g.lateFirst, g.viewCapacity, entry, halves);
             }
         }
         return;
@@ -193,6 +242,10 @@ void Main(uint3 id : SV_DispatchThreadID)
         if (meshlet) // the camera's only
         {
             Append(counts, kRasterMeshletList, g.meshletFirst, g.meshletCapacity, entry, cutout);
+        }
+        else if (v == 0u)
+        {
+            AppendCamera(counts, 0u, 0u, g.viewCapacity, entry, halves);
         }
         else
         {

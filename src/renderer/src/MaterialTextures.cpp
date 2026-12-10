@@ -80,6 +80,7 @@ struct Texel
     float3 color{0.5f, 0.5f, 0.5f}; // linear
     float roughness = 0.5f;
     float metallic = 0.0f;
+    float alpha = 1.0f; // water: the foam's coverage (Scene.h Material::foam)
 };
 
 MaterialTextures Build(std::string name, u32 size, const std::function<Texel(float, float)>& pattern)
@@ -110,7 +111,7 @@ MaterialTextures Build(std::string name, u32 size, const std::function<Texel(flo
             const float dv = (heightAt(int(x), int(y) + 1) - heightAt(int(x), int(y) - 1)) * float(size) * 0.5f;
             const float3 n = hlsl::normalize(float3(-du, -dv, 1.0f));
             t.color[size_t(y) * size + x] =
-                Pack(EncodeSrgb(texel.color.x), EncodeSrgb(texel.color.y), EncodeSrgb(texel.color.z), 1.0f);
+                Pack(EncodeSrgb(texel.color.x), EncodeSrgb(texel.color.y), EncodeSrgb(texel.color.z), texel.alpha);
             t.surface[size_t(y) * size + x] =
                 Pack(n.x * 0.5f + 0.5f, n.y * 0.5f + 0.5f, texel.roughness, texel.metallic);
         }
@@ -227,6 +228,188 @@ MaterialTextures MakeMetalPlateTextures(u32 size)
                              }
                          }
                      }
+                     return t;
+                 });
+}
+
+namespace
+{
+
+// A smooth step from 0 at e0 to 1 at e1.
+float SmoothStep(float e0, float e1, float x)
+{
+    const float t = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+// The fraction of x.
+float Fraction(float x)
+{
+    return x - std::floor(x);
+}
+
+constexpr float kTwoPi = 6.28318530718f;
+
+} // namespace
+
+MaterialTextures MakeSandTextures(u32 size)
+{
+    return Build("Sand", size,
+                 [](float u, float v)
+                 {
+                     // Ripples across v, 6 per repeat, their crests wandering: a gentle stoss side and a steep lee
+                     // side, darker finer sand in the troughs, over grains and scattered dark specks.
+                     const float warp = Fbm(u, v, 4, 3, 101u);
+                     const float phase = Fraction(v * 6.0f + 1.4f * warp + 0.3f * Fbm(u, v, 2, 2, 103u));
+                     const float ripple =
+                         phase < 0.75f ? SmoothStep(0.0f, 0.75f, phase) : SmoothStep(1.0f, 0.75f, phase);
+                     const float grain = Fbm(u, v, 64, 3, 107u);
+                     const float patches = Fbm(u, v, 8, 4, 109u);
+                     Texel t;
+                     t.height = 0.0035f * ripple + 0.0006f * grain;
+                     t.color = float3(0.66f, 0.56f, 0.42f) * (0.78f + 0.34f * patches) * (0.86f + 0.14f * ripple) *
+                               (0.9f + 0.2f * grain);
+                     const float speck = Hash(int(u * 4096.0f), int(v * 4096.0f), 113u);
+                     if (speck > 0.985f)
+                     {
+                         t.color *= speck > 0.995f ? 1.25f : 0.45f; // shell fragments, dark grains
+                     }
+                     t.roughness = 0.82f + 0.15f * grain;
+                     return t;
+                 });
+}
+
+MaterialTextures MakeRockTextures(u32 size)
+{
+    return Build("Rock", size,
+                 [](float u, float v)
+                 {
+                     // Weathered stone: a lumpy surface cut by cracks (ridges of the noise's zero crossings),
+                     // grey to brown in bands, with patches of green-brown algae.
+                     const float lumps = Fbm(u, v, 3, 6, 211u);
+                     const float crack = std::abs(Fbm(u, v, 6, 4, 223u) - 0.5f);
+                     const float bands = Fbm(u * 0.5f + v, v, 2, 3, 227u);
+                     const float algae = SmoothStep(0.55f, 0.7f, Fbm(u, v, 5, 4, 229u));
+                     Texel t;
+                     t.height = 0.012f * lumps - 0.004f * (1.0f - SmoothStep(0.0f, 0.04f, crack));
+                     const float3 grey = float3(0.33f, 0.32f, 0.30f);
+                     const float3 brown = float3(0.38f, 0.30f, 0.22f);
+                     t.color = (grey + (brown - grey) * bands) * (0.65f + 0.55f * Fbm(u, v, 24, 3, 233u));
+                     t.color = t.color + (float3(0.16f, 0.2f, 0.09f) - t.color) * (0.7f * algae);
+                     t.color *= 0.6f + 0.4f * SmoothStep(0.0f, 0.05f, crack);
+                     t.roughness = 0.7f + 0.25f * Fbm(u, v, 16, 3, 239u) - 0.15f * algae;
+                     return t;
+                 });
+}
+
+MaterialTextures MakePoolTileTextures(u32 size)
+{
+    return Build("PoolTiles", size,
+                 [](float u, float v)
+                 {
+                     // A mosaic of 16 x 16 small glazed tiles in white grout, a few a shade darker or bluer.
+                     int cell = 0;
+                     const float edge = CellEdge(u, v, 16, 16, 0.0f, cell);
+                     const float grout = 0.0028f;
+                     const float speckle = Fbm(u, v, 64, 2, 307u);
+                     Texel t;
+                     if (edge < grout)
+                     {
+                         t.height = 0.0f;
+                         t.color = float3(0.72f, 0.73f, 0.71f) * (0.85f + 0.2f * speckle);
+                         t.roughness = 0.85f;
+                     }
+                     else
+                     {
+                         const float tint = Hash(cell, 3, 311u);
+                         const float3 white = float3(0.86f, 0.9f, 0.92f);
+                         const float3 blue = float3(0.62f, 0.8f, 0.9f);
+                         t.color = (tint < 0.18f ? blue : white) * (0.9f + 0.12f * Hash(cell, 5, 313u)) *
+                                   (0.96f + 0.08f * speckle);
+                         t.height = 0.0012f * std::min((edge - grout) / 0.002f, 1.0f);
+                         t.roughness = 0.06f + 0.08f * speckle;
+                     }
+                     return t;
+                 });
+}
+
+MaterialTextures MakePavingTextures(u32 size)
+{
+    return Build("Paving", size,
+                 [](float u, float v)
+                 {
+                     // Sandstone slabs, 2 x 4 per repeat in a running bond, with sunken joints and worn faces.
+                     int cell = 0;
+                     const float edge = CellEdge(u, v, 2, 4, 0.5f, cell);
+                     const float grain = Fbm(u, v, 32, 4, 401u);
+                     Texel t;
+                     if (edge < 0.004f)
+                     {
+                         t.height = -0.001f;
+                         t.color = float3(0.36f, 0.33f, 0.29f) * (0.8f + 0.4f * grain);
+                         t.roughness = 0.95f;
+                     }
+                     else
+                     {
+                         const float shade = 0.85f + 0.25f * Hash(cell, 7, 403u);
+                         const float wear = Fbm(u, v, 6, 4, 409u);
+                         t.height = 0.002f * std::min((edge - 0.004f) / 0.006f, 1.0f) + 0.0015f * wear;
+                         t.color = float3(0.72f, 0.64f, 0.52f) * shade * (0.82f + 0.3f * grain);
+                         t.roughness = 0.7f + 0.2f * wear;
+                     }
+                     return t;
+                 });
+}
+
+MaterialTextures MakeWaterRippleTextures(u32 size)
+{
+    return Build("Ripples", size,
+                 [](float u, float v)
+                 {
+                     // Capillary ripples and short wind waves: 24 waves of whole wave numbers (so the texture
+                     // repeats), their amplitudes falling with the wave number, slopes of a few percent. The colour
+                     // scales the foam's (white), the alpha its coverage (1: the material's).
+                     float height = 0.0f;
+                     for (int k = 0; k < 24; ++k)
+                     {
+                         const float a = Hash(k, 1, 503u);
+                         const float b = Hash(k, 2, 503u);
+                         const float number = 3.0f + 21.0f * a * a;
+                         const float angle = kTwoPi * b;
+                         const float kx = std::round(number * std::cos(angle));
+                         const float ky = std::round(number * std::sin(angle));
+                         const float length = std::max(std::sqrt(kx * kx + ky * ky), 1.0f);
+                         const float amplitude = 0.0016f / std::pow(length, 1.5f) * 5.2f;
+                         height += amplitude * std::sin(kTwoPi * (kx * u + ky * v + Hash(k, 3, 503u)));
+                     }
+                     Texel t;
+                     t.height = height;
+                     t.color = float3(1.0f, 1.0f, 1.0f);
+                     t.roughness = 1.0f;
+                     return t;
+                 });
+}
+
+MaterialTextures MakeShoreFoamTextures(u32 size)
+{
+    return Build("ShoreFoam", size,
+                 [](float u, float v)
+                 {
+                     // Foam along a shore at v = 0.5 (the sea below): dense lace at the waterline, thinning into
+                     // streaks and bubbles over 2 metres out, on ripples like MakeWaterRippleTextures'. The alpha is
+                     // the coverage, the colour the foam's (slightly yellowed where thick).
+                     const float band = SmoothStep(0.12f, 0.5f, v) * (1.0f - SmoothStep(0.5f, 0.56f, v));
+                     const float lace = Fbm(u, v * 3.0f, 8, 5, 601u);
+                     const float streaks = Fbm(u * 0.25f, v * 8.0f, 4, 4, 607u);
+                     const float bubbles = Fbm(u, v, 48, 2, 613u);
+                     float coverage = band * SmoothStep(0.42f, 0.6f, lace + 0.25f * band);
+                     coverage = std::max(coverage, 0.6f * band * SmoothStep(0.62f, 0.72f, streaks));
+                     coverage *= 0.75f + 0.25f * bubbles;
+                     Texel t;
+                     t.height = 0.0004f * (lace - 0.5f) + 0.0002f * bubbles;
+                     t.color = float3(0.95f, 0.94f, 0.9f) - float3(0.0f, 0.02f, 0.08f) * coverage;
+                     t.roughness = 1.0f;
+                     t.alpha = std::clamp(coverage, 0.0f, 1.0f);
                      return t;
                  });
 }

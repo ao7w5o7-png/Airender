@@ -161,7 +161,7 @@ AIR_INLINE uint TerrainBakeTile(uint level, uint x, uint z)
 }
 
 // The layers' blend: per layer of TerrainLayerKind (Terrain.h), how it tiles and how its colour varies.
-AIR_CONST uint kTerrainLayers = 5u;
+AIR_CONST uint kTerrainLayers = 6u;
 
 struct TerrainBakeConstants
 {
@@ -180,8 +180,13 @@ struct TerrainBakeConstants
     float snowLine; // metres: where snow starts to lie
     float treeLine; // metres: where grass gives way to scree
     uint seed;
-    uint layerSize;       // the layers' texels a side at mip 0
-    float4 layerTiles[2]; // metres per tile of each layer (5 used)
+    uint layerSize; // the layers' texels a side at mip 0
+    // A sea's coast (TerrainLook): sand below the shore line, wet near the sea's level (-1e9: none).
+    float shoreLine;
+    float seaLevel;
+    uint pad0;
+    uint pad1;
+    float4 layerTiles[2]; // metres per tile of each layer (kTerrainLayers used)
 };
 
 // A normal in two snorm16 (x in the low half, then z): its octahedral projection about +y, where terrain normals
@@ -221,7 +226,7 @@ static_assert(kTerrainTemplateBytes == 128 * 3);
 static_assert(kTerrainPageBytes >= kTerrainPageSide * kTerrainPagePitch * 2 && kTerrainPageBytes % 256 == 0);
 static_assert(sizeof(TerrainVertexJob) == 32);
 static_assert(sizeof(TerrainVertexConstants) == 48);
-static_assert(sizeof(TerrainBakeConstants) == 96 && sizeof(TerrainBakeConstants) <= 128);
+static_assert(sizeof(TerrainBakeConstants) == 112 && sizeof(TerrainBakeConstants) <= 128);
 } // namespace air::gpu
 #endif
 

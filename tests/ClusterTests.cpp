@@ -7,6 +7,7 @@
 
 #include "TestHelpers.h"
 
+#include "air/core/Memory.h"
 #include "air/core/RangeAllocator.h"
 #include "air/renderer/ClusterBlasPool.h"
 #include "air/renderer/ClusterGeometry.h"
@@ -26,6 +27,8 @@
 #include <functional>
 #include <map>
 #include <span>
+#include <string>
+#include <string_view>
 #include <utility>
 
 using namespace air;
@@ -913,6 +916,39 @@ TEST(Cluster_RangeAllocatorReusesFreedRanges)
     EXPECT(ranges.Used() == 0 && ranges.FreeRanges() == 1 && ranges.LargestFree() == 1000);
 }
 
+// A streaming frame allocates and frees hundreds of ranges: once the free ranges have been as many as they get, the map
+// nodes of erased ranges hold the next ones, and the calls allocate nothing.
+TEST(Cluster_RangeAllocatorReusesItsNodes)
+{
+    RangeAllocator ranges(1 << 20);
+    std::vector<u64> offsets;
+    offsets.reserve(64);
+    const auto cycle = [&]
+    {
+        for (u64 i = 0; i < 64; ++i)
+        {
+            offsets.push_back(ranges.Allocate(100 + i * 7, 16));
+        }
+        for (size_t i = 0; i < offsets.size(); i += 2) // every other one first: free ranges between used ones
+        {
+            ranges.Free(offsets[i], 100 + i * 7);
+        }
+        for (size_t i = 1; i < offsets.size(); i += 2)
+        {
+            ranges.Free(offsets[i], 100 + i * 7);
+        }
+        offsets.clear();
+    };
+    cycle();
+    const u64 before = memory::GetThreadStats().allocations;
+    for (int i = 0; i < 4; ++i)
+    {
+        cycle();
+    }
+    EXPECT(memory::GetThreadStats().allocations == before);
+    EXPECT(ranges.Used() == 0 && ranges.FreeRanges() == 1 && ranges.LargestFree() == 1 << 20);
+}
+
 // The blocks that keep the instances' cluster BLAS from frame to frame follow each instance's cluster count read back:
 // a quarter over the count, grown when the count outgrew the block, shrunk once it needed under half of it for a while,
 // gone once the instance was not traversed for a while; freed bytes wait out the frames in flight; a count the pool
@@ -1054,6 +1090,40 @@ TEST(Cluster_SceneStreamsAndBuildsItsTlasHeadless)
         EXPECT(scene.GetClusterStats().builtThisFrame &&
                graph.find("Clusters.ValidationReadback") != std::string::npos);
         EXPECT(ContainsLine(commands, "ClusterOperation BuildBlasFromClas sizes args 6"));
+    }
+    device->WaitIdle();
+}
+
+// A moving camera changes the instances' cluster BLAS, never which instances the TLAS holds: it refits the TLAS between
+// builds anew (ClusterSettings::tlasRefits), at most that many in a row, but builds it anew until the coarse BLAS is
+// built (instances without picks have no BLAS before it) and in a frame that builds it.
+TEST(Cluster_MovingCameraRefitsTheTlasHeadless)
+{
+    auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
+    {
+        TaskSystem tasks(2);
+        renderer::FeatureRegistry registry;
+        renderer::RegisterBuiltinFeatures(registry);
+        renderer::Scene scene(*device, ClusteredCornellBox(),
+                              {.geometryBytes = 8u << 20, .clasBytes = 8u << 20, .tlasRefits = 2});
+        renderer::FrameRunner runner(*device, tasks, {.width = 32, .height = 18, .captureCommands = true});
+        EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
+        renderer::Camera camera = scene.Desc().camera;
+        std::string builds;
+        for (u32 frame = 0; frame < 32; ++frame)
+        {
+            const bool coarse = scene.GetClusterStats().coarseReady; // as of the frame before
+            scene.Update();
+            const renderer::FrameResult result = runner.RenderFrame(scene.Get(), camera);
+            EXPECT(result.validationErrors.empty());
+            const std::string frameBuilds = airtest::TlasBuilds(result.commands);
+            EXPECT(frameBuilds.size() <= 1);
+            EXPECT((frameBuilds == "R") == scene.GetClusterStats().tlasRefit);
+            EXPECT(frameBuilds != "R" || coarse);
+            builds += frameBuilds;
+            camera.position.x += 0.05f;
+        }
+        EXPECT(builds.find("RR") != std::string::npos && builds.find("RRR") == std::string::npos);
     }
     device->WaitIdle();
 }
@@ -1478,15 +1548,16 @@ TEST(NullDevice_PartitionedTlasTakesOnlyPartitionedBuilds)
         return device->TakeCapturedCommands();
     };
     const char* report = "a partitioned TLAS (BuildPartitionedTlas)";
-    EXPECT(ContainsLine(record([&](rhi::CommandList& c) { c.BuildTlasFromBuffer(partitioned, input, 0, 4, scratch); }),
-                        report));
+    EXPECT(ContainsLine(
+        record([&](rhi::CommandList& c) { c.BuildTlasFromBuffer(partitioned, input, 0, 4, scratch, false); }), report));
     EXPECT(ContainsLine(record([&](rhi::CommandList& c) { c.BuildTlas(partitioned, {}, scratch); }), report));
     EXPECT(ContainsLine(
         record([&](rhi::CommandList& c) { c.BuildPartitionedTlas(regular, {input, 0}, {input, 64}, scratch, true); }),
         "is not a partitioned TLAS"));
     // Each build of its own kind: nothing to report.
-    EXPECT(!ContainsLine(record([&](rhi::CommandList& c) { c.BuildTlasFromBuffer(regular, input, 0, 4, scratch); }),
-                         "VALIDATION"));
+    EXPECT(
+        !ContainsLine(record([&](rhi::CommandList& c) { c.BuildTlasFromBuffer(regular, input, 0, 4, scratch, false); }),
+                      "VALIDATION"));
     EXPECT(!ContainsLine(record([&](rhi::CommandList& c) { c.BuildTlas(regular, {}, scratch); }), "VALIDATION"));
     EXPECT(!ContainsLine(record([&](rhi::CommandList& c)
                                 { c.BuildPartitionedTlas(partitioned, {input, 0}, {input, 64}, scratch, true); }),
@@ -1498,11 +1569,75 @@ TEST(NullDevice_PartitionedTlasTakesOnlyPartitionedBuilds)
     device->DestroyAccelStruct(partitioned);
 }
 
+// A refit (BuildTlasFromBuffer's `refit`) changes the tree of the TLAS's last build anew: the Null device reports one
+// of a TLAS that allows none (TlasDesc::allowUpdate), before any build anew, or of another number of instances.
+TEST(NullDevice_TlasRefitsFollowABuildOfAsManyInstances)
+{
+    auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
+    device->SetCommandCapture(true);
+    const rhi::AccelStructHandle refitted = device->CreateTlas({.maxInstances = 4, .debugName = "Refitted"});
+    const rhi::AccelStructHandle fixed =
+        device->CreateTlas({.maxInstances = 4, .allowUpdate = false, .debugName = "Fixed"});
+    const rhi::BufferHandle input =
+        device->CreateBuffer({.size = 4 * rhi::kTlasInstanceBytes,
+                              .usage = rhi::BufferUsage::ShaderResource | rhi::BufferUsage::AccelStructBuildInput,
+                              .debugName = "Input"});
+    const u64 scratchBytes =
+        std::max(device->GetAccelStructScratchSize(refitted), device->GetAccelStructScratchSize(fixed));
+    const rhi::BufferHandle scratch = device->CreateBuffer(
+        {.size = std::max<u64>(scratchBytes, 256), .usage = rhi::BufferUsage::UnorderedAccess, .debugName = "Scratch"});
+    bool first = true;
+    const auto build = [&](rhi::AccelStructHandle tlas, u32 count, bool refit)
+    {
+        auto cmd = device->CreateCommandList(rhi::QueueType::Compute);
+        cmd->Begin();
+        if (std::exchange(first, false))
+        {
+            const rhi::Barrier barriers[] = {rhi::Barrier::Buf(input, rhi::Access::None, rhi::Access::SRVCompute),
+                                             rhi::Barrier::Buf(scratch, rhi::Access::None, rhi::Access::UAVCompute)};
+            cmd->Barriers(barriers);
+        }
+        cmd->BuildTlasFromBuffer(tlas, input, 0, count, scratch, refit);
+        cmd->End();
+        rhi::CommandList* lists[] = {cmd.get()};
+        device->Submit(rhi::QueueType::Compute, lists);
+        return device->TakeCapturedCommands();
+    };
+    EXPECT(ContainsLine(build(refitted, 4, true), "never built anew"));
+    EXPECT(!ContainsLine(build(refitted, 4, false), "VALIDATION"));
+    const std::vector<std::string> refit = build(refitted, 4, true);
+    EXPECT(ContainsLine(refit, "BuildTlasFromBuffer tlas 'Refitted' instances 4") && ContainsLine(refit, " refit") &&
+           !ContainsLine(refit, "VALIDATION"));
+    EXPECT(ContainsLine(build(refitted, 3, true), "a refit of 3 instances of tlas 'Refitted', built anew with 4"));
+    // A build anew of another number of instances, then refits of as many.
+    EXPECT(!ContainsLine(build(refitted, 3, false), "VALIDATION"));
+    EXPECT(!ContainsLine(build(refitted, 3, true), "VALIDATION"));
+    EXPECT(!ContainsLine(build(fixed, 4, false), "VALIDATION"));
+    EXPECT(ContainsLine(build(fixed, 4, true), "which allows none"));
+    device->WaitIdle();
+    device->DestroyBuffer(scratch);
+    device->DestroyBuffer(input);
+    device->DestroyAccelStruct(fixed);
+    device->DestroyAccelStruct(refitted);
+}
+
 // The path tracer's rasterized first surface draws the clustered meshes' cut with mesh shaders: culled into
 // the camera's view against last frame's depth pyramid, the rest tested against this frame's in a late
-// pass; the shadow cut into the sun's cascades.
+// pass; the shadow cut into the sun's cascades. Both passes cull by the clusters' own spheres, which the scene makes
+// with their slots, a thread per entry their lists hold (dispatched from the counts: RasterCullArgs, RasterArgs).
 TEST(Cluster_RasterDrawsTheCutInTwoPassesHeadless)
 {
+    // A pass's entry in a graph dump: from its line to the next pass's.
+    const auto passText = [](const std::string& graph, std::string_view pass)
+    {
+        const size_t at = graph.find(pass);
+        if (at == std::string::npos)
+        {
+            return std::string();
+        }
+        const size_t next = graph.find("\n  [", at);
+        return graph.substr(at, next == std::string::npos ? std::string::npos : next - at);
+    };
     renderer::SceneDesc desc = ClusteredCornellBox();
     desc.sky.physical = true; // a sun, for the shadow maps
     desc.sky.sunElevation = 60.0f;
@@ -1530,24 +1665,40 @@ TEST(Cluster_RasterDrawsTheCutInTwoPassesHeadless)
             }
             return result;
         };
+        bool spheresWritten = false; // with the slots of the groups streamed in
         for (u32 frame = 0; frame < 64 && !(scene.GetClusterStats().coarseReady && frame >= 4); ++frame)
         {
-            render();
+            const renderer::FrameResult loading = render();
+            spheresWritten =
+                spheresWritten || passText(loading.graphText, "] Clusters.UpdateTables (")
+                                          .find("write Clusters.SlotSpheres as UAVCompute") != std::string::npos;
         }
         EXPECT(scene.GetClusterStats().coarseReady);
+        EXPECT(spheresWritten);
         camera.position.x += 0.1f; // the shadow maps follow the camera
         renderer::FrameResult result = render();
+        for (const char* pass : {"] PathTracer.RasterCull (", "] PathTracer.RasterCullLate ("})
+        {
+            EXPECT(passText(result.graphText, pass).find("read  Clusters.SlotSpheres as SRVCompute") !=
+                   std::string::npos);
+        }
         for (const char* pass :
-             {"] PathTracer.RasterCull (", "] PathTracer.RasterArgs (", "] PathTracer.Visibility (",
-              "] PathTracer.RasterHzb (", "] PathTracer.RasterCullLate (", "] PathTracer.RasterArgsLate (",
-              "] PathTracer.VisibilityLate (", "] PathTracer.SunShadows ("})
+             {"] PathTracer.RasterCullArgs (", "] PathTracer.RasterCull (", "] PathTracer.RasterArgs (",
+              "] PathTracer.Visibility (", "] PathTracer.RasterHzb (", "] PathTracer.RasterCullLate (",
+              "] PathTracer.RasterArgsLate (", "] PathTracer.VisibilityLate (", "] PathTracer.SunShadows ("})
         {
             EXPECT(result.graphText.find(pass) != std::string::npos);
         }
+        // The camera's clusters that split in halves, two thread groups each, and the others whole, from the list's two
+        // ends (RasterShared.h, kRasterCounts): their own groups launched.
+        EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'PathTracer.VisibilityHalves'"));
         EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'PathTracer.VisibilityClusters'"));
+        EXPECT(DispatchMeshAfter(result.commands, "PathTracer.VisibilityHalves") !=
+               DispatchMeshAfter(result.commands, "PathTracer.VisibilityClusters"));
         EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'PathTracer.SunShadowsClusters'"));
         EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'PathTracer.RasterHzb'"));
         EXPECT(ContainsLine(result.commands, "DispatchMeshIndirect"));
+        EXPECT(ContainsLine(result.commands, "DispatchIndirect buf 'PathTracer.RasterArgs'"));
 
         // Without occlusion culling one pass draws the camera's clusters.
         EXPECT(runner.SetParameter("pathtracer.rasterOcclusion", "0"));

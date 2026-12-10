@@ -40,15 +40,6 @@
 
 #include "ReSTIRCommon.hlsli"
 
-AIR_CONST float kGiMinRoughness = 0.25f;      // perceptual roughness of a dielectric x1 or x2 for the shift
-AIR_CONST float kGiMinMetalRoughness = 0.55f; // of a metal
-
-// Whether a vertex is rough enough for the shift (a smoother one keeps its samples).
-bool RoughEnough(float roughness, float metallic)
-{
-    return roughness >= lerp(kGiMinRoughness, kGiMinMetalRoughness, saturate(metallic));
-}
-
 struct GiSample
 {
     uint instance; // x2; kInvalidIndex: none
@@ -182,10 +173,6 @@ bool Shifts(SecondaryVertex v)
 {
     return RoughEnough(v.material.roughness, v.material.metallic);
 }
-
-// The shift's Jacobian between receivers a and b at x2 (its cosine towards each over the squared distance)
-// may differ by this factor at most, either way (Ouyang et al. 2021).
-AIR_CONST float kGiMaxJacobian = 10.0f;
 
 // Whether the shift moves a sample between receivers at a and b: x2 is not so close to one of them that its
 // geometry term there dwarfs the other's. In a corner (a stair's riser meeting its tread) x2 can lie

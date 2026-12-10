@@ -36,6 +36,8 @@
 //                                    first while their detail streams in, 0: none; the world error where leaves
 //                                    rest, 0: off)
 //                   [--partitioned-tlas]   (clustered meshes: a TLAS changed in place, not built anew)
+//                   [--tlas-refits N]   (a TLAS the GPU builds: refit at most N frames in a row between
+//                                      builds anew where no instance came, went or hid; 32; 0: always anew)
 //                   [--no-direct-storage]   (clustered meshes: tasks read the cache file, not DirectStorage)
 //                   [--shared-levels N[,TRIANGLES[,PER_INSTANCE]]]   (clustered meshes: levels of detail instances
 //                                          share, per mesh: TRIANGLES at most, PER_INSTANCE per instance of the mesh)
@@ -47,12 +49,14 @@
 //                                    the render origin follows the camera beyond METRES, 1024; 0: the world's zero)
 //                   [--terrain-memory NODES[,PAGES_MIB]]   (a terrain's pools: clusters resident, height pages; the
 //                                          clustered meshes' memory-driven scale is the terrain's too)
+//                   [--sea-time SECONDS]   (the sea's time at the first frame, 0)
 //   aircli features                         list available features and their parameters (JSON)
 //   aircli scenes                           list the scenes (not the test scenes) and their sizes (JSON)
 //   aircli reference --output image.pfm [--scene NAME] [--width W] [--height H] [--spp N] [--bounces N]
 //                    [--furnace] [--no-nee] [--light-tree-bounces N] [--sun E,A] [--aerosols D]
 //                    [--clouds C[,B,T]] [--clouds-exact] [--cirrus C[,A,D]] [--cloud-events N] [--camera ...]
-//                    [--ev EV100] [--subsurface-model 0|1|2] [--regularize SHARE]
+//                    [--ev EV100] [--subsurface-model 0|1|2] [--regularize SHARE] [--water-shadows 0|1]
+//                    [--air-shadows 0|1]
 //                    [--volume ...] [--volume-grid NAME] [--volume-at ...] [--volume-events N]
 //                    [--neural-textures ...] [--ntc-cache DIR]
 //                    [--volume-march [--frames N] [--probe-frames N] [--volume-step S]
@@ -73,6 +77,8 @@
 //                    --features pathtracer --set pathtracer.debugView=20 --output IMAGE.pfm
 //   aircli mlp-check [--backend d3d12] [--shaders DIR] [--samples N]   the GPU's neural network kernels
 //                    (float32 and linear algebra) against the CPU's (JSON; exit 1 when they disagree)
+//   aircli ocean-check [--backend d3d12] [--shaders DIR] [--frames N]   the sea's GPU fields and vertices against
+//                    its CPU twin (JSON; exit 1 when they disagree)
 //   aircli ntc-check [--backend d3d12] [--shaders DIR] [--bpp B] [--steps N] [--ntc-cache DIR]   neural
 //                    texture decoding in the shader (as on sample) against LibNTC's on CUDA (JSON)
 //   aircli coat-check [--scene NAME] [--directions N]   the neural coat of a scene's coated materials
@@ -85,6 +91,7 @@
 // deviceLost names the crash dump it left).
 
 #include "air/core/Assert.h"
+#include "air/core/CrashHandler.h"
 #include "air/core/Image.h"
 #include "air/core/Json.h"
 #include "air/core/Log.h"
@@ -99,6 +106,7 @@
 #include "air/renderer/FrameRunner.h"
 #include "air/renderer/NeuralNetwork.h"
 #include "air/renderer/NeuralTextures.h"
+#include "air/renderer/Ocean.h"
 #include "air/renderer/ProfileReport.h"
 #include "air/renderer/RenderFeature.h"
 #include "air/renderer/Scene.h"
@@ -170,10 +178,13 @@ int Usage()
         "                [--balls N] [--throw X,Y,Z,VX,VY,VZ[,RADIUS[,FRAME]]]... [--sim-step SECONDS]\n"
         "                [--walker-path X0,Y0,Z0,X1,Y1,Z1[,SPEED[,FRAME]]]   (the walker's eyes; m/s, 1.4)\n"
         "                [--leaf-dump FILE.csv]   (every leaf's state after the last frame)\n"
+        "                [--sea LEVEL[,FETCH_KM[,CHOPPINESS[,DEPTH]]]|off] [--swell HEIGHT,PERIOD[,HEADING[,SPREAD]]]\n"
+        "                                 (a sea at LEVEL metres, its waves from --wind; render only)\n"
         "                [--lod-error PIXELS[,SHADOW_PIXELS[,OFFSCREEN_SCALE[,MOTION]]]]\n"
         "                [--cluster-memory GEOMETRY_MIB[,CLAS_MIB]] [--stream-frames N]\n"
         "                [--detail-error METRES]   (clustered geometry where leaves rest; 0: off)\n"
         "                [--partitioned-tlas]   (clustered geometry: a TLAS changed in place; traces slower)\n"
+        "                [--tlas-refits N]   (a TLAS the GPU builds: N refits in a row at most, 32; 0: built anew)\n"
         "                [--no-direct-storage]   (clustered geometry: tasks read the cache file, CPU decompression)\n"
         "                [--shared-levels N[,TRIANGLES[,PER_INSTANCE]]]   (levels of detail a mesh's instances share)\n"
         "                [--world-size KM] [--world-fixed]   (prop_world's size; the cells near the camera, fixed)\n"
@@ -182,12 +193,15 @@ int Usage()
         "                [--world-offset X,Y,Z] [--origin-reach METRES]   (the scene's place in the world; the render\n"
         "                                 origin follows the camera beyond METRES, 1024; 0: at the world's zero)\n"
         "                [--terrain-memory NODES[,PAGES_MIB]]   (a terrain's resident clusters and height pages)\n"
+        "                [--sea-time SECONDS]   (the sea's time at the first frame)\n"
         "  aircli reference --output image.pfm [--scene NAME] [--width W] [--height H] [--spp N]\n"
         "                [--bounces N] [--furnace] [--no-nee] [--light-tree-bounces N]\n"
         "                [--sun ELEVATION,AZIMUTH] [--aerosols DEPTH]\n"
         "                [--clouds COVERAGE[,BOTTOM,TOP[,WIND[,HEADING]]]] [--clouds-exact] [--cloud-events N]\n"
         "                [--subsurface-model 0|1|2]   (neural profile, random walk, Burley's profile)\n"
         "                [--regularize SHARE]   (path regularization, as pathtracer.regularizeShare)\n"
+        "                [--water-shadows 0|1]   (lights seen from under water: 1 in straight lines, 0 blocked)\n"
+        "                [--air-shadows 0|1]   (the air's light only where the air is lit, as pathtracer.airShadows)\n"
         "                [--cirrus COVERAGE[,ALTITUDE[,DEPTH]]]\n"
         "                [--camera EX,EY,EZ,TX,TY,TZ[,FOV]] [--ev EV100]\n"
         "                [--volume ...] [--volume-grid NAME] [--volume-at ...] [--volume-events N]\n"
@@ -204,6 +218,7 @@ int Usage()
         "                 [--top N]   (the spots that flicker in the frames of render --output-frames N, JSON)\n"
         "  aircli triangle-sizes IMAGE.pfm   (a debugView=20 image's visible triangles, JSON)\n"
         "  aircli mlp-check [--backend d3d12] [--shaders DIR] [--samples N]\n"
+        "  aircli ocean-check [--backend d3d12] [--shaders DIR] [--frames N]\n"
         "  aircli ntc-check [--backend d3d12] [--shaders DIR] [--bpp B] [--steps N] [--ntc-cache DIR]\n"
         "  aircli coat-check [--scene NAME] [--directions N]\n"
         "  aircli subsurface-fit [--walks N] [--steps N] [--write SubsurfaceProfileNetwork.h]\n"
@@ -386,6 +401,12 @@ int CommandScenes()
 //   camera; --balls N adds balls to throw (render --throw); render --walker-path X0,Y0,Z0,X1,Y1,Z1[,SPEED[,FRAME]]
 //   walks them from under the first point to under the second at SPEED m/s of simulated time (1.4), from frame
 //   FRAME on (0), whatever the camera does: a still camera watches the feet.
+// A sea (OceanSettings.h, docs/architecture.md §8.36; the GPU makes it, render only): --sea LEVEL[,FETCH_KM[,CHOPPINESS
+// [,DEPTH]]] gives the scene a sea at LEVEL metres (or sets the scene's), its waves raised by the scene's wind (--wind)
+// over FETCH_KM kilometres of open water (100), CHOPPINESS (1) sharpening their crests, DEPTH metres deep (0: deep
+// water), --sea off takes the scene's sea away (to compare); --swell HEIGHT,PERIOD[,HEADING[,SPREAD]] adds a swell
+// (significant height in metres, peak period in seconds, where it travels to in degrees from +x towards +z, its
+// spreading exponent).
 // A world of cells (World.h, docs/architecture.md §8.29): --world-size KM makes prop_world KM x KM kilometres;
 // --world-fixed makes the cells within reach of the camera fixed clustered instances (the world without streaming).
 // --world-hlod on makes it with its cells' HLODs (PropWorldOptions::hlod, off), --world-drop PIXELS sets the size under
@@ -413,6 +434,8 @@ struct SceneOptions
     std::string clusterCache;
     renderer::NeuralTextureOptions neural;
     std::vector<std::string> wind;
+    std::vector<std::string> sea;
+    std::vector<std::string> swell;
     std::vector<std::vector<std::string>> leaves;
     u32 balls = 0;
     bool walker = false;
@@ -550,6 +573,16 @@ struct SceneOptions
         if (arg == "--leaves")
         {
             leaves.push_back(Split(args.Next(), ','));
+            return true;
+        }
+        if (arg == "--sea")
+        {
+            sea = Split(args.Next(), ',');
+            return true;
+        }
+        if (arg == "--swell")
+        {
+            swell = Split(args.Next(), ',');
             return true;
         }
         if (arg == "--balls")
@@ -773,6 +806,54 @@ struct SceneOptions
 
     bool HasDynamics() const { return !wind.empty() || !leaves.empty() || balls > 0 || walker; }
 
+    // --sea and --swell: false (logged) when they cannot be applied.
+    bool ApplySea(renderer::SceneDesc& scene) const
+    {
+        if (sea.empty() && swell.empty())
+        {
+            return true;
+        }
+        if (!sea.empty() && sea[0] == "off")
+        {
+            scene.sea.enabled = false; // the scene without its sea
+            return true;
+        }
+        if (sea.empty() && !scene.sea.enabled)
+        {
+            AIR_LOG(Error, "aircli", "--swell: scene '{}' has no sea (add one with --sea LEVEL)", scene.name);
+            return false;
+        }
+        renderer::OceanDesc o = scene.sea;
+        if (!sea.empty())
+        {
+            o.level = std::stof(sea[0]);
+            o.waves.fetch = sea.size() > 1 ? std::stof(sea[1]) * 1000.0f : o.waves.fetch;
+            o.waves.choppiness = sea.size() > 2 ? std::stof(sea[2]) : o.waves.choppiness;
+            o.waves.depth = sea.size() > 3 ? std::stof(sea[3]) : o.waves.depth;
+        }
+        if (!swell.empty())
+        {
+            o.waves.swell.height = std::stof(swell[0]);
+            o.waves.swell.period = swell.size() > 1 ? std::stof(swell[1]) : o.waves.swell.period;
+            o.waves.swell.heading = swell.size() > 2 ? std::stof(swell[2]) : o.waves.swell.heading;
+            o.waves.swell.spread = swell.size() > 3 ? std::stof(swell[3]) : o.waves.swell.spread;
+        }
+        if (const std::string problem = renderer::ValidateOcean(o); !problem.empty())
+        {
+            AIR_LOG(Error, "aircli", "--sea / --swell: {}", problem);
+            return false;
+        }
+        if (scene.sea.enabled)
+        {
+            scene.sea = o;
+        }
+        else
+        {
+            renderer::AddSea(scene, o);
+        }
+        return true;
+    }
+
     // The dynamics' options: false (logged) when they cannot be applied.
     bool ApplyDynamics(renderer::SceneDesc& scene) const
     {
@@ -931,6 +1012,14 @@ int CommandReference(Args& args)
         {
             settings.lightTreeBounces = u32(std::stoul(std::string(args.Next()))); // as pathtracer.lightTreeBounces
         }
+        else if (arg == "--water-shadows")
+        {
+            settings.waterShadows = std::stoul(std::string(args.Next())) != 0; // as pathtracer.waterShadows
+        }
+        else if (arg == "--air-shadows")
+        {
+            settings.airShadows = std::stoul(std::string(args.Next())) != 0; // as pathtracer.airShadows
+        }
         else if (arg == "--volume-march")
         {
             volumeMarch = true;
@@ -997,6 +1086,13 @@ int CommandReference(Args& args)
     if (sceneOptions.HasDynamics())
     {
         AIR_LOG(Warning, "aircli", "reference: the dynamics' options are left out (only the GPU simulates them)");
+    }
+    const bool seaOff = !sceneOptions.sea.empty() && sceneOptions.sea[0] == "off";
+    if (!seaOff && (scene->sea.enabled || !sceneOptions.sea.empty()))
+    {
+        // Its surface is made on the GPU every frame (docs/architecture.md §8.36).
+        AIR_LOG(Error, "aircli", "reference: scene '{}' has a sea, which only the GPU draws", sceneName);
+        return kExitUsage;
     }
     if (!sceneOptions.ApplyNeuralTextures(*scene, nullptr))
     {
@@ -1350,6 +1446,47 @@ json::Value TerrainJson(const renderer::TerrainStats& s, bool frame)
         t["clasPoolBytes"] = s.clasPoolBytes;
         t["blasBytes"] = s.blasBytes;
         t["virtualTextureBytes"] = s.vtBytes;
+    }
+    return t;
+}
+
+// A sea's stats (OceanStats); `frame`: one frame's (the counts that change), else the run's last with its sizes.
+json::Value OceanJson(const renderer::OceanStats& s, bool frame)
+{
+    json::Value t = json::Value::MakeObject();
+    t["nodes"] = u64(s.nodes);
+    t["triangles"] = u64(s.triangles);
+    t["made"] = u64(s.madeThisFrame);
+    t["entered"] = u64(s.entered);
+    t["left"] = u64(s.leftThisFrame);
+    t["simulated"] = s.simulated;
+    t["built"] = s.built;
+    t["anchorMoved"] = s.anchorMoved;
+    t["depthBaked"] = u64(s.depthBaked);
+    t["lodScale"] = double(s.lodScale);
+    t["cpuMs"] = double(s.cpuMs);
+    if (!frame)
+    {
+        json::Value levels = json::Value::MakeArray();
+        for (u32 count : s.levels)
+        {
+            levels.Push(u64(count));
+        }
+        t["levels"] = std::move(levels);
+        t["flatLevel"] = u64(s.flatLevel);
+        t["resting"] = u64(s.restingSlots);
+        t["visited"] = u64(s.visited);
+        t["forced"] = u64(s.forced);
+        t["seabed"] = s.seabed;
+        t["time"] = s.time;
+        t["anchorX"] = s.anchorX;
+        t["anchorZ"] = s.anchorZ;
+        t["windSpeed"] = double(s.windSpeed);
+        t["significantHeight"] = double(s.significantHeight);
+        t["vertexPoolBytes"] = s.vertexPoolBytes;
+        t["clasPoolBytes"] = s.clasPoolBytes;
+        t["blasBytes"] = s.blasBytes;
+        t["textureBytes"] = s.textureBytes;
     }
     return t;
 }
@@ -1792,6 +1929,69 @@ int CommandVdb(Args& args)
 }
 
 // ---------------------------------------------------------------------------
+// ocean-check
+// ---------------------------------------------------------------------------
+int CommandOceanCheck(Args& args)
+{
+    rhi::Backend backend = rhi::Backend::D3D12;
+    std::filesystem::path shaderRoot = renderer::FrameRunnerDesc{}.shaderRoot;
+    u32 frames = 30;
+    while (!args.Done())
+    {
+        const std::string_view arg = args.Take();
+        if (arg == "--backend")
+        {
+            const std::string_view b = args.Next();
+            backend = b == "d3d12" ? rhi::Backend::D3D12 : b == "vulkan" ? rhi::Backend::Vulkan : rhi::Backend::Null;
+        }
+        else if (arg == "--shaders")
+        {
+            shaderRoot = std::string(args.Next());
+        }
+        else if (arg == "--frames")
+        {
+            frames = std::max(u32(std::stoul(std::string(args.Next()))), 1u);
+        }
+        else
+        {
+            args.error = true;
+        }
+    }
+    if (args.error)
+    {
+        return Usage();
+    }
+    auto device =
+        rhi::CreateDevice({.backend = backend, .enableValidation = true, .crashDumpDirectory = kCrashDumpDirectory});
+    if (!device)
+    {
+        AIR_LOG(Error, "aircli", "could not create a {} device", rhi::ToString(backend));
+        return kExitUsage;
+    }
+    device->SetCrashContext("commandLine", gCommandLine);
+    const renderer::OceanCheckResult r = renderer::CheckOcean(*device, TaskSystem::Global(), shaderRoot, frames);
+    json::Value report = json::Value::MakeObject();
+    report["adapter"] = device->GetCapabilities().adapterName;
+    report["ran"] = r.ran;
+    if (!r.ran)
+    {
+        report["why"] = r.why;
+    }
+    report["time"] = r.time;
+    report["fieldError"] = double(r.fieldError);
+    report["shadingError"] = double(r.shadingError);
+    report["vertexError"] = double(r.vertexError);
+    report["normalError"] = double(r.normalError);
+    report["nodes"] = u64(r.nodes);
+    report["vertexScale"] = r.vertexScale;
+    report["waterError"] = double(r.waterError);
+    report["waterPoints"] = u64(r.waterPoints);
+    report["passed"] = r.passed;
+    std::puts(report.Dump().c_str());
+    return !r.ran ? kExitUsage : r.passed ? kExitOk : kExitCheckFailed;
+}
+
+// ---------------------------------------------------------------------------
 // mlp-check
 // ---------------------------------------------------------------------------
 int CommandMlpCheck(Args& args)
@@ -2056,6 +2256,7 @@ int CommandRender(Args& args)
     u64 videoMemoryBudget = 0; // --vram-budget
     renderer::ClusterSettings clusterSettings;
     renderer::TerrainSettings terrainSettings;
+    renderer::OceanSettings oceanSettings;
     u32 streamFrames = 600; // --stream-frames: at most this many frames to let clustered meshes stream in
     double originReach = renderer::Scene::kOriginStep; // --origin-reach: metres before the render origin follows
 
@@ -2099,6 +2300,10 @@ int CommandRender(Args& args)
         {
             originReach = std::stod(std::string(args.Next()));
         }
+        else if (arg == "--sea-time")
+        {
+            oceanSettings.startTime = std::stod(std::string(args.Next()));
+        }
         else if (arg == "--terrain-memory")
         {
             const std::vector<std::string> sizes = Split(args.Next(), ',');
@@ -2128,6 +2333,10 @@ int CommandRender(Args& args)
         else if (arg == "--partitioned-tlas")
         {
             clusterSettings.partitionedTlas = true;
+        }
+        else if (arg == "--tlas-refits")
+        {
+            clusterSettings.tlasRefits = u32(std::stoul(std::string(args.Next())));
         }
         else if (arg == "--no-direct-storage")
         {
@@ -2363,7 +2572,8 @@ int CommandRender(Args& args)
             return kExitUsage;
         }
         sceneOptions.Apply(*sceneDesc);
-        if (!sceneOptions.ApplyDynamics(*sceneDesc) || !sceneOptions.ClusterMeshes(*sceneDesc))
+        if (!sceneOptions.ApplyDynamics(*sceneDesc) || !sceneOptions.ApplySea(*sceneDesc) ||
+            !sceneOptions.ClusterMeshes(*sceneDesc))
         {
             return kExitUsage;
         }
@@ -2375,13 +2585,14 @@ int CommandRender(Args& args)
         {
             return kExitUsage;
         }
-        if ((!sceneDesc->clusterInstances.empty() || sceneDesc->world || sceneDesc->terrain) &&
+        if ((!sceneDesc->clusterInstances.empty() || sceneDesc->world || sceneDesc->terrain ||
+             sceneDesc->sea.enabled) &&
             !device->GetCapabilities().clusteredGeometry)
         {
             AIR_LOG(Error, "aircli",
-                    "scene '{}' has clustered meshes or a terrain (docs/architecture.md §8.22, §8.30): they need DXR "
-                    "clustered geometry (D3D12 with the preview Agility SDK, a driver that supports it; not "
-                    "--no-clustered-geometry)",
+                    "scene '{}' has clustered meshes, a terrain or a sea (docs/architecture.md §8.22, §8.30, §8.36): "
+                    "they need DXR clustered geometry (D3D12 with the preview Agility SDK, a driver that supports it; "
+                    "not --no-clustered-geometry)",
                     sceneName);
             return kExitUsage;
         }
@@ -2390,6 +2601,7 @@ int CommandRender(Args& args)
         scene.SetOriginReach(originReach);
         u32 originMoves = 0;
         scene.SetTimeStep(simStep);
+        scene.SetOceanSettings(oceanSettings);
         report["scene"] = sceneName;
 
         for (const std::string& name : featureNames)
@@ -2612,6 +2824,7 @@ int CommandRender(Args& args)
                 c["loaded"] = u64(s.loadedThisFrame);
                 c["evicted"] = u64(s.evictedThisFrame);
                 c["built"] = s.builtThisFrame; // the cluster BLAS and TLAS (else last frame's were kept)
+                c["tlasRefit"] = s.tlasRefit;  // the TLAS refit, not built anew (ClusterSettings::tlasRefits)
                 // The cluster BLAS of the last feedback: built again (of them in the arena), kept, clusters built.
                 c["blasRebuilt"] = u64(s.blasRebuilt);
                 c["blasArena"] = u64(s.blasArena);
@@ -2637,6 +2850,10 @@ int CommandRender(Args& args)
                 json::Value world = WorldJson(scene.GetWorldStats());
                 world["originMoved"] = originMoved;
                 frameJson["world"] = std::move(world);
+            }
+            if (scene.Desc().sea.enabled)
+            {
+                frameJson["ocean"] = OceanJson(scene.GetOceanStats(), true);
             }
             if (scene.Desc().terrain)
             {
@@ -2789,6 +3006,10 @@ int CommandRender(Args& args)
         if (scene.Desc().terrain)
         {
             report["terrain"] = TerrainJson(scene.GetTerrainStats(), false);
+        }
+        if (scene.Desc().sea.enabled)
+        {
+            report["ocean"] = OceanJson(scene.GetOceanStats(), false);
         }
         // The render origin (the world position of the GPU's zero) and how often it moved.
         {
@@ -3100,6 +3321,7 @@ int CommandTasksBench(Args& args)
 
 int main(int argc, char** argv)
 {
+    InstallCrashHandler(kCrashDumpDirectory); // a CPU crash leaves a minidump there too (docs/architecture.md §9.3)
     Args args;
     gCommandLine = "aircli";
     for (int i = 1; i < argc; ++i)
@@ -3143,6 +3365,10 @@ int main(int argc, char** argv)
     if (command == "mlp-check")
     {
         return CommandMlpCheck(args);
+    }
+    if (command == "ocean-check")
+    {
+        return CommandOceanCheck(args);
     }
     if (command == "ntc-check")
     {
