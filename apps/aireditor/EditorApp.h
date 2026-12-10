@@ -166,6 +166,9 @@ public:
     };
     Denoiser GetDenoiser() const;
     void SetDenoiser(Denoiser denoiser);
+    // Whether NRD can be chosen: it runs in the chain, or it ran there before DLSS took it out (it comes back with
+    // SetDenoiser(Denoiser::Nrd)). The device decides: nrd declines where it cannot run (D3D12 only).
+    bool IsNrdAvailable() const;
     // The hybrid frame (pathtracer.hybrid, docs/architecture.md §8.34, §8.35): in real time the first surface
     // rasterized, its direct light computed over it with the sun's shadows ray traced, its GI ray traced and its
     // reflections screen-space and traced; accumulating, the paths (the reference). On from the start where the device
@@ -276,8 +279,14 @@ private:
     // Path tracer settings from before DLSS was enabled, restored when it is disabled.
     std::string mPreDlssAccumulate;
     std::string mPreDlssSpp;
-    // nrd / taa with their positions in the chain, taken out while DLSS replaces them.
-    std::vector<std::pair<u32, std::string>> mPreDlssDenoisers;
+    // nrd / taa with their positions in the chain, taken out while DLSS replaces them, and whether the device ran them.
+    struct TakenOutFeature
+    {
+        u32 position = 0;
+        std::string name;
+        bool active = false;
+    };
+    std::vector<TakenOutFeature> mPreDlssDenoisers;
 
     // Shader hot reload of the build's HLSL sources (see renderer::ShaderHotReload).
     std::unique_ptr<renderer::ShaderHotReload> mShaderReload;

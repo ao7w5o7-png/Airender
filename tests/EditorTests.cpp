@@ -447,10 +447,14 @@ TEST(Editor_DenoiserChoice)
         return std::find(features.begin(), features.end(), name) != features.end();
     };
     EXPECT(active("taa"));
+    // NRD stays a choice under DLSS wherever the device ran it (here nrd declines: never).
+    const bool nrd = app.IsNrdAvailable();
+    EXPECT(nrd == active("nrd"));
     app.SetDenoiser(editor::EditorApp::Denoiser::Dlss);
     EXPECT(app.GetDenoiser() == editor::EditorApp::Denoiser::Dlss);
     EXPECT(app.GetParameter("pathtracer", "accumulate") == "false");
     EXPECT(!active("taa") && !active("nrd")); // DLSS replaces them: they leave the chain
+    EXPECT(app.IsNrdAvailable() == nrd);
     ui.Frame(app);
     app.SetDenoiser(editor::EditorApp::Denoiser::Accumulate);
     EXPECT(!app.IsDlssEnabled());

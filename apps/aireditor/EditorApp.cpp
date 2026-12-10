@@ -419,7 +419,9 @@ void EditorApp::SetDlssEnabled(bool enabled)
             const auto it = std::find(mOptions.features.begin(), mOptions.features.end(), name);
             if (it != mOptions.features.end())
             {
-                mPreDlssDenoisers.emplace_back(u32(it - mOptions.features.begin()), name);
+                const bool active =
+                    std::find(mActiveFeatures.begin(), mActiveFeatures.end(), name) != mActiveFeatures.end();
+                mPreDlssDenoisers.push_back({u32(it - mOptions.features.begin()), name, active});
                 mOptions.features.erase(it);
             }
         }
@@ -431,8 +433,8 @@ void EditorApp::SetDlssEnabled(bool enabled)
         // In the order they were taken out, each at its old position (nrd before taa).
         for (auto it = mPreDlssDenoisers.rbegin(); it != mPreDlssDenoisers.rend(); ++it)
         {
-            const size_t position = std::min<size_t>(it->first, mOptions.features.size());
-            mOptions.features.insert(mOptions.features.begin() + std::ptrdiff_t(position), it->second);
+            const size_t position = std::min<size_t>(it->position, mOptions.features.size());
+            mOptions.features.insert(mOptions.features.begin() + std::ptrdiff_t(position), it->name);
         }
         mPreDlssDenoisers.clear();
     }
@@ -463,6 +465,17 @@ EditorApp::Denoiser EditorApp::GetDenoiser() const
     return nrd && GetParameter("nrd", "enabled") == "true" && GetParameter("pathtracer", "accumulate") == "false"
                ? Denoiser::Nrd
                : Denoiser::Accumulate;
+}
+
+bool EditorApp::IsNrdAvailable() const
+{
+    if (std::find(mActiveFeatures.begin(), mActiveFeatures.end(), "nrd") != mActiveFeatures.end())
+    {
+        return true;
+    }
+    // Under DLSS nrd is out of the chain (SetDlssEnabled): it is a choice wherever it ran before.
+    return IsDlssEnabled() && std::any_of(mPreDlssDenoisers.begin(), mPreDlssDenoisers.end(),
+                                          [](const TakenOutFeature& f) { return f.name == "nrd" && f.active; });
 }
 
 bool EditorApp::IsHybrid() const
@@ -1660,7 +1673,7 @@ void EditorApp::BuildRenderPanel()
 
     renderer::FeatureRegistry registry;
     renderer::RegisterBuiltinFeatures(registry);
-    const bool nrdAvailable = std::find(mActiveFeatures.begin(), mActiveFeatures.end(), "nrd") != mActiveFeatures.end();
+    const bool nrdAvailable = IsNrdAvailable();
     const bool dlssAvailable = registry.Find("dlss") != nullptr;
     if (nrdAvailable || dlssAvailable)
     {
