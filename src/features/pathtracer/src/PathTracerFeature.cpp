@@ -256,6 +256,24 @@ public:
                         "Hybrid GI reuse: spatial rounds (pixels of 8 x 8 blocks trade samples in pairs; a visibility "
                         "ray per pixel each)",
                         0, 4);
+        mParameters.Add("indirectReuseVisibility", &hybrid.reuseVisibility,
+                        "Hybrid GI reuse: visibility tests (0 marched over the frame's depth, no ray; 1 a ray for the "
+                        "spatial partner's sample; 2 a ray for every test, unbiased)",
+                        0, kIndirectReuseVisibilityMax);
+        mParameters.Add("indirectReuseHalf", &hybrid.reuseHalf,
+                        "Hybrid GI reuse at half the resolution: one GI ray per 2 x 2 pixels, resampled at the traced "
+                        "texels, resolved at every pixel's surface from four texels on a spiral around it");
+        mParameters.Add("indirectReuseOutliers", &hybrid.reuseOutliers,
+                        "Hybrid GI reuse: a reservoir with more light than this times its 8 x 8 block's mean is "
+                        "emptied after the temporal step (0: off; never while accumulating)",
+                        0.0f, 1000.0f);
+        mParameters.Add("indirectCacheRays", &hybrid.cacheOwnRays,
+                        "Hybrid GI cache: rays a young cell traces of its own a frame, for its light beyond (0: only "
+                        "the hits' continuations)",
+                        0, 8);
+        mParameters.Add("indirectCacheYoung", &hybrid.cacheOwnSamples,
+                        "Hybrid GI cache: a cell with fewer samples than this in its slow mean traces its own rays",
+                        0.0f, 512.0f);
         mParameters.Group("Neural radiance cache");
         mParameters.Add("nrc", &mSettings.nrc.mode,
                         "Neural radiance cache: paths end where their footprint has spread and take the reflected "
@@ -313,6 +331,10 @@ public:
                         "The sea in real time: the share of the slope variance a pixel's footprint averages away that "
                         "the waves' GGX lobe takes as alpha^2 (less: a brighter far sea and a narrower glitter)",
                         0.0f, 2.0f);
+        mParameters.Add("ripples", &mSettings.ripples,
+                        "A scale of the materials' ripples, the small waves the wind raises on still water "
+                        "(renderer::Material::ripples): 0 still water, 1 as the materials have them",
+                        0.0f, 4.0f);
         mParameters.Add("waterBranchPass", &mSettings.waterBranchPass,
                         "Water: at one sample a pixel the reflection paths the water kernel splits off are traced by "
                         "a pass of their own (PathTracer.WaterBranch) instead of after the paths across");
@@ -340,6 +362,33 @@ public:
                         1e7f);
         mParameters.Add("cloudWindStep", &mSettings.cloudMarch.windStep,
                         "Clouds: seconds the wind blows each real-time frame (0: the clouds stand still)", 0.0f, 10.0f);
+        mParameters.Group("Fog");
+        FogSettings& fog = mSettings.fog;
+        mParameters.Add("fog", &fog.mode,
+                        "The scene's fog: 0 off, 1 tracked by the paths when accumulating and lit in froxels in real "
+                        "time, 2 froxels always, 3 tracked always",
+                        0, kFogTracked);
+        mParameters.Add("fogTile", &fog.tile, "Fog: pixels of the render size on a froxel's side", 2, 32);
+        mParameters.Add("fogSlices", &fog.slices, "Fog: froxels along a column, growing with the depth", 16, 256);
+        mParameters.Add("fogNear", &fog.nearDepth,
+                        "Fog: metres, the slices' scale near the camera (slice s ends at near (ratio^(s / n) - 1))",
+                        0.05f, 100.0f);
+        mParameters.Add("fogDistance", &fog.distance,
+                        "Fog: metres of view depth the froxels reach; beyond, the height fog in closed form", 10.0f,
+                        10000.0f);
+        mParameters.Add("fogRate", &fog.rate,
+                        "Fog: a froxel traces its rays (sun, sky, a light's shadow) every this many frames, in turn", 1,
+                        16);
+        mParameters.Add("fogHistory", &fog.history, "Fog: traced frames a froxel's light is kept over", 1, 256);
+        mParameters.Add("fogLights", &fog.lights,
+                        "Fog: light groups the froxels weigh (the brightest at the camera), one shadow ray each frame",
+                        0, 16);
+        mParameters.Add("fogGround", &fog.groundAlbedo,
+                        "Fog: the ground's albedo for the light it sends up into the fog", 0.0f, 1.0f);
+        mParameters.Add("fogMultiple", &fog.multiple,
+                        "Fog: the higher orders of scattering, as a share of the single scattering's light (times the "
+                        "albedo and how dense the fog is around)",
+                        0.0f, 4.0f);
         mParameters.Group("Volumes");
         mParameters.Add("volumeEvents", &mSettings.volumeEvents,
                         "Scattering events a path may take in the scene's volume (besides its bounces) before its "
@@ -487,11 +536,17 @@ public:
         const u32 hybridMode = live.hybridIndirect.mode;
         const bool hybrid =
             hybridMode == kHybridIndirectAlways || (hybridMode == kHybridIndirectRealTime && !mSettings.accumulate);
-        live.guides = mSettings.guides &&
-                      (context.Consumes(slots::kDiffuseAlbedo) || context.Consumes(slots::kSpecularAlbedo) ||
-                       context.Consumes(slots::kNormalRoughness) || context.Consumes(slots::kViewDepth) ||
-                       context.Consumes(slots::kMotionVectors) || context.Consumes(slots::kEmission) || hybrid);
-        live.signals = live.guides && context.Consumes(slots::kDiffuseSignal);
+        // The fog's froxels read the view depth.
+        const u32 fogMode = mSettings.fog.mode;
+        const bool fogFroxels =
+            !context.scene.fog.empty() && (fogMode == kFogFroxels || (fogMode == kFogAuto && !mSettings.accumulate));
+        live.guides =
+            mSettings.guides && (context.Consumes(slots::kDiffuseAlbedo) || context.Consumes(slots::kSpecularAlbedo) ||
+                                 context.Consumes(slots::kNormalRoughness) || context.Consumes(slots::kViewDepth) ||
+                                 context.Consumes(slots::kMotionVectors) || context.Consumes(slots::kEmission) ||
+                                 context.Consumes(slots::kSpecularHitDistance) || hybrid || fogFroxels);
+        live.specularHitDistance = live.guides && context.Consumes(slots::kSpecularHitDistance);
+        live.signals = live.guides && (context.Consumes(slots::kDiffuseSignal) || live.specularHitDistance);
         live.transparencyGuides = live.guides && context.Consumes(slots::kColorBeforeTransparency);
         live.emissionGuide = live.guides && (context.Consumes(slots::kEmission) || hybrid);
         live.airLightGuide = live.guides && context.Consumes(slots::kAirLight);
@@ -532,6 +587,19 @@ public:
         status["nrcSteps"] = mTracer ? mTracer->GetRadianceCacheSteps() : 0u;
         status["volumeMarch"] = mTracer && mTracer->UsesVolumeMarch();
         status["volumeMarchLights"] = mTracer ? mTracer->GetVolumeMarchLights() : 0u;
+        if (mTracer && mTracer->GetFogMode()[0] != 0)
+        {
+            json::Value fog = json::Value::MakeObject();
+            fog["mode"] = std::string(mTracer->GetFogMode());
+            json::Value froxels = json::Value::MakeArray();
+            for (u32 axis = 0; axis < 3; ++axis)
+            {
+                froxels.Push(mTracer->GetFogFroxels(axis));
+            }
+            fog["froxels"] = std::move(froxels);
+            fog["lights"] = mTracer->GetFogLights();
+            status["fog"] = std::move(fog);
+        }
         if (mTracer && (mSettings.hybrid.preset || mSettings.hybrid.direct))
         {
             // What ran of the hybrid frame, and why a part asked for did not.

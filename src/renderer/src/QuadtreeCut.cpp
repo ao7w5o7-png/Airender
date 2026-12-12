@@ -25,8 +25,8 @@ struct QuadtreeLod
 };
 
 constexpr u64 kEmpty = ~u64(0);
-// The largest quadtree whose split nodes are kept as bits (a bit per node of every level above the finest: 4 MB).
-constexpr u32 kDenseLevels = 13;
+// The most nodes a level keeps as bits (2 MB); larger levels keep their split nodes in a hash set.
+constexpr size_t kDenseNodes = size_t(1) << 24;
 
 u64 HashKey(u64 key)
 {
@@ -40,35 +40,36 @@ u64 HashKey(u64 key)
 
 // --- The split nodes ----------------------------------------------------------------------------------------------
 
-void QuadtreeCut::SplitSet::Reset(u32 levels, bool dense, const std::vector<u32>& sides)
+void QuadtreeCut::SplitSet::Reset(u32 levels, const std::vector<u32>& sides)
 {
-    if (mLevels != levels || mDense != dense)
+    if (mLevels != levels || mSides != sides)
     {
         mLevels = levels;
-        mDense = dense;
         mSides = sides;
-        mBits.clear();
-        mKeys.clear();
-        if (dense)
+        mBits.assign(levels + 1, {});
+        mSet.clear();
+        for (u32 level = 1; level <= levels; ++level)
         {
-            mBits.resize(levels + 1);
-            for (u32 level = 1; level <= levels; ++level)
+            const size_t nodes = size_t(sides[level]) * sides[level];
+            if (nodes <= kDenseNodes)
             {
-                mBits[level].assign((size_t(sides[level]) * sides[level] + 63) / 64, 0);
+                mBits[level].assign((nodes + 63) / 64, 0);
             }
         }
-        else
-        {
-            mKeys.assign(4096, kEmpty);
-        }
+        mKeys.assign(4096, kEmpty);
         mCount = 0;
         return;
     }
-    for (std::vector<u64>& bits : mBits)
+    // Only the words set: a cut splits a few thousand nodes of millions.
+    for (const u64 word : mSet)
     {
-        std::fill(bits.begin(), bits.end(), 0);
+        mBits[word & 63][word >> 6] = 0;
     }
-    std::fill(mKeys.begin(), mKeys.end(), kEmpty);
+    mSet.clear();
+    if (mCount > 0)
+    {
+        std::fill(mKeys.begin(), mKeys.end(), kEmpty);
+    }
     mCount = 0;
 }
 
@@ -78,7 +79,7 @@ bool QuadtreeCut::SplitSet::Contains(u32 level, u32 x, u32 z) const
     {
         return false;
     }
-    if (mDense)
+    if (!mBits[level].empty())
     {
         const size_t bit = size_t(z) * mSides[level] + x;
         return (mBits[level][bit >> 6] >> (bit & 63)) & 1u;
@@ -100,10 +101,15 @@ bool QuadtreeCut::SplitSet::Contains(u32 level, u32 x, u32 z) const
 
 void QuadtreeCut::SplitSet::Insert(u32 level, u32 x, u32 z)
 {
-    if (mDense)
+    if (!mBits[level].empty())
     {
         const size_t bit = size_t(z) * mSides[level] + x;
-        mBits[level][bit >> 6] |= u64(1) << (bit & 63);
+        u64& word = mBits[level][bit >> 6];
+        if (word == 0)
+        {
+            mSet.push_back(u64(level) | u64(bit >> 6) << 6);
+        }
+        word |= u64(1) << (bit & 63);
         return;
     }
     if ((mCount + 1) * 2 > mKeys.size())
@@ -197,7 +203,7 @@ void QuadtreeCut::Select(const QuadtreeField& field, const ClusterTraversalConst
         mSides[level] = field.NodesPerSide(level);
     }
     std::swap(mWasSplit, mSplit);
-    mSplit.Reset(levels, levels <= kDenseLevels, mSides);
+    mSplit.Reset(levels, mSides);
     mNodes.clear();
     mStack.clear();
     mWork.clear();

@@ -1,8 +1,9 @@
 // Exposes the output in place with the adapted exposure instead of the camera's, and moves each pixel's region
 // towards middle grey (local exposure): the bilateral grid, sampled at the pixel's place and its own log
 // luminance, gives its region's smoothed log luminance (the base); the base's distance from middle grey is
-// scaled by highlightContrast above it and shadowContrast below, the pixel's distance from the base by
-// detailStrength. The result stays scene-linear: the tone mapper follows.
+// scaled by highlightContrast above it up to highlightKnee stops, by kneeContrast beyond, and by
+// shadowContrast below it, the pixel's distance from the base by detailStrength. The result stays
+// scene-linear: the tone mapper follows.
 
 #include "Exposure.hlsli"
 
@@ -30,9 +31,11 @@ void Main(uint3 id : SV_DispatchThreadID)
         const float base = smoothed.y > 1e-6f ? smoothed.x / smoothed.y : logLuminance;
         // The region's distance from middle grey at the adapted exposure, in stops.
         const float distance = base - log2(kMiddleGrey / exposure);
-        const float contrast = distance > 0.0f ? g.highlightContrast : g.shadowContrast;
+        const float scaled = distance > 0.0f ? g.highlightContrast * min(distance, g.highlightKnee) +
+                                                   g.kneeContrast * max(distance - g.highlightKnee, 0.0f)
+                                             : g.shadowContrast * distance;
         const float stops =
-            clamp((contrast - 1.0f) * distance + (g.detailStrength - 1.0f) * (logLuminance - base), -12.0f, 12.0f);
+            clamp(scaled - distance + (g.detailStrength - 1.0f) * (logLuminance - base), -12.0f, 12.0f);
         if (g.view == kViewBase)
         {
             color = exp2(base) * exposure;

@@ -587,6 +587,7 @@ SkyTable BuildSkyTable(const Sky& sky, float3 uniform)
     table.data.width = 0;
     table.data.height = 0;
     table.data.uniformRadiance = uniform;
+    table.data.meanRadiance = uniform;
     if (!sky.physical)
     {
         return table;
@@ -629,6 +630,29 @@ SkyTable BuildSkyTable(const Sky& sky, float3 uniform)
                 });
     table.data.width = kSkyWidth;
     table.data.height = kSkyHeight;
+    // The upper hemisphere's mean: texels weighed by their solid angle (elevation (pi / 2) w^2, w = 2 v - 1; azimuth
+    // pi u^2: d(elevation) ~ w, d(azimuth) ~ u, times the cosine of the elevation).
+    {
+        double sum[3] = {0.0, 0.0, 0.0};
+        double weights = 0.0;
+        for (u32 y = kSkyHeight / 2; y < kSkyHeight; ++y)
+        {
+            const double w = 2.0 * ((y + 0.5) / kSkyHeight) - 1.0;
+            const double elevation = 0.5 * kPi * w * w;
+            for (u32 x = 0; x < kSkyWidth; ++x)
+            {
+                const double u = (x + 0.5) / kSkyWidth;
+                const double weight = std::cos(elevation) * w * u;
+                const size_t texel = (size_t(y) * kSkyWidth + x) * 3;
+                for (int c = 0; c < 3; ++c)
+                {
+                    sum[c] += weight * double(table.radiance[texel + c]);
+                }
+                weights += weight;
+            }
+        }
+        table.data.meanRadiance = float3(float(sum[0] / weights), float(sum[1] / weights), float(sum[2] / weights));
+    }
 
     // Aerial perspective. Its transmittance turns into RGB as the factor by which it changes the
     // colour of sunlight, channel by channel.

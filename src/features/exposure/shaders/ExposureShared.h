@@ -20,7 +20,7 @@ AIR_CONST uint kGridDepth = 64;      // the bilateral grid's luminance axis: hal
 // The grid's cells are square, kGridRows of them over the output's height: the local exposure's scale follows
 // the image, not its resolution.
 AIR_CONST uint kGridRows = 32;
-AIR_CONST uint kGridBlurRadius = 6; // taps on either side along the luminance axis (3 stops)
+AIR_CONST uint kGridBlurRadius = 9; // taps on either side along the luminance axis (4.5 stops: 3 edgeStops)
 // The metering leaves out pixels this many stops darker than its upper end (the meterHigh fraction): the void
 // around a closed scene, to which a denoiser leaves a trace of light, would otherwise pull the exposure up.
 AIR_CONST float kMeterStops = 12.0f;
@@ -75,7 +75,9 @@ struct ExposureConstants
     float timeStep;          // seconds since the last frame
     float highlightStops;    // highlight protection: the brighter half's metering at most this far above (stops)
     float highlightContrast; // scale of the regions' log luminance above middle grey (1: unchanged)
-    float shadowContrast;    // ... below it
+    float highlightKnee;     // stops above middle grey beyond which a region keeps kneeContrast instead
+    float kneeContrast;      // scale of the regions' log luminance beyond the knee
+    float shadowContrast;    // ... below middle grey
     float detailStrength;    // scale of the pixels' log luminance about their region's (1: unchanged)
     float edgeStops;         // the grid's smoothing along log luminance (standard deviation, stops)
 };

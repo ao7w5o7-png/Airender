@@ -187,6 +187,19 @@ public:
     bool found = false;
 };
 
+// Reads the specular rays' lengths, like Ray Reconstruction would.
+class HitDistanceConsumer final : public renderer::RenderFeature
+{
+public:
+    bool Initialize(const renderer::FeatureInitContext&) override { return true; }
+    void AddPasses(renderer::FrameContext& context) override
+    {
+        found = context.blackboard.FindTexture(renderer::slots::kSpecularHitDistance).has_value();
+    }
+    std::vector<std::string_view> ConsumedSlots() const override { return {renderer::slots::kSpecularHitDistance}; }
+    bool found = false;
+};
+
 } // namespace
 
 // The path tracer writes its denoiser guides only when an active feature consumes them.
@@ -211,6 +224,40 @@ TEST(FrameRunner_GuidesOnlyForConsumers)
         EXPECT(runner.AddFeature("consumer", std::move(consumer)));
         const renderer::FrameResult result = runner.RenderFrame(scene.Get(), scene.Desc().camera);
         EXPECT(view->found && result.graphText.find("PathTracer.DiffuseAlbedo") != std::string::npos);
+        EXPECT(result.validationErrors.empty());
+    }
+    device->WaitIdle();
+}
+
+// The specular rays' lengths (a denoiser's specular hit distance) are written by the resolve from the specular signal,
+// only for a consumer, in real time and in the hybrid frame alike.
+TEST(FrameRunner_SpecularHitDistanceOnlyForConsumers)
+{
+    auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
+    TaskSystem tasks(2);
+    renderer::FeatureRegistry registry;
+    renderer::RegisterBuiltinFeatures(registry);
+    renderer::Scene scene(*device, renderer::MakeCornellBox());
+    {
+        renderer::FrameRunner runner(*device, tasks, {.width = 32, .height = 18, .captureGraph = true});
+        EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
+        auto consumer = std::make_unique<GuideConsumer>();
+        EXPECT(runner.AddFeature("consumer", std::move(consumer)));
+        const renderer::FrameResult result = runner.RenderFrame(scene.Get(), scene.Desc().camera);
+        EXPECT(result.graphText.find("PathTracer.SpecularHitDistance") == std::string::npos);
+    }
+    for (const bool hybrid : {false, true})
+    {
+        renderer::FrameRunner runner(*device, tasks, {.width = 32, .height = 18, .captureGraph = true});
+        EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
+        EXPECT(runner.SetParameter("pathtracer.accumulate", "0"));
+        EXPECT(runner.SetParameter("pathtracer.hybrid", hybrid ? "1" : "0"));
+        auto consumer = std::make_unique<HitDistanceConsumer>();
+        HitDistanceConsumer* view = consumer.get();
+        EXPECT(runner.AddFeature("consumer", std::move(consumer)));
+        const renderer::FrameResult result = runner.RenderFrame(scene.Get(), scene.Desc().camera);
+        EXPECT(view->found);
+        EXPECT(result.graphText.find("PathTracer.SpecularHitDistance") != std::string::npos);
         EXPECT(result.validationErrors.empty());
     }
     device->WaitIdle();

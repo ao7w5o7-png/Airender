@@ -9,6 +9,7 @@
 
 #include "ClusterScene.h"
 #include "DynamicScene.h"
+#include "FluidScene.h"
 #include "OceanScene.h"
 #include "ParallelFor.h"
 #include "TerrainScene.h"
@@ -328,6 +329,8 @@ Scene::Scene(rhi::Device& device, SceneDesc desc, const ClusterSettings& cluster
     mLightTreeRingCapacity.assign(slots, 0);
     mSkyRing.assign(slots, {});
     mSkyRingCapacity.assign(slots, 0);
+    mFogRing.assign(slots, {});
+    SetFog(mDesc.fog); // the fluids, after the other frame passes (it reads the dynamics' colliders)
     for (u32 i = 0; i < slots; ++i)
     {
         mInstanceLightRing.push_back(
@@ -343,6 +346,7 @@ Scene::Scene(rhi::Device& device, SceneDesc desc, const ClusterSettings& cluster
 Scene::~Scene()
 {
     WaitForRebuilds();
+    mFluids.reset();
     mWorld.reset(); // waits for the cells being made
     mDynamics.reset();
     mOcean.reset(); // reads the terrain's pages
@@ -359,7 +363,7 @@ Scene::~Scene()
     {
         mDevice.DestroyBuffer(buffer);
     }
-    for (const auto* ring : {&mLightRing, &mLightTreeRing, &mLightGroupRing, &mSkyRing})
+    for (const auto* ring : {&mLightRing, &mLightTreeRing, &mLightGroupRing, &mSkyRing, &mFogRing})
     {
         for (rhi::BufferHandle buffer : *ring)
         {
@@ -966,6 +970,10 @@ void Scene::MoveOrigin(const WorldPosition& origin)
     const float3 shift = (origin - mOrigin).ToFloat(); // whole steps (and the description's offset at first)
     mOrigin = origin;
     mGpu.origin = mDesc.origin + mOrigin;
+    if (mFluids)
+    {
+        mFluids->SetOrigin(mOrigin);
+    }
     mGpu.boundsMin = (WorldPosition{} + mBoundsMin - mOrigin).ToFloat();
     mGpu.boundsMax = (WorldPosition{} + mBoundsMax - mOrigin).ToFloat();
     // The regular instances' data and TLAS instances, every clustered instance's transform and the world's cells, all
@@ -1056,6 +1064,14 @@ void Scene::SetWind(const Wind& wind)
     {
         mDynamics->SetWind(wind);
     }
+    if (mFluids)
+    {
+        mFluids->SetWind(wind);
+    }
+    if (mDesc.fog.Any())
+    {
+        mDirty = true; // the fog's drift
+    }
     if (mOcean)
     {
         mOcean->SetWind(wind);
@@ -1077,6 +1093,10 @@ void Scene::SetTimeStep(float seconds)
     if (mDynamics)
     {
         mDynamics->SetTimeStep(seconds);
+    }
+    if (mFluids)
+    {
+        mFluids->SetTimeStep(seconds);
     }
     if (mOcean)
     {
@@ -1215,6 +1235,79 @@ void Scene::SetVolumes(std::vector<Volume> volumes)
         mDesc.volumes = std::move(volumes);
         mDirty = true;
     }
+}
+
+void Scene::SetFog(const Fog& fog)
+{
+    const bool fluids = std::any_of(fog.fluids.begin(), fog.fluids.end(), [](const Fluid& f) { return f.enabled; });
+    if (fluids && !mFluids)
+    {
+        // Outermost of the frame passes: it runs the others first.
+        mFluids = std::make_unique<FluidScene>(mDevice, mDesc.terrain, &mGpu.fluidVersion);
+        mFluids->SetNext(mGpu.framePasses);
+        mFluids->SetWind(mDesc.dynamics.wind);
+        mFluids->SetTimeStep(mGpu.timeStep);
+        mFluids->SetOrigin(mOrigin);
+        mGpu.framePasses = mFluids.get();
+    }
+    if (mFluids)
+    {
+        mFluids->SetFluids(fog.fluids);
+    }
+    if (!(mDesc.fog == fog) || mGpu.fog.empty() != !fog.Any())
+    {
+        mDesc.fog = fog;
+        mDirty = true;
+    }
+}
+
+FluidStats Scene::GetFluidStats() const
+{
+    return mFluids ? mFluids->GetStats() : FluidStats{};
+}
+
+void Scene::WriteFog()
+{
+    // The media relative to the render origin: the layer, the volumes, the fluids with their densities' grids.
+    const Fog& fog = mDesc.fog;
+    mGpu.fog = MakeFogMedia(fog, mOrigin.x, mOrigin.y, mOrigin.z, true);
+    const std::vector<u32> fluids = FogMediaFluids(fog);
+    size_t next = 0;
+    for (size_t i = 0; i < mGpu.fog.size();)
+    {
+        if (mGpu.fog[i].type != gpu::kFogGrid)
+        {
+            ++i;
+            continue;
+        }
+        const FluidScene::Grid grid = mFluids ? mFluids->GetGrid(fluids[next++]) : FluidScene::Grid{};
+        if (!grid.density.IsValid())
+        {
+            mGpu.fog.erase(mGpu.fog.begin() + std::ptrdiff_t(i));
+            continue;
+        }
+        mGpu.fog[i].texture = mDevice.GetBindlessSRV(grid.density);
+        ++i;
+    }
+    const Wind& wind = mDesc.dynamics.wind;
+    const float heading = wind.heading * std::numbers::pi_v<float> / 180.0f;
+    mGpu.fogWind = float3{std::cos(heading), 0.0f, std::sin(heading)} * (wind.speed * fog.drift);
+    if (mGpu.fog.empty())
+    {
+        mGpu.fogTable = {};
+        return;
+    }
+    rhi::BufferHandle& buffer = mFogRing[mRingSlot];
+    if (!buffer.IsValid())
+    {
+        buffer = mDevice.CreateBuffer({.size = gpu::kMaxFogMedia * sizeof(gpu::FogMedium),
+                                       .stride = sizeof(gpu::FogMedium),
+                                       .usage = BufferUsage::ShaderResource,
+                                       .memory = MemoryLocation::DeviceLocalHost,
+                                       .debugName = std::format("{}.Fog[{}]", mDesc.name, mRingSlot)});
+    }
+    WriteBuffer(mDevice, buffer, mGpu.fog.data(), mGpu.fog.size() * sizeof(gpu::FogMedium));
+    mGpu.fogTable = buffer;
 }
 
 void Scene::SetVolume(u32 index, const Volume& volume)
@@ -1366,6 +1459,7 @@ void Scene::WriteDynamicData()
     mGpu.lightGroupTable = mLightGroupRing[mRingSlot];
     mGpu.lightCount = totalPower > 0.0 ? u32(lights.size()) : 0u;
     mGpu.lightPower = float(totalPower);
+    WriteFog();
 
     // The sky table is only rebuilt when the sky changes (off the frame thread with async rebuilds,
     // which keep the old table meanwhile); every slot gets a copy.
@@ -1384,6 +1478,10 @@ void Scene::WriteDynamicData()
         }
     }
     mSkyTable.data.uniformRadiance = mDesc.environment;
+    if (mSkyTable.data.width == 0)
+    {
+        mSkyTable.data.meanRadiance = mDesc.environment;
+    }
     const std::vector<float> placeholder(3, 0.0f);
     const std::vector<float>& skyTable = mSkyTable.radiance.empty() ? placeholder : mSkyTable.radiance;
     ensure(mSkyRing, mSkyRingCapacity, skyTable.size(), sizeof(float), "SkyTable");

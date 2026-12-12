@@ -36,9 +36,8 @@ struct SkyData
     uint aerialInscatter;     // bindless Texture3D<float4> (GPU only)
     uint aerialTransmittance; // bindless Texture3D<float4> (GPU only)
     uint aerialMultiple;      // bindless Texture3D<float4> (GPU only; read by AerialPerspectiveParts)
-    uint skyPad0;
-    uint skyPad1;
-    uint skyPad2;
+    float3 meanRadiance;      // the sky's mean radiance over the upper hemisphere (nits; the uniform radiance without
+                              // a table), for light that comes from all of it at once (the fog's, docs §8.38)
 };
 
 #ifdef __cplusplus

@@ -40,8 +40,10 @@ static const uint kStreamReflect = 0x48524631u;
 static const uint kStreamUpsample = 0x48555031u;
 static const uint kStreamContinue = 0x48434E31u;
 static const uint kStreamReflectContinue = 0x48524331u;
+static const uint kStreamCacheTrace = 0x48435431u; // the cells' own rays (IndirectCacheTrace.hlsl)
 static const uint kStreamLight = 0x484C5331u;
 static const uint kStreamReuse = 0x48525531u;
+static const uint kStreamResolve = 0x48525331u; // the resolve's taps (IndirectResolve.hlsl)
 
 IndirectFrame LoadIndirectFrame()
 {
@@ -145,27 +147,6 @@ float ReflectionEmitterWeight(IntegratorParams params, Receiver r, uint kind, fl
 }
 
 // --- The GI's continuations (kIndirectDefer, IndirectContinuation) -------------------------------------------------
-
-// A unit vector in 32 bits: octahedral (Cigolle et al. 2014), 16 bits a coordinate.
-uint IndirectPackUnit(float3 n)
-{
-    float2 o = n.xy / (abs(n.x) + abs(n.y) + abs(n.z));
-    if (n.z < 0.0f)
-    {
-        o = (1.0f - abs(o.yx)) * select(o >= 0.0f, 1.0f, -1.0f);
-    }
-    uint2 u = uint2(round(saturate(o * 0.5f + 0.5f) * 65535.0f));
-    return u.x | (u.y << 16);
-}
-
-float3 IndirectUnpackUnit(uint packed)
-{
-    float2 o = float2(float(packed & 0xFFFFu), float(packed >> 16)) * (2.0f / 65535.0f) - 1.0f;
-    float3 n = float3(o, 1.0f - abs(o.x) - abs(o.y));
-    float t = saturate(-n.z);
-    n.xy += select(n.xy >= 0.0f, -t, t);
-    return normalize(n);
-}
 
 // A continuation's factors as half floats, and its kContinue* flags.
 void IndirectPackFactors(inout IndirectContinuation c, float3 diffuse, float3 specular, float3 luminance, uint flags)

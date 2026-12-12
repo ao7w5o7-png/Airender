@@ -378,12 +378,20 @@ float3 ClusterDebugValue(uint view, PathSample s)
         else
         {
             // Blue (the original triangles) through cyan, green and yellow to red 8 levels coarser; the terrain's
-            // nodes by their quadtree level, 0 its full resolution.
+            // nodes by their quadtree level, 0 its full resolution, its detail levels below the samples (where bodies
+            // pressed it) magenta, paler the finer.
             uint level;
             if ((instance.flags & kInstanceTerrain) != 0u)
             {
                 ByteAddressBuffer info = ResourceDescriptorHeap[NonUniformResourceIndex(instance.indexBuffer)];
                 level = TerrainSlotLevel(TerrainHitWord(info, s.primitive));
+                uint detail = info.Load<TerrainDeformHeader>(kTerrainDeformOffset).detailLevels;
+                if (level < detail)
+                {
+                    float fine = 1.0f - float(level) / float(detail);
+                    return float3(1.0f, 0.2f + 0.6f * fine, 1.0f) * light;
+                }
+                level -= detail;
             }
             else
             {

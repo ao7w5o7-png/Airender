@@ -370,6 +370,8 @@ Material ZorahWater(bool mirror)
     m.baseColor = Srgb(0.1f, 0.17f, 0.16f);
     m.roughness = 0.03f;
     m.mirror = mirror;
+    // A breeze's ripples on the ponds; the fountains' basins, stirred by their jets, more.
+    m.ripples = mirror ? 0.05f : 0.08f;
     return m;
 }
 
@@ -872,6 +874,7 @@ std::optional<SceneDesc> MakeModelScene(const std::filesystem::path& file, std::
             scene.clouds.coverage = number(*clouds, "coverage", scene.clouds.coverage);
             scene.clouds.bottom = number(*clouds, "bottom", scene.clouds.bottom);
             scene.clouds.top = std::max(number(*clouds, "top", scene.clouds.top), scene.clouds.bottom + 100.0f);
+            scene.clouds.towering = number(*clouds, "towering", scene.clouds.towering);
         }
     }
     else

@@ -3,8 +3,55 @@
 
 #include "air/renderer/shader/SceneShared.h"
 #include "PathTracerShared.h"
+#include "FroxelFogShared.h"
 
 [[vk::push_constant]] ConstantBuffer<ResolveConstants> g : register(b0);
+
+SamplerState gLinearClamp : register(s0);
+
+#include "Sampling.hlsli"
+#include "Camera.hlsli"
+#include "air/renderer/shader/FogShared.h"
+
+float FogGridSample(FogMedium m, float3 uvw)
+{
+    return 0.0f; // the fog's closed forms here read the layer alone
+}
+
+#include "air/renderer/shader/FogLookup.hlsli"
+
+// The froxels' light and transmittance in front of the pixel (FroxelFogShared.h): at its depth between the slices'
+// boundaries, and beyond the froxels the layer's in closed form, lit as the column's farthest froxels are.
+float4 FogInFront(FrameData f, uint2 pixel)
+{
+    ByteAddressBuffer data = ResourceDescriptorHeap[g.fogData];
+    FroxelFrame fr = data.Load<FroxelFrame>(g.fogOffset);
+    Texture2D<float> viewDepth = ResourceDescriptorHeap[g.fogDepth];
+    Texture3D<float4> fog = ResourceDescriptorHeap[g.fog];
+    float depth = viewDepth[pixel];
+    float2 uv = (float2(pixel) + 0.5f) / (float2(fr.gridX, fr.gridY) * float(fr.tile));
+    float slice = float(fr.gridZ) * log(min(depth, fr.farDepth) / fr.nearDepth + 1.0f) / log(fr.depthRatio);
+    float4 v = fog.SampleLevel(gLinearClamp, float3(uv, (max(slice, 1.0f) - 0.5f) / float(fr.gridZ)), 0.0f);
+    if (slice < 1.0f)
+    {
+        v = lerp(float4(0.0f, 0.0f, 0.0f, 1.0f), v, slice);
+    }
+    if (depth > fr.farDepth && (fr.flags & kFroxelLayer) != 0u)
+    {
+        StructuredBuffer<FogMedium> media = ResourceDescriptorHeap[fr.mediaTable];
+        FogMedium layer = media[0];
+        Texture2D<float4> far = ResourceDescriptorHeap[g.fogFar];
+        float3 direction = CameraRayDirection(f.camera, float2(pixel) + 0.5f + f.jitter, float2(f.width, f.height));
+        float perDepth = 1.0f / max(dot(direction, f.camera.forward.xyz), 1e-4f);
+        float y = f.camera.position.y + direction.y * fr.farDepth * perDepth;
+        float length = depth >= 65000.0f ? 1e30f : (depth - fr.farDepth) * perDepth;
+        float beyond = exp(-FogLayerOpticalDepth(layer, y, direction.y, length));
+        float3 farLight = far.SampleLevel(gLinearClamp, uv, 0.0f).rgb;
+        v.rgb += v.a * farLight * (1.0f - beyond);
+        v.a *= beyond;
+    }
+    return v;
+}
 
 float3 SrgbToLinear(float3 c)
 {
@@ -61,6 +108,19 @@ void Main(uint3 id : SV_DispatchThreadID)
     case kDebugVolumeSegments: value = SrgbToLinear(Turbo(value.r)); break;
     default: value = SrgbToLinear(value); break; // normals and scalars are shown as raw values
     }
+    if (g.fog != kInvalidIndex)
+    {
+        float4 fog = FogInFront(f, id.xy);
+        if (f.debugView == kDebugNone)
+        {
+            value = value * fog.a + fog.rgb;
+        }
+        if (g.fogTransmittance != kInvalidIndex)
+        {
+            RWTexture2D<float> transmittance = ResourceDescriptorHeap[g.fogTransmittance];
+            transmittance[id.xy] = (g.fogTransmittanceScale != 0u ? transmittance[id.xy] : 1.0f) * fog.a;
+        }
+    }
     output[id.xy] = float4(value, 1.0f);
     if (g.before != kInvalidIndex)
     {
@@ -70,5 +130,11 @@ void Main(uint3 id : SV_DispatchThreadID)
         RWTexture2D<float4> before = ResourceDescriptorHeap[g.before];
         float3 alone = sum.a > 0.0f ? surface[id.xy].rgb / sum.a : 0.0f;
         before[id.xy] = float4(alone * f.exposure, 1.0f);
+    }
+    if (g.specularHitDistance != kInvalidIndex)
+    {
+        Texture2D<float4> specularSignal = ResourceDescriptorHeap[g.specularSignal];
+        RWTexture2D<float> hitDistance = ResourceDescriptorHeap[g.specularHitDistance];
+        hitDistance[id.xy] = specularSignal[id.xy].a;
     }
 }

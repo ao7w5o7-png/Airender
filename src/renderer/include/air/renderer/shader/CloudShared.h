@@ -4,9 +4,10 @@
 //
 // The density is two 8-bit 3D textures sampled with trilinear filtering and wrapping: the base
 // (gridX x gridZ x gridY texels over the tile and the layer, plus an empty slice below and above so
-// that wrapping in y reads nothing) and a small detail texture repeating every detailPeriod metres
-// along each axis. Texture x is world x, texture y is world z, texture z is height. The majorants
-// are one float per cell, x fastest, then z, then height.
+// that wrapping in y reads nothing; its slices thicker high up) and a small detail texture repeating
+// every detailPeriod metres along each axis. Texture x is world x, texture y is world z, texture z
+// is height. The majorants are one float per cell, x fastest, then z, then height (cells of equal
+// height).
 #ifndef AIR_RENDERER_CLOUD_SHARED_H
 #define AIR_RENDERER_CLOUD_SHARED_H
 
@@ -48,7 +49,7 @@ struct CloudData
     // leave of the sky seen from the camera (Texture2D<float4>, the upper hemisphere).
     uint shadowMap;
     uint skyMap;
-    // The wind (Nubis): the clouds drift with it, their detail faster and rising, so that their fringes
+    // The wind (Schneider): the clouds drift with it, their detail faster and rising, so that their fringes
     // billow. The velocity is the scene's, metres per second along x and z; the offsets (metres) are
     // how far the base density and the detail have moved, set per frame by the renderer (zero in a
     // still scene).
@@ -73,11 +74,17 @@ struct CloudData
     float flowAmount;
     float flowPeriod;
     float flowPhase;
-    float flowPad;
+    // The base's slices in height (CloudLookup.hlsli CloudSlice): sliceHeight metres each up to sliceLinear metres
+    // above the base, growing by sliceGrowth metres a metre above that (the towers of congestus are larger bubbles).
+    float sliceHeight;
+    float sliceLinear;
+    float sliceGrowth;
+    float slicePad0;
+    float slicePad1;
 };
 
 #ifdef __cplusplus
-static_assert(sizeof(CloudData) == 160);
+static_assert(sizeof(CloudData) == 176);
 } // namespace air::gpu
 #endif
 

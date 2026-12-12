@@ -14,11 +14,13 @@
 #include "air/core/TaskSystem.h"
 #include "air/renderer/Clouds.h"
 #include "air/renderer/Dynamics.h"
+#include "air/renderer/Fog.h"
 #include "air/renderer/OceanSettings.h"
 #include "air/renderer/Sky.h"
 #include "air/renderer/TerrainSettings.h"
 #include "air/renderer/UploadQueue.h"
 #include "air/renderer/Volume.h"
+#include "air/renderer/shader/FogShared.h"
 #include "air/renderer/shader/SceneShared.h"
 #include "air/rhi/RHIDevice.h"
 
@@ -118,6 +120,11 @@ struct Material
     float translucency = 0.0f;
     // Raster grass (pathtracer.grass, docs/architecture.md §8.31) grows on it at this share of its density; 0: none.
     float grass = 0.0f;
+    // Ripples (docs/architecture.md §8.37, shader/Ripples.hlsli): the small waves the scene's wind raises on still
+    // water, the root mean square of their slopes (0: none; a pond's in a breeze some 0.03 - 0.06). They bend the
+    // shading normal of the surface's level parts, move with the wind's heading, grow with its speed and gather in its
+    // gusts; the path tracer's clock moves them in real time (accumulating, they hold still).
+    float ripples = 0.0f;
     // Water (docs/architecture.md §8.37; renderer/Water.h makes them): a rough dielectric interface of roughness and
     // relative index waterIor over the water behind the surface's front face, which absorbs and scatters per channel
     // by these coefficients (1/m) with Henyey-Greenstein's anisotropy, under foam of this coverage and colour (a
@@ -231,6 +238,7 @@ struct SceneDesc
     Sky sky;                                 // physical sky and sun; replaces `environment`
     Clouds clouds;                           // above every instance
     std::vector<Volume> volumes;             // smoke or clouds among the instances, up to gpu::kMaxVolumes
+    Fog fog; // height fog, fog banks and fluids in the air (Fog.h, docs/architecture.md §8.38)
     // What moves: leaves the wind blows about, balls to throw, a walker's feet (Dynamics.h).
     Dynamics dynamics;
     // A world of cells (World.h, docs/architecture.md §8.29): clustered instances besides clusterInstances, loaded
@@ -291,6 +299,9 @@ void SetTransform(Instance& instance, float3 translation, float yawRadians = 0.0
 //   forest         a meadow among oaks and hazels placed by cell on rolling ground (Vegetation.h, the
 //                  vegetation assets; without them the meadow alone), the plants clustered meshes;
 //                  forest_mesh the same as meshes
+//   forest_fog     the forest in morning mist, the low sun behind an oak: light shafts through the canopy (Fog.h)
+//   fog_lamps      the braziers' yard after sunset in a thin fog with a denser bank: lanterns' light in the fog
+//   fog_fluid      terrain_snow at dawn, a layer of ground fog a simulation moves (Fluid): the walker stirs it
 //   terrain_forest a forest over the terrain's valleys and lower slopes, made cell by cell around the
 //                  camera (World.h); terrain_forest_edge and terrain_forest_vista: other views of it
 //   ocean          the open sea to the horizon under a low sun (Ocean.h, docs/architecture.md §8.36);
@@ -331,8 +342,13 @@ bool IsTestScene(std::string_view name);
 std::optional<SceneDesc> MakeBuiltinScene(std::string_view name);
 // Checks indices, references and values. Returns the first problem or an empty string.
 std::string Validate(const SceneDesc& desc);
-// The highest y of any instance's vertices: the clouds' base must stay above it.
+// The highest y of any instance's vertices (clustered instances' and the terrain's by their boxes).
 float HighestPoint(const SceneDesc& desc);
+// The highest y of the geometry within `radius` (horizontally) of `centre`, and of `centre` itself: what a
+// scene's clouds should open above (the editor's default clouds). Meshes by their vertices, clustered
+// instances by their boxes (only those no wider than the circle: a backdrop of mountains around the scene
+// may reach into the layer), the terrain by its heights.
+float HighestPointNear(const SceneDesc& desc, float3 centre, float radius);
 // The box around every instance's geometry (lo > hi without any).
 void SceneBounds(const SceneDesc& desc, float3& lo, float3& hi);
 
@@ -610,6 +626,13 @@ struct GpuScene
     std::vector<gpu::VolumeBrickLevel> volumeLevels;
     rhi::BufferHandle volumeMarchTable;
     rhi::BufferHandle volumeLevelTable;
+    // The fog's media (SceneDesc::fog; shader/FogShared.h, docs/architecture.md §8.38), relative to the render origin:
+    // the layer, the fog volumes, the fluids (whose densities FluidScene moves on the GPU every frame: kFogGrid, their
+    // textures' bindless indices filled in), and the same on the GPU (StructuredBuffer<gpu::FogMedium>; none without
+    // fog). Their noise drifts at `fogWind` (m/s: the dynamics' wind times Fog::drift).
+    std::vector<gpu::FogMedium> fog;
+    rhi::BufferHandle fogTable;
+    float3 fogWind{};
     u64 version = 0; // bumped whenever anything that changes the image changes
     // Bumped when clustered meshes' groups stream in or out (their level of detail changed): what is
     // rendered from the geometry itself starts again (accumulated images, shadow maps), but not the reuse
@@ -621,6 +644,8 @@ struct GpuScene
     // kInstanceMoving, whose previousToWorld give their motion): an accumulated image starts again, while the reuse of
     // earlier frames follows them through their motion vectors.
     u64 motionVersion = 0;
+    // Bumped in frames the fluids stepped (FluidScene): an accumulated image starts again (nothing else depends on it).
+    u64 fluidVersion = 0;
     // Instances the dynamics move are in view: leaves, or a ball once thrown (a rasterized first surface's shadow maps
     // leave them out and trace them instead; kFlagRasterMovers).
     bool movers = false;
@@ -671,6 +696,10 @@ public:
     // seed) changed reads it again, one whose optics or placement changed reuses its voxels.
     void SetVolumes(std::vector<Volume> volumes);
     void SetVolume(u32 index, const Volume& volume);
+    // The fog (Fog.h): its media from the next Update(); a fluid whose box or resolution changed starts again empty.
+    void SetFog(const Fog& fog);
+    // The fluids' simulation (FluidScene): what the last frame stepped.
+    FluidStats GetFluidStats() const;
     // Why SceneDesc::volumes[index]'s file gave no volume at the last Update() (empty when it loaded,
     // or is disabled).
     std::string_view VolumeError(size_t index) const;
@@ -780,6 +809,8 @@ private:
     std::vector<u32> mLightGroupRingCapacity;
     std::vector<rhi::BufferHandle> mSkyRing;
     std::vector<u32> mSkyRingCapacity;
+    std::vector<rhi::BufferHandle> mFogRing;
+    void WriteFog();
     SkyTable mSkyTable; // of mSkyTableFor
     Sky mSkyTableFor;
     bool mSkyTableBuilt = false;
@@ -882,7 +913,8 @@ private:
     TerrainSettings mTerrainSettings;
     std::unique_ptr<class TerrainScene> mTerrain; // with a terrain
     OceanSettings mOceanSettings;
-    std::unique_ptr<class OceanScene> mOcean; // with a sea
+    std::unique_ptr<class OceanScene> mOcean;  // with a sea
+    std::unique_ptr<class FluidScene> mFluids; // with fluids (Fog::fluids)
 };
 
 } // namespace air::renderer

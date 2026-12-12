@@ -7,7 +7,13 @@
 // page. A hit on the terrain's instance (InstanceData::flags & kInstanceTerrain) is its slot << kClusterTriangleBits |
 // its triangle (ClusterHitPrimitive): InstanceData::vertexBuffer is the vertex pool (ByteAddressBuffer of
 // TerrainVertex, kTerrainNodeVertices per slot), InstanceData::indexBuffer the info buffer (ByteAddressBuffer:
-// TerrainHeader, the templates' triangles, a word per slot).
+// TerrainHeader, TerrainDeformHeader, the templates' triangles, a word per slot).
+//
+// Detail levels and deformation (docs/architecture.md §8.30): below the heightfield's samples the quadtree has
+// detailLevels more levels (the finest kTerrainFineShift - detailLevels fine units apart, a fine unit a 32nd of a
+// sample spacing), whose vertices lie on the finest level's triangles; every vertex, at any level, sinks by the
+// deformation map's value at its place (bodies pressing into snow and mud, TerrainDeform.hlsl), which a window of
+// fine units around the camera holds (zero outside it).
 #ifndef AIR_RENDERER_TERRAIN_SHARED_H
 #define AIR_RENDERER_TERRAIN_SHARED_H
 
@@ -53,11 +59,60 @@ struct TerrainVertex
     uint normal;
 };
 
-// The info buffer: this header, the templates' triangles (kTerrainTemplateBytes each: three uint8 vertex indices per
-// triangle, TerrainTemplateTriangles), then a word per slot (TerrainSlotWord).
-AIR_CONST uint kTerrainTemplateOffset = 256u;
+// The info buffer: this header, the deformation's (TerrainDeformHeader), the templates' triangles
+// (kTerrainTemplateBytes each: three uint8 vertex indices per triangle, TerrainTemplateTriangles), then a word per slot
+// (TerrainSlotWord).
+AIR_CONST uint kTerrainDeformOffset = 256u;
+AIR_CONST uint kTerrainTemplateOffset = 320u;
 AIR_CONST uint kTerrainTemplateBytes = 384u;
-AIR_CONST uint kTerrainSlotOffset = 6400u; // kTerrainTemplateOffset + kTerrainTemplates * kTerrainTemplateBytes
+AIR_CONST uint kTerrainSlotOffset = 6464u; // kTerrainTemplateOffset + kTerrainTemplates * kTerrainTemplateBytes
+
+// Fine units: a sample spacing's 2^kTerrainFineShift-th part, the deformation map's texel and the detail levels' grid.
+AIR_CONST uint kTerrainFineShift = 5u;
+AIR_CONST uint kTerrainMaxDetailLevels = 5u;
+// The deepest any ground gives way (metres): the virtual texture's fourth normal channel holds a texel's depth over
+// this (TerrainBake.hlsl: snow, then soil, sand, grass; rock and scree none).
+AIR_CONST float kTerrainDeformMax = 0.2f;
+
+// The deformation map (TerrainDeform.hlsl writes it, the vertices and TerrainSample.hlsli read it): Texture2D<float>,
+// metres the ground lies below the heightfield (negative: raised, a rim pushed up), resolution x resolution fine units
+// wrapping (fine unit (u, v) of the heightfield, counted from its origin, at (u, v) mod resolution), the window
+// [windowX, windowX + resolution) x [windowZ, ...) of them held, zero outside it.
+AIR_CONST uint kTerrainDeformOn = 1u;
+struct TerrainDeformHeader
+{
+    uint map; // Texture2D<float>
+    int windowX;
+    int windowZ;
+    uint resolution;
+    float texel; // metres: spacing / 2^kTerrainFineShift
+    uint detailLevels;
+    uint flags; // kTerrainDeformOn
+    uint pad;
+};
+
+// The deformation at fine unit (u, v) of the heightfield: inside the window, else zero.
+AIR_INLINE bool TerrainDeformHolds(TerrainDeformHeader d, int u, int v)
+{
+    return (d.flags & kTerrainDeformOn) != 0u && u >= d.windowX && v >= d.windowZ &&
+           u < d.windowX + int(d.resolution) && v < d.windowZ + int(d.resolution);
+}
+
+// A point within quad (qx, qz): its height (in sample values) on the finest level's triangles, whose vertices are the
+// quad's corners v00 (qx, qz), v10, v01 and v11 (Terrain::HeightAt's split: along x = z, but through the node's corner
+// in its corner quads at (7, 0) and (0, 7)); exactly v00 at (0, 0), and along an edge only its two corners count, so
+// that a point on an edge has one value from either quad.
+AIR_INLINE float TerrainFineValue(float v00, float v10, float v01, float v11, float fx, float fz, uint qx, uint qz)
+{
+    uint lx = qx % kTerrainGrid;
+    uint lz = qz % kTerrainGrid;
+    if ((lx == kTerrainGrid - 1u && lz == 0u) || (lx == 0u && lz == kTerrainGrid - 1u))
+    {
+        return fx + fz <= 1.0f ? v00 + fx * (v10 - v00) + fz * (v01 - v00)
+                               : v11 + (1.0f - fx) * (v01 - v11) + (1.0f - fz) * (v10 - v11);
+    }
+    return fx >= fz ? v00 + fx * (v10 - v00) + fz * (v11 - v10) : v00 + fx * (v11 - v01) + fz * (v01 - v00);
+}
 
 // Mip m's pages a side, of a heightfield of `quads` quads a side (mip m: every 2^m-th sample; the level of the nodes
 // it serves).
@@ -101,7 +156,8 @@ AIR_CONST int kTerrainNoWindow = -2147483647 - 1;
 struct TerrainHeader
 {
     uint vtColor;  // Texture2DArray<float4> (RGBA8): sqrt(albedo), roughness
-    uint vtNormal; // Texture2DArray<float4> (RGBA8): world normal x and z * 0.5 + 0.5, occlusion, 1
+    uint vtNormal; // Texture2DArray<float4> (RGBA8): world normal x and z * 0.5 + 0.5, occlusion, how deep the
+                   // ground gives under a foot over kTerrainDeformMax
     uint vtLevels;
     uint vtResolution;
     float vtTexel;
@@ -121,18 +177,20 @@ struct TerrainHeader
 };
 AIR_CONST uint kTerrainPlainMaterial = 1u; // shade with plainMaterial and the vertices' normals: no virtual texture
 AIR_CONST uint kTerrainBoundsField = 60u;  // TerrainHeader::boundsOffset's byte, for shaders that read it alone
+AIR_CONST uint kTerrainOriginField = 20u;  // TerrainHeader::originX's (then originZ)
 
-// A node whose vertices to make this frame (TerrainVertices.hlsl).
+// A node whose vertices to make this frame (TerrainVertices.hlsl): one entering the cut, or one the deformation
+// changed under.
 struct TerrainVertexJob
 {
     uint slot;
-    uint page;   // its height page's slot in the pool
-    uint localX; // its first sample in the page (a multiple of kTerrainGrid)
-    uint localZ;
-    uint sampleX; // its first sample of the heightfield
-    uint sampleZ;
-    uint step; // samples between its vertices: 2^level
-    uint pad;
+    uint page;  // its height page's slot in the pool (of mip `mip`)
+    uint pageX; // the page's first sample in its mip
+    uint pageZ;
+    uint fineX; // its first vertex, in fine units of the heightfield
+    uint fineZ;
+    uint step; // fine units between its vertices
+    uint mip;  // its page's: max(level - detailLevels, 0)
 };
 
 struct TerrainVertexConstants
@@ -149,6 +207,42 @@ struct TerrainVertexConstants
     float heightBase;
     float heightStep;
     uint pad;
+    TerrainDeformHeader deform;
+};
+
+// The deformation's passes (TerrainDeform.hlsl): tiles of kTerrainBakeTile x kTerrainBakeTile fine units, a group each
+// (a word: the tile's first fine unit / 8 in the window's wrapped map, x | z << 16), cleared where the window uncovers
+// them, or pressed by the bodies within the regions the CPU named.
+AIR_CONST uint kTerrainDeformClear = 0u;
+AIR_CONST uint kTerrainDeformStamp = 1u;
+AIR_CONST uint kTerrainDeformCellUnits = 8u; // fine units a side of a cell (a tile, a node of level 0): the CPU's
+                                             // record of the depths
+
+struct TerrainDeformConstants
+{
+    uint tiles; // ByteAddressBuffer (upload memory) of tile words from byte tileOffset
+    uint tileOffset;
+    uint tileCount;
+    uint mode;      // kTerrainDeformClear, kTerrainDeformStamp
+    uint map;       // RWTexture2D<float>
+    uint cells;     // RWByteAddressBuffer: per cell (resolution / kTerrainDeformCellUnits a side, wrapping) the largest
+                    // |depth| of its fine units, as uint (asuint of a non-negative float)
+    uint info;      // ByteAddressBuffer: the info buffer (the virtual texture: how deep the ground gives)
+    uint colliders; // StructuredBuffer<Collider> (DynamicsShared.h): the walker's feet first
+    uint balls;     // StructuredBuffer<BallState>
+    uint ballCount;
+    int windowX;
+    int windowZ;
+    uint resolution;
+    float texel;
+    float originX; // the heightfield's (its fine unit (0, 0))
+    float originZ;
+    float3 shift; // the bodies' coordinates (relative to the render origin) to the terrain's: + shift
+    uint walkerFeet;
+    uint pages;     // ByteAddressBuffer: the page pool (the heights under the bodies: they press only the terrain)
+    uint pageTable; // StructuredBuffer<uint>
+    float heightBase;
+    float heightStep;
 };
 
 // The virtual texture's bake (TerrainBake.hlsl): tiles of 8 x 8 texels, one group each, as two words: the tile, and
@@ -184,7 +278,7 @@ struct TerrainBakeConstants
     // A sea's coast (TerrainLook): sand below the shore line, wet near the sea's level (-1e9: none).
     float shoreLine;
     float seaLevel;
-    uint pad0;
+    float mud; // TerrainLook::mud
     uint pad1;
     float4 layerTiles[2]; // metres per tile of each layer (kTerrainLayers used)
 };
@@ -221,11 +315,16 @@ AIR_INLINE float3 TerrainDecodeNormal(uint encoded)
 static_assert(sizeof(TerrainVertex) == 16);
 static_assert(sizeof(TerrainHeader) == 256 && sizeof(TerrainHeader) <= kTerrainTemplateOffset);
 static_assert(offsetof(TerrainHeader, boundsOffset) == kTerrainBoundsField);
+static_assert(offsetof(TerrainHeader, originX) == kTerrainOriginField && offsetof(TerrainHeader, originZ) == 24);
 static_assert(kTerrainSlotOffset == kTerrainTemplateOffset + kTerrainTemplates * kTerrainTemplateBytes);
 static_assert(kTerrainTemplateBytes == 128 * 3);
 static_assert(kTerrainPageBytes >= kTerrainPageSide * kTerrainPagePitch * 2 && kTerrainPageBytes % 256 == 0);
 static_assert(sizeof(TerrainVertexJob) == 32);
-static_assert(sizeof(TerrainVertexConstants) == 48);
+static_assert(sizeof(TerrainDeformHeader) == 32);
+static_assert(kTerrainDeformOffset + sizeof(TerrainDeformHeader) <= kTerrainTemplateOffset);
+static_assert(sizeof(TerrainVertexConstants) == 80 && sizeof(TerrainVertexConstants) <= 128);
+static_assert(sizeof(TerrainDeformConstants) == 96 && sizeof(TerrainDeformConstants) <= 128);
+static_assert(kTerrainMaxDetailLevels <= kTerrainFineShift);
 static_assert(sizeof(TerrainBakeConstants) == 112 && sizeof(TerrainBakeConstants) <= 128);
 } // namespace air::gpu
 #endif

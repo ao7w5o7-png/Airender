@@ -37,6 +37,7 @@ add_executable(air_tests
     MlpTests.cpp
     TerrainTests.cpp
     OceanTests.cpp
+    RippleTests.cpp
     ${feature_tests}
 )
 target_include_directories(air_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

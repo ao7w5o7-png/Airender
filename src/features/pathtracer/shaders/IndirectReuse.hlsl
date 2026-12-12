@@ -7,7 +7,10 @@
 // surface's point a pixel's footprint away). The GI's integrand at a surface is its lobe's BSDF towards x2 (the diffuse
 // lobe below IndirectFrame::maxRoughness, the whole BSDF above, as the GI draws its rays) times x2's cosine over the
 // squared distance times x2's light; the target its luminance. One thread per pixel, in blocks of 8 x 8 moved by a
-// random offset every frame (no block's edge stays put):
+// random offset every frame (no block's edge stays put). At half the resolution (HybridIndirectSettings::reuseHalf,
+// IndirectFrame::rate 4) a thread is a texel of the GI's traced image, whose surface is the pixel the GI traced there
+// this frame (one of its 2 x 2, in turn), and PathTracer.Indirect.Resolve (IndirectResolve.hlsl) shades every pixel
+// from the final reservoirs; at rate 1 a thread is a pixel, shaded here:
 //   Temporal  the pixel's own sample (the reuse runs at rate 1 only) and the previous frame's final reservoir
 //             in the pixel the surface was seen in (through the motion vectors; else the nearest of its neighbours that
 //             saw it), whose surface the history kept (IndirectHistory: its point, normals, distance from the eye, as
@@ -24,11 +27,16 @@
 //             unbiased. Partners trade only where their surfaces are alike (normals, distances), both rough enough for
 //             the shift (RoughEnough; a smooth surface's diffuse lobe always is) and x2's geometry terms towards them
 //             close (ShiftStableAt).
+//   Visibility (IndirectFrame::reuseVisibility) the tests above as rays (kIndirectReuseVisibilityRays), or marched over
+//             the frame's depth (ScreenVisible): the temporal ones always then, the spatial partner's sample with a ray
+//             (kIndirectReuseVisibilityPartner) or on the screen too (kIndirectReuseVisibilityScreen). The rays took 2.4
+//             of terrain_forest's 2.83 ms.
 //   Shading   the last round's two candidates by their resampling weights (the chosen one's expectation), demodulated
 //             per lobe and exposed as IndirectGi.hlsli writes its light (a: the chosen sample's distance), the firefly
 //             clamp on the sum (FrameData::fireflyClamp, none while accumulating, where the reuse stays unbiased).
 //   IndirectReuseConstants: initial the GI's samples, previous the previous frame's final reservoirs (with
-//   kIndirectReuseHistory), history this frame's, diffuse / specular the GI's light at the render size.
+//   kIndirectReuseHistory), history this frame's (all at the traced size), diffuse / specular the GI's light at the
+//   render size (rate 1 only).
 
 #include "air/renderer/shader/SceneShared.h"
 #include "HybridIndirectShared.h"
@@ -39,8 +47,12 @@
 #define AIR_PT_INDIRECT_CONSTANTS_DECLARED 1
 
 #include "IndirectCommon.hlsli"
+#include "IndirectReuse.hlsli"
+#include "air/renderer/shader/ScreenMarch.hlsli"
 
 static const uint kBlock = 8u;
+// Samples of a visibility test's march over the screen.
+static const uint kVisibilitySteps = 8u;
 static const uint kBlockPixels = kBlock * kBlock;
 
 // Where the previous frame's reservoir of a surface is looked for: the pixel it was seen in, then its neighbours.
@@ -55,39 +67,7 @@ groupshared uint gsSurfaceNormal[kBlockPixels];
 groupshared float4 gsSample[kBlockPixels];
 groupshared uint4 gsSampleRest[kBlockPixels];
 groupshared float gsAcross[kBlockPixels];
-
-// A sample's value at a surface: the GI's integrand (rgb, exposed), its diffuse lobe's part, and the target.
-struct ReusePoint
-{
-    float3 value;
-    float3 diffuse;
-    float target;
-};
-
-// wholeBsdf: the surface's GI draws from its whole BSDF (else from its diffuse lobe alone). Zero for no sample, an x2
-// below the surface's horizon, or a surface behind x2.
-ReusePoint EvaluateReuse(Receiver r, bool wholeBsdf, IndirectSample y)
-{
-    ReusePoint p = (ReusePoint)0;
-    float3 toX2 = y.position - r.origin;
-    float dist2 = dot(toX2, toX2);
-    if (!(y.W > 0.0f) || !(dist2 > 0.0f))
-    {
-        return p;
-    }
-    float3 wi = toX2 * rsqrt(dist2);
-    float cos2 = -dot(wi, y.normal);
-    if (dot(wi, r.ng) <= 0.0f || !(cos2 > 0.0f))
-    {
-        return p;
-    }
-    BsdfEval e = EvaluateSurfaceBsdf(r.bsdf, r.ngLocal, ToLocal(r.frame, wi));
-    float3 arriving = y.radiance * (cos2 / dist2);
-    p.diffuse = e.fCosDiffuse * arriving;
-    p.value = wholeBsdf ? e.fCos * arriving : p.diffuse;
-    p.target = Luminance(p.value);
-    return p;
-}
+groupshared float2 gsLight[kBlockPixels]; // the outlier filter's sums, one per wave
 
 // Whether a surface sees a sample's x2 (the sky's point: whether its ray leaves the scene).
 bool VisibleFrom(Receiver r, IndirectSample y)
@@ -98,10 +78,71 @@ bool VisibleFrom(Receiver r, IndirectSample y)
     return dist > 0.0f && TraceVisible(r.origin, toTarget / dist, dist);
 }
 
-// The distance a sample's light comes from, as the GI's outputs have it (the sky's: kMissReflectionDistance).
-float SampleDistance(Receiver r, IndirectSample y)
+// Whether the frame's depth shows nothing between a point in front of the camera and a sample's x2: the segment
+// towards x2 on screen (to 0.9 of the way, so that x2's own surface does not hide it; clipped to the image, the near
+// plane and IndirectFrame::reach), sampled densest near the point (an occluder one surface has and a surface alike
+// beside it has not lies close to them), a sample within IndirectFrame::thickness behind the depth there hidden;
+// farther behind, the depth cannot tell (seen), as the reflections' march (ScreenMarch.hlsli).
+bool ScreenVisible(FrameData f, IndirectFrame q, float3 origin, IndirectSample y, float jitter)
 {
-    return (y.flags & kReservoirSky) != 0u ? kMissReflectionDistance : length(y.position - r.origin);
+    Texture2D<float> depth = ResourceDescriptorHeap[g.viewDepth];
+    ScreenCamera camera;
+    camera.position = f.camera.position;
+    camera.forward = f.camera.forward;
+    camera.right = f.camera.right;
+    camera.up = f.camera.up;
+    float2 size = float2(f.width, f.height);
+    float3 toX2 = y.position - origin;
+    float dist = length(toX2);
+    if (!(dist > 0.0f))
+    {
+        return true;
+    }
+    float3 direction = toX2 / dist;
+    float3 p0 = ScreenProject(camera, origin, size);
+    if (!(p0.z > 0.0f))
+    {
+        return true;
+    }
+    float tEnd = 0.9f * dist;
+    float dz = dot(direction, camera.forward.xyz);
+    const float kNear = 0.01f;
+    if (dz < 0.0f)
+    {
+        tEnd = min(tEnd, (p0.z - kNear) / -dz);
+    }
+    float3 p1 = ScreenProject(camera, origin + direction * tEnd, size);
+    float2 delta = p1.xy - p0.xy;
+    float s1 = 1.0f;
+    float span = length(delta);
+    float reachPixels = q.reach * size.x;
+    if (span > reachPixels)
+    {
+        s1 = reachPixels / span;
+    }
+    float2 dInv = 1.0f / select(abs(delta) > 1e-6f, delta, 1e-6f);
+    float2 tExit = max(-p0.xy * dInv, (size - p0.xy) * dInv);
+    s1 = min(s1, min(tExit.x, tExit.y));
+    uint2 start = uint2(clamp(p0.xy, 0.0f, size - 1.0f));
+    float invZ0 = 1.0f / p0.z;
+    float invZ1 = 1.0f / p1.z;
+    for (uint i = 1u; i <= kVisibilitySteps && s1 > 0.0f; ++i)
+    {
+        float u = (float(i) - 1.0f + jitter) / float(kVisibilitySteps);
+        float s = s1 * u * u;
+        uint2 texel = uint2(clamp(p0.xy + delta * s, 0.0f, size - 1.0f));
+        if (all(texel == start))
+        {
+            continue;
+        }
+        float rayZ = 1.0f / lerp(invZ0, invZ1, s);
+        float sceneZ = depth.Load(int3(texel, 0));
+        if (sceneZ > 0.0f && sceneZ < kIndirectSkyDepth && rayZ > sceneZ && rayZ - sceneZ < q.thickness * sceneZ)
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 // The previous frame's surface of a reservoir (IndirectHistory): its point and geometric normal as kept, the shading
@@ -124,7 +165,9 @@ Receiver PreviousSurface(FrameData f, IndirectFrame q, IndirectHistory e, Receiv
 }
 
 // The previous frame's final reservoir of the surface at `pixel` and that surface (none without one: M 0): its light at
-// this frame's exposure, its point relative to this frame's render origin, its confidence capped. Its surface's GI must
+// this frame's exposure, its point relative to this frame's render origin, its confidence capped. The reservoirs are
+// the traced texels' (IndirectFrame::rate 1 or 4): the texel whose block held the pixel the surface was seen in, then
+// its neighbours. Its surface's GI must
 // have drawn as this one's does (wholeBsdf): both domains' targets take this surface's lobe.
 IndirectSample PreviousSample(FrameData f, IndirectFrame q, uint2 pixel, Receiver r, bool wholeBsdf,
                               out Receiver surface)
@@ -147,9 +190,13 @@ IndirectSample PreviousSample(FrameData f, IndirectFrame q, uint2 pixel, Receive
         previous = CameraProject(f.previousCamera, r.position, 1.0f, size);
     }
     int2 centre = int2(floor(previous));
+    if (q.rate == 4u)
+    {
+        centre = int2(floor(previous * 0.5f));
+    }
     float expected = length(r.position - f.previousCamera.position.xyz);
     StructuredBuffer<IndirectHistory> reservoirs = ResourceDescriptorHeap[g.previous];
-    int2 last = int2(f.width, f.height) - 1;
+    int2 last = int2(q.traceWidth, q.traceHeight) - 1;
     for (uint i = 0u; i < 9u; ++i)
     {
         int2 at = centre + kPreviousOrder[i];
@@ -157,7 +204,7 @@ IndirectSample PreviousSample(FrameData f, IndirectFrame q, uint2 pixel, Receive
         {
             continue;
         }
-        IndirectHistory e = reservoirs[uint(at.y) * f.width + uint(at.x)];
+        IndirectHistory e = reservoirs[uint(at.y) * q.traceWidth + uint(at.x)];
         uint receiver = e.reservoir.receiver;
         if (receiver != 0u && abs(IndirectReceiverDistance(receiver) - expected) <= kDistanceThreshold * expected &&
             dot(IndirectReceiverNormal(receiver), r.frame.n) >= kNormalThreshold &&
@@ -191,9 +238,10 @@ void Main(uint2 group : SV_GroupID, uint2 thread : SV_GroupThreadID)
     uint offsetHash = Pcg(f.frameIndex ^ 0x52555345u);
     int2 offset = int2(offsetHash & 7u, (offsetHash >> 3) & 7u);
     int2 at = int2(group * kBlock + thread) - offset;
-    bool inside = all(at >= 0) && at.x < int(f.width) && at.y < int(f.height);
-    uint2 pixel = uint2(max(at, int2(0, 0)));
-    uint index = pixel.y * f.width + pixel.x;
+    bool inside = all(at >= 0) && at.x < int(q.traceWidth) && at.y < int(q.traceHeight);
+    uint2 texel = uint2(max(at, int2(0, 0)));
+    uint index = texel.y * q.traceWidth + texel.x; // the reservoirs'
+    uint2 pixel = TracedPixel(texel, q.rate, f.frameIndex, f.width, f.height);
     uint place = thread.y * kBlock + thread.x;
 
     IntegratorParams params = MakeParams(f);
@@ -201,7 +249,7 @@ void Main(uint2 group : SV_GroupID, uint2 thread : SV_GroupThreadID)
     h.instance = kInvalidIndex;
     if (inside)
     {
-        h = LoadPrimaryHit(g.primaryHits, index);
+        h = LoadPrimaryHit(g.primaryHits, pixel.y * f.width + pixel.x);
     }
     Receiver r = LoadReceiver(h, f.camera.position.xyz, params);
     float3 normal = DecodeNormal(h.normalAndRoughness);
@@ -215,7 +263,7 @@ void Main(uint2 group : SV_GroupID, uint2 thread : SV_GroupThreadID)
     uint seed = StreamSeed(pixel, f.frameIndex, kStreamReuse);
     if (r.valid)
     {
-        // The GI traced every pixel (the reuse runs at rate 1 only: TracedIndirect.cpp).
+        // The GI traced every pixel (rate 1) or this texel's pixel (rate 4, at half the resolution).
         StructuredBuffer<IndirectReservoir> initial = ResourceDescriptorHeap[g.initial];
         IndirectSample own = UnpackIndirectSample(initial[index]);
         Receiver rt;
@@ -235,7 +283,9 @@ void Main(uint2 group : SV_GroupID, uint2 thread : SV_GroupThreadID)
         if (mt > 0.0f && ownHere.target > 0.0f && ShiftStableAt(r.origin, rt.origin, own.position, own.normal))
         {
             ownThere = EvaluateReuse(rt, wholeBsdf, own).target;
-            if (ownThere > 0.0f && !VisibleFrom(rt, own))
+            if (ownThere > 0.0f &&
+                !(q.reuseVisibility == kIndirectReuseVisibilityRays ? VisibleFrom(rt, own)
+                                                                    : ScreenVisible(f, q, rt.origin, own, Rand(seed))))
             {
                 ownThere = 0.0f;
             }
@@ -263,7 +313,35 @@ void Main(uint2 group : SV_GroupID, uint2 thread : SV_GroupThreadID)
         }
         reservoir.M = own.M + previous.M; // within kReservoirMaxConfidence: IndirectFrame::reuseHistory <= 64
         reservoir.W = here.target > 0.0f ? sum / here.target : 0.0f;
-        if (tookPrevious && reservoir.W > 0.0f && !VisibleFrom(r, reservoir))
+        if (tookPrevious && reservoir.W > 0.0f &&
+            !(q.reuseVisibility == kIndirectReuseVisibilityRays ? VisibleFrom(r, reservoir)
+                                                                : ScreenVisible(f, q, r.origin, reservoir, Rand(seed))))
+        {
+            reservoir.W = 0.0f;
+            here = (ReusePoint)0;
+        }
+    }
+
+    // Outliers: a reservoir whose light stands far above its block's (IndirectFrame::outlierRatio) is emptied, before
+    // the spatial rounds pass it on and the history keeps it.
+    if (q.outlierRatio > 0.0f)
+    {
+        float light = here.target * reservoir.W;
+        light = light > 0.0f && isfinite(light) ? light : 0.0f;
+        float2 wave = float2(WaveActiveSum(light), float(WaveActiveCountBits(light > 0.0f)));
+        uint lanes = WaveGetLaneCount();
+        uint waves = (kBlockPixels + lanes - 1u) / lanes;
+        if (WaveIsFirstLane())
+        {
+            gsLight[place / lanes] = wave;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        float2 block = float2(0.0f, 0.0f);
+        for (uint w = 0u; w < waves; ++w)
+        {
+            block += gsLight[w];
+        }
+        if (block.y > 0.0f && light > q.outlierRatio * block.x / block.y)
         {
             reservoir.W = 0.0f;
             here = (ReusePoint)0;
@@ -306,7 +384,9 @@ void Main(uint2 group : SV_GroupID, uint2 thread : SV_GroupThreadID)
             ShiftStableAt(r.origin, surface.xyz, y.position, y.normal))
         {
             there = EvaluateReuse(r, wholeBsdf, y);
-            if (there.target > 0.0f && !VisibleFrom(r, y))
+            if (there.target > 0.0f &&
+                !(q.reuseVisibility >= kIndirectReuseVisibilityPartner ? VisibleFrom(r, y)
+                                                                       : ScreenVisible(f, q, r.origin, y, Rand(seed))))
             {
                 there = (ReusePoint)0;
             }
@@ -363,6 +443,10 @@ void Main(uint2 group : SV_GroupID, uint2 thread : SV_GroupThreadID)
     e.receiverPosition = r.position;
     e.receiverNormal = IndirectPackUnit(r.ng);
     history[index] = e;
+    if (q.rate != 1u)
+    {
+        return; // PathTracer.Indirect.Resolve shades the pixels
+    }
     float4 diffuse = float4(0.0f, 0.0f, 0.0f, 0.0f);
     float4 specular = float4(0.0f, 0.0f, 0.0f, 0.0f);
     if (r.valid && all(isfinite(shaded)))

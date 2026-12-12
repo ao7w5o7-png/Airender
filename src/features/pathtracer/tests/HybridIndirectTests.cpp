@@ -69,13 +69,18 @@ class SignalReader final : public air::renderer::RenderFeature
 {
 public:
     bool Initialize(const air::renderer::FeatureInitContext&) override { return true; }
-    void AddPasses(air::renderer::FrameContext&) override {}
+    void AddPasses(air::renderer::FrameContext& context) override
+    {
+        sampleRate = context.blackboard.GetValue(air::renderer::slots::kSignalSampleRate, 1.0);
+    }
     std::vector<std::string_view> ConsumedSlots() const override
     {
         namespace slots = air::renderer::slots;
         return {slots::kDiffuseAlbedo, slots::kSpecularAlbedo, slots::kNormalRoughness, slots::kViewDepth,
                 slots::kMotionVectors, slots::kDiffuseSignal,  slots::kSpecularSignal};
     }
+
+    double sampleRate = 0.0; // slots::kSignalSampleRate in the last frame
 };
 
 // DLSS Ray Reconstruction as the path tracer sees it: a denoiser of the whole frame that consumes the guides and wants
@@ -779,7 +784,8 @@ TEST(HybridIndirect_AutomaticRateFollowsTheCamera)
 // at rest under the automatic rate, whose moving camera (rate 2) and the fixed rates 2 and 4 trace and upsample as
 // without it. Its final reservoirs alternate between two buffers, the previous frame's read through the motion vectors
 // from the second frame on, and not across a reset (a new scene) or a frame without reuse. While accumulating only
-// indirectReuse 2 reuses. Mode B (a frame of the hybrid's own) reuses alike; every round count validates.
+// indirectReuse 2 reuses. Mode B (a frame of the hybrid's own) reuses alike; every round count validates. At the full
+// resolution (indirectReuseHalf 0; the half resolution: HybridIndirect_ReusesAtHalfTheResolution).
 TEST(HybridIndirect_ReusesItsSamplesWithoutRayReconstruction)
 {
     Headless h({"pathtracer", "tonemap"});
@@ -787,6 +793,7 @@ TEST(HybridIndirect_ReusesItsSamplesWithoutRayReconstruction)
     h.device->WaitIdle();
     EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
     EXPECT(h.runner->SetParameter("pathtracer.hybridIndirect", "1"));
+    EXPECT(h.runner->SetParameter("pathtracer.indirectReuseHalf", "0"));
     auto reuses = [](const air::renderer::FrameResult& result, bool previous)
     {
         const std::string& graph = result.graphText;
@@ -912,12 +919,102 @@ TEST(HybridIndirect_ReusesItsSamplesWithoutRayReconstruction)
     EXPECT(b.runner->SetParameter("pathtracer.raster", "1"));
     EXPECT(b.runner->SetParameter("pathtracer.hybridDirect", "1"));
     EXPECT(b.runner->SetParameter("pathtracer.hybridIndirect", "1"));
+    EXPECT(b.runner->SetParameter("pathtracer.indirectReuseHalf", "0"));
     for (int frame = 0; frame < 2; ++frame)
     {
         const auto result = b.Frame();
         reuses(result, frame > 0);
         EXPECT(Passes(result, "PathTracer.HybridCompose") == 1);
         EXPECT(PassHas(result.graphText, "PathTracer.Indirect.Composite", "write PathTracer.Indirect.DiffusePart"));
+    }
+}
+
+// At half the resolution (indirectReuseHalf 1, the default) the GI traces one pixel of each 2 x 2 (rate 4) at rest and
+// moving alike, PathTracer.Indirect.Reuse resamples the traced texels' samples into their final reservoirs (writing no
+// pixels' light) and PathTracer.Indirect.Resolve shades every pixel from them, before the reflections read it. Every
+// visibility test validates; mode B too.
+TEST(HybridIndirect_ReusesAtHalfTheResolution)
+{
+    auto halves = [](const air::renderer::FrameResult& result, bool previous)
+    {
+        const std::string& graph = result.graphText;
+        EXPECT(result.validationErrors.empty());
+        EXPECT(Passes(result, "PathTracer.Indirect.Reuse") == 1);
+        EXPECT(Passes(result, "PathTracer.Indirect.Resolve") == 1);
+        EXPECT(Passes(result, "PathTracer.Indirect.Upsample") == 0);
+        EXPECT(Passes(result, "PathTracer.Indirect.Keep") == 0);
+        EXPECT(PassHas(graph, "PathTracer.Indirect.Gi", "write PathTracer.Indirect.Samples"));
+        EXPECT(PassHas(graph, "PathTracer.Indirect.Reuse", "read  PathTracer.Indirect.Samples"));
+        EXPECT(!PassHas(graph, "PathTracer.Indirect.Reuse", "write PathTracer.Indirect.Diffuse"));
+        EXPECT(PassHas(graph, "PathTracer.Indirect.Resolve", "write PathTracer.Indirect.Diffuse"));
+        EXPECT(PassHas(graph, "PathTracer.Indirect.Resolve", "write PathTracer.Indirect.GiSpecular"));
+        EXPECT(PassHas(graph, "PathTracer.Indirect.Reuse", "read  PathTracer.MotionVectors") == previous);
+        const char written = Reservoirs(graph, "PathTracer.Indirect.Reuse", "write");
+        EXPECT(written != 0 && Reservoirs(graph, "PathTracer.Indirect.Resolve", "read ") == written);
+        const size_t resolve = FirstLine(result.commands, "BeginEvent 'PathTracer.Indirect.Resolve'");
+        EXPECT(FirstLine(result.commands, "BeginEvent 'PathTracer.Indirect.Reuse'") < resolve);
+        EXPECT(resolve < FirstLine(result.commands, "BeginEvent 'PathTracer.Indirect.Reflect'"));
+    };
+    Headless h({"pathtracer", "tonemap"});
+    auto readerOwned = std::make_unique<SignalReader>();
+    const SignalReader* reader = readerOwned.get();
+    EXPECT(h.runner->AddFeature("denoiser", std::move(readerOwned)));
+    h.device->WaitIdle();
+    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
+    EXPECT(h.runner->SetParameter("pathtracer.hybridIndirect", "1"));
+    auto rate = [&]() { return h.runner->FindFeature("pathtracer")->GetStatus()["hybridIndirectRate"].AsNumber(); };
+    for (int frame = 0; frame < 3; ++frame)
+    {
+        halves(h.Frame(), frame > 0);
+        EXPECT(rate() == 4.0);
+        EXPECT(reader->sampleRate == 0.25); // a ray per 2 x 2 pixels: the denoisers accumulate longer
+    }
+    // Without the outlier filter too.
+    EXPECT(h.runner->SetParameter("pathtracer.indirectReuseOutliers", "0"));
+    halves(h.Frame(), false);
+    EXPECT(h.runner->SetParameter("pathtracer.indirectReuseOutliers", "40"));
+    halves(h.Frame(), false);
+    // Moving: still at half the resolution, the history kept.
+    for (int frame = 0; frame < 3; ++frame)
+    {
+        h.camera.yaw += 0.05f;
+        halves(h.Frame(), true);
+        EXPECT(rate() == 4.0);
+    }
+    for (const char* visibility : {"0", "2", "1"})
+    {
+        EXPECT(h.runner->SetParameter("pathtracer.indirectReuseVisibility", visibility));
+        halves(h.Frame(), false); // a new setting resets the history
+        halves(h.Frame(), true);
+    }
+    // Back to the full resolution: rate 1 at rest (once the camera has stood still for indirectMotionHold frames, 8),
+    // reused there.
+    EXPECT(h.runner->SetParameter("pathtracer.indirectReuseHalf", "0"));
+    for (int frame = 0; frame < 8; ++frame)
+    {
+        h.Frame();
+    }
+    const auto full = h.Frame();
+    EXPECT(full.validationErrors.empty());
+    EXPECT(Passes(full, "PathTracer.Indirect.Resolve") == 0);
+    EXPECT(Passes(full, "PathTracer.Indirect.Reuse") == 1);
+    EXPECT(rate() == 1.0);
+    EXPECT(reader->sampleRate == 1.0);
+
+    Headless b({"pathtracer", "tonemap"});
+    EXPECT(b.runner->AddFeature("denoiser", std::make_unique<SignalReader>()));
+    b.device->WaitIdle();
+    b.scene = std::make_unique<air::renderer::Scene>(*b.device, BuiltinScene("sunset"));
+    b.camera = b.scene->Desc().camera;
+    EXPECT(b.runner->SetParameter("pathtracer.accumulate", "0"));
+    EXPECT(b.runner->SetParameter("pathtracer.raster", "1"));
+    EXPECT(b.runner->SetParameter("pathtracer.hybridDirect", "1"));
+    EXPECT(b.runner->SetParameter("pathtracer.hybridIndirect", "1"));
+    for (int frame = 0; frame < 2; ++frame)
+    {
+        const auto result = b.Frame();
+        halves(result, frame > 0);
+        EXPECT(Passes(result, "PathTracer.HybridCompose") == 1);
     }
 }
 
@@ -954,6 +1051,7 @@ TEST(HybridIndirect_KeepsItsSamplesIndependentUnderRayReconstruction)
     }
     EXPECT(!h.runner->FindFeature("pathtracer")->GetStatus()["hybridIndirectReuse"].AsBool());
     EXPECT(h.runner->SetParameter("pathtracer.indirectReuse", "2"));
+    EXPECT(h.runner->SetParameter("pathtracer.indirectReuseHalf", "0")); // half the resolution reuses at once
     for (int frame = 1; frame < 8; ++frame)
     {
         EXPECT(Passes(h.Frame(), "PathTracer.Indirect.Reuse") == 0);

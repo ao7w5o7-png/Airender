@@ -1377,3 +1377,406 @@ TEST(Terrain_VirtualShadowsDrawTheTerrainOnNull)
     EXPECT(!TerrainHasPass(r.graphText, "PathTracer.VirtualShadowReset"));
     settleIdle();
 }
+
+// --- Detail levels and deformation
+// ------------------------------------------------------------------------------------
+
+namespace
+{
+
+constexpr u32 kDetail = 5;
+constexpr u32 kCellUnits = gpu::kTerrainDeformCellUnits;
+
+// A deformation for the detail tests: prints `depth` deep over a few cells of a window of 64 cells (16 m) from cell
+// (x0, z0), and a rim beside them; per fine unit as TerrainDeform.hlsl would leave it (any values do: the vertices only
+// need the same one from either side of an edge).
+struct TestDeformation
+{
+    i32 x0 = 0;
+    i32 z0 = 0;
+    u32 side = 64;
+    std::vector<float> pyramid;
+    // The deformed fine units: cells [ci0, ci1] x [cj0, cj1] of the window.
+    i32 ci0 = 20, ci1 = 23, cj0 = 30, cj1 = 31;
+
+    float At(i64 fx, i64 fz) const
+    {
+        const i64 ci = fx / kCellUnits - x0;
+        const i64 cj = fz / kCellUnits - z0;
+        if (ci >= ci0 && ci <= ci1 && cj >= cj0 && cj <= cj1)
+        {
+            return 0.1f + 0.002f * float((fx * 7 + fz * 3) % 11);
+        }
+        return 0.0f;
+    }
+};
+
+TestDeformation MakeTestDeformation(i32 x0, i32 z0)
+{
+    TestDeformation d;
+    d.x0 = x0;
+    d.z0 = z0;
+    d.pyramid.assign(renderer::TerrainDetailField::PyramidSize(d.side), 0.0f);
+    for (i32 j = d.cj0; j <= d.cj1; ++j)
+    {
+        for (i32 i = d.ci0; i <= d.ci1; ++i)
+        {
+            float deepest = 0.0f;
+            for (u32 v = 0; v < kCellUnits; ++v)
+            {
+                for (u32 u = 0; u < kCellUnits; ++u)
+                {
+                    deepest = std::max(deepest, d.At(i64(x0 + i) * kCellUnits + u, i64(z0 + j) * kCellUnits + v));
+                }
+            }
+            d.pyramid[size_t(j) * d.side + i] = deepest;
+        }
+    }
+    renderer::TerrainDetailField::BuildPyramid(d.pyramid, d.side);
+    return d;
+}
+
+// The deepest cell of level 0 under a node's vertices, by brute force.
+float BruteDepth(const renderer::TerrainDetailField& field, const TestDeformation& d, const renderer::TerrainNode& n)
+{
+    const i64 span = i64(kGrid) * field.NodeStep(n.level);
+    const i64 x0 = std::max<i64>(i64(field.NodeFineX(n)) / kCellUnits - d.x0, 0);
+    const i64 z0 = std::max<i64>(i64(field.NodeFineZ(n)) / kCellUnits - d.z0, 0);
+    const i64 x1 = std::min<i64>((i64(field.NodeFineX(n)) + span) / kCellUnits - d.x0, d.side - 1);
+    const i64 z1 = std::min<i64>((i64(field.NodeFineZ(n)) + span) / kCellUnits - d.z0, d.side - 1);
+    float depth = 0.0f;
+    for (i64 z = z0; z <= z1; ++z)
+    {
+        for (i64 x = x0; x <= x1; ++x)
+        {
+            depth = std::max(depth, d.pyramid[size_t(z * d.side + x)]);
+        }
+    }
+    return depth;
+}
+
+} // namespace
+
+// The detail levels below the samples: without a deformation they have no error (the cut never enters them) and the
+// heightfield's levels keep theirs; with one, the errors stay monotone up the tree, the pyramid's depths bound the
+// cells' under every node, the spheres nest across every level (the detail levels' within their level-0 node's, the
+// heightfield's grown to hold them) and hold every vertex as deep as the ground gives or as high as a rim rises.
+TEST(Terrain_DetailLevelsNestAndFollowTheDeformation)
+{
+    const std::shared_ptr<const renderer::Terrain> terrain = SmallTerrain(4);
+    const renderer::Terrain& t = *terrain;
+    renderer::TerrainDetailField field(t, kDetail);
+    EXPECT(field.DetailLevels() == kDetail && field.Levels() == t.Levels() + kDetail);
+    EXPECT(field.NodesPerSide(kDetail) == t.NodesPerSide(0));
+    EXPECT(field.NodeStep(kDetail) == 1u << gpu::kTerrainFineShift && field.NodeStep(0) == 1u);
+    for (u32 level = 0; level <= field.Levels(); level += 3)
+    {
+        for (u32 k = 0; k < 16; ++k)
+        {
+            const u32 n = field.NodesPerSide(level);
+            const u32 x = (k * 7919u) % n;
+            const u32 z = (k * 104729u) % n;
+            const float expected = level >= kDetail ? t.NodeError(level - kDetail, x, z) : 0.0f;
+            EXPECT(field.NodeError(level, x, z) == expected);
+        }
+    }
+    // The undeformed vertex is the sample's on every sample, bit for bit (what the coarser levels make).
+    const renderer::Terrain::Desc& desc = t.GetDesc();
+    for (u32 k = 0; k < 64; ++k)
+    {
+        const u32 sx = (k * 37u) % (t.Quads() + 1);
+        const u32 sz = (k * 91u) % (t.Quads() + 1);
+        const float3 a = renderer::TerrainFinePosition(t, sx << gpu::kTerrainFineShift, sz << gpu::kTerrainFineShift);
+        const float3 b = gpu::TerrainSamplePosition(desc.originX, desc.originZ, desc.spacing, desc.heightBase,
+                                                    desc.heightStep, sx, sz, t.Sample(sx, sz));
+        EXPECT(std::memcmp(&a, &b, sizeof(a)) == 0);
+    }
+
+    const TestDeformation d = MakeTestDeformation(40, 52);
+    field.SetDeformation({.pyramid = d.pyramid, .x0 = d.x0, .z0 = d.z0, .side = d.side});
+    u32 deformedDetail = 0;
+    u32 bruteDetail = 0;
+    for (u32 level = 1; level <= field.Levels(); ++level)
+    {
+        const u32 n = field.NodesPerSide(level);
+        for (u32 z = 0; z < n; ++z)
+        {
+            for (u32 x = 0; x < n; ++x)
+            {
+                const renderer::TerrainNode node{level, x, z, 0};
+                const float error = field.NodeError(level, x, z);
+                const renderer::TerrainNodeBounds b = field.NodeBounds(level, x, z);
+                const float depth = field.DeformedDepth(level, x, z);
+                EXPECT(depth >= BruteDepth(field, d, node));
+                for (u32 c = 0; c < 4; ++c)
+                {
+                    const u32 cx = x * 2 + (c & 1);
+                    const u32 cz = z * 2 + (c >> 1);
+                    EXPECT(field.NodeError(level - 1, cx, cz) <= error);
+                    EXPECT(field.DeformedDepth(level - 1, cx, cz) <= depth);
+                    const renderer::TerrainNodeBounds cb = field.NodeBounds(level - 1, cx, cz);
+                    EXPECT(length(cb.center - b.center) + cb.radius <= b.radius * 1.0001f + 1e-4f);
+                }
+            }
+        }
+    }
+    // Level 0: the vertices of the deformed nodes (and their neighbours) within their spheres, sunk or raised.
+    const u32 n0 = field.NodesPerSide(0);
+    for (u32 z = 0; z < n0; ++z)
+    {
+        for (u32 x = 0; x < n0; ++x)
+        {
+            const renderer::TerrainNode node{0, x, z, 0};
+            const float depth = field.DeformedDepth(0, x, z);
+            const float brute = BruteDepth(field, d, node);
+            deformedDetail += depth > 0.0f ? 1u : 0u;
+            bruteDetail += brute > 0.0f ? 1u : 0u;
+            EXPECT(depth >= brute);
+            if (brute <= 0.0f && (x + z) % 97 != 0)
+            {
+                continue;
+            }
+            const renderer::TerrainNodeBounds b = field.NodeBounds(0, x, z);
+            for (u32 v = 0; v < gpu::kTerrainNodeVertices; ++v)
+            {
+                const u32 fx = field.NodeFineX(node) + (v % (kGrid + 1)) * field.NodeStep(0);
+                const u32 fz = field.NodeFineZ(node) + (v / (kGrid + 1)) * field.NodeStep(0);
+                const float3 p = renderer::TerrainFinePosition(t, fx, fz);
+                for (const float dy : {-gpu::kTerrainDeformMax, 0.25f * gpu::kTerrainDeformMax})
+                {
+                    EXPECT(length(p + float3(0.0f, dy, 0.0f) - b.center) <= b.radius * 1.0001f);
+                }
+            }
+        }
+    }
+    std::fprintf(stderr, "  level 0: %u nodes deformed (%u by brute force)\n", deformedDetail, bruteDetail);
+    EXPECT(bruteDetail > 0 && deformedDetail >= bruteDetail && deformedDetail <= 4 * bruteDetail);
+}
+
+// A cut through the detail levels around a deformation is restricted and closed as the heightfield's are: the nodes
+// tile the heightfield once, neighbours differ by a level at most, and every shared edge is made of the same vertices,
+// bit for bit, whichever level makes them (TerrainFinePosition less the deformation at the same fine unit). The detail
+// levels appear only around the deformation, down to the finest there.
+// The deformation's pyramid made again over the cells that changed equals the one made whole (TerrainScene keeps it
+// so while bodies press the ground).
+TEST(Terrain_DeformationPyramidUpdatesInPlace)
+{
+    constexpr u32 kSide = 64;
+    std::vector<float> whole(renderer::TerrainDetailField::PyramidSize(kSide), 0.0f);
+    std::vector<float> kept = whole;
+    u32 seed = 12345u;
+    const auto next = [&seed]()
+    {
+        seed = seed * 1664525u + 1013904223u;
+        return seed >> 8;
+    };
+    for (int round = 0; round < 40; ++round)
+    {
+        // A box of cells changes: some deeper, some back to zero (a window that left them).
+        const u32 x0 = next() % kSide;
+        const u32 z0 = next() % kSide;
+        const u32 x1 = std::min(kSide - 1, x0 + next() % 9);
+        const u32 z1 = std::min(kSide - 1, z0 + next() % 9);
+        for (u32 z = z0; z <= z1; ++z)
+        {
+            for (u32 x = x0; x <= x1; ++x)
+            {
+                const float v = (next() % 3 == 0) ? 0.0f : float(next() % 1000) * 1e-4f;
+                whole[size_t(z) * kSide + x] = v;
+                kept[size_t(z) * kSide + x] = v;
+            }
+        }
+        renderer::TerrainDetailField::BuildPyramid(whole, kSide);
+        renderer::TerrainDetailField::BuildPyramid(kept, kSide, x0, z0, x1, z1);
+        EXPECT(whole == kept);
+    }
+}
+
+TEST(Terrain_DetailCutsAreRestrictedAndWatertight)
+{
+    const std::shared_ptr<const renderer::Terrain> terrain = SmallTerrain(4);
+    const renderer::Terrain& t = *terrain;
+    renderer::TerrainDetailField field(t, kDetail);
+    const TestDeformation d = MakeTestDeformation(40, 52);
+    field.SetDeformation({.pyramid = d.pyramid, .x0 = d.x0, .z0 = d.z0, .side = d.side});
+    // A camera standing over the prints.
+    const renderer::Terrain::Desc& desc = t.GetDesc();
+    const float fine = desc.spacing / float(1u << gpu::kTerrainFineShift);
+    const float px = desc.originX + float((d.x0 + d.ci0) * i32(kCellUnits)) * fine;
+    const float pz = desc.originZ + float((d.z0 + d.cj0) * i32(kCellUnits)) * fine;
+    const float3 eye(px - 1.0f, t.HeightAt(px - 1.0f, pz - 1.0f) + 1.7f, pz - 1.0f);
+    renderer::TerrainCut cut;
+    cut.Select(field, View(eye, float3(1.0f, -0.8f, 1.0f), 1.0f),
+               [](const renderer::TerrainNode&, bool) { return true; });
+    const std::vector<renderer::TerrainNode>& nodes = cut.Nodes();
+    const u32 finest = field.NodesPerSide(0);
+    std::vector<i32> owner(size_t(finest) * finest, -1);
+    u32 detailNodes = 0;
+    u32 finestNodes = 0;
+    for (size_t k = 0; k < nodes.size(); ++k)
+    {
+        const renderer::TerrainNode& n = nodes[k];
+        for (u32 z = n.z << n.level; z < (n.z + 1) << n.level; ++z)
+        {
+            for (u32 x = n.x << n.level; x < (n.x + 1) << n.level; ++x)
+            {
+                EXPECT(owner[size_t(z) * finest + x] == -1);
+                owner[size_t(z) * finest + x] = i32(k);
+            }
+        }
+        if (n.level < kDetail)
+        {
+            ++detailNodes;
+            finestNodes += n.level == 0 ? 1u : 0u;
+            // Within two nodes of the heightfield's level 0 of the prints.
+            const renderer::TerrainNode a = field.Ancestor(n, kDetail);
+            const i32 printX = (d.x0 + d.ci0) * i32(kCellUnits) / i32(kGrid << gpu::kTerrainFineShift);
+            const i32 printZ = (d.z0 + d.cj0) * i32(kCellUnits) / i32(kGrid << gpu::kTerrainFineShift);
+            EXPECT(std::abs(i32(a.x) - printX) <= 2 && std::abs(i32(a.z) - printZ) <= 2);
+        }
+    }
+    EXPECT(std::ranges::find(owner, -1) == owner.end());
+    std::fprintf(stderr, "  %zu nodes, %u of the detail levels, %u of the finest\n", nodes.size(), detailNodes,
+                 finestNodes);
+    EXPECT(finestNodes > 0 && detailNodes < 2000);
+
+    // Every node's vertices, from fine units.
+    std::vector<std::vector<float3>> vertices(nodes.size());
+    std::vector<std::array<std::set<Segment>, 4>> sides(nodes.size());
+    for (size_t k = 0; k < nodes.size(); ++k)
+    {
+        const renderer::TerrainNode& n = nodes[k];
+        for (u32 v = 0; v < gpu::kTerrainNodeVertices; ++v)
+        {
+            const u32 fx = field.NodeFineX(n) + (v % (kGrid + 1)) * field.NodeStep(n.level);
+            const u32 fz = field.NodeFineZ(n) + (v / (kGrid + 1)) * field.NodeStep(n.level);
+            float3 p = renderer::TerrainFinePosition(t, fx, fz);
+            p.y -= d.At(fx, fz);
+            vertices[k].push_back(p);
+        }
+        for (u32 side = 0; side < 4; ++side)
+        {
+            sides[k][side] = SideEdges(vertices[k], n.mask, side);
+        }
+    }
+    u32 stitched = 0;
+    for (size_t k = 0; k < nodes.size(); ++k)
+    {
+        const renderer::TerrainNode& n = nodes[k];
+        for (u32 side = 0; side < 4; ++side)
+        {
+            const u32 lo = (side < 2 ? n.z : n.x) << n.level;
+            const u32 hi = ((side < 2 ? n.z : n.x) + 1) << n.level;
+            const i64 across = side == 0 || side == 2 ? (i64((side < 2 ? n.x : n.z)) << n.level) - 1
+                                                      : i64((side < 2 ? n.x : n.z) + 1) << n.level;
+            if (across < 0 || across >= i64(finest))
+            {
+                EXPECT(((n.mask >> side) & 1u) == 0u);
+                continue;
+            }
+            std::set<size_t> neighbours;
+            for (u32 c = lo; c < hi; ++c)
+            {
+                const u32 x = side < 2 ? u32(across) : c;
+                const u32 z = side < 2 ? c : u32(across);
+                neighbours.insert(size_t(owner[size_t(z) * finest + x]));
+            }
+            std::set<Segment> theirs;
+            bool coarser = false;
+            for (size_t m : neighbours)
+            {
+                const renderer::TerrainNode& o = nodes[m];
+                EXPECT(std::abs(i32(o.level) - i32(n.level)) <= 1);
+                coarser = coarser || o.level > n.level;
+                for (const Segment& s : sides[m][side ^ 1u])
+                {
+                    float a[6];
+                    std::memcpy(a, s.data(), sizeof(a));
+                    const float along0 = side < 2 ? a[2] : a[0];
+                    const float along1 = side < 2 ? a[5] : a[3];
+                    const float first = side < 2 ? vertices[k][0].z : vertices[k][0].x;
+                    const float last = side < 2 ? vertices[k][80].z : vertices[k][80].x;
+                    if (std::min(along0, along1) >= first && std::max(along0, along1) <= last)
+                    {
+                        theirs.insert(s);
+                    }
+                }
+            }
+            EXPECT(((n.mask >> side) & 1u) == (coarser ? 1u : 0u));
+            stitched += coarser ? 1u : 0u;
+            EXPECT(sides[k][side] == theirs);
+        }
+    }
+    EXPECT(stitched > 0);
+    // Without the deformation the same view stays on the heightfield's levels.
+    field.SetDeformation({});
+    cut.Select(field, View(eye, float3(1.0f, -0.8f, 1.0f), 1.0f),
+               [](const renderer::TerrainNode&, bool) { return true; });
+    for (const renderer::TerrainNode& n : cut.Nodes())
+    {
+        EXPECT(n.level >= kDetail);
+    }
+}
+
+// The deformation's passes on the Null device: the first frame clears the whole map (Terrain.DeformClear), a still
+// camera clears nothing more, a camera that moves its window (4 m steps) clears the strips it uncovers; the detail
+// levels and the map exist with a virtual texture only, and not when switched off. High above the ground the walker
+// presses nothing; on it, its region is pressed (Terrain.Deform), counts as deformed until a readback holds what it
+// pressed (the detail levels enter there) and the nodes over it are made again in place every frame it walks.
+TEST(Terrain_DeformationPassesOnNull)
+{
+    for (const bool on : {true, false})
+    {
+        Headless h({"pathtracer"}, 320, 180);
+        renderer::SceneDesc desc = TexturedPatch();
+        desc.dynamics.walker = true;
+        renderer::AddBalls(desc, 2);
+        renderer::TerrainSettings settings;
+        settings.vtResolution = 256;
+        settings.vtLevels = 6;
+        settings.vtTexel = 1.0f / 16.0f;
+        settings.deformation = on;
+        h.scene = std::make_unique<renderer::Scene>(*h.device, std::move(desc), renderer::ClusterSettings{}, settings);
+        h.camera = h.scene->Desc().camera;
+        renderer::FrameResult frame = h.Frame();
+        EXPECT(frame.validationErrors.empty());
+        renderer::TerrainStats s = h.scene->GetTerrainStats();
+        EXPECT(TerrainHasPass(frame.graphText, "Terrain.DeformClear") == on);
+        EXPECT(!TerrainHasPass(frame.graphText, "Terrain.Deform"));
+        EXPECT(s.detailLevels == (on ? kDetail : 0u));
+        EXPECT(s.deformationBytes == (on ? 2048ull * 2048 * 4 + 256ull * 256 * 4 : 0ull));
+        EXPECT(s.clearedTiles == (on ? 256u * 256u : 0u) && s.detailNodes == 0);
+        for (int still = 0; still < 3; ++still)
+        {
+            frame = h.Frame();
+            EXPECT(frame.validationErrors.empty());
+            EXPECT(!TerrainHasPass(frame.graphText, "Terrain.DeformClear"));
+            EXPECT(!TerrainHasPass(frame.graphText, "Terrain.Deform"));
+        }
+        h.camera.position += h.camera.Right() * 5.0f;
+        frame = h.Frame();
+        EXPECT(frame.validationErrors.empty());
+        s = h.scene->GetTerrainStats();
+        EXPECT(TerrainHasPass(frame.graphText, "Terrain.DeformClear") == on);
+        // Strips of 4 m steps (128 fine units, 16 tiles) along the window's sides.
+        EXPECT(!on || (s.clearedTiles >= 256u * 16u && s.clearedTiles < 256u * 256u));
+
+        // Down on the ground: the walker's region.
+        const renderer::Terrain& terrain = *h.scene->Desc().terrain;
+        h.camera.position = terrain.Drop(h.camera.position + h.camera.Forward() * 60.0f, 1.7f);
+        u32 remade = 0;
+        for (int walk = 0; walk < 4; ++walk)
+        {
+            h.camera.position = terrain.Drop(h.camera.position + h.camera.Forward() * 0.3f, 1.7f);
+            frame = h.Frame();
+            EXPECT(frame.validationErrors.empty());
+            s = h.scene->GetTerrainStats();
+            EXPECT(TerrainHasPass(frame.graphText, "Terrain.Deform") == on);
+            EXPECT(!on || (s.deformTiles > 0 && s.detailNodes > 0));
+            EXPECT(on || s.detailNodes == 0);
+            remade += s.remade;
+        }
+        std::fprintf(stderr, "  walking: %u detail nodes, %u nodes made again\n", s.detailNodes, remade);
+        EXPECT(!on || remade > 0);
+    }
+}

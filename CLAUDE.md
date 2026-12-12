@@ -72,8 +72,11 @@ docs/architecture.md. Do not name or reference other game engines anywhere in th
   pick the one that stresses the change, e.g. `veach_mis` for MIS / light sampling, `many_lights` for light
   selection (light tree: `--set pathtracer.lightTreeBounces=N`, docs/architecture.md §8.6),
   `sunset` for the physical sky (`--sun ELEVATION,AZIMUTH` gives any scene that sky, §8.9),
-  `cumulus` for volumetric clouds (`--clouds COVERAGE[,BOTTOM,TOP[,WIND[,HEADING]]]` adds them to
-  any scene, `--cirrus COVERAGE[,ALTITUDE[,DEPTH]]` the high cirrus over them, §8.10; in real time
+  `cumulus` for volumetric clouds (`--clouds COVERAGE[,BOTTOM,TOP[,WIND[,HEADING[,TOWERING]]]]` adds them to
+  any scene, TOWERING the share of the largest that grow into congestus, 0.3 by default, 0 in `cumulus`;
+  `--cirrus COVERAGE[,ALTITUDE[,DEPTH]]` the high cirrus over them, §8.10; the editor gives every scene under the
+  physical sky clouds, `aireditor --no-clouds` none; render real time, `--set pathtracer.accumulate=0`, to see them as
+  the editor does: an accumulated frame through dlss turned them into grain; in real time
   they are ray marched into maps, `--set pathtracer.cloudMarch=0|1|2`, and drift with the wind,
   `pathtracer.cloudTime` / `cloudWindStep`, §8.19),
   `smoke` for volumes (`--volume FILE.vdb|plume[,EXTINCTION,ALBEDO,G] --volume-at X,Y,Z,SIZE` puts
@@ -104,8 +107,11 @@ docs/architecture.md. Do not name or reference other game engines anywhere in th
   the report's `terrain` has the cut (nodes per level, made, restitched), pages, pools and baked tiles; debug views
   18 - 20 show its clusters, levels and triangles. A move of the render origin moves only its instance (fly
   `terrain_vista` with `--origin-reach 600`: no rebuild, no sky through the ground), and with `raster=1` it casts into
-  the virtual shadow maps (compare with `rasterShadows=0`). Place things with `Terrain::HeightAt` / `NormalAt` /
-  `Drop`. Cut or template changes keep `Terrain_*` green (watertight cuts bit for bit across levels, monotone errors);
+  the virtual shadow maps (compare with `rasterShadows=0`). Bodies press it (snow, mud; §8.30 "Deformation"):
+  `terrain_snow` / `terrain_mud` with `--walker-path 94.34,29.83,2.06,101.38,29.83,5.86,1.4,10` (a still camera watches
+  the prints; the report's `terrain.deformation`), `--terrain-detail off` to compare; the detail levels below the
+  samples (debug view 19: magenta) appear only where it is deformed and stay watertight (`Terrain_Detail*`). Place
+  things with `Terrain::HeightAt` / `NormalAt` / `Drop`. Cut or template changes keep `Terrain_*` green (watertight cuts bit for bit across levels, monotone errors);
   the world and its layers must make the same bits everywhere (no `std::pow` / `sin` / `log`: `PortableMath.h`), and a
   change to them shows as a new hash in `Terrain_ProceduralWorldIsTheSameEverywhere` (check it, then take it). Judge
   the layers up close against photographs (`--camera` takes degrees).
@@ -299,7 +305,28 @@ docs/architecture.md. Do not name or reference other game engines anywhere in th
   first 16 frames after a start against the converged mean (within a few percent: the walks go on past cells the cache
   has not learned), a moving camera's frames against the kernel's whole paths on the same path and its held end against
   a still camera at its `finalCamera` (`--camera-motion`, also after a still start), and Trace + WaterBranch +
-  WaterRefract with `--profile`.
+  WaterRefract with `--profile`. Ripples on still water (`Material::ripples`, `Ripples.hlsli`; Zorah's ponds, which are
+  no medium), made after photographs of pools and ponds (§8.37 lists them): one set of the wind's waves of 5 - 50 cm,
+  whole in drifting gust patches (cat's paws: `RipplePatch`, noise) and a fifth of them between, bend the normal, and
+  the footprint's share of them widens the lobe; their clock holds while accumulating, as
+  the reference's (which takes `--wind` for them): compare accumulated images with it, still them with `--set
+  pathtracer.ripples=0`, count the sparkles of a camera moving low over Zorah's pond (single pixels that come and go)
+  with and without, judge their motion by a still camera's frames through the editor's chain (how much the pond changes
+  from frame to frame: a lattice of longer waves sliding over all of it looked too fast) and their look beside the
+  photographs (a uniform grain under rounded patches, perfect mirrors between, looked unnatural; centimetre ripples over
+  a metre-long swell, two scales apart, looked too fine and too coarse at once).
+- Fog (docs/architecture.md §8.38): a height fog, local boxes and ellipsoids, and fluids (§8.39), `SceneDesc::fog`;
+  `aircli render --fog DENSITY[,HEIGHT[,FALLOFF[,ALBEDO[,ANISOTROPY[,NOISE]]]]] --fog-volume X,Y,Z,SX,SY,SZ[,DENSITY
+  [,EDGE[,box|ellipsoid[,YAW]]]] --fluid X,Y,Z,SX,SY,SZ[,RESOLUTION[,INITIAL]] --fluid-source X,Y,Z[,RADIUS[,RATE[,HEAT
+  [,VX,VY,VZ]]]]`; test scenes `forest_fog` (god rays through the canopy), `fog_lamps` (lanterns in fog), `fog_fluid`
+  (ground fog the walker stirs: `--walker-path` as on terrain_snow). `pathtracer.fog`: 1 tracks it accumulating (the
+  volume kernel's delta and ratio tracking, also `aircli reference`) and lights it in froxels in real time
+  (`PathTracer.Fog*`: the sun's visibility per froxel is the god rays, one light group's shadow ray, the sky's
+  openness; history over `fogHistory` frames, `fogRate`), 2 froxels always, 3 tracked always. Validate the froxels
+  against tracking: an accumulated `fog=2` image against an accumulated `fog=3` one (same scene and camera), and the
+  tracked image against `aircli reference`; the CPU checks are `Fog_*`. Judge the froxels' history by a moving camera
+  (`--camera-motion`) against a still one at its `finalCamera`, and their cost with `--profile` (`PathTracer.Fog*`,
+  `Fluid.*`).
 - Probe GI (docs/architecture.md §8.21): indirect light without ray tracing (voxel cascades, screen
   probes, a world-space radiance cache): `--features pathtracer,probe_gi,taa,tonemap --set
   pathtracer.accumulate=0` (nrd before taa denoises the direct light). Compare `--set probe_gi.view=1`
@@ -353,18 +380,25 @@ docs/architecture.md. Do not name or reference other game engines anywhere in th
   A still camera's frames are rate 1's; judge a moving camera's against `indirectRate=1` (after a stop, and through the
   depth-reprojected frames of the same path, where rate 2's noise must not crawl in patches).
   Without Ray Reconstruction (nrd, taa alone) the GI's samples are resampled across frames and pixels (ReSTIR GI,
-  `indirectReuse`: 1, the default, stands aside under dlss, whose graph and shaders stay those without it; it runs
-  only where every pixel traces: at rest under the automatic rate, every frame at `indirectRate=1`): keep it unbiased
-  by accumulating it (`indirectReuse=2 --set pathtracer.hybridIndirect=2 --set pathtracer.accumulate=1`, 2000 frames)
-  against `indirectReuse=0`, 16 x 16 block by block (a weight that misses a domain, or a pixel without a sample of its
-  own, loses light in some regions only), a moving camera's last frame at `indirectRate=1` against the reference at
-  its `finalCamera`, and judge its noise through `pathtracer,nrd,taa,exposure,tonemap` and
-  `pathtracer,taa,exposure,tonemap` (flicker, trails after a stop).
+  `indirectReuse`: 1, the default, stands aside under dlss, whose graph and shaders stay those without it; by default
+  at half the resolution, `indirectReuseHalf`: a GI ray per 2 x 2 pixels, resampled at the traced texels and resolved
+  at every pixel's surface, at rest and moving; at the full resolution it runs only where every pixel traces: at rest
+  under the automatic rate, every frame at `indirectRate=1`; `indirectReuseVisibility` 0 / 1 / 2: visibility marched
+  on the screen / a ray for the spatial partner / every test a ray): keep it unbiased by accumulating it
+  (`indirectReuse=2 --set pathtracer.hybridIndirect=2 --set pathtracer.accumulate=1`, 2000 frames) against
+  `indirectReuse=0`, 16 x 16 block by block (a weight that misses a domain, or a pixel without a sample of its own,
+  loses light in some regions only: half the resolution's resolve loses the near field, canopies 5 - 10%), a moving
+  camera's last frame at `indirectRate=1` against the reference at its `finalCamera`, and judge its noise through
+  `pathtracer,nrd,taa,exposure,tonemap` and `pathtracer,taa,exposure,tonemap` (flicker, trails after a stop; at half
+  the resolution NRD accumulates twice as long, `slots::kSignalSampleRate`, and `indirectReuseOutliers` empties a
+  block's outlier reservoirs, which NRD widened into squares after a disocclusion). The cache's young cells trace rays
+  of their own (`indirectCacheRays`, `indirectCacheYoung`; §8.35).
   Judge its cost by the frame: on the compute queue (`indirectAsync=1`) the passes' times looked alike, but the
   hand-overs left the GPU idle (the GI waits for the kernel, the reflections for the GI).
 - Real-time denoising (docs/architecture.md §8.14): two alternatives, never combined:
-  `pathtracer,dlss,tonemap` (DLSS Ray Reconstruction denoises, anti-aliases and upscales; the editor's
-  default, `--no-dlss` or a GPU without it falls back) and `pathtracer,nrd,taa,tonemap` (NRD on the
+  `pathtracer,dlss,tonemap` (DLSS Ray Reconstruction denoises, anti-aliases and upscales, and moves the reflections'
+  history by the specular rays' lengths, `dlss.hitDistance`; the editor's default, `--no-dlss` or a GPU without it
+  falls back) and `pathtracer,nrd,taa,tonemap` (NRD on the
   surfaces' indirect light split by lobe, TAA for edges and the direct light; nrd needs D3D12). Indirect light added at the
   first surface must also add its lobe split to `kDiffuseSignal` / `kSpecularSignal` (as ReSTIR GI
   does), or NRD leaves it noisy. Direct light: only the diffuse part of the emissive triangles' goes to

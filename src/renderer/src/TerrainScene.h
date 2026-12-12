@@ -23,7 +23,14 @@
 //   4. The virtual texture: each clipmap level's window follows the camera (in steps of kVtSnap texels), and
 //      TerrainBake.hlsl bakes the tiles it uncovers from the material layers, a level at a time and only whole (its
 //      window moves in the frame its tiles are baked), up to TerrainSettings::bakeTilesPerFrame a frame.
-//   5. Terrain.Ready, in frames that wrote anything: the resources back in the states the features read them in, and
+//   5. Deformation (with a virtual texture and the dynamics' bodies): the deformation map's window follows the camera
+//      (Terrain.DeformClear zeroes what it uncovers), Terrain.Deform presses the ground the bodies stand on within the
+//      regions the dynamics name (TerrainStampRegion: around the walker and the balls), before the vertices, and the
+//      cut's nodes over those regions (or over deformed cells the window left) are made again in place: their
+//      vertices, their CLAS, the BLAS (every node over a changed fine unit, so that neighbours still share their
+//      edges). The cells' depths come back a few frames later (Terrain.DeformReadback) for the cut's errors
+//      (TerrainDetailField), the regions counting as deformed until then.
+//   6. Terrain.Ready, in frames that wrote anything: the resources back in the states the features read them in, and
 //      the TLAS's token (slots::kSceneTlasBuilt) written, so that the compute queue's tracers (which read the terrain
 //      untracked, through its instance) wait for these passes also in frames that build no TLAS.
 //
@@ -96,6 +103,14 @@ public:
     {
         rdg::BufferRef instances;
         rdg::BufferRef tlasToken;
+        // The dynamics' bodies after this frame's steps (none: no deformation this frame): the colliders (the walker's
+        // feet first, `walkerFeet` of them), the balls, and where they may press the ground (x, z boxes: min x, min z,
+        // max x, max z, relative to the render origin): the deformation stays within them.
+        rdg::BufferRef colliders;
+        rdg::BufferRef balls;
+        u32 walkerFeet = 0;
+        u32 ballCount = 0;
+        std::span<const hlsl::float4> stampRegions;
     };
     // The terrain's passes alone: its cluster BLAS when this frame built it again (a TLAS built after them must
     // declare reading it, Access::AccelStructRead), else an invalid ref. A TLAS must be built after them also when
@@ -118,14 +133,27 @@ private:
     {
         LazyComputePipeline vertices;
         LazyComputePipeline bake;
+        LazyComputePipeline deform;
         bool loaded = false;
     };
+    // The deformation (none without a virtual texture: nothing says how deep the ground gives).
+    void CreateDeformation();
+    // Its window for this camera (the tiles it uncovers to clear, the deformed cells it leaves to make again), the
+    // depths read back, the regions to press (their tiles, their cells counted as deformed until a readback holds them)
+    // and the cells' depths the cut's errors see.
+    void PlanDeformation(const FrameContext& context, const Handover& handover);
+    void ReadDeformation();
+    // The fine units of the heightfield at x (description's coordinates), rounded down.
+    i64 FineUnit(double x, double origin) const;
     void LoadPipelines(const std::filesystem::path& shaderRoot);
     gpu::ClusterTraversalConstants MakeView(const FrameContext& context, float lodScale) const;
     // The camera in the description's coordinates (the terrain's), from the GPU's relative to the render origin.
     WorldPosition CameraPosition(const FrameContext& context) const;
     // The page holding node (level, x, z)'s samples (mip `level`), and the node's first sample in it.
+    // (Levels of the detail field: the detail levels read their level-0 ancestor's page.)
     u32 NodePage(u32 level, u32 x, u32 z) const;
+    // The node's job for TerrainVertices.hlsl.
+    gpu::TerrainVertexJob MakeJob(const TerrainNode& n, u32 slot) const;
     // Makes page `id` resident for this frame: already, or uploaded now when this frame's budget allows (or
     // `forced`) and the pool has room (a page no node used this frame makes way). False when it could not.
     bool EnsurePage(u32 id, bool forced);
@@ -181,12 +209,55 @@ private:
     u64 mPagesVersion = 0;
 
     TerrainCut mCut;
+    // The heightfield's quadtree with its detail levels (what the cut selects from).
+    std::unique_ptr<TerrainDetailField> mField;
+
+    // The deformation: the map (fine units, wrapping) and its cells' record of depths on the GPU, read back a few
+    // frames later; on the CPU, per cell of the window (wrapping) its depth read back and the frame until which a
+    // region counts it as deformed, and what the cut's errors see (TerrainDetailField::Deformation: in the window's
+    // order, with its pyramid).
+    rhi::TextureHandle mDeformMap;
+    rhi::BufferHandle mDeformCells;
+    using CellBox = std::array<i32, 4>; // cells (fine units / kTerrainDeformCellUnits), inclusive: x0, z0, x1, z1
+    struct DeformReadback
+    {
+        rhi::BufferHandle buffer;
+        u64 frame = ~0ull;
+        std::vector<CellBox> boxes; // the cells pressed that frame: all that may have changed in it
+    };
+    struct PendingCells
+    {
+        u64 until = 0; // the last frame they count as pressed to the deepest
+        CellBox box;
+    };
+    std::vector<DeformReadback> mDeformReadbacks;
+    u32 mDeformResolution = 0; // fine units a side (0: no deformation)
+    u32 mCellSide = 0;
+    i32 mWindowX = 0; // fine units
+    i32 mWindowZ = 0;
+    bool mWindowSet = false;
+    std::vector<float> mCellDepth;
+    std::vector<u64> mCellPending;
+    std::vector<float> mFieldCells;          // the cells as the cut sees them, in the window's order, and their pyramid
+    std::vector<CellBox> mFieldChanged;      // this frame: the cells whose value there may have changed
+    std::vector<CellBox> mStampedCells;      // this frame's regions' cells
+    std::vector<PendingCells> mPendingCells; // the regions' cells until a readback holds them
+    u32 mDeformedCells = 0;
+    float mDeepest = 0.0f;
+    gpu::TerrainDeformHeader mDeformHeader{};
+    bool mDeformHeaderDirty = false;
+    bool mDeformWritten = false; // this frame's passes change the map: its cells are read back
+    std::vector<u32> mClearTiles;
+    std::vector<u32> mStampTiles;
+    std::vector<std::array<i64, 4>> mRemadeBoxes; // fine units, inclusive: the cut's nodes over them are made again
+    bool mRemadeCarry = false;                    // a cut that did not fit left them to the next
 
     // A frame's work, kept from frame to frame (cleared, never freed).
     std::vector<u32> mUploads; // pages
     std::vector<TerrainNode> mEntering;
     std::vector<u32> mEnteringCover; // per entering node, the level of what it replaces (TerrainSlotWord's change)
     std::vector<gpu::TerrainVertexJob> mJobs;
+    std::vector<u32> mRemade; // slots made again in place
     u32 mNewNodesAllowed = 0;
     u32 mNodesAllowed = 0;
     bool mNodesWanted = false;

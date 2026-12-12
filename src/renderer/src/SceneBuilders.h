@@ -64,6 +64,8 @@ SceneDesc MakeTerrainVista();
 SceneDesc MakeTerrainBoulders();
 SceneDesc MakeTerrainPatch();
 SceneDesc MakeTerrainPatchMesh();
+SceneDesc MakeTerrainSnow();
+SceneDesc MakeTerrainMud();
 // The vegetation's (VegetationScene.cpp, docs/architecture.md §8.31).
 SceneDesc MakeForest();
 SceneDesc MakeForestMesh();
@@ -73,6 +75,10 @@ SceneDesc MakeTerrainForestVista();
 // The forest of terrain_forest on scene.terrain (VegetationScene.cpp), its plants on ground above `shore` metres (a
 // sea's beaches stay bare); without the vegetation assets, none.
 void AddTerrainForest(SceneDesc& scene, float shore);
+// The fog's (FogScenes.cpp, docs/architecture.md §8.38).
+SceneDesc MakeForestFog();
+SceneDesc MakeFogLamps();
+SceneDesc MakeFogFluid();
 // The sea's scenes (OceanScenes.cpp, docs/architecture.md §8.36).
 SceneDesc MakeOcean();
 SceneDesc MakeOceanVista();

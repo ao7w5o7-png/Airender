@@ -52,7 +52,8 @@ u32 FormatBytesPerPixel(Format format)
     case Format::R8_UNORM:
     case Format::R8_UINT: return 1;
     case Format::RG8_UNORM:
-    case Format::R16_FLOAT: return 2;
+    case Format::R16_FLOAT:
+    case Format::R16_UINT: return 2;
     case Format::RGBA8_UNORM:
     case Format::RGBA8_SRGB:
     case Format::BGRA8_UNORM:
@@ -110,6 +111,7 @@ const char* ToString(Format format)
         AIR_FORMAT_CASE(D32_FLOAT)
         AIR_FORMAT_CASE(D24_UNORM_S8_UINT)
         AIR_FORMAT_CASE(R8_UINT)
+        AIR_FORMAT_CASE(R16_UINT)
 #undef AIR_FORMAT_CASE
     }
     return "?";

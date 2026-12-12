@@ -144,6 +144,35 @@ struct CloudMarchSettings
     bool operator==(const CloudMarchSettings&) const = default;
 };
 
+// The fog (docs/architecture.md §8.38, renderer/Fog.h): how the scene's fog media are rendered. Tracked, they are media
+// the volume kernel's paths scatter in (the reference: every order, every light); in froxels (src/FroxelFog.h) their
+// single scattering is lit per froxel (the sun through traced visibility: god rays; the sky through traced openness;
+// the brightest light groups through shadow rays), kept over frames, and laid over the frame by PathTracer.Resolve.
+inline constexpr u32 kFogOff = 0;
+inline constexpr u32 kFogAuto = 1;    // tracked when accumulating, froxels in real time
+inline constexpr u32 kFogFroxels = 2; // froxels always
+inline constexpr u32 kFogTracked = 3; // tracked always (the volume kernel also in real time)
+struct FogSettings
+{
+    u32 mode = kFogAuto;
+    u32 tile = 8;            // pixels of the render size on a froxel's side
+    u32 slices = 128;        // froxels along a column, growing with the depth
+    float nearDepth = 1.0f;  // metres: the slices' scale near the camera (slice s ends at near (ratio^(s / n) - 1))
+    float distance = 200.0f; // metres of view depth the froxels reach; beyond, the layer in closed form
+    // A froxel traces its rays (the sun's visibility, the sky's openness, a light group's shadow) every rate-th frame,
+    // in turn, and keeps them over at most `history` traced frames (accumulating: every frame, a running mean).
+    u32 rate = 4;
+    u32 history = 16;
+    u32 lights = 8;            // light groups the froxels weigh (the brightest at the camera), at most 16
+    float groundAlbedo = 0.2f; // the ground's albedo, for the light it sends up into the fog
+    // The higher orders of scattering, as a share of the single scattering's light times the albedo and how dense the
+    // fog is around a froxel (its optical depth over 10 m): measured against the tracked fog (docs/architecture.md
+    // §8.38).
+    float multiple = 0.5f;
+
+    bool operator==(const FogSettings&) const = default;
+};
+
 // Clear coats (docs/architecture.md §8.17): how coated materials evaluate the light their coat lets in
 // and out again.
 inline constexpr u32 kCoatModelNeural = 0;      // an MLP trained for the scene's coated materials
@@ -246,6 +275,9 @@ struct PathTracerSettings
     // split by lobe (slots::kDiffuseSignal ...), and, under real-time volumes, guides that describe the
     // volumes where they hide the surfaces with the frame without them (slots::kColorBeforeTransparency).
     bool signals = false;
+    // Set by the feature (not a parameter): a denoiser takes the specular rays' lengths (slots::kSpecularHitDistance),
+    // which the resolve copies from the specular signal (on with it).
+    bool specularHitDistance = false;
     // The first surface's direct light from emissive triangles in the signals too (its NEE and ReSTIR
     // DI's shading, split by lobe), so that the denoiser filters it with the indirect light; the sun's
     // stays out (its sharp shadows washed out). Off: it passes the denoiser, TAA alone smooths it
@@ -305,6 +337,7 @@ struct PathTracerSettings
     HybridIndirectSettings hybridIndirect; // the hybrid's GI and reflections (HybridIndirectSettings.h)
     VolumeMarchSettings volumeMarch;
     CloudMarchSettings cloudMarch;
+    FogSettings fog;
     RasterSettings raster;
     GrassSettings grass;
     HybridSettings hybrid;
@@ -352,6 +385,8 @@ struct PathTracerSettings
     // glitter, which flickers under DLSS. 0.42 of it, without the facet weight (real time leaves it out): every band
     // within 4% of the reference, the open sea's flickering pixels 1.62 times the whole variance's.
     float seaLobe = 0.42f;
+    // ripples: a scale of every material's ripples (renderer::Material::ripples, Ripples.hlsli); 0: still water.
+    float ripples = 1.0f;
     // waterBranchPass: at one sample a pixel without a debug view the water kernel leaves the reflection paths it
     // splits off to a pass of their own (PathTracer.WaterBranch, one thread a path) instead of tracing them after the
     // paths across: a kernel without a second path inlined, faster (docs/architecture.md §8.37), the same estimator.
@@ -373,6 +408,7 @@ class CloudMarcher;
 class PrimaryRaster;
 class Grass;
 class HybridDirect;
+class FroxelFog;
 
 class PathTracer
 {
@@ -427,6 +463,11 @@ public:
     // groups besides the sun.
     bool UsesVolumeMarch() const { return mUsedVolumeMarch; }
     bool UsesCloudMarch() const { return mUsedCloudMarch; }
+    // How the last traced frame rendered the scene's fog: "froxels", "tracked", "" (none), or "off: " and why.
+    const char* GetFogMode() const { return mFogMode; }
+    // Its froxels (zero: none) and the light groups they weighed.
+    u32 GetFogFroxels(u32 axis) const;
+    u32 GetFogLights() const;
     // Whether the last traced frame's indirect light came from the hybrid's passes (HybridIndirectSettings.h), and
     // why not where they were asked for ("" where they ran or were not asked for).
     bool UsesHybridIndirect() const { return mUsedHybridIndirect; }
@@ -453,6 +494,9 @@ public:
 private:
     // Trains (or finds) the neural coat when the scene's coated materials changed.
     void UpdateNeuralCoat(const renderer::GpuScene& scene);
+    // Moves the ripples' clock and the gusts' patches on by the scene's time step (in real time; accumulating, the
+    // water holds still).
+    void AdvanceRipples(const renderer::GpuScene& scene);
 
     rhi::Device& mDevice;
     PathTracerSettings mSettings;
@@ -462,6 +506,7 @@ private:
     u64 mLastSceneVersion = ~0ull;
     u64 mLastGeometryVersion = ~0ull;
     u64 mLastMotionVersion = ~0ull;
+    u64 mLastFluidVersion = ~0ull;
 
     rhi::PipelineHandle mTracePipeline;
     rhi::PipelineHandle mTracePipelineSer; // PathTracerSer.lib (SM 6.9), when the device reorders
@@ -518,6 +563,11 @@ private:
     std::unique_ptr<WaterRefract> mWaterRefract;
     std::unique_ptr<VolumeMarcher> mVolumeMarcher;
     std::unique_ptr<CloudMarcher> mCloudMarcher;
+    std::unique_ptr<FroxelFog> mFroxelFog;
+    const char* mFogMode = "";
+    // How far the wind has carried the fog's noise (metres; real-time frames advance it, accumulation holds it).
+    double mFogTravelX = 0.0;
+    double mFogTravelZ = 0.0;
     std::unique_ptr<PrimaryRaster> mRaster;
     std::unique_ptr<Grass> mGrass;
     std::unique_ptr<HybridDirect> mHybrid;
@@ -535,6 +585,11 @@ private:
 
     u32 mAccumulatedSamples = 0;
     u32 mFrameIndex = 0;
+    // The ripples' clock (seconds, within their period) and how far the wind has blown (metres, within the drift's
+    // wrap, kRippleDriftWrap): Ripples.hlsli.
+    double mRippleTime = 0.0;
+    double mRippleDriftX = 0.0;
+    double mRippleDriftZ = 0.0;
     bool mResetPending = true;
 };
 

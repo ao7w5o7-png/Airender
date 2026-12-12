@@ -87,6 +87,8 @@ struct TerrainLook
     // wet near the sea's level (metres; -1e9: no sea).
     float shoreLine = -1e9f;
     float seaLevel = -1e9f;
+    // After rain (0 - 1): soil takes the grass's place on gentle ground, wet (darker and glossier), as mud.
+    float mud = 0.0f;
     bool operator==(const TerrainLook&) const = default;
 };
 
@@ -170,6 +172,75 @@ private:
     std::vector<std::vector<float>> mMaxY;
     std::vector<std::vector<float>> mRadius;
 };
+
+// The heightfield's quadtree with detail levels below its samples (docs/architecture.md §8.30): levels [0,
+// detailLevels) cover kTerrainGrid quads 2^(level + kTerrainFineShift - detailLevels) fine units a side, their vertices
+// on the finest level's triangles (TerrainFineValue), and level detailLevels + l is the heightfield's level l. The
+// heights alone give the detail levels no error: they are split only where the ground is deformed, with an error of
+// the deformation's depth there halved at each finer level, and over the heightfield's levels the deformation's depth
+// joins their errors. Spheres hold the deformation's reach (kTerrainDeformMax down, a rim up) and nest: a detail
+// level's within its level-0 node's heights, the heightfield's grown by what their detail levels need.
+class TerrainDetailField final : public QuadtreeField
+{
+public:
+    // The deformation's record: per cell (gpu::kTerrainDeformCellUnits fine units a side: a node of level 0) the
+    // largest depth of its fine units, over a square window of `side` cells from cell (x0, z0), as a pyramid of maxima:
+    // level 0 side x side cells in the window's order (cell (x0 + i, z0 + j) at j * side + i), then (side / 2)^2 of
+    // their maxima, ..., 1 (side a power of two).
+    struct Deformation
+    {
+        std::span<const float> pyramid; // empty: nothing is deformed
+        i32 x0 = 0;
+        i32 z0 = 0;
+        u32 side = 0;
+    };
+    // The pyramid's levels from its level 0 (`pyramid`'s first side^2 values, filled): into the rest; or only those
+    // over the cells x0 - x1, z0 - z1 of level 0 (inclusive), which changed.
+    static void BuildPyramid(std::span<float> pyramid, u32 side);
+    static void BuildPyramid(std::span<float> pyramid, u32 side, u32 x0, u32 z0, u32 x1, u32 z1);
+    static size_t PyramidSize(u32 side);
+
+    TerrainDetailField(const Terrain& terrain, u32 detailLevels);
+
+    const Terrain& GetTerrain() const { return mTerrain; }
+    u32 DetailLevels() const { return mDetail; }
+    u32 Levels() const override { return mTerrain.Levels() + mDetail; }
+    float NodeError(u32 level, u32 x, u32 z) const override;
+    void NodeSphere(u32 level, u32 x, u32 z, float3& center, float& radius) const override;
+    TerrainNodeBounds NodeBounds(u32 level, u32 x, u32 z) const;
+    void SetDeformation(const Deformation& deformation) { mDeformation = deformation; }
+    // The largest depth recorded in the cells the node's vertices read (its edges' included).
+    float DeformedDepth(u32 level, u32 x, u32 z) const;
+    // A node's first vertex (fine units of the heightfield), the fine units between its vertices, and the mip of the
+    // height page it reads (the heightfield's level, 0 for the detail levels).
+    u32 NodeFineX(const TerrainNode& n) const
+    {
+        return (n.x * gpu::kTerrainGrid) << (n.level + gpu::kTerrainFineShift - mDetail);
+    }
+    u32 NodeFineZ(const TerrainNode& n) const
+    {
+        return (n.z * gpu::kTerrainGrid) << (n.level + gpu::kTerrainFineShift - mDetail);
+    }
+    u32 NodeStep(u32 level) const { return 1u << (level + gpu::kTerrainFineShift - mDetail); }
+    u32 NodeMip(u32 level) const { return level > mDetail ? level - mDetail : 0u; }
+    // The heightfield's node of level `heightLevel` (>= detailLevels) holding the node.
+    TerrainNode Ancestor(const TerrainNode& n, u32 heightLevel) const
+    {
+        const u32 up = heightLevel - n.level;
+        return {heightLevel - mDetail, n.x >> up, n.z >> up, 0};
+    }
+
+private:
+    const Terrain& mTerrain;
+    u32 mDetail = 0;
+    // Per node of the heightfield's levels, what its sphere grows by to hold its detail levels' (and its children's).
+    std::vector<std::vector<float>> mMargin;
+    Deformation mDeformation;
+};
+
+// The undeformed vertex at fine unit (fx, fz) of the heightfield (TerrainVertices.hlsl's, without the deformation):
+// for tests, which compare the vertices neighbouring nodes share.
+float3 TerrainFinePosition(const Terrain& terrain, u32 fx, u32 fz);
 
 // The triangles of template `mask` (gpu::kTerrainStitch* bits: the sides whose outer vertices are every second one):
 // uint8 indices of a node's vertices (x + 9 z), three per triangle, counter-clockwise seen from above (cross(p1 - p0,

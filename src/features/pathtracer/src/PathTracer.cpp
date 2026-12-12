@@ -8,6 +8,7 @@
 #include "air/renderer/Transfer.h"
 
 #include "CloudMarcher.h"
+#include "FroxelFog.h"
 #include "Grass.h"
 #include "HybridDirect.h"
 #include "PathTracerShared.h"
@@ -24,10 +25,21 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <numbers>
 #include <utility>
 
 namespace air::pt
 {
+namespace gpu
+{
+// The ripples' periods (Ripples.hlsli, shared with the shaders).
+struct RippleConstants
+{
+    // NOLINTBEGIN(readability-identifier-naming)
+#include "air/renderer/shader/Ripples.hlsli"
+    // NOLINTEND(readability-identifier-naming)
+};
+} // namespace gpu
 
 using rhi::Access;
 
@@ -67,7 +79,8 @@ bool SameImage(const PathTracerSettings& a, const PathTracerSettings& b)
            a.textureFilter == b.textureFilter && a.mirrorElsewhere == b.mirrorElsewhere &&
            a.waterSplit == b.waterSplit && a.waterShadows == b.waterShadows && a.waterSunOnce == b.waterSunOnce &&
            a.water == b.water && a.waterRoulette == b.waterRoulette && a.waterBody == b.waterBody &&
-           a.seaLobe == b.seaLobe && a.hybrid == b.hybrid && a.hybridIndirect == b.hybridIndirect;
+           a.seaLobe == b.seaLobe && a.ripples == b.ripples && a.hybrid == b.hybrid &&
+           a.hybridIndirect == b.hybridIndirect && a.fog == b.fog;
 }
 
 gpu::CameraData ToGpu(const renderer::Camera& camera, float aspect)
@@ -258,6 +271,8 @@ bool PathTracer::Initialize(const std::filesystem::path& shaderDir)
     mVolumeMarcher->Initialize(shaderDir);
     mCloudMarcher = std::make_unique<CloudMarcher>(mDevice);
     mCloudMarcher->Initialize(shaderDir);
+    mFroxelFog = std::make_unique<FroxelFog>(mDevice);
+    mFroxelFog->Initialize(shaderDir);
     mTracedIndirect = std::make_unique<TracedIndirect>(mDevice);
     mTracedIndirect->Initialize(shaderDir);
     mWaterRefract = std::make_unique<WaterRefract>(mDevice);
@@ -281,6 +296,25 @@ bool PathTracer::Initialize(const std::filesystem::path& shaderDir)
            mFrameRing.IsValid();
 }
 
+void PathTracer::AdvanceRipples(const renderer::GpuScene& scene)
+{
+    if (mSettings.accumulate)
+    {
+        return;
+    }
+    // How far the wind has blown (the gusts' patches drift by eighths of it, RipplePatch): the clock wraps where the
+    // waves repeat (whole cycles), the drift where every share of it is whole tiles.
+    const renderer::Wind wind = scene.desc ? scene.desc->dynamics.wind : renderer::Wind{};
+    const double step = std::clamp(double(scene.timeStep), 0.0, 0.05);
+    const double heading = double(wind.heading) * (std::numbers::pi / 180.0);
+    const double carried = step * double(std::max(wind.speed, 0.0f));
+    mRippleTime = std::fmod(mRippleTime + step, double(gpu::RippleConstants::kRipplePeriod));
+    mRippleDriftX =
+        std::fmod(mRippleDriftX + carried * std::cos(heading), double(gpu::RippleConstants::kRippleDriftWrap));
+    mRippleDriftZ =
+        std::fmod(mRippleDriftZ + carried * std::sin(heading), double(gpu::RippleConstants::kRippleDriftWrap));
+}
+
 bool PathTracer::RadianceCacheUsesLinearAlgebra() const
 {
     return mUsedNrc && mRadianceCache->UsesLinearAlgebra();
@@ -299,6 +333,21 @@ u32 PathTracer::GetHybridIndirectRate() const
 bool PathTracer::UsesHybridIndirectReuse() const
 {
     return mTracedIndirect && mTracedIndirect->Reuses();
+}
+
+u32 PathTracer::GetFogFroxels(u32 axis) const
+{
+    if (!mFroxelFog || std::strcmp(mFogMode, "froxels") != 0)
+    {
+        return 0;
+    }
+    const FroxelFog::Stats& s = mFroxelFog->GetStats();
+    return axis == 0 ? s.gridX : axis == 1 ? s.gridY : s.gridZ;
+}
+
+u32 PathTracer::GetFogLights() const
+{
+    return mFroxelFog && std::strcmp(mFogMode, "froxels") == 0 ? mFroxelFog->GetStats().lights : 0u;
 }
 
 u32 PathTracer::GetVolumeMarchLights() const
@@ -385,9 +434,12 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     // Clustered meshes streaming (their level of detail) and the dynamics moving instances restart an accumulated
     // image, not the reuse of earlier frames (GpuScene::geometryVersion, motionVersion: motion vectors follow them).
     const bool cutChanged = scene.geometryVersion != mLastGeometryVersion;
-    const bool geometryChanged = cutChanged || scene.motionVersion != mLastMotionVersion;
+    // (and the fluids stepping, GpuScene::fluidVersion: the fog they make moved)
+    const bool geometryChanged =
+        cutChanged || scene.motionVersion != mLastMotionVersion || scene.fluidVersion != mLastFluidVersion;
     mLastGeometryVersion = scene.geometryVersion;
     mLastMotionVersion = scene.motionVersion;
+    mLastFluidVersion = scene.fluidVersion;
     if (cameraChanged || historyInvalid || geometryChanged || !mSettings.accumulate)
     {
         ResetAccumulation();
@@ -415,6 +467,7 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     blackboard.SetValue(slots::kHistoryReset, historyInvalid ? 1.0 : 0.0);
     blackboard.SetValue(slots::kOutputIsDisplay, IsDisplayDebugView(mSettings.debugView) ? 1.0 : 0.0);
     blackboard.SetValue(slots::kRealTime, mSettings.accumulate ? 0.0 : 1.0);
+    blackboard.SetValue(slots::kSignalSampleRate, 1.0); // the traced GI's passes say otherwise (below)
 
     // Converged: keep showing the result without tracing more samples.
     const bool trace = !IsConverged();
@@ -435,8 +488,25 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     // Volumes in the scene: ray marched over the surfaces (real-time volumes), or tracked by a kernel of
     // their own. Either way paths do all the work (ReSTIR's first surface and the cache's queries do not
     // know about media).
-    const bool volume = !scene.volumes.empty();
     auto on = [&](u32 mode) { return mode == kReSTIRAlways || (mode == kReSTIRRealTime && !mSettings.accumulate); };
+    const bool gridVolumes = !scene.volumes.empty();
+    const bool marchOn = gridVolumes && on(mSettings.volumeMarch.mode) && mVolumeMarcher->IsAvailable();
+    // The fog (docs/architecture.md §8.38): tracked by the volume kernel (accumulating, the reference; not beside the
+    // real-time volumes' march, whose kernel does not track), else lit in froxels (over the guides' view depth).
+    const u32 fogMode = mSettings.fog.mode;
+    const bool fogScene = !scene.fog.empty() && fogMode != kFogOff;
+    const bool fogTracked = fogScene && !marchOn &&
+                            (fogMode == kFogTracked || (fogMode == kFogAuto && mSettings.accumulate)) &&
+                            !mTraceVolumeDesc.library.bytecode.empty();
+    mFogMode = !fogScene                    ? ""
+               : fogTracked                 ? "tracked"
+               : mSettings.furnace          ? "off: the white furnace"
+               : !mFroxelFog->IsAvailable() ? "off: its shaders, or ray queries"
+               : !mSettings.guides          ? "off: guides=0"
+               : view != gpu::kDebugNone    ? "off: a debug view"
+                                            : "froxels";
+    const bool fogFroxels = std::strcmp(mFogMode, "froxels") == 0 && spp > 0;
+    const bool volume = gridVolumes || fogTracked;
     // The hybrid's GI and reflections (TracedIndirect.h): the kernel computes the first surface's emission and direct
     // light alone (as under another feature's GI), the passes add the rest; in the lit view and their own views. They
     // stand aside where their light would be wrong (volumes, no next event estimation) or counted twice (probe_gi).
@@ -454,7 +524,7 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     {
         mHybridIndirectReason = "";
     }
-    const bool marchWanted = volume && on(mSettings.volumeMarch.mode) && mVolumeMarcher->IsAvailable();
+    const bool marchWanted = marchOn;
     if (marchWanted && !mTracePipelineVolumeShadows.IsValid())
     {
         mTracePipelineVolumeShadows = mDevice.CreateRayTracingPipeline(mTraceVolumeShadowsDesc);
@@ -638,6 +708,7 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
         frame.sky.width = 0;
         frame.sky.height = 0;
         frame.sky.uniformRadiance = luminance > 0.0f ? uniform : hlsl::float3(1.0f);
+        frame.sky.meanRadiance = frame.sky.uniformRadiance;
         frame.sky.sunRadiance = hlsl::float3(0.0f);
         frame.sky.aerialDistance = 0.0f;
         exposure = luminance > 0.0f ? 0.18f / luminance : 0.18f;
@@ -652,7 +723,7 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
         frame.clouds.detailTexture = mDevice.GetBindlessSRV(scene.cloudDetail);
         frame.clouds.majorants = mDevice.GetBindlessSRV(scene.cloudMajorants);
         // The wind: real-time frames advance the clouds' clock, accumulation holds it. The detail
-        // drifts half again as fast as the base and rises, so the fringes billow (Nubis). Offsets wrap
+        // drifts half again as fast as the base and rises, so the fringes billow (Schneider). Offsets wrap
         // to their periods (the tile holds a whole number of detail periods).
         if (!mSettings.accumulate && spp > 0)
         {
@@ -678,7 +749,22 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     frame.cloudEvents = mSettings.cloudEvents;
     frame.volumeEvents = mSettings.volumeEvents;
     frame.volumeCount = u32(scene.volumes.size());
-    frame.volumeTable = volume ? mDevice.GetBindlessSRV(scene.volumeTable) : 0u;
+    frame.volumeTable = gridVolumes ? mDevice.GetBindlessSRV(scene.volumeTable) : 0u;
+    // The fog: its media tracked, or the layer's mean transmittance on the sun's light under the froxels; its noise
+    // drifts with the wind in real time (accumulation holds it) and lies where it is in the world (the render origin
+    // is part of the drift; it wraps every 65 km, where the noise jumps once).
+    if (!mSettings.accumulate && spp > 0)
+    {
+        mFogTravelX += double(scene.fogWind.x) * double(scene.timeStep);
+        mFogTravelZ += double(scene.fogWind.z) * double(scene.timeStep);
+    }
+    {
+        auto wrap = [](double x) { return float(x - 65536.0 * std::round(x / 65536.0)); };
+        frame.fogCount = fogTracked ? u32(scene.fog.size()) : 0u;
+        frame.fogSunLayer = fogFroxels && scene.fog[0].type == air::gpu::kFogLayer ? 1u : 0u;
+        frame.fogTable = frame.fogCount > 0 || frame.fogSunLayer != 0u ? mDevice.GetBindlessSRV(scene.fogTable) : 0u;
+        frame.fogDrift = {wrap(scene.origin.x - mFogTravelX), wrap(scene.origin.y), wrap(scene.origin.z - mFogTravelZ)};
+    }
     frame.textureSets = mDevice.GetBindlessSRV(scene.textureSetTable);
     // Bsdf.hlsli kCoat* (the setting + 1); without a network the neural coat is the approximation.
     frame.coatModel = mSettings.coatModel == kCoatModelNeural && !mNeuralCoat.IsValid()
@@ -750,6 +836,15 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     frame.waterRoulette = mSettings.accumulate ? 4.0f : mSettings.waterRoulette;
     frame.waterBody = mSettings.accumulate ? 0.0f : mSettings.waterBody;
     frame.seaLobe = mSettings.seaLobe;
+    AdvanceRipples(scene);
+    const renderer::Wind wind = scene.desc ? scene.desc->dynamics.wind : renderer::Wind{};
+    const double heading = double(wind.heading) * (std::numbers::pi / 180.0);
+    frame.rippleHeading = {float(std::cos(heading)), float(std::sin(heading))};
+    frame.rippleTime = float(mRippleTime);
+    frame.rippleWind = std::max(wind.speed, 0.0f);
+    frame.rippleDrift = {float(mRippleDriftX), float(mRippleDriftZ)};
+    frame.rippleGusts = std::clamp(wind.gustiness, 0.0f, 1.0f);
+    frame.rippleScale = std::max(mSettings.ripples, 0.0f);
     if (nrc)
     {
         mRadianceCache->BeginFrame(graph, scene, mSettings.nrc, nrcLinearAlgebra, mSettings.width, mSettings.height,
@@ -819,6 +914,15 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     // volumes (slots::kColorBeforeTransparency).
     rdg::TextureRef frameSamples;
     rdg::TextureRef colorBefore;
+    // The fog's froxels for the resolve (FroxelFog.h), and the transmittance it writes them into (scaled: the march's).
+    FroxelFog::Output fogOut;
+    rdg::TextureRef fogDepth;
+    rdg::TextureRef fogTransmittance;
+    bool fogTransmittanceScale = false;
+    // For a denoiser that takes them (slots::kSpecularHitDistance): the specular rays' lengths, which the resolve
+    // copies from the specular signal.
+    rdg::TextureRef hitSignal;
+    rdg::TextureRef specularHitDistance;
     if (spp > 0)
     {
         mResetPending = false;
@@ -870,6 +974,17 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
             specularSignal = make("PathTracer.SpecularSignal");
             blackboard.SetTexture(slots::kDiffuseSignal, diffuseSignal);
             blackboard.SetTexture(slots::kSpecularSignal, specularSignal);
+            if (mSettings.specularHitDistance && view == gpu::kDebugNone)
+            {
+                hitSignal = specularSignal;
+                specularHitDistance = graph.CreateTexture(
+                    {.format = rhi::Format::R16_FLOAT,
+                     .width = width,
+                     .height = height,
+                     .usage = rhi::TextureUsage::UnorderedAccess | rhi::TextureUsage::ShaderResource,
+                     .debugName = "PathTracer.SpecularHitDistance"});
+                blackboard.SetTexture(slots::kSpecularHitDistance, specularHitDistance);
+            }
         }
 
         ReSTIR::TraceOutputs restirOutputs;
@@ -1280,7 +1395,13 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
                                          .clouds = indirect.clouds});
                 indirect.cacheUser = mWaterRefract.get();
             }
-            return mTracedIndirect->AddPasses(graph, mSettings.hybridIndirect, indirect);
+            TracedIndirect::Output output = mTracedIndirect->AddPasses(graph, mSettings.hybridIndirect, indirect);
+            // The reuse's rays per pixel: a quarter at half the resolution (rate 4). Without the reuse, the rates 2
+            // and 4 keep an interleaved history of their own.
+            const u32 rate = mTracedIndirect->GetRate();
+            blackboard.SetValue(slots::kSignalSampleRate,
+                                mTracedIndirect->Reuses() && rate > 1u ? 1.0 / double(rate) : 1.0);
+            return output;
         };
         const auto addHybridOwnLight = [&]()
         {
@@ -1490,6 +1611,64 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
                                       view == gpu::kDebugNone || view == gpu::kDebugIndirect ||
                                           view == gpu::kDebugExternalGi);
         }
+        if (fogFroxels)
+        {
+            FroxelFog::Frame fogFrame;
+            fogFrame.width = width;
+            fogFrame.height = height;
+            fogFrame.scene = {.frameData = constants.frameData,
+                              .frameSlot = constants.frameSlot,
+                              .tlas = constants.tlas,
+                              .instances = constants.instances,
+                              .materials = constants.materials,
+                              .lights = constants.lights,
+                              .instanceLights = constants.instanceLights,
+                              .lightTree = constants.lightTree,
+                              .bsdfLut = constants.bsdfLut,
+                              .skyTable = constants.skyTable};
+            fogFrame.viewDepth = guides.viewDepth;
+            fogFrame.cameraPosition = camera.position;
+            fogFrame.drift = frame.fogDrift;
+            fogFrame.frameIndex = frame.frameIndex;
+            fogFrame.historyValid = !historyInvalid;
+            fogFrame.accumulating = mSettings.accumulate;
+            fogOut = mFroxelFog->AddPasses(graph, scene, mSettings.fog, fogFrame);
+            fogDepth = guides.viewDepth;
+            // A denoiser of the whole frame takes the frame before the fog (as before the volumes), one of the
+            // surfaces alone how much of their light comes through it.
+            if (mSettings.transparencyGuides && !mSettings.accumulate && !colorBefore.IsValid())
+            {
+                frameSamples = accumulation;
+                colorBefore = graph.CreateTexture(
+                    {.format = rhi::Format::RGBA16_FLOAT,
+                     .width = width,
+                     .height = height,
+                     .usage = rhi::TextureUsage::UnorderedAccess | rhi::TextureUsage::ShaderResource,
+                     .debugName = "PathTracer.ColorBeforeFog"});
+                blackboard.SetTexture(slots::kColorBeforeTransparency, colorBefore);
+            }
+            if (signals)
+            {
+                const std::optional<rdg::TextureRef> marched = blackboard.FindTexture(slots::kSurfaceTransmittance);
+                fogTransmittanceScale = marched.has_value();
+                fogTransmittance = marched ? *marched
+                                           : graph.CreateTexture({.format = rhi::Format::R16_FLOAT,
+                                                                  .width = width,
+                                                                  .height = height,
+                                                                  .usage = rhi::TextureUsage::UnorderedAccess |
+                                                                           rhi::TextureUsage::ShaderResource,
+                                                                  .debugName = "PathTracer.SurfaceTransmittance"});
+                blackboard.SetTexture(slots::kSurfaceTransmittance, fogTransmittance);
+            }
+        }
+    }
+
+    if (spp == 0 && mSettings.accumulate && std::strcmp(mFogMode, "froxels") == 0)
+    {
+        // The accumulation is complete and nothing is traced: the last traced frame's froxels over it again.
+        const FroxelFog::Kept kept = mFroxelFog->AddKept(graph, width, height);
+        fogOut = kept.output;
+        fogDepth = kept.viewDepth;
     }
 
     const rhi::PipelineHandle resolvePipeline = mResolvePipeline;
@@ -1505,6 +1684,21 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
                 b.Read(frameSamples, Access::SRVCompute);
                 b.Write(colorBefore, Access::UAVCompute);
             }
+            if (specularHitDistance.IsValid())
+            {
+                b.Read(hitSignal, Access::SRVCompute);
+                b.Write(specularHitDistance, Access::UAVCompute);
+            }
+            if (fogOut.fog.IsValid())
+            {
+                b.Read(fogOut.fog, Access::SRVCompute);
+                b.Read(fogOut.far, Access::SRVCompute);
+                b.Read(fogDepth, Access::SRVCompute);
+                if (fogTransmittance.IsValid())
+                {
+                    b.Write(fogTransmittance, Access::UAVCompute);
+                }
+            }
         },
         [=](rdg::PassContext& ctx)
         {
@@ -1515,6 +1709,16 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
             resolve.output = ctx.UAV(output);
             resolve.surface = colorBefore.IsValid() ? ctx.SRV(frameSamples) : air::gpu::kInvalidIndex;
             resolve.before = colorBefore.IsValid() ? ctx.UAV(colorBefore) : air::gpu::kInvalidIndex;
+            resolve.specularSignal = specularHitDistance.IsValid() ? ctx.SRV(hitSignal) : air::gpu::kInvalidIndex;
+            resolve.specularHitDistance =
+                specularHitDistance.IsValid() ? ctx.UAV(specularHitDistance) : air::gpu::kInvalidIndex;
+            resolve.fog = fogOut.fog.IsValid() ? ctx.SRV(fogOut.fog) : air::gpu::kInvalidIndex;
+            resolve.fogFar = fogOut.fog.IsValid() ? ctx.SRV(fogOut.far) : air::gpu::kInvalidIndex;
+            resolve.fogData = fogOut.data;
+            resolve.fogOffset = fogOut.offset;
+            resolve.fogDepth = fogOut.fog.IsValid() ? ctx.SRV(fogDepth) : air::gpu::kInvalidIndex;
+            resolve.fogTransmittance = fogTransmittance.IsValid() ? ctx.UAV(fogTransmittance) : air::gpu::kInvalidIndex;
+            resolve.fogTransmittanceScale = fogTransmittanceScale ? 1u : 0u;
             ctx.cmd.SetPipeline(resolvePipeline);
             ctx.cmd.PushConstants(&resolve, sizeof(resolve));
             ctx.cmd.Dispatch((width + 7) / 8, (height + 7) / 8, 1);

@@ -117,6 +117,9 @@ public:
                         6);
         mParameters.Add("flipJitter", &mFlipJitter,
                         "Pass the jitter with the wrong sign (diagnostic: a static image then shakes)");
+        mParameters.Add("hitDistance", &mHitDistance,
+                        "Pass the specular rays' lengths, by which RR moves the reflections' history as the mirror "
+                        "images move (off: as the surfaces do)");
     }
 
     ~DlssFeature() override
@@ -204,8 +207,14 @@ public:
         {
             return {};
         }
-        return {slots::kDiffuseAlbedo, slots::kSpecularAlbedo,          slots::kNormalRoughness,  slots::kViewDepth,
-                slots::kMotionVectors, slots::kColorBeforeTransparency, slots::kRayReconstruction};
+        std::vector<std::string_view> consumed = {
+            slots::kDiffuseAlbedo, slots::kSpecularAlbedo,          slots::kNormalRoughness,  slots::kViewDepth,
+            slots::kMotionVectors, slots::kColorBeforeTransparency, slots::kRayReconstruction};
+        if (mHitDistance)
+        {
+            consumed.push_back(slots::kSpecularHitDistance);
+        }
+        return consumed;
     }
 
     void AddPasses(renderer::FrameContext& context) override
@@ -253,10 +262,21 @@ public:
         // Optional: the frame before transparent media were laid over it (the path tracer's real-time
         // volumes), which keeps them from ghosting.
         const auto before = context.blackboard.FindTexture(slots::kColorBeforeTransparency);
+        // Optional: the specular rays' lengths, by which RR moves the reflections' history with the mirror images (a
+        // mirror's reflection moved with its surface flickered while the camera moved).
+        const auto hitDistance = context.blackboard.FindTexture(slots::kSpecularHitDistance);
         struct Inputs
         {
-            rdg::TextureRef color, denoised, diffuse, specular, normals, depth, motion, before;
-        } in{color, denoised, *diffuse, *specular, *normals, *depth, *motion, before ? *before : rdg::TextureRef{}};
+            rdg::TextureRef color, denoised, diffuse, specular, normals, depth, motion, before, hitDistance;
+        } in{color,
+             denoised,
+             *diffuse,
+             *specular,
+             *normals,
+             *depth,
+             *motion,
+             before ? *before : rdg::TextureRef{},
+             hitDistance && mHitDistance ? *hitDistance : rdg::TextureRef{}};
         // The path tracer samples at pixel + 0.5 + jitter; NGX takes the jitter as the shift of the
         // rendered image, which is the opposite. Measured on a static camera: with this sign the
         // output stays within 0.02 px from frame to frame, with the other it moves by up to 0.6 px.
@@ -282,6 +302,10 @@ public:
                 {
                     b.Read(in.before, Access::SRVCompute);
                 }
+                if (in.hitDistance.IsValid())
+                {
+                    b.Read(in.hitDistance, Access::SRVCompute);
+                }
                 b.Write(in.denoised, Access::UAVCompute);
             },
             [this, in, jitterX, jitterY, reset, preset, worldToView, viewToClip](rdg::PassContext& ctx) mutable
@@ -303,6 +327,7 @@ public:
                 eval.pInDepth = resource(in.depth);
                 eval.pInMotionVectors = resource(in.motion);
                 eval.pInColorBeforeTransparency = in.before.IsValid() ? resource(in.before) : nullptr;
+                eval.pInSpecularHitDistance = in.hitDistance.IsValid() ? resource(in.hitDistance) : nullptr;
                 eval.InJitterOffsetX = jitterX;
                 eval.InJitterOffsetY = jitterY;
                 eval.InRenderSubrectDimensions = {mRenderWidth, mRenderHeight};
@@ -429,6 +454,7 @@ private:
     bool mEnabled = true;
     u32 mPreset = 0;
     bool mFlipJitter = false;
+    bool mHitDistance = true;
     bool mFirstFrame = true;
     bool mWarnedMissingGuides = false;
     bool mCreateFailed = false; // guarded by mHandleMutex

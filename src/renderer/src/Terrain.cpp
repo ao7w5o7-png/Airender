@@ -540,4 +540,231 @@ Mesh MakeTerrainMesh(const Terrain& terrain, u32 x0, u32 z0, u32 quads, float uv
     return mesh;
 }
 
+// --- Detail levels ---------------------------------------------------------------------------------------------------
+
+namespace
+{
+
+// How far a rim pushed up beside a print may rise (TerrainDeform.hlsl: a quarter of the depth at most).
+constexpr float kDeformRise = 0.25f * kTerrainDeformMax;
+
+// The radius of a detail level's sphere (its box's half diagonal, grown to hold its children's), its box `side` metres
+// wide and `halfY` high: the detail levels within a node of the heightfield's level 0 share its heights' box (grown by
+// the deformation's reach), so the children's centres lie a quarter of the side away across, none above.
+float DetailRadius(u32 level, float side0, float halfY)
+{
+    float r = 0.0f;
+    for (u32 l = 0; l <= level; ++l)
+    {
+        const float side = side0 * std::ldexp(1.0f, i32(l) - i32(level)); // level `level` is side0 wide
+        const float box = std::sqrt(0.5f * side * side + halfY * halfY);
+        r = l == 0 ? box : std::max(box, 0.25f * side * std::sqrt(2.0f) + r);
+    }
+    return r;
+}
+
+} // namespace
+
+TerrainDetailField::TerrainDetailField(const Terrain& terrain, u32 detailLevels)
+    : mTerrain(terrain), mDetail(std::min(detailLevels, kTerrainMaxDetailLevels))
+{
+    if (mDetail == 0)
+    {
+        return;
+    }
+    // A level-0 node's sphere grows by what it falls short of holding its detail children's; a coarser node's by the
+    // most its children's grew (the spheres nested before: they still do).
+    mMargin.resize(mTerrain.Levels() + 1);
+    const float side0 = float(kTerrainGrid) * mTerrain.GetDesc().spacing;
+    const float dy = 0.5f * (kDeformRise - kTerrainDeformMax); // the detail boxes' centre less the node's
+    const float offset = std::sqrt(2.0f * 0.0625f * side0 * side0 + dy * dy);
+    for (u32 level = 0; level <= mTerrain.Levels(); ++level)
+    {
+        const u32 n = mTerrain.NodesPerSide(level);
+        std::vector<float>& margin = mMargin[level];
+        margin.resize(size_t(n) * n);
+        for (u32 z = 0; z < n; ++z)
+        {
+            for (u32 x = 0; x < n; ++x)
+            {
+                float m = 0.0f;
+                if (level == 0)
+                {
+                    const TerrainNodeBounds b = mTerrain.NodeBounds(0, x, z);
+                    const float halfY = 0.5f * (b.maxY - b.minY) + 0.5f * (kTerrainDeformMax + kDeformRise);
+                    m = std::max(offset + DetailRadius(mDetail - 1, 0.5f * side0, halfY) - b.radius, 0.0f);
+                }
+                else
+                {
+                    const std::vector<float>& below = mMargin[level - 1];
+                    const size_t across = size_t(n) * 2;
+                    const size_t at = size_t(z) * 2 * across + size_t(x) * 2;
+                    m = std::max({below[at], below[at + 1], below[at + across], below[at + across + 1]});
+                }
+                margin[size_t(z) * n + x] = m;
+            }
+        }
+    }
+}
+
+size_t TerrainDetailField::PyramidSize(u32 side)
+{
+    size_t size = 0;
+    for (u32 s = side; s > 0; s /= 2)
+    {
+        size += size_t(s) * s;
+    }
+    return size;
+}
+
+void TerrainDetailField::BuildPyramid(std::span<float> pyramid, u32 side)
+{
+    BuildPyramid(pyramid, side, 0, 0, side - 1, side - 1);
+}
+
+void TerrainDetailField::BuildPyramid(std::span<float> pyramid, u32 side, u32 x0, u32 z0, u32 x1, u32 z1)
+{
+    AIR_CHECK(std::has_single_bit(side) && pyramid.size() >= PyramidSize(side), "a pyramid of {} values for {} cells",
+              pyramid.size(), side);
+    AIR_CHECK(x0 <= x1 && z0 <= z1 && x1 < side && z1 < side, "cells {} - {}, {} - {} of a pyramid of {}", x0, x1, z0,
+              z1, side);
+    size_t from = 0;
+    for (u32 s = side; s > 1; s /= 2)
+    {
+        const size_t to = from + size_t(s) * s;
+        const u32 h = s / 2;
+        x0 /= 2;
+        z0 /= 2;
+        x1 /= 2;
+        z1 /= 2;
+        for (u32 z = z0; z <= z1; ++z)
+        {
+            for (u32 x = x0; x <= x1; ++x)
+            {
+                const size_t at = from + size_t(z) * 2 * s + size_t(x) * 2;
+                pyramid[to + size_t(z) * h + x] =
+                    std::max({pyramid[at], pyramid[at + 1], pyramid[at + s], pyramid[at + s + 1]});
+            }
+        }
+        from = to;
+    }
+}
+
+float TerrainDetailField::DeformedDepth(u32 level, u32 x, u32 z) const
+{
+    const Deformation& d = mDeformation;
+    if (d.pyramid.empty() || d.side == 0)
+    {
+        return 0.0f;
+    }
+    // The cells under the node's vertices, its far edges' included (they read the next cell's fine units there),
+    // relative to the window's first.
+    const TerrainNode n{level, x, z, 0};
+    const i64 span = i64(kTerrainGrid) * NodeStep(level);
+    const i64 cell = kTerrainDeformCellUnits;
+    i64 x0 = i64(NodeFineX(n)) / cell - d.x0;
+    i64 z0 = i64(NodeFineZ(n)) / cell - d.z0;
+    i64 x1 = (i64(NodeFineX(n)) + span) / cell - d.x0;
+    i64 z1 = (i64(NodeFineZ(n)) + span) / cell - d.z0;
+    const i64 side = d.side;
+    x0 = std::max<i64>(x0, 0);
+    z0 = std::max<i64>(z0, 0);
+    x1 = std::min<i64>(x1, side - 1);
+    z1 = std::min<i64>(z1, side - 1);
+    if (x0 > x1 || z0 > z1)
+    {
+        return 0.0f;
+    }
+    // The pyramid's level where the box spans 2 - 3 of its cells a side.
+    size_t from = 0;
+    i64 s = side;
+    while (s > 1 && std::max(x1 - x0, z1 - z0) >= 2)
+    {
+        from += size_t(s) * size_t(s);
+        s /= 2;
+        x0 >>= 1;
+        z0 >>= 1;
+        x1 >>= 1;
+        z1 >>= 1;
+    }
+    float depth = 0.0f;
+    for (i64 cz = z0; cz <= z1; ++cz)
+    {
+        for (i64 cx = x0; cx <= x1; ++cx)
+        {
+            depth = std::max(depth, d.pyramid[from + size_t(cz * s + cx)]);
+        }
+    }
+    return depth;
+}
+
+float TerrainDetailField::NodeError(u32 level, u32 x, u32 z) const
+{
+    const float deformed = DeformedDepth(level, x, z);
+    if (level >= mDetail)
+    {
+        return std::max(mTerrain.NodeError(level - mDetail, x, z), deformed);
+    }
+    // Halved at each finer level: the deformation's depth bounds what a level's vertices miss of it.
+    return std::ldexp(deformed, i32(level) - i32(mDetail));
+}
+
+TerrainNodeBounds TerrainDetailField::NodeBounds(u32 level, u32 x, u32 z) const
+{
+    if (level >= mDetail)
+    {
+        TerrainNodeBounds b = mTerrain.NodeBounds(level - mDetail, x, z);
+        if (mDetail > 0)
+        {
+            const u32 l = level - mDetail;
+            b.radius += mMargin[l][size_t(z) * mTerrain.NodesPerSide(l) + x];
+        }
+        return b;
+    }
+    const TerrainNode a = Ancestor({level, x, z, 0}, mDetail);
+    const TerrainNodeBounds parent = mTerrain.NodeBounds(0, a.x, a.z);
+    const Terrain::Desc& d = mTerrain.GetDesc();
+    const float side = std::ldexp(float(kTerrainGrid) * d.spacing, i32(level) - i32(mDetail));
+    TerrainNodeBounds b;
+    b.minY = parent.minY - kTerrainDeformMax;
+    b.maxY = parent.maxY + kDeformRise;
+    b.center =
+        float3(d.originX + (float(x) + 0.5f) * side, 0.5f * (b.minY + b.maxY), d.originZ + (float(z) + 0.5f) * side);
+    b.radius = DetailRadius(level, side, 0.5f * (b.maxY - b.minY));
+    return b;
+}
+
+void TerrainDetailField::NodeSphere(u32 level, u32 x, u32 z, float3& center, float& radius) const
+{
+    const TerrainNodeBounds b = NodeBounds(level, x, z);
+    center = b.center;
+    radius = b.radius;
+}
+
+float3 TerrainFinePosition(const Terrain& terrain, u32 fx, u32 fz)
+{
+    const Terrain::Desc& d = terrain.GetDesc();
+    const u32 quads = terrain.Quads();
+    u32 qx = fx >> kTerrainFineShift;
+    u32 qz = fz >> kTerrainFineShift;
+    float ux = float(fx & ((1u << kTerrainFineShift) - 1)) / float(1u << kTerrainFineShift);
+    float uz = float(fz & ((1u << kTerrainFineShift) - 1)) / float(1u << kTerrainFineShift);
+    // The heightfield's last samples: the last quad's far edge.
+    if (qx >= quads)
+    {
+        qx = quads - 1;
+        ux = 1.0f;
+    }
+    if (qz >= quads)
+    {
+        qz = quads - 1;
+        uz = 1.0f;
+    }
+    const float value =
+        TerrainFineValue(float(terrain.Sample(qx, qz)), float(terrain.Sample(qx + 1, qz)),
+                         float(terrain.Sample(qx, qz + 1)), float(terrain.Sample(qx + 1, qz + 1)), ux, uz, qx, qz);
+    const float fine = d.spacing / float(1u << kTerrainFineShift);
+    return float3(d.originX + float(fx) * fine, d.heightBase + value * d.heightStep, d.originZ + float(fz) * fine);
+}
+
 } // namespace air::renderer

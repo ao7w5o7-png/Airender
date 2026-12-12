@@ -422,13 +422,66 @@ void DynamicScene::AddFramePasses(FrameContext& context, const std::filesystem::
     // A terrain's passes, after the steps (TerrainScene): its BLAS when they built it again, which the TLAS reads. They
     // write the TLAS's token too, and their InstanceData where the render origin moved (into `sceneInstances`, else an
     // import of their own handed back), which a TLAS built after them reads.
-    const auto terrainPasses = [&](rdg::BufferRef token, rdg::BufferRef& sceneInstances)
+    rdg::BufferRef descs, instances, leaves, balls, colliders, walker; // (imported below, in frames that step)
+    // In frames that step, the bodies press the ground (TerrainScene's deformation) within regions around those that
+    // may touch it: the walker's feet while it walks (and a second after: its last steps settle), the balls awake as
+    // of the last readback, as far as they may have gone since; none far above the terrain (its nodes there would be
+    // made again for nothing).
+    const auto terrainPasses = [&](rdg::BufferRef token, rdg::BufferRef& sceneInstances, bool bodies)
     {
         if (!mTerrain)
         {
             return rdg::BufferRef{};
         }
         TerrainScene::Handover handover{.instances = sceneInstances, .tlasToken = token};
+        mStampRegions.clear();
+        if (bodies && balls.IsValid() && colliders.IsValid())
+        {
+            // How high a point (the render origin's coordinates) lies above the terrain's heightfield.
+            const Terrain& ground = mTerrain->GetTerrain();
+            const auto above = [&](float3 p)
+            {
+                const double x = double(p.x) + mMovedFrom.x;
+                const double z = double(p.z) + mMovedFrom.z;
+                if (!ground.Contains(float(x), float(z)))
+                {
+                    return 1e30f;
+                }
+                return float(double(p.y) + mMovedFrom.y - double(ground.HeightAt(float(x), float(z))));
+            };
+            if (mWalker)
+            {
+                const float3 eyes = mWalkerEyes.value_or(context.camera.position);
+                if (hlsl::length(eyes - mLastEyes) > 1e-4f || mWalkerActiveUntil == 0)
+                {
+                    mWalkerActiveUntil = frame + 60;
+                }
+                mLastEyes = eyes;
+                constexpr float kStands = 2.6f; // the walker stands where its eyes are within 2.5 m of the ground
+                if (frame <= mWalkerActiveUntil && above(eyes) < kStands)
+                {
+                    constexpr float kReach =
+                        0.8f; // metres from the eyes to a foot (a quarter stride, the heel), and more
+                    mStampRegions.push_back({eyes.x - kReach, eyes.z - kReach, eyes.x + kReach, eyes.z + kReach});
+                }
+            }
+            const float latency = float(mDevice.GetFramesInFlight() + 2) * std::clamp(mTimeStep, 0.0f, 0.05f);
+            for (const gpu::BallState& b : mStats.balls)
+            {
+                const float reach = b.radius + hlsl::length(b.velocity) * latency + 0.25f;
+                if (b.radius > 0.0f && (b.flags & (gpu::kBodyAsleep | gpu::kBodyLost)) == 0u &&
+                    above(b.position) < reach + 0.5f)
+                {
+                    mStampRegions.push_back(
+                        {b.position.x - reach, b.position.z - reach, b.position.x + reach, b.position.z + reach});
+                }
+            }
+            handover.colliders = colliders;
+            handover.balls = balls;
+            handover.walkerFeet = mWalker ? gpu::kWalkerFeet : 0u;
+            handover.ballCount = mBallCount;
+            handover.stampRegions = mStampRegions;
+        }
         const rdg::BufferRef blas = mTerrain->AddTerrainPasses(context, shaderRoot, handover);
         sceneInstances = handover.instances;
         return blas;
@@ -520,7 +573,6 @@ void DynamicScene::AddFramePasses(FrameContext& context, const std::filesystem::
     // The render origin moved: every body moves by it first, whether or not the bodies step this frame (they were made,
     // and some may have moved, in the coordinates before; the CPU left their instances to this pass).
     const bool shift = mSimulated && (mShift.x != 0.0f || mShift.y != 0.0f || mShift.z != 0.0f);
-    rdg::BufferRef descs, instances, leaves, balls, colliders, walker;
     if (run || shift)
     {
         descs = traced ? traced->regularDescs : import(mRegularDescs, Access::SRVCompute);
@@ -669,7 +721,7 @@ void DynamicScene::AddFramePasses(FrameContext& context, const std::filesystem::
         r.movedFrom = mMovedFrom;
 
         // The TLAS from the instances as moved, which the build reads back into SRVCompute for the features.
-        const rdg::BufferRef terrainBlas = terrainPasses(token, instances);
+        const rdg::BufferRef terrainBlas = terrainPasses(token, instances, steps);
         const rdg::BufferRef oceanBlas = oceanPasses(token, instances);
         if (mClusters)
         {
@@ -692,7 +744,7 @@ void DynamicScene::AddFramePasses(FrameContext& context, const std::filesystem::
     else
     {
         const rdg::BufferRef token = traced ? traced->tlasToken : import(mTlasToken, Access::SRVCompute);
-        const rdg::BufferRef terrainBlas = terrainPasses(token, instances);
+        const rdg::BufferRef terrainBlas = terrainPasses(token, instances, false);
         const rdg::BufferRef oceanBlas = oceanPasses(token, instances);
         if (mClusters)
         {

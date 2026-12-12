@@ -7,11 +7,12 @@
 // The shadow map holds, over one tile of the clouds (which repeat, and drift with the wind: it is
 // indexed where the base density lies, CloudData::baseOffsetX / Z), the optical depth along the sun
 // from a point of the cloud base (at its altitude: the base curves with the planet, CloudLookup.hlsli)
-// up through the layer: below the base (all geometry is) the sun's transmittance is that of the point
-// where the sun's ray crosses the base. The lookups need CloudLookup.hlsli included before. The sky map holds what the
-// clouds add to (rgb, nits) and leave of (a) the sky behind them towards each direction of the upper
-// hemisphere, seen from the camera: the clouds are kilometres away, so it serves every ray that leaves
-// the scene upwards.
+// up through the layer: below the base the sun's transmittance is that of the point where the sun's ray
+// crosses the base; within the layer (mountains reaching into it, the air in front of them) a short march
+// towards the sun takes its place. The lookups need CloudLookup.hlsli included before. The sky map holds
+// what the clouds add to (rgb, nits) and leave of (a) the sky behind them towards each direction of the
+// upper hemisphere, seen from the camera: the clouds are kilometres away, so it serves every ray that
+// leaves the scene upwards.
 #ifndef AIR_PT_CLOUD_MAPS_HLSLI
 #define AIR_PT_CLOUD_MAPS_HLSLI
 
@@ -40,15 +41,45 @@ float3 CloudSkyMapDirection(float2 uv)
 
 #if !AIR_PT_CLOUD_MAPS_MAPPING_ONLY
 
-// The sun's transmittance through the clouds from `p` (below their base) towards `wi`, the cirrus
-// above them included (exactly: it is not in the map, which would have to follow its own wind).
+// The optical depth of the layer from `p` within it towards `wi`: 14 samples at the middles of steps
+// growing by 1.6 from 25 m (30 km, through a 5 km layer for a sun above 10 degrees), fixed so that a
+// still image stays still. Only geometry reaching into the layer (and the air in front of it) asks for it.
+float CloudLayerSunDepth(CloudData c, float3 p, float3 wi)
+{
+    float depth = 0.0f;
+    float start = 0.0f;
+    float segment = 25.0f;
+    for (uint i = 0u; i < 14u; ++i)
+    {
+        float3 q = p + wi * (start + 0.5f * segment);
+        if (CloudAltitude(q) > c.top)
+        {
+            break;
+        }
+        depth += CloudDensity(c, q) * segment;
+        start += segment;
+        segment *= 1.6f;
+    }
+    return depth * c.extinction;
+}
+
+// The sun's transmittance through the clouds from `p` towards `wi`, the cirrus above them included
+// (exactly: it is not in the map, which would have to follow its own wind).
 float CloudShadowMapTransmittance(CloudData c, float3 p, float3 wi)
 {
-    if (c.enabled == 0u || wi.y <= 0.0f || CloudAltitude(p) >= c.bottom)
+    if (c.enabled == 0u || wi.y <= 0.0f)
     {
         return 1.0f;
     }
     float cirrus = CirrusTransmittance(c, p, wi, 1e30f);
+    if (CloudAltitude(p) >= c.top)
+    {
+        return cirrus;
+    }
+    if (CloudAltitude(p) >= c.bottom)
+    {
+        return cirrus * exp(-CloudLayerSunDepth(c, p, wi));
+    }
     float s = CloudCrossing(MakeCloudCurve(p, wi), c.bottom, 0.0f);
     if (s > kCloudMaxDistance)
     {

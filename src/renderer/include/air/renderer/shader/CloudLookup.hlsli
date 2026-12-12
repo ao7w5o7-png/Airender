@@ -131,19 +131,32 @@ float CloudDetailFlow(CloudData c, float3 q, float3 d)
     return lerp(d0, d1, abs(1.0f - 2.0f * phase0));
 }
 
+// The base texture's slice coordinate (texel centres at whole numbers and a half) of a height above the base, metres:
+// slices of sliceHeight up to sliceLinear, above that sliceHeight + sliceGrowth (height - sliceLinear) high. The towers
+// of congestus kilometres up are bubbles of hundreds of metres, whose distance a coarser slice interpolates as well.
+float CloudSlice(CloudData c, float height)
+{
+    float above = height - c.sliceLinear;
+    if (above <= 0.0f || c.sliceGrowth <= 0.0f)
+    {
+        return height / c.sliceHeight;
+    }
+    return c.sliceLinear / c.sliceHeight + log(1.0f + c.sliceGrowth * above / c.sliceHeight) / c.sliceGrowth;
+}
+
 // Density (0..1) at a point: the base texture, its fringe eroded by the detail texture, sharpened,
 // each where the wind has carried it (CloudData's offsets). The erosion never raises the density and
 // the sharpening is monotonic, so the majorants of the sharpened base texture bound it.
 float CloudDensity(CloudData c, float3 p)
 {
     float altitude = CloudAltitude(p);
-    float h = (altitude - c.bottom) / (c.top - c.bottom);
-    if (h < 0.0f || h > 1.0f)
+    float height = altitude - c.bottom;
+    if (height < 0.0f || altitude > c.top)
     {
         return 0.0f;
     }
     float3 uvw = float3(frac((p.x - c.baseOffsetX) / c.tileSize), frac((p.z - c.baseOffsetZ) / c.tileSize),
-                        (h * float(c.gridY) + 1.0f) / float(c.gridY + 2u));
+                        (CloudSlice(c, height) + 1.0f) / float(c.gridY + 2u));
     float base = CloudBaseSample(c, uvw);
     if (base <= 0.0f || c.detailStrength <= 0.0f)
     {

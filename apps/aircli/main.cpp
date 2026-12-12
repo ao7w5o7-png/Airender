@@ -19,11 +19,16 @@
 //                   [--camera-motion RIGHT,UP,FORWARD[,YAW[,PITCH[,FRAMES[,START]]]]]   (every frame: metres,
 //                                    degrees; FRAMES: only so many, then still; START: still for so many first)
 //                   [--sun ELEVATION,AZIMUTH] [--aerosols DEPTH]   (physical sky, degrees)
-//                   [--clouds COVERAGE[,BOTTOM,TOP[,WIND[,HEADING]]]] [--clouds-exact]   (cloud layer; 0: none)
+//                   [--clouds COVERAGE[,BOTTOM,TOP[,WIND[,HEADING[,TOWERING]]]]] [--clouds-exact]
+//                                    (cloud layer; 0: none)
 //                   [--cirrus COVERAGE[,ALTITUDE[,DEPTH]]]   (the high cirrus over the layer; 0: none)
 //                   [--camera EX,EY,EZ,TX,TY,TZ[,FOV]] [--ev EV100]   (eye, target, degrees)
 //                   [--volume FILE.vdb|plume|none[,EXTINCTION[,ALBEDO[,ANISOTROPY]]]] [--volume-grid NAME]
 //                   [--volume-at X,Y,Z[,SIZE]]...   (smoke or clouds of voxels among the surfaces)
+//                   [--fog DENSITY[,HEIGHT[,FALLOFF[,ALBEDO[,ANISOTROPY[,NOISE]]]]]|off]   (height fog)
+//                   [--fog-volume X,Y,Z,SX,SY,SZ[,DENSITY[,EDGE[,SHAPE[,YAW]]]]]...   (fog banks)
+//                   [--fluid X,Y,Z,SX,SY,SZ[,RESOLUTION[,INITIAL]]]... [--fluid-source X,Y,Z[,RADIUS[,RATE
+//                   [,HEAT[,VX,VY,VZ]]]]]...   (fog moved by a simulation; render only)
 //                   [--neural-textures off|load|sample[,BPP[,STEPS]]] [--ntc-cache DIR]   (LibNTC)
 //                   [--model FILE[,X,Y,Z[,HEIGHT[,YAW]]]]...   (a glTF, FBX or OBJ model into the scene)
 //                   [--cluster-meshes [--cluster-cache FILE]]   (the scene's meshes as clustered meshes)
@@ -49,6 +54,8 @@
 //                                    the render origin follows the camera beyond METRES, 1024; 0: the world's zero)
 //                   [--terrain-memory NODES[,PAGES_MIB]]   (a terrain's pools: clusters resident, height pages; the
 //                                          clustered meshes' memory-driven scale is the terrain's too)
+//                   [--terrain-detail LEVELS|off]   (the levels below a terrain's samples where bodies press it, 5;
+//                                          off: no deformation)
 //                   [--sea-time SECONDS]   (the sea's time at the first frame, 0)
 //   aircli features                         list available features and their parameters (JSON)
 //   aircli scenes                           list the scenes (not the test scenes) and their sizes (JSON)
@@ -165,11 +172,16 @@ int Usage()
         "                [--camera-motion RIGHT,UP,FORWARD[,YAW[,PITCH[,FRAMES[,START]]]]]   (every frame: metres,\n"
         "                                 degrees; FRAMES: only so many, then still; START: still for so many first)\n"
         "                [--sun ELEVATION,AZIMUTH] [--aerosols DEPTH]   (physical sky)\n"
-        "                [--clouds COVERAGE[,BOTTOM,TOP[,WIND[,HEADING]]]] [--clouds-exact]   (cloud layer; 0: none)\n"
+        "                [--clouds COVERAGE[,BOTTOM,TOP[,WIND[,HEADING[,TOWERING]]]]] [--clouds-exact]\n"
+        "                                 (cloud layer; 0: none)\n"
         "                [--cirrus COVERAGE[,ALTITUDE[,DEPTH]]]   (high cirrus over the layer; 0: none)\n"
         "                [--camera EX,EY,EZ,TX,TY,TZ[,FOV]] [--ev EV100]   (eye, target, degrees)\n"
         "                [--volume FILE.vdb|plume|none[,EXTINCTION[,ALBEDO[,ANISOTROPY]]]]\n"
         "                [--volume-grid NAME] [--volume-at X,Y,Z[,SIZE]]...   (smoke or clouds of voxels)\n"
+        "                [--fog DENSITY[,HEIGHT[,FALLOFF[,ALBEDO[,ANISOTROPY[,NOISE]]]]]|off]   (height fog)\n"
+        "                [--fog-volume X,Y,Z,SX,SY,SZ[,DENSITY[,EDGE[,SHAPE[,YAW]]]]]...   (fog banks)\n"
+        "                [--fluid X,Y,Z,SX,SY,SZ[,RESOLUTION[,INITIAL]]]...   (fog moved by a simulation)\n"
+        "                [--fluid-source X,Y,Z[,RADIUS[,RATE[,HEAT[,VX,VY,VZ]]]]]...\n"
         "                [--neural-textures off|load|sample[,BPP[,STEPS]]] [--ntc-cache DIR]\n"
         "                [--model FILE[,X,Y,Z[,HEIGHT[,YAW]]]]...   (glTF, FBX, OBJ)\n"
         "                [--cluster-meshes [--cluster-cache FILE]]   (the scene's meshes as clustered meshes)\n"
@@ -193,11 +205,13 @@ int Usage()
         "                [--world-offset X,Y,Z] [--origin-reach METRES]   (the scene's place in the world; the render\n"
         "                                 origin follows the camera beyond METRES, 1024; 0: at the world's zero)\n"
         "                [--terrain-memory NODES[,PAGES_MIB]]   (a terrain's resident clusters and height pages)\n"
+        "                [--terrain-detail LEVELS|off]   (levels below a terrain's samples where bodies press it)\n"
         "                [--sea-time SECONDS]   (the sea's time at the first frame)\n"
         "  aircli reference --output image.pfm [--scene NAME] [--width W] [--height H] [--spp N]\n"
         "                [--bounces N] [--furnace] [--no-nee] [--light-tree-bounces N]\n"
         "                [--sun ELEVATION,AZIMUTH] [--aerosols DEPTH]\n"
-        "                [--clouds COVERAGE[,BOTTOM,TOP[,WIND[,HEADING]]]] [--clouds-exact] [--cloud-events N]\n"
+        "                [--clouds COVERAGE[,BOTTOM,TOP[,WIND[,HEADING[,TOWERING]]]]] [--clouds-exact]\n"
+        "                [--cloud-events N]\n"
         "                [--subsurface-model 0|1|2]   (neural profile, random walk, Burley's profile)\n"
         "                [--regularize SHARE]   (path regularization, as pathtracer.regularizeShare)\n"
         "                [--water-shadows 0|1]   (lights seen from under water: 1 in straight lines, 0 blocked)\n"
@@ -375,7 +389,7 @@ int CommandScenes()
 
 // Changes to a built-in scene:
 //   --sun ELEVATION,AZIMUTH (degrees) and --aerosols DEPTH give it the physical sky (Sky.h);
-//   --clouds COVERAGE[,BOTTOM,TOP[,WIND[,HEADING]]] (metres) adds a cloud layer (Clouds.h), 0 removes it;
+//   --clouds COVERAGE[,BOTTOM,TOP[,WIND[,HEADING[,TOWERING]]]] (metres) adds a cloud layer (Clouds.h), 0 removes it;
 //   --clouds-exact keeps their phase function's diffraction peak; --cirrus COVERAGE[,ALTITUDE[,DEPTH]]
 //   sets the high cirrus over them (the fraction of the sky, metres, its vertical optical depth);
 //   --camera EX,EY,EZ,TX,TY,TZ[,FOV] puts the camera at the eye looking at the target (vertical field
@@ -386,6 +400,15 @@ int CommandScenes()
 //   (its other settings stay) or adds one. --volume-at X,Y,Z[,SIZE] places the last one given (before
 //   any --volume: the first): with SIZE its longest side is scaled to SIZE metres and its bottom
 //   centred on the point, else the point moves the file's own placement; --volume-grid likewise;
+//   --fog DENSITY[,HEIGHT[,FALLOFF[,ALBEDO[,ANISOTROPY[,NOISE]]]]] gives it a height fog (Fog.h: extinction per metre
+//   at HEIGHT metres and below, 0; falling off by e every FALLOFF metres above, 25; its albedo 0.95, phase anisotropy
+//   0.6 and patchiness 0 - 1, 0.5), --fog off takes the scene's fog away; --fog-volume
+//   X,Y,Z,SX,SY,SZ[,DENSITY[,EDGE[,SHAPE
+//   [,YAW]]]] adds a fog bank centred on the point, SX x SY x SZ metres (DENSITY 0.1 per metre, fading in over EDGE
+//   metres, 2; SHAPE box or ellipsoid; YAW degrees about +y); --fluid X,Y,Z,SX,SY,SZ[,RESOLUTION[,INITIAL]] adds a box
+//   of fog a simulation moves (its bottom centred on the point; RESOLUTION cells along its longest side, 64; INITIAL
+//   density in its lowest third, 0.6), which the bodies (--walker, --throw) stir; --fluid-source X,Y,Z[,RADIUS[,RATE
+//   [,HEAT[,VX,VY,VZ]]]] gives the last one a source of smoke (metres, density and heat per second, m/s);
 //   --neural-textures off|load|sample[,BPP[,STEPS]] puts its texture sets through neural texture
 //   compression (NeuralTextures.h) at about BPP bits per texel (4) with STEPS training steps (20000),
 //   decoded on load or by the shader on sample; compressed sets are kept in --ntc-cache DIR (a
@@ -437,6 +460,10 @@ struct SceneOptions
     std::vector<std::string> sea;
     std::vector<std::string> swell;
     std::vector<std::vector<std::string>> leaves;
+    std::vector<std::string> fog;
+    std::vector<std::vector<std::string>> fogVolumes;
+    std::vector<std::vector<std::string>> fluids;
+    std::vector<std::vector<std::vector<std::string>>> fluidSources; // per --fluid
     u32 balls = 0;
     bool walker = false;
     std::optional<float> worldSize;
@@ -580,6 +607,32 @@ struct SceneOptions
             sea = Split(args.Next(), ',');
             return true;
         }
+        if (arg == "--fog")
+        {
+            fog = Split(args.Next(), ',');
+            return true;
+        }
+        if (arg == "--fog-volume")
+        {
+            fogVolumes.push_back(Split(args.Next(), ','));
+            return true;
+        }
+        if (arg == "--fluid")
+        {
+            fluids.push_back(Split(args.Next(), ','));
+            fluidSources.emplace_back();
+            return true;
+        }
+        if (arg == "--fluid-source")
+        {
+            if (fluidSources.empty())
+            {
+                args.error = true; // a source for no fluid
+                return true;
+            }
+            fluidSources.back().push_back(Split(args.Next(), ','));
+            return true;
+        }
         if (arg == "--swell")
         {
             swell = Split(args.Next(), ',');
@@ -713,6 +766,10 @@ struct SceneOptions
             {
                 scene.clouds.windHeading = std::stof(clouds[4]);
             }
+            if (clouds.size() >= 6)
+            {
+                scene.clouds.towering = std::stof(clouds[5]);
+            }
             // Clouds in a uniform environment would have no sun to light them.
             scene.sky.physical = scene.sky.physical || scene.clouds.enabled;
         }
@@ -793,6 +850,7 @@ struct SceneOptions
             }
         }
         scene.volumes.resize(std::min<size_t>(scene.volumes.size(), gpu::kMaxVolumes));
+        ApplyFog(scene);
         if (worldFixed)
         {
             const hlsl::float3 eye = scene.camera.position;
@@ -804,7 +862,77 @@ struct SceneOptions
         }
     }
 
-    bool HasDynamics() const { return !wind.empty() || !leaves.empty() || balls > 0 || walker; }
+    // --fog, --fog-volume, --fluid, --fluid-source (Fog.h).
+    void ApplyFog(renderer::SceneDesc& scene) const
+    {
+        const auto f = [](const std::vector<std::string>& v, size_t i, float otherwise)
+        { return v.size() > i ? std::stof(v[i]) : otherwise; };
+        renderer::Fog& fogDesc = scene.fog;
+        if (!fog.empty() && fog[0] == "off")
+        {
+            fogDesc = {};
+        }
+        else if (!fog.empty())
+        {
+            renderer::FogLayer& l = fogDesc.layer;
+            l.enabled = true;
+            l.density = f(fog, 0, l.density);
+            l.height = f(fog, 1, l.height);
+            l.falloff = f(fog, 2, l.falloff);
+            l.albedo = f(fog, 3, l.albedo);
+            l.anisotropy = f(fog, 4, l.anisotropy);
+            l.noise = f(fog, 5, l.noise);
+        }
+        for (const std::vector<std::string>& v : fogVolumes)
+        {
+            if (v.size() < 6)
+            {
+                AIR_LOG(Error, "aircli", "--fog-volume expects X,Y,Z,SX,SY,SZ[,DENSITY[,EDGE[,SHAPE[,YAW]]]]");
+                continue;
+            }
+            renderer::FogVolume volume;
+            volume.position = {f(v, 0, 0.0f), f(v, 1, 0.0f), f(v, 2, 0.0f)};
+            volume.size = {f(v, 3, 1.0f), f(v, 4, 1.0f), f(v, 5, 1.0f)};
+            volume.density = f(v, 6, volume.density);
+            volume.edge = f(v, 7, volume.edge);
+            volume.shape =
+                v.size() > 8 && v[8] == "ellipsoid" ? renderer::FogShape::Ellipsoid : renderer::FogShape::Box;
+            volume.yaw = f(v, 9, 0.0f);
+            fogDesc.volumes.push_back(volume);
+        }
+        for (size_t i = 0; i < fluids.size(); ++i)
+        {
+            const std::vector<std::string>& v = fluids[i];
+            if (v.size() < 6)
+            {
+                AIR_LOG(Error, "aircli", "--fluid expects X,Y,Z,SX,SY,SZ[,RESOLUTION[,INITIAL]]");
+                continue;
+            }
+            renderer::Fluid fluid;
+            fluid.position = {f(v, 0, 0.0f), f(v, 1, 0.0f), f(v, 2, 0.0f)};
+            fluid.size = {f(v, 3, 1.0f), f(v, 4, 1.0f), f(v, 5, 1.0f)};
+            fluid.resolution = v.size() > 6 ? u32(std::stoul(v[6])) : fluid.resolution;
+            fluid.initialDensity = f(v, 7, 0.6f);
+            for (const std::vector<std::string>& src : fluidSources[i])
+            {
+                if (src.size() < 3)
+                {
+                    AIR_LOG(Error, "aircli", "--fluid-source expects X,Y,Z[,RADIUS[,RATE[,HEAT[,VX,VY,VZ]]]]");
+                    continue;
+                }
+                renderer::FluidSource source;
+                source.position = {f(src, 0, 0.0f), f(src, 1, 0.0f), f(src, 2, 0.0f)};
+                source.radius = f(src, 3, source.radius);
+                source.rate = f(src, 4, source.rate);
+                source.temperature = f(src, 5, source.temperature);
+                source.velocity = {f(src, 6, 0.0f), f(src, 7, 0.0f), f(src, 8, 0.0f)};
+                fluid.sources.push_back(source);
+            }
+            fogDesc.fluids.push_back(fluid);
+        }
+    }
+
+    bool HasBodies() const { return !leaves.empty() || balls > 0 || walker; }
 
     // --sea and --swell: false (logged) when they cannot be applied.
     bool ApplySea(renderer::SceneDesc& scene) const
@@ -854,26 +982,33 @@ struct SceneOptions
         return true;
     }
 
-    // The dynamics' options: false (logged) when they cannot be applied.
-    bool ApplyDynamics(renderer::SceneDesc& scene) const
+    // --wind: the scene's wind, which also raises its water's ripples (renderer::Material::ripples).
+    void ApplyWind(renderer::SceneDesc& scene) const
     {
-        renderer::Dynamics& d = scene.dynamics;
+        renderer::Wind& w = scene.dynamics.wind;
         if (!wind.empty())
         {
-            d.wind.speed = std::stof(wind[0]);
+            w.speed = std::stof(wind[0]);
             if (wind.size() >= 2)
             {
-                d.wind.heading = std::stof(wind[1]);
+                w.heading = std::stof(wind[1]);
             }
             if (wind.size() >= 3)
             {
-                d.wind.gustiness = std::stof(wind[2]);
+                w.gustiness = std::stof(wind[2]);
             }
             if (wind.size() >= 4)
             {
-                d.wind.turbulence = std::stof(wind[3]);
+                w.turbulence = std::stof(wind[3]);
             }
         }
+    }
+
+    // The dynamics' options: false (logged) when they cannot be applied.
+    bool ApplyDynamics(renderer::SceneDesc& scene) const
+    {
+        ApplyWind(scene);
+        renderer::Dynamics& d = scene.dynamics;
         d.walker = d.walker || walker;
         if (!leaves.empty())
         {
@@ -1083,9 +1218,13 @@ int CommandReference(Args& args)
     {
         AIR_LOG(Warning, "aircli", "reference: --cluster-meshes is left out (it reads no clustered meshes)");
     }
-    if (sceneOptions.HasDynamics())
+    // The wind raises the ripples, which the reference draws as the GPU does when it accumulates; the bodies it moves
+    // are the GPU's alone.
+    sceneOptions.ApplyWind(*scene);
+    if (sceneOptions.HasBodies())
     {
-        AIR_LOG(Warning, "aircli", "reference: the dynamics' options are left out (only the GPU simulates them)");
+        AIR_LOG(Warning, "aircli",
+                "reference: --leaves, --balls and --walker are left out (only the GPU simulates them)");
     }
     const bool seaOff = !sceneOptions.sea.empty() && sceneOptions.sea[0] == "off";
     if (!seaOff && (scene->sea.enabled || !sceneOptions.sea.empty()))
@@ -1427,6 +1566,21 @@ json::Value TerrainJson(const renderer::TerrainStats& s, bool frame)
     t["pagesWanted"] = u64(s.pagesWanted);
     t["bakedTiles"] = u64(s.bakedTiles);
     t["pendingTiles"] = u64(s.pendingTiles);
+    if (s.detailLevels > 0)
+    {
+        json::Value d = json::Value::MakeObject();
+        d["detailNodes"] = u64(s.detailNodes);
+        d["pressedTiles"] = u64(s.deformTiles);
+        d["clearedTiles"] = u64(s.clearedTiles);
+        d["remade"] = u64(s.remade);
+        d["deformedCells"] = u64(s.deformedCells);
+        d["deepest"] = double(s.deepest);
+        if (!frame)
+        {
+            d["detailLevels"] = u64(s.detailLevels);
+        }
+        t["deformation"] = std::move(d);
+    }
     t["cpuMs"] = s.cpuMs;
     if (!frame)
     {
@@ -1446,6 +1600,7 @@ json::Value TerrainJson(const renderer::TerrainStats& s, bool frame)
         t["clasPoolBytes"] = s.clasPoolBytes;
         t["blasBytes"] = s.blasBytes;
         t["virtualTextureBytes"] = s.vtBytes;
+        t["deformationBytes"] = s.deformationBytes;
     }
     return t;
 }
@@ -2304,6 +2459,12 @@ int CommandRender(Args& args)
         {
             oceanSettings.startTime = std::stod(std::string(args.Next()));
         }
+        else if (arg == "--terrain-detail")
+        {
+            const std::string value(args.Next());
+            terrainSettings.deformation = value != "off";
+            terrainSettings.detailLevels = value != "off" ? u32(std::stoul(value)) : 0u;
+        }
         else if (arg == "--terrain-memory")
         {
             const std::vector<std::string> sizes = Split(args.Next(), ',');
@@ -2873,6 +3034,16 @@ int CommandRender(Args& args)
                 d["fastestLeaf"] = double(s.fastestLeaf);
                 frameJson["dynamics"] = std::move(d);
             }
+            if (!scene.Desc().fog.fluids.empty())
+            {
+                // The fog's fluids (Fog.h): how many stepped this frame, over how many cells.
+                const renderer::FluidStats s = scene.GetFluidStats();
+                json::Value f = json::Value::MakeObject();
+                f["fluids"] = u64(s.fluids);
+                f["cells"] = u64(s.cells);
+                f["steps"] = u64(s.steps);
+                frameJson["fluids"] = std::move(f);
+            }
             // The sun's virtual shadow pages (pathtracer.virtualShadows), read back a few frames late.
             if (const renderer::RenderFeature* tracer = runner.FindFeature("pathtracer"))
             {
@@ -2885,6 +3056,16 @@ int CommandRender(Args& args)
             frameReports.Push(std::move(frameJson));
         }
         report["frames"] = std::move(frameReports);
+        if (!scene.Desc().fog.fluids.empty())
+        {
+            const renderer::FluidStats s = scene.GetFluidStats();
+            json::Value f = json::Value::MakeObject();
+            f["simulated"] = s.simulated;
+            f["fluids"] = u64(s.fluids);
+            f["cells"] = u64(s.cells);
+            f["iterations"] = u64(s.iterations);
+            report["fluids"] = std::move(f);
+        }
         if (scene.Desc().dynamics.Any())
         {
             const renderer::DynamicsStats s = scene.GetDynamicsStats();

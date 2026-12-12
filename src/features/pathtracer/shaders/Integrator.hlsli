@@ -28,6 +28,8 @@
 //   float4        AerialInscatterSample(SkyData sky, float3 uvw), AerialTransmittanceSample(...),
 //                 AerialMultipleSample(...)          the aerial perspective tables (SkyLookup.hlsli; defining
 //                                                     AIR_SKY_AERIAL_PARTS before it is included)
+//   FogMedium     LoadFogMedium(uint table, uint index)  the fog's media (FogShared.h, IntegratorParams::fogTable)
+//   float         FogGridSample(FogMedium m, float3 uvw) a fluid's density over its box (FogLookup.hlsli)
 //   float         CloudBaseSample(CloudData c, float3 uvw), CloudDetailSample(...),
 //   float         CloudMajorantLoad(CloudData c, uint cell)   the clouds (CloudLookup.hlsli)
 //   float         CloudShadowSample(CloudData c, float2 uv), float4 CloudSkySample(CloudData c, float2 uv)
@@ -59,8 +61,9 @@
 // starts after the third bounce and is unbiased.
 // Rays that leave the geometry cross the clouds (CloudLookup.hlsli) on their way to the sky: a random
 // walk through them gathers the light they scatter (EscapeRadiance), and the sun's light reaching a
-// surface is dimmed by their transmittance. The clouds lie above all geometry, so the only other
-// segment that can meet them is a camera ray from above their base.
+// surface is dimmed by their transmittance. A ray that meets a surface meets them first only where it
+// reaches above their base (a camera above it, mountains reaching into the layer). A walk through
+// them ignores the surfaces: light it scatters around a mountain within a cloud passes through it.
 // Volumes among the surfaces (VolumeLookup.hlsli: smoke, clouds from files) are crossed by every
 // ray: delta tracking may stop a ray inside one, where the path scatters (Henyey-Greenstein) with
 // next event estimation of the lights and the sun weighed against phase sampling, like at a surface;
@@ -103,6 +106,7 @@
 #include "air/renderer/shader/CloudLookup.hlsli"
 #include "CloudMaps.hlsli"
 #include "air/renderer/shader/OceanFacets.hlsli"
+#include "air/renderer/shader/Ripples.hlsli"
 #include "air/renderer/shader/SkyLookup.hlsli"
 #include "air/renderer/shader/TerrainShared.h"
 #include "air/renderer/shader/VolumeLookup.hlsli"
@@ -149,12 +153,22 @@
 #define AIR_PT_WATER 0
 #endif
 
+#include "air/renderer/shader/FogLookup.hlsli"
+
 struct IntegratorParams
 {
     SkyData sky;      // the sky's radiance (a table or uniform) and the sun's disc
     CloudData clouds; // enabled == 0: none
     uint volumeCount; // the scene's volumes, read with LoadVolume(volumeTable, i)
     uint volumeTable; // bindless StructuredBuffer<VolumeData> on the GPU
+    // The fog's media (docs/architecture.md §8.38), read with LoadFogMedium(fogTable, i), tracked by the AIR_PT_VOLUME
+    // kernels (0 where the froxels light it in real time); their noise moved by fogDrift (metres). fogSunLayer: the
+    // kernels that do not track it dim the sun's light by the share of it the layer (the table's first medium) lets
+    // through, and light the rays that leave the scene through it as the froxels light it (FogEscape).
+    uint fogCount;
+    uint fogTable;
+    uint fogSunLayer;
+    float3 fogDrift;
     uint textureSets; // the materials' textures: bindless StructuredBuffer<TextureSetData> on the GPU
     uint textureSeed; // the frame's: neural texture sets filter stochastically
     uint coatModel;   // kCoat*: how coated materials evaluate their coat's inner part
@@ -176,6 +190,16 @@ struct IntegratorParams
     float pixelSpread;
     // The share of the sea's slope variance under a footprint that its GGX lobe takes as alpha^2 (pathtracer.seaLobe).
     float seaLobe;
+    // The ripples of rippled materials (Ripples.hlsli; FrameData's): the wind's heading (where it blows to, over x and
+    // z), the waves' clock (seconds), the wind's speed (m/s: RippleStrength, RippleSwellStrength), how far it has blown
+    // (metres, within kRippleDriftWrap: the gusts' patches drift by shares of it), its gustiness (how much of the water
+    // its lulls leave calm, RipplePatch) and a scale of them all (pathtracer.ripples; 0: still water).
+    float2 rippleHeading;
+    float rippleTime;
+    float rippleWind;
+    float2 rippleDrift;
+    float rippleGusts;
+    float rippleScale;
 #if AIR_PT_WATER
     uint waterCamera; // the water the camera is in (its material), kInvalidIndex: the air
     // After a scattering event in water a path goes on with probability min(1, this times its throughput's largest
@@ -552,6 +576,10 @@ AIR_CONST uint kSurfaceCoarse = 2u;
 // kSurfaceDetail, but a water surface as kSurfaceGeometry: a pixel the water kernel shades, where the hybrid's surfaces
 // (docs/architecture.md §8.34) need its geometry alone (the sea's waves are costly to read).
 AIR_CONST uint kSurfaceDetailDry = 3u;
+// kSurfaceCoarse, but rippled water's waves (Ripples.hlsli) as a rough lobe alone: the hits of the hybrid's rays
+// (HitShading.hlsli). The waves' loop held registers in their passes whether any water rippled or not: on Zorah it slowed
+// the GI by 0.19 ms (of 2.59) and the reflections by 0.25 (of 0.76).
+AIR_CONST uint kSurfaceHit = 4u;
 
 // A perceptual roughness whose GGX alpha^2 grows by `add`.
 float WidenRoughness(float roughness, float add)
@@ -615,6 +643,8 @@ Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, u
     {
         textures = m.waterIor > 0.0f ? kSurfaceGeometry : kSurfaceDetail;
     }
+    bool rippleLobe = textures == kSurfaceHit;
+    textures = rippleLobe ? kSurfaceCoarse : textures;
     s.translucency = m.translucency;
     s.material.baseColor = m.baseColor;
     s.material.roughness = m.roughness;
@@ -812,6 +842,33 @@ Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, u
             }
         }
     }
+    float rippleAmplitude = m.ripples * params.rippleScale;
+    if (rippleAmplitude > 0.0f && textures != kSurfaceGeometry)
+    {
+        // The ripples (Ripples.hlsli) over the hit's footprint as the sea's: the camera's for its first surface in real
+        // time, a path's further hits over 1/32 of their distance, every wave when accumulating. The slopes the
+        // footprint averages away widen the lobe by the sea's share of their variance, within the textures' bounds; a
+        // hybrid ray's hit (kSurfaceHit) takes them all so, as where the gusts strike whole (no patches).
+        float slant = max(abs(dot(rayDirection, s.geometricNormal)), 1.0f / 16.0f);
+        float unresolved = RippleVariance(rippleAmplitude, params.rippleWind);
+        if (!rippleLobe)
+        {
+            float footprint = textures == kSurfaceDetail ? hit.t * params.pixelSpread / sqrt(slant)
+                                                         : (params.pixelSpread > 0.0f ? hit.t / 32.0f : 0.0f);
+            float2 slope = RippleSlope(float2(s.position.x, s.position.z), rippleAmplitude, params.rippleWind,
+                                       params.rippleHeading, params.rippleTime, params.rippleDrift, params.rippleGusts,
+                                       footprint, unresolved);
+            // The level parts' normals, bent the same way seen from either side (the slopes of one height field).
+            float3 n = s.shadingNormal;
+            float3 bent = normalize(float3(n.x - slope.x * n.y, n.y, n.z - slope.y * n.y));
+            if (dot(bent, s.geometricNormal) > 0.0f)
+            {
+                s.shadingNormal = bent;
+            }
+        }
+        float widen = min(params.seaLobe * unresolved, min(0.18f, 0.25f * slant * slant));
+        s.material.roughness = WidenRoughness(s.material.roughness, widen);
+    }
     s.emission = frontFace ? m.emission : float3(0.0f, 0.0f, 0.0f);
     if ((params.flags & kFlagFurnace) != 0u)
     {
@@ -919,8 +976,8 @@ struct Escape
 
 // With the real-time clouds' maps (kFlagCloudMaps) a camera ray (`camera`) sees the sky alone: the clouds
 // over it come from FrameData::cloudLayer (TracePixel). Any other ray takes them from the sky map.
-Escape EscapeRadiance(IntegratorParams params, float3 origin, float3 direction, float tMax, bool camera,
-                      AIR_INOUT(uint) seed)
+Escape EscapeRadianceClear(IntegratorParams params, float3 origin, float3 direction, float tMax, bool camera,
+                           AIR_INOUT(uint) seed)
 {
     Escape escape;
     escape.sun = float3(0.0f, 0.0f, 0.0f);
@@ -1018,6 +1075,44 @@ Escape EscapeRadiance(IntegratorParams params, float3 origin, float3 direction, 
     return escape;
 }
 
+// Under the froxels (fogSunLayer) a ray that leaves the scene (not the camera's: Resolve lays the froxels over those)
+// crosses the fog layer to the sky: the sky's light comes through as its transmittance lets, the rest is the fog's own,
+// its single scattering (the sun's, through the share of the sun's light where the ray has crossed half of its optical
+// depth, unshadowed; the sky's, isotropic) taken as constant along the ray. The light scattered more than once comes
+// with the sun's shadow rays (FogSunLayerTransmittance keeps what forward scattering carries towards the surface: with
+// FogInject's octaves here too the ground of a fogged plane got 1.4 times the light tracking gives it, without them
+// 1.03). The sun's disc dims as the sun's shadow rays do, so that their weights agree. Without any of it the surfaces in
+// the fog were lit by the clear sky, too blue against the paths that track it.
+void FogEscape(IntegratorParams params, float3 origin, float3 direction, AIR_INOUT(Escape) escape)
+{
+    FogMedium layer = LoadFogMedium(params.fogTable, 0u);
+    float depth = FogLayerOpticalDepth(layer, origin.y, direction.y, 1e30f);
+    float transmittance = exp(-depth);
+    float forward = layer.albedo * max(layer.anisotropy, 0.0f);
+    escape.sun *= exp(-depth * (1.0f - forward));
+    float3 source = 0.5f * params.sky.meanRadiance;
+    float3 sunDirection = params.sky.sunDirection;
+    if (HasSun(params.sky) && sunDirection.y > 0.0f)
+    {
+        // A rising ray's fog lies above it, half as dense where half of its optical depth is behind it.
+        float toSun = FogLayerOpticalDepth(layer, origin.y, sunDirection.y, 1e30f) * (direction.y > 0.0f ? 0.5f : 1.0f);
+        source += params.sky.sunRadiance * SunSolidAngle(params.sky) *
+                  FogSunScattering(layer.anisotropy, dot(direction, sunDirection), toSun, 0.0f, 1.0f);
+    }
+    escape.rest = escape.rest * transmittance + source * (layer.albedo * (1.0f - transmittance));
+}
+
+Escape EscapeRadiance(IntegratorParams params, float3 origin, float3 direction, float tMax, bool camera,
+                      AIR_INOUT(uint) seed)
+{
+    Escape escape = EscapeRadianceClear(params, origin, direction, tMax, camera, seed);
+    if (params.fogSunLayer != 0u && !camera && !escape.surface)
+    {
+        FogEscape(params, origin, direction, escape);
+    }
+    return escape;
+}
+
 // --- Neural radiance cache -----------------------------------------------------------------------
 
 #if AIR_PT_NRC
@@ -1040,13 +1135,26 @@ NrcQuery NrcMakeQuery(Surface s, float3 wo)
 #endif
 
 #if AIR_PT_VOLUME
-// The nearest real collision with any of the volumes along o + t d within [0, tMax], and the volume
-// it is in. Each volume is tracked only up to the nearest collision found so far.
+// What scatters a path in a medium: a volume's or a fog medium's albedo and phase function's anisotropy.
+struct ScatterMedium
+{
+    float albedo;
+    float anisotropy;
+};
+
+float MediumPhase(ScatterMedium m, float u)
+{
+    return HgPhase(m.anisotropy, u);
+}
+
+// The nearest real collision with any of the volumes and the fog's media along o + t d within [0, tMax], and what it
+// scatters in. Each is tracked only up to the nearest collision found so far.
 bool VolumesCollision(IntegratorParams params, float3 o, float3 d, float tMax, AIR_INOUT(uint) seed,
-                      AIR_OUT(float) tHit, AIR_OUT(VolumeData) hitVolume)
+                      AIR_OUT(float) tHit, AIR_OUT(ScatterMedium) medium)
 {
     tHit = tMax;
-    hitVolume = LoadVolume(params.volumeTable, 0u);
+    medium.albedo = 1.0f;
+    medium.anisotropy = 0.0f;
     bool found = false;
     for (uint i = 0u; i < params.volumeCount; ++i)
     {
@@ -1055,14 +1163,27 @@ bool VolumesCollision(IntegratorParams params, float3 o, float3 d, float tMax, A
         if (VolumeCollision(v, o, d, tHit, seed, t))
         {
             tHit = t;
-            hitVolume = v;
+            medium.albedo = v.albedo;
+            medium.anisotropy = v.anisotropy;
+            found = true;
+        }
+    }
+    for (uint j = 0u; j < params.fogCount; ++j)
+    {
+        FogMedium m = LoadFogMedium(params.fogTable, j);
+        float t;
+        if (FogMediumCollision(m, o, d, tHit, params.fogDrift, seed, t))
+        {
+            tHit = t;
+            medium.albedo = m.albedo;
+            medium.anisotropy = m.anisotropy;
             found = true;
         }
     }
     return found;
 }
 
-// The transmittance through every volume along o + t d over [0, tMax]: the product of each one's
+// The transmittance through every volume and fog medium along o + t d over [0, tMax]: the product of each one's
 // estimate.
 float VolumesTransmittance(IntegratorParams params, float3 o, float3 d, float tMax, AIR_INOUT(uint) seed)
 {
@@ -1070,6 +1191,10 @@ float VolumesTransmittance(IntegratorParams params, float3 o, float3 d, float tM
     for (uint i = 0u; i < params.volumeCount && transmittance > 0.0f; ++i)
     {
         transmittance *= VolumeTransmittance(LoadVolume(params.volumeTable, i), o, d, tMax, seed);
+    }
+    for (uint j = 0u; j < params.fogCount && transmittance > 0.0f; ++j)
+    {
+        transmittance *= FogMediumTransmittance(LoadFogMedium(params.fogTable, j), o, d, tMax, params.fogDrift, seed);
     }
     return transmittance;
 }
@@ -1099,14 +1224,29 @@ float CloudSunTransmittance(IntegratorParams params, float3 origin, float3 direc
     return CloudTransmittance(params.clouds, origin, direction, 1e30f, seed);
 }
 
+// The share of the sun's light that comes through the fog layer, where the kernel does not track the fog (fogSunLayer):
+// what forward scattering keeps going towards the surface counts with what passes unscattered (similarity: the
+// extinction less the part scattered within the forward peak, sigma_t (1 - albedo g)), which tracking finds as the
+// light the paths scatter in the fog above the surface.
+float FogSunLayerTransmittance(IntegratorParams params, float3 origin, float3 direction)
+{
+    if (params.fogSunLayer == 0u)
+    {
+        return 1.0f;
+    }
+    FogMedium layer = LoadFogMedium(params.fogTable, 0u);
+    float forward = layer.albedo * max(layer.anisotropy, 0.0f);
+    return exp(-FogLayerOpticalDepth(layer, origin.y, direction.y, 1e30f) * (1.0f - forward));
+}
+
 float SunTransmittance(IntegratorParams params, float3 origin, float3 direction, AIR_INOUT(uint) seed)
 {
 #if AIR_PT_VOLUME
     return VolumesTransmittance(params, origin, direction, 1e30f, seed);
 #elif AIR_PT_VOLUME_SHADOWS
-    return VolumeSunShadow(origin);
+    return VolumeSunShadow(origin) * FogSunLayerTransmittance(params, origin, direction);
 #else
-    return 1.0f;
+    return FogSunLayerTransmittance(params, origin, direction);
 #endif
 }
 
@@ -1701,8 +1841,8 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
         // The volumes: a real collision before the surface (or before the ray leaves the scene)
         // scatters the path there, as the volume it is in does.
         float tVolume = 0.0f;
-        VolumeData volume;
-        if (params.volumeCount > 0u &&
+        ScatterMedium volume;
+        if ((params.volumeCount > 0u || params.fogCount > 0u) &&
             VolumesCollision(params, origin, direction, hit.hit ? hit.t : 1e30f, seed, tVolume, volume))
         {
             float3 p = origin + direction * tVolume;
@@ -1756,7 +1896,7 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
                 float lightPdf = pmf > 0.0f ? LightPdf(pmf, light.area, dist, cosLight) : 0.0f;
                 if (lightPdf > 0.0f && TraceVisible(p, wi, dist * (1.0f - 1e-4f)))
                 {
-                    float phase = VolumePhase(volume, dot(direction, wi));
+                    float phase = MediumPhase(volume, dot(direction, wi));
                     float transmittance = VolumesTransmittance(params, p, wi, dist, seed);
                     float3 contribution =
                         throughput * light.radiance * (phase * transmittance * PowerHeuristic(lightPdf, phase) / lightPdf);
@@ -1772,7 +1912,7 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
                 float3 wi = SampleSunDirection(params.sky, Rand2(seed));
                 if (TraceVisible(p, wi, 1e30f))
                 {
-                    float phase = VolumePhase(volume, dot(direction, wi));
+                    float phase = MediumPhase(volume, dot(direction, wi));
                     // One estimate after the other: the operands of * are unsequenced in C++.
                     float transmittance = VolumesTransmittance(params, p, wi, 1e30f, seed);
                     transmittance *= CloudSunTransmittance(params, p, wi, seed);
@@ -1786,14 +1926,14 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
                 }
             }
             // Continue along a direction the phase function chose.
-            float3 next = SampleVolumePhase(volume, direction, Rand2(seed));
+            float3 next = SampleHgDirection(volume.anisotropy, direction, Rand2(seed));
             if (bounce == 0u)
             {
                 reflected = true; // a medium reflects like a diffuse surface
                 reflectedFrom = result.radiance;
                 diffuseShare = float3(1.0f, 1.0f, 1.0f);
             }
-            previousBsdfPdf = VolumePhase(volume, dot(direction, next));
+            previousBsdfPdf = MediumPhase(volume, dot(direction, next));
             previousPosition = p;
             previousNormal = float3(0.0f, 0.0f, 0.0f);
             previousTree = lightTree;
@@ -1811,14 +1951,18 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
             continue;
         }
 #endif
-        // Misses go on through the clouds; a ray from above their base (only the camera's) may meet
-        // them before its surface.
+        // Misses go on through the clouds; a ray that reaches above their base before its surface (one
+        // from above it, or to a mountain reaching into the layer) may meet them first. The altitude along
+        // a ray is convex (the planet curves away under it): its highest point is one of the two ends.
         Escape escape;
         escape.sun = float3(0.0f, 0.0f, 0.0f);
         escape.rest = float3(0.0f, 0.0f, 0.0f);
         escape.surface = true;
         bool cloudMaps = (params.flags & kFlagCloudMaps) != 0u;
-        if (!hit.hit || (params.clouds.enabled != 0u && origin.y > params.clouds.bottom && !cloudMaps))
+        bool throughClouds = params.clouds.enabled != 0u && hit.hit && !cloudMaps &&
+                             max(CloudAltitude(origin), CloudAltitude(origin + direction * hit.t)) >
+                                 params.clouds.bottom;
+        if (!hit.hit || throughClouds)
         {
             bool camera = bounce == 0u && (params.flags & kFlagProbe) == 0u;
             escape = EscapeRadiance(params, origin, direction, hit.hit ? hit.t : 1e30f, camera, seed);

@@ -77,6 +77,7 @@ gpu::MaterialData Material::ToGpu() const
     out.alphaCutoff = textures == kNoTextures ? 0.0f : alphaCutoff;
     out.undersideOffset = textures == kNoTextures ? 0.0f : undersideOffset;
     out.translucency = std::clamp(translucency, 0.0f, 1.0f);
+    out.ripples = std::max(ripples, 0.0f);
     if (water)
     {
         out.metallic = 0.0f;
@@ -374,8 +375,13 @@ constexpr BuiltinScene kBuiltinScenes[] = {
     {"terrain_boulders", detail::MakeTerrainBoulders, true},
     {"terrain_patch", detail::MakeTerrainPatch, true},
     {"terrain_patch_mesh", detail::MakeTerrainPatchMesh, true},
+    {"terrain_snow", detail::MakeTerrainSnow, true},
+    {"terrain_mud", detail::MakeTerrainMud, true},
     {"forest", detail::MakeForest, false},
     {"forest_mesh", detail::MakeForestMesh, true},
+    {"forest_fog", detail::MakeForestFog, true},
+    {"fog_lamps", detail::MakeFogLamps, true},
+    {"fog_fluid", detail::MakeFogFluid, true},
     {"terrain_forest", detail::MakeTerrainForest, false},
     {"terrain_forest_edge", detail::MakeTerrainForestEdge, false},
     {"terrain_forest_vista", detail::MakeTerrainForestVista, false},
@@ -501,6 +507,87 @@ float HighestPoint(const SceneDesc& desc)
     ClusterBounds(desc, lo, hi);
     TerrainBounds(desc, lo, hi);
     return std::max(highest, hi.y);
+}
+
+float HighestPointNear(const SceneDesc& desc, float3 centre, float radius)
+{
+    float highest = centre.y;
+    const float radius2 = radius * radius;
+    auto near = [&](float x, float z)
+    {
+        const float dx = x - centre.x;
+        const float dz = z - centre.z;
+        return dx * dx + dz * dz <= radius2;
+    };
+    for (size_t i = 0; i < desc.instances.size(); ++i)
+    {
+        const Instance& instance = desc.instances[i];
+        if (instance.mesh >= desc.meshes.size() || HiddenUntilThrown(desc, i))
+        {
+            continue;
+        }
+        for (const gpu::Vertex& v : desc.meshes[instance.mesh].vertices)
+        {
+            const float3 p = TransformPoint(instance.transform, v.position);
+            if (p.y > highest && near(p.x, p.z))
+            {
+                highest = p.y;
+            }
+        }
+    }
+    // Clustered instances by their boxes: those no wider than the circle that reach into it (a backdrop of
+    // mountains kilometres wide around the scene is left out).
+    if (desc.clusterGeometry)
+    {
+        for (const ClusterInstance& instance : desc.clusterInstances)
+        {
+            if (instance.mesh >= desc.clusterGeometry->meshes.size())
+            {
+                continue;
+            }
+            const ClusteredMesh& mesh = desc.clusterGeometry->meshes[instance.mesh];
+            if (mesh.groups.empty())
+            {
+                continue;
+            }
+            float3 lo(1e30f);
+            float3 hi(-1e30f);
+            for (int corner = 0; corner < 8; ++corner)
+            {
+                const float3 p((corner & 1) ? mesh.boundsMax.x : mesh.boundsMin.x,
+                               (corner & 2) ? mesh.boundsMax.y : mesh.boundsMin.y,
+                               (corner & 4) ? mesh.boundsMax.z : mesh.boundsMin.z);
+                const float3 w = TransformPoint(instance.transform, p);
+                lo = hlsl::min(lo, w);
+                hi = hlsl::max(hi, w);
+            }
+            if (hi.x - lo.x <= 2.0f * radius && hi.z - lo.z <= 2.0f * radius &&
+                near(std::clamp(centre.x, lo.x, hi.x), std::clamp(centre.z, lo.z, hi.z)))
+            {
+                highest = std::max(highest, hi.y);
+            }
+        }
+    }
+    // The terrain at points 1/32 of the circle's width apart.
+    if (desc.terrain)
+    {
+        const Terrain& t = *desc.terrain;
+        const Terrain::Desc& d = t.GetDesc();
+        for (int iz = 0; iz <= 32; ++iz)
+        {
+            for (int ix = 0; ix <= 32; ++ix)
+            {
+                const float x = centre.x + radius * (float(ix) / 16.0f - 1.0f);
+                const float z = centre.z + radius * (float(iz) / 16.0f - 1.0f);
+                if (near(x, z) && x >= d.originX && z >= d.originZ && x <= d.originX + t.Size() &&
+                    z <= d.originZ + t.Size())
+                {
+                    highest = std::max(highest, t.HeightAt(x, z));
+                }
+            }
+        }
+    }
+    return highest;
 }
 
 void SceneBounds(const SceneDesc& desc, float3& lo, float3& hi)
@@ -757,9 +844,10 @@ std::string Validate(const SceneDesc& desc)
     {
         if (!(clouds.top >= clouds.bottom + 100.0f * clouds.scale) || !(clouds.scale > 0.0f) ||
             !(clouds.coverage >= 0.0f && clouds.coverage <= 1.0f) || !(clouds.extinction > 0.0f) ||
-            !(clouds.albedo >= 0.0f && clouds.albedo <= 1.0f) || !(clouds.dropletDiameter > 0.0f))
+            !(clouds.albedo >= 0.0f && clouds.albedo <= 1.0f) || !(clouds.dropletDiameter > 0.0f) ||
+            !(clouds.towering >= 0.0f && clouds.towering <= 1.0f))
         {
-            return "clouds: need top >= bottom + 100 m * scale, coverage and albedo in [0, 1], extinction, "
+            return "clouds: need top >= bottom + 100 m * scale, coverage, towering and albedo in [0, 1], extinction, "
                    "droplet size and scale > 0";
         }
         if (!(clouds.cirrus >= 0.0f && clouds.cirrus <= 1.0f) || !(clouds.cirrusDepth >= 0.0f) ||
@@ -767,13 +855,8 @@ std::string Validate(const SceneDesc& desc)
         {
             return "clouds: need cirrus coverage in [0, 1], its optical depth >= 0 and its altitude above the tops";
         }
-        // Only camera rays look for clouds in front of a surface (Integrator.hlsli).
-        const float highest = HighestPoint(desc);
-        if (highest >= clouds.bottom)
-        {
-            return std::format("clouds: their base ({} m) must be above every instance (up to {} m)", clouds.bottom,
-                               highest);
-        }
+        // Geometry may reach into the layer (mountains): the paths meet the clouds before such surfaces
+        // (Integrator.hlsli), and the real-time clouds' layer lies in front of them by its depth (§8.19).
     }
     return {};
 }

@@ -59,6 +59,7 @@ DXGI_FORMAT ToDxgi(Format format)
     case Format::D32_FLOAT: return DXGI_FORMAT_D32_FLOAT;
     case Format::D24_UNORM_S8_UINT: return DXGI_FORMAT_D24_UNORM_S8_UINT;
     case Format::R8_UINT: return DXGI_FORMAT_R8_UINT;
+    case Format::R16_UINT: return DXGI_FORMAT_R16_UINT;
     }
     return DXGI_FORMAT_UNKNOWN;
 }

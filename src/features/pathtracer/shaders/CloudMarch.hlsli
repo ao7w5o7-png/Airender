@@ -1,7 +1,7 @@
 // The real-time clouds' ray march (docs/architecture.md §8.19), shared by their passes. In the manner
-// of Schneider's Nubis (the clouds of Horizon Zero Dawn and Forbidden West, SIGGRAPH 2015-2023): the
+// of Schneider's real-time clouds (SIGGRAPH 2015-2023): the
 // density is marched in steps rather than tracked, empty space is skipped whole (here the majorant
-// cells of CloudLookup.hlsli, which bound the density as Nubis' signed distance field bounds its
+// cells of CloudLookup.hlsli, which bound the density as a signed distance field bounds
 // voxels), the sun's light at a step comes from a short march towards it whose steps double, the light
 // that scattered more than once from a diffusion term matched to the path traced clouds, and the sky's
 // light from an ambient term that grows with height in the layer. A frame marches a sixteenth of the
@@ -65,16 +65,41 @@ FrameData LoadFrame()
 // towards the sun) and the light that scattered more than once, which the clouds diffuse: in thick
 // clouds (optical depths of tens) it falls off as the two-stream solution of a conservative slab,
 // 1 / (1 + 3/4 (1 - g) tau), not exponentially (octaves of single scattering, Wrenninge et al. 2013, came
-// out 50% dark inside cumulus). Isotropic; its scale and slope matched to the path traced clouds.
-static const float kCloudMsScale = 4.4f;
-static const float kCloudMsSlope = 0.3f;
+// out 50% dark inside cumulus). Its scale, slope and forward lobe matched to the path traced clouds.
+static const float kCloudMsScale = 3.5f;
+static const float kCloudMsSlope = 0.5f;
 // Where the clouds thin out (their eroded fringe) little light has scattered more than once: the
 // diffused light scales with the density to this power.
 static const float kCloudMsEdge = 0.5f;
-// The sky's light at a height h (0 at the base, 1 at the tops) of the layer: kCloudAmbientBottom +
+// The light scattered more than once keeps some of the droplets' forward peak (Henyey-Greenstein's g) where it leaves
+// the cloud on through its far side. Isotropic, the clouds came out 1.8 times as bright as the path tracer's with the
+// sun behind the camera, and their sides lit from behind 13% dark.
+static const float kCloudMsForward = 0.25f;
+// Where much cloud lies beyond a point (away from the sun, along its line: `behind`, optical depth), the light it
+// diffused comes back out of the side it entered, as off a thick slab: g falls to kCloudMsForward / (1 + behind /
+// kCloudMsIsotropic). With g fixed, the sunlit faces of towering cumulus seen with the sun behind the camera came out
+// 25 - 30% dark against the path tracer (the brightest quarter of their pixels 0.6 - 0.68 of its light), the cores of
+// fair-weather cumulus 10%; with it 0.82 - 0.87 and 1.0 (docs/architecture.md §8.19).
+static const float kCloudMsIsotropic = 10.0f;
+// The sky's light at a height h (0 at the base, 1 at the heaps' tops) of the layer: kCloudAmbientBottom +
 // (1 - kCloudAmbientBottom) h of the light the sky sends from above, and the reverse share from below.
 static const float kCloudAmbientBottom = 0.3f;
-static const float kCloudAmbientScale = 0.4f;
+static const float kCloudAmbientScale = 0.3f;
+// The march ends where the clouds let less than this through, and takes them for opaque there: what is left (some
+// optical depth past 6) let the sun's disc, a billion nits, shine through thick clouds as a white dot.
+static const float kCloudOpaque = 0.003f;
+
+
+// The optical depth along the sun's line through p across the whole layer: the shadow map (CloudShadow.hlsl, from the
+// base up, the sun no lower than 3 degrees as there) where that line meets the base.
+float CloudLineDepth(CloudData c, float3 p, float3 sun)
+{
+    float3 s = normalize(float3(sun.x, max(sun.y, 0.05f), sun.z));
+    float back = max(CloudAltitude(p) - c.bottom, 0.0f) / s.y;
+    float2 q = float2(p.x - c.baseOffsetX, p.z - c.baseOffsetZ) - float2(s.x, s.z) * back;
+    Texture2D<float> map = ResourceDescriptorHeap[c.shadowMap];
+    return map.SampleLevel(gLinearWrap, q / c.tileSize, 0.0f);
+}
 
 // The optical depth from p towards the sun in `samples` steps that grow by 1.6 from 20 m (8 reach
 // 1.4 km), each sampled at `jitter` (0..1) along it. Samples at fixed places stamped the outlines of
@@ -182,7 +207,8 @@ void MarchLayer(FrameData f, float3 o, float3 d, float offset, float lightOffset
     float3 sunLight = sun ? f.sky.sunRadiance * SunSolidAngle(f.sky) : float3(0.0f, 0.0f, 0.0f);
     // The cirrus above dims the sun (taken where the ray enters the layer).
     sunLight *= CirrusTransmittance(c, o + d * m.t, sunDirection, 1e30f);
-    float cloudPhase = CloudPhase(c, dot(d, sunDirection));
+    float cosSun = dot(d, sunDirection);
+    float cloudPhase = CloudPhase(c, cosSun);
     uint steps = 0u;
     float t = m.t;
     float step = 30.0f;
@@ -190,7 +216,7 @@ void MarchLayer(FrameData f, float3 o, float3 d, float offset, float lightOffset
     float t0;
     float t1;
     float majorant;
-    while (steps < maxSteps && ray.transmittance > 0.003f && NextCloudSegment(c, m, t0, t1, majorant))
+    while (steps < maxSteps && ray.transmittance > kCloudOpaque && NextCloudSegment(c, m, t0, t1, majorant))
     {
         if (majorant <= 0.0f)
         {
@@ -204,7 +230,7 @@ void MarchLayer(FrameData f, float3 o, float3 d, float offset, float lightOffset
             t = t0 + offset * step;
             started = true;
         }
-        while (t < t1 && steps < maxSteps && ray.transmittance > 0.003f)
+        while (t < t1 && steps < maxSteps && ray.transmittance > kCloudOpaque)
         {
             ++steps;
             float3 p = o + d * t;
@@ -218,11 +244,17 @@ void MarchLayer(FrameData f, float3 o, float3 d, float offset, float lightOffset
                 {
                     float jitter = frac(lightOffset + float(steps) * 0.618034f);
                     float depth = CloudSunDepth(c, p, sunDirection, lightSamples, jitter);
-                    float multiple = kCloudMsScale * pow(density, kCloudMsEdge) /
-                                     (4.0f * kPi * (1.0f + kCloudMsSlope * depth));
+                    // What lies beyond 1.4 km towards the sun counts as behind (8 samples reach no further): little
+                    // light of the sun reaches so deep.
+                    float behind = max(CloudLineDepth(c, p, sunDirection) - depth, 0.0f);
+                    float msPhase = HgPhase(kCloudMsForward / (1.0f + behind / kCloudMsIsotropic), cosSun);
+                    float multiple = kCloudMsScale * pow(density, kCloudMsEdge) * msPhase /
+                                     (1.0f + kCloudMsSlope * depth);
                     inscattered = sunLight * (cloudPhase * exp(-depth) + multiple);
                 }
-                float h = saturate((CloudAltitude(p) - c.bottom) / (c.top - c.bottom));
+                // Over the heaps' depth (the layer's, if thinner; sliceLinear): the fair-weather clouds keep their
+                // light under a taller layer, and the columns of congestus above it are lit as the heaps' tops.
+                float h = saturate((CloudAltitude(p) - c.bottom) / min(c.top - c.bottom, c.sliceLinear));
                 inscattered += kCloudAmbientScale * (ambient.up * lerp(kCloudAmbientBottom, 1.0f, h) +
                                                      ambient.down * lerp(1.0f, kCloudAmbientBottom, h));
                 // Integrated over the step with the step's own extinction (Hillaire 2016): no light is
@@ -259,6 +291,10 @@ CloudRay MarchClouds(FrameData f, float3 o, float3 d, float tMax, float offset, 
     if (BeginCloudMarch(c, o, d, tMax, m))
     {
         MarchLayer(f, o, d, offset, lightOffset, maxSteps, lightSamples, ambient, m, ray, weightSum, depthSum);
+        if (ray.transmittance <= kCloudOpaque)
+        {
+            ray.transmittance = 0.0f;
+        }
     }
     if (weightSum > 1e-4f)
     {

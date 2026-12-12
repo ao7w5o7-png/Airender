@@ -37,10 +37,11 @@ struct Dynamics
     u32 firstBall = 0;
     u32 ballCount = 0;      // at most gpu::kMaxBalls
     float ballMass = 0.45f; // kg
-    // Feet that walk on the ground under the camera (when it is within 2.5 m of it) and kick the leaves.
+    // Feet that walk on the ground under the camera (when it is within 2.5 m of it), kick the leaves and press prints
+    // into a terrain's snow and soil.
     bool walker = false;
     bool operator==(const Dynamics&) const = default;
-    bool Any() const { return leafCount > 0 || ballCount > 0; }
+    bool Any() const { return leafCount > 0 || ballCount > 0 || walker; }
 };
 
 // A leaf mesh's shape (gpu::LeafShape) from its vertices: half its extent along x and z, how far its rim rises above

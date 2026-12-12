@@ -84,6 +84,11 @@ public:
         mParameters.Add("highlightContrast", &mHighlightContrast,
                         "Contrast kept above middle grey (1: unchanged; 0: every bright region at middle grey)", 0.0f,
                         1.0f);
+        mParameters.Add("highlightKnee", &mHighlightKnee,
+                        "Stops above middle grey beyond which a region keeps kneeContrast of its contrast (sunlit "
+                        "stone seen from the shade, 3 stops up)",
+                        0.0f, 8.0f);
+        mParameters.Add("kneeContrast", &mKneeContrast, "Contrast kept beyond the knee (1: unchanged)", 0.0f, 1.0f);
         mParameters.Add("shadowContrast", &mShadowContrast, "Contrast kept below middle grey (1: unchanged)", 0.0f,
                         1.0f);
         mParameters.Add("detailStrength", &mDetailStrength, "Contrast of the pixels within their region (1: unchanged)",
@@ -91,7 +96,7 @@ public:
         mParameters.Add("edgeStops", &mEdgeStops,
                         "Luminance differences (stops) a region's smoothing spreads over: edges well above it keep "
                         "their contrast",
-                        0.25f, 1.5f);
+                        0.25f, 3.0f);
         mParameters.Add("view", &mView,
                         "0 the image, 1 the regions' smoothed luminance, 2 the local exposure's change (blue darker, "
                         "red brighter, fully at 4 stops)",
@@ -272,6 +277,8 @@ public:
         c.timeStep = mTimeStep > 0.0f ? mTimeStep : float(std::min(elapsed, kMaxTimeStep));
         c.highlightStops = mHighlightStops;
         c.highlightContrast = mHighlightContrast;
+        c.highlightKnee = mHighlightKnee;
+        c.kneeContrast = mKneeContrast;
         c.shadowContrast = mShadowContrast;
         c.detailStrength = mDetailStrength;
         c.edgeStops = mEdgeStops;
@@ -465,9 +472,19 @@ private:
     // 0.4 pressed the sunlit parts of a shaded view to grey: the arcade's light lost its contrast against the
     // reference (Zorah: the brightest 5% at 160 of 255, the demo's frame 239).
     float mHighlightContrast = 0.6f;
+    // Regions more than highlightKnee stops above middle grey keep less contrast beyond it: Zorah's palace, sunlit
+    // white stone 3 stops above its shaded arcade, came out at 215 of 255 and glowing with 0.6 all the way; a lower
+    // highlightContrast (0.45: 193) took the arcade's own sunlit parts down with it (its brightest 5%, 169 -> 151).
+    // With the knee at 2 stops and 0.25 beyond it the dome shows at 186, the arcade's brightest 5% at 164.
+    float mHighlightKnee = 2.0f;
+    float mKneeContrast = 0.25f;
     float mShadowContrast = 0.85f;
     float mDetailStrength = 1.0f;
-    float mEdgeStops = 1.0f;
+    // 1.5: a sunlit dome's lit and shaded sides (1 - 2 stops apart) stay one region, whose contrast the compression
+    // keeps as detail; at 1.0 they were two regions pressed together (the dome's display values, 5 - 95%, with the
+    // knee: 160 - 206; at 1.5: 156 - 210; the demo's frame 169 - 234, its arcade far darker). Edges between sun and
+    // shade (3 stops and more: the arch against the palace) stay apart.
+    float mEdgeStops = 1.5f;
     u32 mView = gpu::kViewImage;
 
     rhi::Device* mDevice = nullptr;

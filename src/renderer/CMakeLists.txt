@@ -12,6 +12,9 @@ add_library(air_renderer
     src/Dynamics.cpp
     src/DynamicScene.cpp
     src/FeatureRegistry.cpp
+    src/Fog.cpp
+    src/FogScenes.cpp
+    src/FluidScene.cpp
     src/FrameRunner.cpp
     src/LightTree.cpp
     src/Mlp.cpp
@@ -100,6 +103,7 @@ air_compile_shaders(TARGET air_renderer NAME renderer
                             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/DynamicsShift.hlsl
                             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/TerrainVertices.hlsl
                             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/TerrainBake.hlsl
+                            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/TerrainDeform.hlsl
                             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/OceanSpectrum.hlsl
                             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/OceanFft.hlsl
                             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/OceanFoam.hlsl
@@ -108,4 +112,5 @@ air_compile_shaders(TARGET air_renderer NAME renderer
                             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/OceanDepth.hlsl
                             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/OceanCheck.hlsl
                             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/OceanCheckWater.hlsl
+                            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/FluidStep.hlsl
                     INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/shaders ${AIR_NTC_SHADER_INCLUDE})

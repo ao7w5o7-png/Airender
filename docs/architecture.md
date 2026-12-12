@@ -1014,7 +1014,7 @@ Files: `src/features/pathtracer/` (shaders in `shaders/`, tests in `tests/`). Re
   |---|---|---|
   | `picapica` | SEED's PICA PICA assets: a toy factory of plastic machines, pallets, books and seven robots around the mini diorama, on a table in the afternoon sun (886k triangles, 592 instances) | real assets, many small parts and materials, decals (cutouts), emissive LEDs, a clear coat |
   | `sponza` | the Sponza atrium under the sky through its open roof (262k triangles, 25 texture sets) | textures and normal maps at scale, cutout foliage, indirect light in arcades |
-  | `zorah` | NVIDIA's Zorah: a palace courtyard with gardens and the mountains around it, under its demo's sun 45 degrees high (1.63 billion triangles, 18.9 billion instanced, 16,917 instances; geometry only: materials made from their names after the demo's renders, still water in its ponds and fountains, hazy air) | clustered geometry (§8.22): levels of detail, streaming, cluster BLAS and TLAS builds whenever the cut changes |
+  | `zorah` | NVIDIA's Zorah: a palace courtyard with gardens and the mountains around it, under its demo's sun 45 degrees high (1.63 billion triangles, 18.9 billion instanced, 16,917 instances; geometry only: materials made from their names after the demo's renders, still water rippled by a breeze in its ponds and fountains, hazy air) | clustered geometry (§8.22): levels of detail, streaming, cluster BLAS and TLAS builds whenever the cut changes |
   | `zorah_courtyard` | the same without the mountains (its authors' advice for measuring ray tracing) | the courtyard's own cost |
 - Scenes removed in December 2026: the built-in `material_grid`, `sphere_field`, `door`, `terrain` (a mesh: the
   name is §8.30's now) and `car_paint`, the file scenes `helmets` and `harbor` (built in Blender by a script, §8.25). The measurements
@@ -1206,6 +1206,7 @@ a parameter switched off consumes none), and producers skip what nobody consumes
 | `kMotionVectors` | pathtracer | Previous minus current position, in pixels |
 | `kColorBeforeTransparency` | pathtracer (real-time volumes, §8.13) | The frame resolved without the volumes over it; consuming it marks a denoiser of the whole frame |
 | `kDiffuseSignal`, `kSpecularSignal` | pathtracer (real time, lit view) | The first surface's reflected indirect light per lobe, a = its reflected ray's length (§8.14) |
+| `kSpecularHitDistance` | pathtracer (real time, lit view; turns the signals on) | The first surface's specular ray's length (R16F, metres: the specular signal's a), by which a denoiser of the whole frame moves the reflections' history |
 | `kSurfaceTransmittance` | pathtracer (real-time volumes) | What the volumes leave of the surfaces' light (absent: 1) |
 | `kRealTime` | pathtracer | The frame holds its own jittered samples only (not accumulated) |
 | `kJitterX/Y`, `kHistoryReset` | pathtracer | Sub-pixel jitter; history is invalid this frame |
@@ -1226,7 +1227,14 @@ a parameter switched off consumes none), and producers skip what nobody consumes
   wrong sign for comparison). The NGX feature is created in `Initialize()`; if NGX rejects the
   size it passes the frame through. It refuses to run on other backends. When a producer publishes
   `kColorBeforeTransparency` it passes it as RR's color-before-transparency guide, from which RR
-  tells transparent layers from the surfaces behind them (§8.13).
+  tells transparent layers from the surfaces behind them (§8.13). It consumes `kSpecularHitDistance`
+  (`dlss.hitDistance`, on), RR's specular hit distance: with the matrices it already takes, RR moves the
+  reflections' history as the mirror images move; without it they move with their surfaces. A camera strafing
+  low over Zorah's still pond (1.5 cm a frame, turning, at the maximized editor's 2794 x 1479 from half of it)
+  left 18.0 transient bright dots a frame on the water without it (brighter than all of their ring 2 pixels out
+  by 20 levels, gone the frames before and after) and 13.0 with it, in calm air; in the scene's breeze 13.6 with
+  it, fewer under the breeze's ripples (§8.37 has their counts). The path tracer writes it for the consumer (the
+  specular signal's a, so the signals run): 0.06 ms a frame there (the signals 0.045, RR 0.02).
 - GPU timings are only meaningful when the GPU has VRAM to spare: with other processes (graphics
   debuggers, IDEs) holding most of it, WDDM pages resources to system memory and every pass slows
   down by an order of magnitude. Check `vramUsageBytes` / `vramBudgetBytes` in the report and the
@@ -1619,36 +1627,74 @@ Validation:
 its base and tops, coverage, extinction at density 1, the droplets' effective diameter and
 single-scattering albedo, a shape scale, a seed, the wind (speed and heading) and the high cirrus
 above (coverage, altitude, optical depth). `cumulus` uses it;
-`aircli render|reference --clouds COVERAGE[,BOTTOM,TOP[,WIND[,HEADING]]]` adds it to any scene (0
+`aircli render|reference --clouds COVERAGE[,BOTTOM,TOP[,WIND[,HEADING[,TOWERING]]]]` adds it to any scene (0
 removes it; it switches on the physical sky, whose sun lights the clouds; the wind in m/s, heading in
-degrees from +x towards +z; `--cirrus COVERAGE[,ALTITUDE[,DEPTH]]` sets the cirrus over them), and
-the editor's Scene panel edits it.
+degrees from +x towards +z, the share of the largest clouds that grow into congestus;
+`--cirrus COVERAGE[,ALTITUDE[,DEPTH]]` sets the cirrus over them), and
+the editor's Scene panel edits it. The editor gives every scene under the physical sky that has none its
+default clouds (`EditorOptions::defaultClouds`; `aireditor --no-clouds` leaves them out), the layer lifted
+200 m over the scene around its camera where that stands above its base (`HighestPointNear`, within 2 km:
+meshes by their vertices, the terrain by its heights, clustered instances by their boxes where those are no
+wider than the circle); a backdrop further out reaches into the layer, as real mountains do. (Lifted over
+everything, Zorah's clouds stood at 14 - 19 km above its mountains of up to 13.8 km: scattered puffs, the
+same size all over the sky.) The furnace and scenes lit otherwise keep their skies.
 
 - **Density** (`src/renderer/src/Clouds.cpp`), procedural, baked on the CPU into two 8-bit 3D
-  textures when the clouds change (2.1 s for `cumulus` in debug builds, all cores):
-  - the base, 512 x 512 texels over a 25.6 km tile that repeats horizontally (too far away to show
-    from the ground) and 25 m layers in height. A 2D weather field is thresholded at its
-    1 - coverage quantile, so the requested fraction of the tile lies under cloud outlines; how far
-    it exceeds the threshold sets a cloud's height and density. Gradient noise from 12.8 to 1.6 km
-    gathers the clouds into fields with clear gaps between; cellular noise at 3.2, 1.6 and 0.8 km,
-    over coordinates warped by about 700 m, makes clouds of many sizes with uneven outlines. Bases are
-    flat at the condensation level; above, a cloud narrows into a dome, billowy cellular noise in
-    cells of 640 to 160 m carves its flanks and top (barely its base) and liquid water grows with
-    height above the base. As in Horizon's Nubis (Schneider 2015, 2017) a second field, of cloud
-    types (gradient noise of 12.8 and 3.2 km), varies over the sky: stratocumulus (tops at
-    0.06 + 0.18 strength of the layer, hardly narrowing: flat-topped sheets, the weather raised there
-    so they spread), cumulus (0.12 + 0.88 strength^1.6: mostly shallow, the strongest tall; tall ones
-    everywhere made a wall of clouds along the horizon) and congestus (0.3 + 0.7 strength^0.7, in
-    fewer, larger cells, their tops spreading into anvils). The billows' and the weather's
-    coordinates are swirled by curl noise (up to about 200 m, more higher up) and leaned by the
-    wind's shear (500 m over the layer's height downwind, 150 m across).
+  textures when the clouds change:
+  - the base, 1024 x 1024 texels over a 25.6 km tile that repeats horizontally (too far away to show
+    from the ground) and slices of 25 m in height up to 2 km above the base, where every cumulus but congestus ends,
+    thicker above (by 2 cm a metre: 85 m at 5 km; texel `s(y) = L / a + ln(1 + b (y - L) / a) / b` above L = 2 km,
+    `CloudSlice`): the default layer of 1.5 - 6.5 km takes 142 slices (151 MB) instead of 200, and fair-weather
+    clouds come out the same: a field of single clouds, made after photographs of
+    fair-weather cumulus over flat land and water (level bases, domes of cauliflower lobes, many small
+    clouds and few large ones gathered into fields with clear sky between, a dense bank towards the
+    horizon). Candidates lie on jittered grids of 12, 24, 48 and 96 cells across the tile (radii of
+    480 - 950 m down to 55 - 120 m, log-uniform), each ranked by a random number less a regional field of
+    gradient noise (12.8 to 3.2 km: moist and dry regions), the smaller scales a little later (fields of a
+    few large clouds, the smallest between), and are taken in that order until their footprints' discs
+    cover 85% of the requested fraction of the tile (their soft edges and the shear's lean add the rest). A cloud is
+    built as real cumulus are seen to be built (Bouthors and Neyret 2004: bubbles on bubbles): a heap of 3 - 7 turrets
+    (thermals side by side, more on larger clouds) on a flat base at the condensation level, the tallest near its
+    middle, the others lower and narrower further out, each bulging to its radius a quarter of the way up and rounding
+    into a dome; 10 - 14 bubbles sit half out of each turret, evenly over its flank and top (smaller towards the top),
+    and every bubble bears 5 - 8 smaller ones, 0.38 - 0.52 of its radius, half out of it, leaned up and a little
+    outwards, down to 28 m (at most 1200 parts a cloud). The texels hold the distance into the union of the parts
+    (40 m outside to 360 m inside), cut flat at the base, so that the filter keeps round outlines between texels. Its
+    height to width follows a field of cloud types (gradient noise of 12.8 and 3.2 km): humilis (0.35, flat heaps)
+    through mediocris (0.7) to heaps as tall as wide (1.1; up to 1.75 the bank towards the horizon stood as a row
+    of pillars). The parts lean with the wind's shear (500 m over the heaps' height, 2 km or the layer's if thinner,
+    downwind, 150 m across; half as much a metre above it, where the towers would otherwise lean over like the
+    photographs' few sheared ones, all of them); liquid water grows with height above the base. Against photographs
+    of humilis, mediocris and congestus: a body of one dome
+    with lobes on it looked like a flying saucer from below, the smaller clouds most; turrets carved by billowy
+    cellular noise (cells of 400 to 100 m, swirled by curl noise) made cotton without outlines; bubbles gathered on the
+    turrets' tops made mushrooms (real cumulus are widest low down, their flanks as bubbly as their tops). The first
+    generator thresholded a weather field of noise (cells of 3.2 to 0.8 km, cloud types after Schneider 2015, 2017) at
+    its 1 - coverage quantile, over texels of 50 m: its clouds came out as flat, stretched sheets with smooth outlines,
+    the sky of the reference photographs' cumulus fields nowhere.
+  - congestus (`Clouds::towering`, 0.3 of the largest; `cumulus` keeps 0, fair weather): of the candidates of the
+    coarsest grid, those where the cloud type's field (plus noise) is most convective grow into towering cumulus.
+    Their footprint is 1.8 times as wide (1.7 - 3.4 km across), their heap of 5 - 7 turrets at most 1.1 km high, and
+    on it rise a column, its tallest turret (0.7 - 0.85 of the footprint's radius), 1.7 - 3 times the footprint's
+    radius and 2.2 - 4.8 km over the base (as high as the layer lets it), and 1 - 2 lower, narrower ones beside it
+    (0.4 - 0.7 of its height). A column is 3 - 4 thermals side by side: one on its axis, 0.62 of
+    its radius, up to its top; the others 0.45 - 0.55 of it, 0.42 - 0.52 of it out, up 0.72 - 0.98 of the way. Each
+    thermal is a stack of spheres about its radius apart (off its axis by up to 0.15 of it, 10% wider towards the
+    top) under a head 1.05 - 1.25 times as wide. Their bubbles bear 4 - 6 smaller ones of 0.3 - 0.42 their radius
+    (up to 12000 parts a congestus). Against 40 photographs of congestus: a single stack on every large cloud made
+    fingers and sausages, too many and too thin; a narrow column under a wide head made a mushroom; the heaps' full
+    bubbles on bubbles on the columns made froth; columns of 0.6 - 0.75 of a footprint 1.5 times as wide, 2 - 3.5
+    times its radius tall, stood as pillars beside the photographs' broad heads. The photographs' towers are few,
+    about as tall as wide to twice as tall, broad (thermals side by side) and rounded into domes, and their flanks
+    are smoother than their heads.
   - the detail, 128^3 texels of cellular noise repeating every 1.024 km (25 to the tile), which
-    erodes the base's fringe a little at render time (strength 0.4); the eroded density is then
-    sharpened (times 5, clamped to 1): crisp outlines, even interiors. The earlier generator (a
-    12.8 km tile, one size of cell, the detail at 0.75 and times 10) made a sky of same-sized
+    erodes the base's fringe at render time (strength 0.6); the eroded density is then sharpened (times 10, clamped to
+    1): crisp, ragged outlines over the bubbles, even interiors (25 m base texels cannot hold an outline; at 0.4 and
+    times 5 the bubbles' outlines came out soft as cotton, sharper than 10 the base's 8 bits stepped). The earlier
+    generator (a 12.8 km tile, one size of cell, the detail at 0.75 and times 10) made a sky of same-sized
     cauliflowers.
-  - majorants, one per 8 x 4 x 8 base texels plus the texels around them that trilinear filtering
-    reaches. They bound the density everywhere because the erosion only lowers it and the
+  - majorants, one per 8 x 4 x 8 base texels (200 x 100 x 200 m) plus the texels around them that
+    trilinear filtering reaches. They bound the density everywhere because the erosion only lowers it and the
     sharpening is monotonic.
 - **Cirrus** (`CirrusOpticalDepth` in `CloudLookup.hlsli`): high clouds of ice crystals, a sheet at
   9 km by default (above the layer's tops), too thin to march through: a ray crosses it once and
@@ -1689,15 +1735,16 @@ the editor's Scene panel edits it.
   exact phase function sunlit clouds sparkle with fireflies for thousands of samples. It only
   changes the image within a degree or so of the sun (the sun seen through a thin cloud keeps its
   sharp disc instead of a glowing peak around it).
-- **Transport** (`EscapeRadiance` in `Integrator.hlsli`): the layer lies above all geometry
-  (`Validate` checks it), so a path meets it only on its way to the sky. Every ray that leaves the
-  geometry, and a camera ray from above the cloud base before it reaches its surface, walks through
-  the clouds by delta tracking. At each scattering event the sun is sampled by next event
+- **Transport** (`EscapeRadiance` in `Integrator.hlsli`): every ray that leaves the geometry, and one
+  that reaches above the cloud base before its surface (from a camera above it, or to a mountain reaching
+  into the layer: the altitude along a ray is convex, so the higher of its two ends tells), walks through
+  the clouds by delta tracking, up to its surface. At each scattering event the sun is sampled by next event
   estimation, its transmittance by ratio tracking (Russian roulette below 0.1), and weighted by the
   power heuristic against phase sampling, which continues the walk. A walk that leaves the layer
   gets the sky table's radiance; below the horizon that is the planet's sunlit ground: light that
-  the scene's own geometry reflects back up into the clouds is not traced. The sun's NEE at a
-  surface is dimmed by the clouds' transmittance, which casts their shadows. `pathtracer.cloudEvents`
+  the scene's own geometry reflects back up into the clouds is not traced, and a walk ignores the
+  surfaces (light it scatters around a mountain inside a cloud passes through the mountain). The sun's
+  NEE at a surface is dimmed by the clouds' transmittance, which casts their shadows. `pathtracer.cloudEvents`
   (256) caps the scattering events of a walk; light beyond it is lost (raising it to 4096 changes
   `cumulus` by less than its noise).
 - **ReSTIR**: DI is unchanged (it resamples triangle lights only). In GI the sun's NEE at x2
@@ -1709,7 +1756,9 @@ Validation:
 - `tests/CloudTests.cpp`: the phase fit at 20 micrometres; the phase function integrates to 1 for
   5, 20 and 50 micrometres with a mean cosine of 0.75-0.92; sampled cosines follow its CDF at 8 cuts
   (400k samples, within 0.003); the volume covers about the requested sky and, along 2000 random
-  rays, the density never exceeds the majorant of the cell the DDA is in; the density repeats with
+  rays, the density never exceeds the majorant of the cell the DDA is in (also over the congestus' thicker slices); the
+  slices' mapping is 25 m to 2 km, continuous there and thicker above; congestus rise over 3 km in 0.5 - 10% of the
+  texel columns at the default share (1.1%; 0.5% over 3.5 km) and fair-weather clouds in none; the density repeats with
   the tile; the wind's offsets carry the density and the majorant cells with it (the detail drifting
   on over the base stays bounded); ratio and delta tracking both match a 0.5 m ray march of
   exp(-optical depth) for rays of optical depth 0.1-3 (times the cirrus' transmittance); the cirrus
@@ -1719,7 +1768,8 @@ Validation:
   through the clouds returns the environment exactly, so every pixel is 0.18.
 - `Integrator_CloudSunNeeAndPhaseSamplingAgree`: with a 12-degree sun, NEE + MIS and phase sampling
   alone agree within 0.5% at 512 spp, with and without delta-M scaling.
-- `Scene_CloudsStayAboveTheGeometry`, `Scene_CloudResourcesFollowEdits`.
+- `Scene_CloudsMayReachDownToTheGeometry` (and `HighestPointNear` leaves out what lies beyond its circle),
+  `Scene_CloudResourcesFollowEdits`.
 - GPU against the CPU reference on `cumulus` (160x90, `--sun 38,-20`, 8192 against 2048 spp): the
   means differ by 0.014%; sky, horizon and ground separately by at most 0.2%.
   With the 25.6 km generator and the curved layer (240x135, 1024 frames against 64 spp on the CPU):
@@ -2189,9 +2239,22 @@ TAA upsamples: at 1920 x 1080 a frame of `sponza` took 22.8 ms at full size, 10.
 
 Parameters: `enabled`, `denoiser` (0 RELAX, the default; 1 REBLUR), `historyFrames` (30),
 `antiFirefly` (off: it clamps bright samples, 4-5% of `sphere_field`'s light), `view` (1: the
-denoised signals alone, the global illumination, in place of the frame; the editor's "GI only"). Camera
+denoised signals alone, the global illumination, in place of the frame; the editor's "GI only"), RELAX's
+`fastHistorySigma`, `phiLuminance`, `prepassBlur` and `antilag` (its anti-lag's amounts scaled, 1). Camera
 matrices are the left-handed view with the path tracer's view depth, the motion vectors the path
 tracer's (pixels, previous - current) scaled to UV, the jitter its own.
+
+Signals with fewer new samples a pixel are accumulated longer: the producer publishes their rate
+(`slots::kSignalSampleRate`, absent 1; the hybrid's GI at half the resolution, a ray per 2 x 2 pixels, 0.25)
+and the history is `historyFrames` / sqrt of it, at most twice as long (the status' `historyFrames`). On
+sponza through `pathtracer,nrd,taa,exposure,tonemap` (§8.35) RELAX left 4.6% of the pixels flickering at 30
+frames and 2.9% at 60, against 2.8% with a ray a pixel at 30; a moving camera's frames stood as far from a
+still one's at the same place as with a ray a pixel (the anti-lag on: off, 2.7% flickered but a stop left
+more behind). REBLUR (2.9% at 30) lost more of the light: the mean of 32 frames 0.986 of the undenoised
+frames' (RELAX 0.991), blocks of 16 x 16 pixels to 0.885 (0.922). REBLUR's history holds an R16_UINT
+texture, which the RHI lacked: its instance failed half way, and the next frame dispatched into a missing
+descriptor heap (aircli crashed with `denoiser=1`). An instance that fails now is released whole and the
+frames go undenoised (the status' `denoiser`: none), without retrying every frame.
 
 **taa** (`src/features/taa/`, any backend): the Upscale stage behind nrd. Each output pixel gathers
 the 3 x 3 render samples around it (at pixel + 0.5 + jitter, a Gaussian of the distance), reprojects
@@ -2523,16 +2586,16 @@ FILE[,X,Y,Z[,HEIGHT[,YAW]]]` adds any model file to any scene, and the editor's 
 In real time (`pathtracer.cloudMarch`, 0 off, 1 when not accumulating (the default), 2 always) the
 clouds of §8.10 are not walked through by every path: a `cumulus` frame at 1920 x 1080 under
 `pathtracer,nrd,taa,tonemap` took 93 ms (`Trace` 89 ms), and takes 8.0 ms with them marched (the
-clouds' passes 0.76 ms). `src/CloudMarcher.h` follows Schneider's Nubis (the clouds of Horizon Zero
-Dawn and Forbidden West, SIGGRAPH 2015-2023): the density is ray marched rather than tracked, empty
+clouds' passes 0.76 ms). `src/CloudMarcher.h` follows Schneider's real-time clouds (SIGGRAPH
+2015-2023): the density is ray marched rather than tracked, empty
 space is skipped whole (the majorant cells of `CloudLookup.hlsli`, which bound the density the way
-Nubis' signed distance field bounds its voxels), a frame marches a sixteenth of the render's pixels
+a signed distance field bounds voxels), a frame marches a sixteenth of the render's pixels
 and reprojects the rest. Its passes run before `PathTracer.Trace`, into three maps the path tracer
 reads with `kFlagCloudMaps` (`CloudMaps.hlsli`):
 
 | Pass | Map | Read by |
 |---|---|---|
-| `Clouds.Shadow` | R32F, 512 x 512 over one tile of the clouds (they repeat): the optical depth along the sun from each point of their base up through the layer (steps of at most 25 m), indexed where the drifting base lies; rendered when the scene changes and whenever the wind has moved the detail 16 m over the base | every sun NEE below the clouds (`CloudSunTransmittance`): the transmittance of the point where the sun's ray crosses their base, instead of ratio tracking |
+| `Clouds.Shadow` | R32F, 512 x 512 over one tile of the clouds (they repeat): the optical depth along the sun from each point of their base up through the layer (steps of at most 25 m), indexed where the drifting base lies; rendered when the scene changes and whenever the wind has moved the detail 16 m over the base | every sun NEE (`CloudSunTransmittance`): below the clouds the transmittance of the point where the sun's ray crosses their base, instead of ratio tracking; within the layer (mountains reaching into it, the air in front of them) 14 fixed samples towards the sun, steps growing by 1.6 from 25 m (`CloudLayerSunDepth`); the marches: how much cloud lies along the sun's line through a step |
 | `Clouds.Sky` | RGBA32F, 128 x 128 over the upper hemisphere (the octahedron's upper half): what the clouds add to and leave of the sky towards each direction, seen from the camera (48 steps, fixed offsets) | rays that leave the scene after a bounce (`EscapeRadiance`): the clouds are kilometres away, so one viewpoint serves the scene |
 | `Clouds.March` | one pixel of every 4 x 4 block of the layer, a different one each frame in a Bayer order (96 steps; the ray, its steps and its samples towards the sun jittered) | `Clouds.Reconstruct` |
 | `Clouds.Reconstruct` | RGBA32F + R32F at the render's size: the marched pixels blended into their history (0.5), the others reprojected along the depth of the clouds' light (and back along the wind's step), read through a Catmull-Rom filter and clamped to the march's 3 x 3 neighbourhood as far as parallax moves it (from a quarter of a pixel, fully from one) | the camera's rays (`AddCloudLayer`): the clouds' light added and what they let through scaling the sample and the denoiser's signals, where the ray found nothing before their front |
@@ -2541,18 +2604,40 @@ reads with `kFlagCloudMaps` (`CloudMaps.hlsli`):
   scaled) and an optical depth towards the sun from 8 samples whose steps grow by 1.6 from 20 m (to
   1.4 km), each at a place jittered along its step every frame: at fixed places the far, long steps
   stamped the outlines of the clouds they reached into the light as bands; the
-  light that scattered more than once, isotropic, falling off as the two-stream solution of a
-  conservative slab, `4.4 sqrt(density) / (1 + 0.3 tau)` times the sun's irradiance over 4 pi (octaves of
-  single scattering, Wrenninge et al. 2013, came out 50% dark inside cumulus, whose optical depths
-  towards the sun are tens); the sky's light from 8 directions above and below, `0.4 (up (0.3 + 0.7 h)
-  + down (1 - 0.7 h))` at a height h in the layer. Each step integrates its light with its own
+  light that scattered more than once, falling off as the two-stream solution of a conservative slab,
+  `3.5 sqrt(density) / (1 + 0.5 tau)` times the sun's irradiance and a Henyey-Greenstein lobe of
+  g = 0.25 / (1 + behind / 10) (some of the droplets' forward peak survives a few scatterings, in light that leaves
+  through the cloud's far side; where much cloud lies beyond the step, along the sun's line away from it, the light
+  it diffused comes back out of the side it entered, as off a thick slab: `behind` is the shadow map's optical depth
+  of the whole line less tau; octaves of single scattering, Wrenninge et al. 2013, came out 50% dark inside cumulus,
+  whose optical depths towards the sun are tens); the sky's light from 8 directions above and below,
+  `0.3 (up (0.3 + 0.7 h) + down (1 - 0.7 h))` at a height h over the heaps' depth (2 km, or the layer's if
+  thinner: the columns of congestus are lit as the heaps' tops, and fair-weather clouds keep their light under a
+  taller layer). Each step integrates its light with its own
   extinction (Hillaire 2016). The air in front dims the clouds' light and adds its own where they hide
   the sky, as a path's walk sees it.
-- **Matched** to the path traced clouds (`cloudMarch=0`, accumulated) on `cumulus` at 640 x 360, the
-  march accumulated with `cloudMarch=2`: the image's mean -2.4% (8 x 8 blocks: 5th percentile -9.3%,
-  95th +20.5%; the march's sunlit sides a little dark, their shaded sides a little bright), -0.1%
-  with the sun at 25 degrees, azimuth 160 (-6.3%, +24.6%); cirrus included. (The diffused light scaled with the
+- **Matched** to the path traced clouds (`cloudMarch=0`, accumulated, 512 frames) on `cumulus` at 640 x
+  360, the march accumulated with `cloudMarch=2`, over the clouds' pixels of three views: the scene's
+  camera, one looking up towards the sun (`--camera 0,2,0,0,2200,-4000,75`) and the same with the sun
+  behind it (`--sun 38,-30`). The clouds' mean +3.5%, +1.3%, -1.0%; their darkest quarter of pixels
+  (shaded undersides) 11 - 15% bright, their brightest within 3% (15% dark with the sun behind). The
+  isotropic diffused light of before (`4.4 / (1 + 0.3 tau)`, ambient 0.4) matched the first view as well
+  (+2.3%) but made the clouds 1.8 times too bright with the sun behind the camera, and the undersides
+  16 - 106% bright: grey, flat clouds without the contrast of the photographs. Cirrus included. (The diffused light scaled with the
   density itself made the thinner stratocumulus 8% dark: with its square root.)
+- **Congestus** (§8.10), measured the same way (`--clouds 0.35,1500,6500,12,0,0.3`, 256 frames of the march, from
+  the ground, `--camera -2000,2,-2000,-2000,3000,8000,70`, and from 2.5 km up, `--camera
+  -2000,2500,-6000,-2000,2500,8000,70`): with g fixed at 0.25 the towers' sunlit faces with the sun behind the camera
+  came out grey, the clouds' mean 0.82 / 0.78 of the path tracer's light and their brightest quarter of pixels 0.69 /
+  0.59; with g falling off `behind` 0.93 / 0.94 and 0.84 / 0.81. With the sun in front 1.00 (was 1.01; the shaded
+  sides of the towers, the darkest quarter, 1.44, were 1.52), from the side 0.96 (was 0.98). The fair-weather layer,
+  split into opaque pixels (cores) and the rest (edges): front-lit its cores went from 0.90 to 1.00, its edges from 1.20
+  to 1.34 (the mean from 1.02 to 1.13); lit from behind and from the side 0.98 and 1.02; the `cumulus` scene's own view
+  1.018 (was 1.035). The rest of the towers' gap is light the local model cannot know (how far it diffuses sideways
+  through a cloud kilometres wide): neither a boost of the diffused light by `behind` (it brightened the shaded sides
+  of towers lit from behind, their darkest quarter 1.24 -> 1.32) nor the two-stream slab's
+  `(1 + k behind) / (1 + k (tau + behind))` (the lit faces have tau 0 there) closed it, nor 12 samples towards the sun
+  instead of 8. The lookup costs 0.03 ms a frame.
 - The layer was half the render's size at first (a quarter of its pixels; under the editor's render
   scale of 0.67 a ninth of the output's): the clouds were soft and their outlines blocky against the
   sky. At the render's size with a 4 x 4 pattern the march lights as many pixels a frame as before,
@@ -2586,8 +2671,8 @@ reads with `kFlagCloudMaps` (`CloudMaps.hlsli`):
   default): real-time frames advance the clouds' clock, `pathtracer.cloudTime` (seconds), by
   `pathtracer.cloudWindStep` (1/60 s; 0 stills them); accumulation holds it, so the paths' walks and
   an accumulated march see the clouds where it stopped (the CPU reference at time 0). The base density drifts with the wind; the detail half again as fast and rising at
-  a quarter of its speed, so the fringes billow and change while the bodies hold their shape (Nubis
-  animates its detail the same way). The offsets wrap to their periods (the tile holds 25 detail
+  a quarter of its speed, so the fringes billow and change while the bodies hold their shape (Schneider's
+  clouds animate their detail the same way). The offsets wrap to their periods (the tile holds 25 detail
   periods; the cirrus, twice as fast aloft, every 1000 km), the DDA's cells move with the base, the
   shadow map is indexed where the base lies, and
   `Clouds.Reconstruct` follows its history back along the wind's step as well as the camera's motion.
@@ -2602,8 +2687,15 @@ reads with `kFlagCloudMaps` (`CloudMaps.hlsli`):
   the sparse march they showed as streaks along the edge for 16 frames); yawing a degree a frame it
   takes 0.31 ms instead of 0.10.
 - Not done: the clouds in the real-time volumes' shadow maps (with `volumeMarch` the paths walk
-  through the clouds); the sky map's parallax for points far from the camera; the furnace walks
+  through the clouds); the sky map's parallax for points far from the camera; the march ignores the geometry
+  reaching into the layer (mountains): a cloud around a peak lies in front of it or behind it whole, by its light's
+  mean depth (`AddCloudLayer`), and the sky map's clouds are not hidden by mountains in front of them (rays that
+  bounce off the scene towards a mountain see it bare); the furnace walks
   through the clouds (`furnace=1` checks their energy, §8.10).
+- **Cost of the taller layer** (1920 x 1080, `--render-scale 0.667`, the editor's chain, the last 100 of 200
+  frames): the default layer of 1.5 - 6.5 km with congestus against one of 1.5 - 3.5 km without, 1.37 / 1.45 ms
+  for the clouds' passes against 1.15 / 1.18 ms (from the ground / looking at the towers; the sky map 0.45 ->
+  0.58 - 0.61 ms, the march 0.56 - 0.61 -> 0.67 - 0.71 ms); video memory +48 MiB; the bake 0.34 s instead of 0.25 s.
 - **Validation**: `PathTracer_RealTimeCloudsMarchIntoMaps` (the passes, the shadow map only when the
   scene changes, the layer's history, none while accumulating).
 
@@ -4175,13 +4267,23 @@ again (dividing by `kExposure`) and exposes it anew, in place:
   Durand 2007): Measure also writes a grid of the frame's log luminance, square cells of a 32nd of the image's
   height and slices of half a stop, per slice the fraction of the cell's pixels in it and their mean log
   luminance. A 5 x 5 binomial filter across the image (a standard deviation of one cell) and a Gaussian of
-  `edgeStops` (1) along luminance smooth it; sampled at a pixel's place and its own luminance (trilinear), it
+  `edgeStops` (1.5) along luminance smooth it; sampled at a pixel's place and its own luminance (trilinear), it
   gives the smoothed luminance of the pixel's region, the base (Durand and Dorsey 2002). Pixels some stops apart
   across an edge belong to different regions, so no halo crosses the edge (the arch against the sky, a shadow's
   edge on sunlit paving). The base's distance from middle grey at the adapted exposure is scaled by
-  `highlightContrast` (0.6) above it and `shadowContrast` (0.85) below, the pixel's distance from its base by
-  `detailStrength` (1). 0.4 pressed the sunlit parts of a shaded view to grey: the brightest 5% of Zorah's arcade
-  showed at 160 of 255 where the demo's frame shows them at 239 (now 223).
+  `highlightContrast` (0.6) above it up to `highlightKnee` (2) stops, by `kneeContrast` (0.25) beyond, and by
+  `shadowContrast` (0.85) below it, the pixel's distance from its base by `detailStrength` (1). 0.4 pressed the
+  sunlit parts of a shaded view to grey: the brightest 5% of Zorah's arcade showed at 160 of 255 where the demo's
+  frame shows them at 239 (now 223). The knee is for what lies far above the view's metering: seen from Zorah's
+  shaded arcade the sunlit palace lies 3 stops up, and at 0.6 all the way its dome glowed at 215 (1920 x 1080
+  frame, display values); a lower `highlightContrast` (0.45: 193) took the arcade's own sunlit parts down with it
+  (its brightest 5%: 169 to 151), the knee leaves them at 164 and the dome at 186. `edgeStops` 1 made the
+  dome's lit and shaded sides (1 - 2 stops apart) two regions, whose difference the compression took away (the
+  dome flat and grey: 5 - 95% of its values within 160 - 206); at 1.5 (the luminance blur reaching 3 of them,
+  `kGridBlurRadius`) they are one region and keep their contrast as detail (156 - 210; the demo's frame 169 - 234),
+  while sun against shade (3 stops and more: the arch before the palace) stays apart: no halo. Views metered in
+  the sun keep their mean (Zorah's courtyard 99.5 to 98.4, sponza 90.8 to 90.3, cumulus 102.5 to 101.3) and their
+  brightest 1% their detail (243 to 212, 230 to 197).
 - **Views and status**: `exposure.view=1` shows the bases, `2` the local change in display colours (blue
   where it darkens, red where it brightens, fully at 4 stops; the output is then marked display-referred). The
   status: `ev100` (adapted), `targetEv100` (metered), `luminance` (the metered mean, nits), read back from the
@@ -4201,7 +4303,8 @@ again (dividing by `kExposure`) and exposes it anew, in place:
   the grid's filters 0.009, Adapt 0.010; tonemap 0.033), RTX 5070.
 - **Limits**: the producers of the frame still expose it with the camera's EV100 (a far wrong EV100 costs
   only half floats' precision, some 30 stops wide); regions smaller than a few cells are compressed with their
-  surroundings; `highlightContrast` much below 0.6 flattens sunlit views towards grey; the local exposure
+  surroundings; `highlightContrast` much below 0.6 flattens sunlit views towards grey, and `edgeStops` at 1
+  flattens sunlit objects seen from the shade; the local exposure
   follows each frame without a history of its own (it is as steady as the denoised frame it reads).
 - **Validation**: `Exposure_RunsBeforeTonemap`, `Exposure_LeavesOutWhatIsSwitchedOff`,
   `Exposure_HighlightProtectionKeepsThePasses`, `Exposure_StandsAsideForDisplayViewsAndTheFurnace`,
@@ -4672,6 +4775,64 @@ passes), `TerrainScenes.cpp`, `shaders/TerrainVertices.hlsl`, `TerrainBake.hlsl`
   the next, falling back to the finest level whose window holds the point; deeper path vertices read level 7 or
   coarser (half a metre a texel, always resident). Without layers (`TerrainLook::plainOnly`, the validation scenes) the
   terrain is its plain material with the vertices' normals.
+- **Deformation and detail levels** (`TerrainSettings::deformation`, `deformationResolution`, `detailLevels`;
+  `aircli render --terrain-detail LEVELS|off`; with a virtual texture, which says how deep the ground gives): bodies
+  press the ground, and the quadtree reaches below the samples where they did.
+  - *The map*: an R32F texture of `deformationResolution`^2 (2048^2) fine units round the camera (a fine unit is a
+    32nd of the sample spacing, `kTerrainFineShift`: 3.1 cm, 64 m a side), wrapping, metres the ground lies below the
+    heightfield (negative: a rim pushed up). Its window moves in steps of 4 m; `Terrain.DeformClear` zeroes the tiles
+    it uncovers (8 x 8 fine units, a group each), and the nodes over deformed cells it leaves are made again (their
+    vertices no longer sink). 17 MB with its cells.
+  - *Pressing* (`Terrain.Deform`, `TerrainDeform.hlsl`, before the vertices): the dynamics name the regions bodies may
+    press this frame (`TerrainScene::Handover`, in frames that step: 0.8 m round the walker's eyes while it walks and a
+    second after it stops, where they are within 2.6 m of the heightfield; round the balls awake as of the last
+    readback, as far as they may have gone since, near the ground), and only their tiles are pressed. A planted foot
+    (slower than 0.5 m/s) on the terrain (its lowest point within 4 cm above the heightfield, not on a rock lying on
+    it) presses a boot's sole, the hull of a heel's circle and a wider ball's (29 x 10 cm, `SoleDistance`), down to
+    the depth the ground gives, the arch and the toes' tip less, its walls sloping out from the sole over 2.5 - 3 fine
+    units with a smooth lip beyond them (`FootDepth`; walls a fine unit or 1.5 wide showed the 3 cm grid's triangles as
+    a sawtooth along the curved walls and in their shadows); a ball in contact sinks a third of its radius at most, its
+    dent the sphere's. How deep the ground gives is baked into the virtual texture's fourth normal channel from the
+    layers (snow 16 cm, soil 5 cm, sand 3 cm, the soil under grass 2 cm, rock and scree none; `TerrainLook::mud` soaks
+    the soil after rain, 9 cm, under a dark glossy film with water standing in its hollows). Snow crumbles (the walls'
+    line and the lip wander by a smooth noise of 12 cm), mud is squeezed up into a higher lip (0.3 of the depth). A
+    fine unit keeps the deepest press it met; a lip rises only where nothing pressed.
+  - *Detail levels* (`TerrainDetailField`, a `QuadtreeField`): `detailLevels` (5) levels below the heightfield's level
+    0, their nodes 8 x 8 quads of 2^l fine units (the finest 25 cm), their vertices on the finest level's triangles
+    (`TerrainFineValue`: Terrain::HeightAt's split, exact on every sample, so that a detail node shares its edges'
+    vertices with a heightfield node bit for bit) less the deformation at their fine unit, their normals interpolated
+    from the corners' and bent by the deformation's slope. Every vertex at every level sinks by the deformation at its
+    fine unit, so neighbours of any levels still share their edges (`Terrain_DetailCutsAreRestrictedAndWatertight`).
+    The heights give the detail levels no error: the cut enters them only where the ground is deformed, with the
+    deformation's depth as the error at the heightfield's level 0, halved at each finer level, and joining the
+    heightfield's errors above. The depths come from cells of 8 x 8 fine units (a node of the finest level), the
+    largest |depth| of their fine units kept on the GPU (`InterlockedMax`) and read back a few frames later
+    (`Terrain.DeformReadback`, 256 KiB, only in frames that changed the map), with a pyramid of maxima on the CPU for
+    the nodes' queries; until a readback holds what a region pressed, its cells count as `kTerrainDeformMax` deep (the
+    cut refines there in the frame the region is pressed). The detail levels' spheres are their level-0 node's box of
+    heights (grown by the deformation's reach, 20 cm down and 5 cm up), nested; the heightfield's grow by what their
+    detail levels need, per node (the most of their children's). The field's levels stay within 15 (the slots' words):
+    `detailLevels` is at most 15 less the heightfield's.
+  - *Made again in place*: a node of the cut kept over a pressed region (or over the cells the window left) gets its
+    vertices and CLAS again in the same frame (`remade`), its slot and template kept, its word's lowest change bit
+    flipped so that the virtual shadow maps' pages under it see the change; the BLAS is built again. A still camera
+    with nothing pressing builds nothing.
+  - *Shading* (`TerrainSample.hlsli`): the normal bent by the deformation's slope (central differences a fine unit
+    apart), the pressed ground darker (snow packed: x 0.88, smoother; soil and mud x 0.62, water pooling on the
+    print's floor, not its walls).
+  - Scenes `terrain_snow` (winter: snow down to the valley) and `terrain_mud` (after rain), both on the valley's flat
+    floor looking down at the ground ahead: `--walker-path 94.34,29.83,2.06,101.38,29.83,5.86,1.4,10` walks across the
+    view (a still camera watches the prints made), `--walker` with `--camera-motion` walks the camera itself (both
+    scenes start with the walker on: in the editor its feet step under a camera moving within 2.5 m of the ground), `--balls N
+    --throw ...` dents it. Report: `terrain.deformation` (detail nodes, tiles pressed and cleared, nodes made again,
+    cells deformed, the deepest). Tests: `Terrain_DetailLevelsNestAndFollowTheDeformation`,
+    `Terrain_DetailCutsAreRestrictedAndWatertight`, `Terrain_DeformationPyramidUpdatesInPlace`,
+    `Terrain_DeformationPassesOnNull`.
+  - *Cost* (terrain_snow, the walk, 1920 x 1080 at 0.667): on the GPU 0.2 ms a frame while walking, nearly all the
+    BLAS built again (Deform, Vertices, Clas, the readback some 0.03 ms together), nothing once it stops; on the CPU
+    the same 0.3 - 0.6 ms as without detail levels: a level of the cut's split set with more than 2^24 nodes keeps them
+    in a hash set (the detail levels' millions, of which a cut splits a few hundred), the others as bits cleared word by
+    word, and only the cells pressed are read back and their pyramid made again (all of it when the window moves).
 - **Rasterized first surface** (§8.23): the cut is published on the blackboard (`slots::kTerrainDrawList`, count,
   capacity, the info buffer and the vertex pool); `PathTracer.RasterCull` culls it like the clustered meshes' cut
   (each slot's sphere in the info buffer, both passes of the occlusion culling, the sun's cascades) into the same
@@ -4686,7 +4847,8 @@ passes), `TerrainScenes.cpp`, `shaders/TerrainVertices.hlsl`, `TerrainBake.hlsl`
   cuts' errors (`slots::kTerrainShadowError`, twice the view's error angle), as it adds the clusters' shadow cut's.
 - **Motion vectors, debug views**: the vertices do not move (a move of the render origin moves the camera's history
   with everything else, §8.29), so the camera's motion is the whole of it; debug views 1 (normals), 2 (base colour),
-  18 (clusters), 19 (levels: blue the full resolution) and 20 (triangles) show the terrain.
+  18 (clusters), 19 (levels: blue the full resolution, magenta the detail levels below it, paler the finer) and 20
+  (triangles) show the terrain.
 - **Render origin** (§8.29): the terrain keeps everything in the description's coordinates (vertices, spheres, the
   cut, height pages, the virtual texture's windows, the CPU queries) and moves its instance alone. A move writes its
   InstanceData and TLAS instance (the translation minus the origin, exact on the 1024 m grid) with the regular
@@ -4792,7 +4954,9 @@ passes), `TerrainScenes.cpp`, `shaders/TerrainVertices.hlsl`, `TerrainBake.hlsl`
   cut's clusters at 512 m a region (1% at 128 m; walking and flying, 3000 - 15200 clusters), but most of a build's cost
   is fixed (0.131 ms, whatever the count), which a build of the changed regions' BLASes would still pay: it would save
   at most the clusters' part, 0.008 ms at 3100 clusters and 0.04 ms at 15200, for hundreds of TLAS instances; one
-  terrain per scene, its heights fixed after loading; D3D12 with DXR clustered
+  terrain per scene, its heights fixed after loading (bodies deform it only within the deformation's window, 64 m
+  round the camera: prints the window leaves are gone, and its 3 cm fine units hold a sole's outline, not its tread);
+  D3D12 with DXR clustered
   geometry only (elsewhere a scene with a terrain is refused, like clustered meshes); the CPU reference does not draw
   it; the layers are procedural, and a DEM could come through `Terrain`'s constructor but none is fetched.
 
@@ -5743,10 +5907,23 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
   continues is its wave's choice (`WaveReadLaneFirst`; each hit's probabilities stay the same): a lane deciding alone
   held its wave as long, and at rate 1, where one hit in 16 continues, 87% of the waves of 32 had one. That took
   sponza's GI from 1.84 to 1.48 ms and terrain_forest's from 6.0 to 5.8, with the same means and flicker. 2^19 slots
-  (`indirectCacheSize`), 8 per bucket scanned by every lookup, 92 bytes each (46 MiB); fixed-point sums (next event
-  estimation, beyond, emitters) added by atomics, folded by the update pass over the list of the cells trained. A cell
-  not trained for `indirectMaxAge` (240) frames is forgotten, and its slot goes to the next new cell its bucket gets:
-  nothing sweeps the table.
+  (`indirectCacheSize`), 8 per bucket scanned by every lookup, 124 bytes each (62 MiB); fixed-point sums (next event
+  estimation, beyond, emitters, the cell's own rays) added by atomics, folded by the update pass over the list of the
+  cells trained. A cell not trained for `indirectMaxAge` (240) frames is forgotten, and its slot goes to the next new
+  cell its bucket gets: nothing sweeps the table.
+- **The cells' own rays** (`indirectCacheRays` 2, `indirectCacheYoung` 32; `PathTracer.Indirect.CacheTrace`,
+  `IndirectCacheTrace.hlsl`): a cell's samples come from the hits that land in it and continue, as many as the pixels it
+  covers, so a cell few pixels see (far, grazing) or one new where the camera turned learns its light over many frames,
+  its noise showing through every hit that reads it. After the passes that train, a cell on the frame's list whose slow
+  mean holds fewer than `indirectCacheYoung` samples traces `indirectCacheRays` cosine rays from the point and normal the
+  first hit that trained it this frame left (`kCachePoint`), each shaded as a continuation (the sky, or the cache's light
+  where it lands), into sums of its own (`kCacheOwn`) that the update folds into its slow mean beside the continuations.
+  Only the light beyond: the emitters the continuations reach are weighed against the hits' next event estimation by
+  the hits' probability of continuing, so the direct light stays the hits'. 0.09 ms on sponza and 0.26 ms on
+  terrain_forest at rest; accumulated images unchanged (1.0001 of those without); after a start sponza's GI (view 26 in
+  real time) stood at 0.858 of its converged mean by frame 8 (0.848 without), its blocks' error 0.207 (0.218), and the
+  last frame of a 60 frames' move at 0.947 and 0.968 of a still camera's converged GI on sponza and terrain_forest (0.945
+  and 0.964 without); flicker through NRD unchanged.
 - **Speed** (RTX 5070; 1920 x 1080 output at render scale 0.667, so 1280 x 720 rendered, through
   `pathtracer,dlss,exposure,tonemap` with the rasterized first surface and one sample per pixel; 100 frames' warm-up,
   then 120 timed; from runs where the desktop's processes left the GPU and its memory alone: beside them the same run
@@ -5899,6 +6076,15 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
     a pixel a round (§8.8's spatial pass traces one for every neighbour). Partners trade only where their surfaces are
     alike (normals, distances, as §8.8's), both rough enough for the shift (a smooth surface's diffuse lobe always is),
     x2 too (no smooth hit's sample) and x2's geometry terms towards them within a factor of 10 (`ShiftStableAt`).
+  - Visibility (`indirectReuseVisibility`): 2 traces every test above (unbiased), 1 (the default) only the spatial
+    partner's sample, 0 none: the tests it does not trace march the frame's depth from the surface towards x2 instead
+    (`ScreenVisible`: 8 samples to 0.9 of the way, densest near the surface, hidden within the reflections' thickness
+    behind the depth). The temporal tests compare a surface's points a frame apart, which see alike. Measured as below
+    (`--profile`): `PathTracer.Indirect.Reuse` took 0.89 / 0.80 / 0.71 ms on sponza and 2.78 / 1.45 / 0.82 ms on
+    terrain_forest at 2 / 1 / 0; accumulated (1280 x 720, 2000 frames, `indirectReuse=2` against 0) sponza held 0.998 /
+    0.999 / 0.996 of its image, its 16 x 16 blocks more than 5% off 0.3% / 0.6% / 4.2% (terrain_forest 1.000 / 1.001 /
+    1.000, at most 0.1%); through NRD sponza's flickering pixels were 2.66% / 2.80% / 2.75%. The screen's tests alone
+    lose light where its depth hides what lies between (their MIS weights disagree), one ray a pixel keeps the means.
   - Shading: the last round's two candidates by their resampling weights (the choice's expectation), split by lobe,
     demodulated and exposed as the GI writes its light (a: the chosen sample's distance), with the firefly clamp on
     the sum (none while accumulating). The lobes go to `kDiffuseSignal` / `kSpecularSignal` as before; the reflections
@@ -5915,7 +6101,48 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
     terrain_forest (0.996 and 0.892 without reuse). Reused at rate 1 while moving, that frame kept its light (0.995 and
     0.892) and its error fell from 1.81 to 0.76 on sponza (rmse over the mean), from 0.79 to 0.76 on terrain_forest, but
     terrain_forest's frame took 17.4 ms through NRD (11.5 ms at rate 2 without reuse), over 60 Hz's 16.7 ms: a fixed
-    `indirectRate=1` chooses that.
+    `indirectRate=1` chooses that. This is the reuse at the full resolution (`indirectReuseHalf=0`); the default is half
+    of it (below), at rest and moving alike.
+  - Half the resolution (`indirectReuseHalf`, on): the GI traces one pixel of each 2 x 2 (rate 4, in turn), the reuse
+    runs over the traced texels (a texel's surface the pixel traced there this frame; the previous frame's reservoirs
+    found through the texel whose block held the pixel the surface was seen in; partners in blocks of 8 x 8 texels) and
+    keeps their final reservoirs at the traced size, and `PathTracer.Indirect.Resolve` (`IndirectResolve.hlsl`) shades
+    every pixel from 4 texels on a spiral around it (0.4 to 2.5 texels out, golden angles apart, turned at random per
+    pixel and frame) whose surfaces are alike (planes within two of its footprints, normals and lobes as the reuse's;
+    else the 3 x 3 around its own texel, else any of the 2 x 2 around it): each tap's sample evaluated at the pixel's
+    own surface (its BSDF and normal map) times its W, no visibility, the taps weighed against each other by the balance
+    heuristic over their surfaces' densities at the sample's point (a cosine draw in area measure). A quarter of the
+    rays and of the reuse's work: on sponza the GI took 0.37 ms (1.07 at the full resolution), the reuse 0.23 (0.80),
+    the resolve 0.40, the frame 4.28 ms (5.12); on terrain_forest 1.01 (3.40), 0.41 (1.45) and 0.55, the frame 10.0 ms
+    (12.73; 14.06 with every visibility test traced). The price, measured as above: a pixel that did not
+    trace this frame has no sample of its own, so what only its own rays reach (the near field, a leaf's neighbours)
+    goes missing where its neighbours' samples move to it. Each pixel's own sample alone, four times its weight in the
+    frames that traced it, accumulated to 1.0001 of terrain_forest's image: the GI and the reuse at half the resolution
+    keep the light, the resolve's moves lose it. Accumulated, sponza held 0.997 and terrain_forest 0.995, their blocks
+    more than 5% off 6.7% and 8.9% (at the full resolution 0.6% and 0.1%), terrain_forest's canopies 5 - 10% darker;
+    the 2 x 2 texels around the pixel instead of the spiral 0.998 and 0.996 (5.8% and 6.9%), averaged by their likeness
+    0.997 and 0.994 (6.6% and 12.5%), weighed by their cosines alone 0.998 and 0.996 (5.9% and 7.9%).
+  - Half the resolution through NRD: a ray per 2 x 2 pixels left NRD a quarter of the samples, and the 2 x 2 texels
+    around each pixel served the same pixels every frame, their noise the texels' blurred: blotches 4 - 8 pixels wide
+    that NRD keeps as signal and that drift (the `swing` of `aircli flicker`). Sponza's flickering pixels rose from 2.80%
+    to 5.87% (the swing's mean 0.62 to 1.14), and the parts of the reuse were not the cause: without the temporal and
+    spatial steps 11.1%, without the spatial round 15.6% (a texel's sample kept for frames), without the temporal step
+    6.7%. The resolve's spiral, turned every frame, took it to 4.69% (its noise from pixel to pixel again);
+    NRD's history twice as long for a quarter of the samples (`slots::kSignalSampleRate`, nrd's `historyFrames`) to
+    2.92% (the 2 x 2 texels with that history: 3.42%), and terrain_forest from 54.2% to 53.0% (48.3% at the full
+    resolution: its canopies' and grass's shimmer). A camera moved for 90 frames (`--camera-motion
+    0,0,0.05,0.2,0,90,30`) stood as far from a still camera at its end as at the full resolution (mean differences of
+    255: 3.87 against 3.78, 30 frames after it stopped 2.22 against 2.22). NRD's own settings did less: RELAX's anti-lag
+    off 4.26%, `fastHistorySigma` 3 4.18%, `phiLuminance` 6 4.45%; REBLUR 2.90% at 30 frames, but darker (§8.14). A
+    second spatial round took the bilinear resolve's 5.87% to 5.22% (0.15 ms more on terrain_forest), longer reservoir
+    histories made it worse (`indirectReuseHistory` 16: 7.32%; 20 with three rounds 7.68%: slower, larger swings).
+  - Outliers (`indirectReuseOutliers`, 40): after the temporal step a reservoir whose light (target times W) is more
+    than 40 times the mean of its 8 x 8 block's reservoirs with light is emptied, before the spatial round passes it on
+    and the history keeps it (never while accumulating; after the boiling filter of other ReSTIR implementations, a
+    weight clamp in others). A camera that came out of a column at half the resolution left a bright square of 30 x 30
+    pixels on sponza's green cloth: a texel's rare bright sample, spread over a few pixels by the resolve, which NRD's
+    history reconstruction after the disocclusion widened (its 5 x 5 taps 14 pixels apart). The filter removed it, and
+    took 0.07% of sponza's real-time light (0.01% of terrain_forest's).
   - Measured (1920 x 1080 at render scale 0.667, mode B, `spp=1`, a still camera): through
     `pathtracer,nrd,taa,exposure,tonemap` (`aircli flicker` on the last 96 of 1400 frames) sponza's flickering pixels
     fell from 3.11% to 2.74% (spots 1078 to 817, the slow swing's mean 0.65 to 0.56), terrain_forest's spots from 2469
@@ -6416,7 +6643,8 @@ material hook in `LoadSurface` (and `LoadWaterHit` for the shadow rays that cros
   facet weight out).
 - **Scenes** (test scenes, by name): `pool`, a sunlit pool whose floor steps 0.25, 0.5, 1, 1.5, 2.5 and 4 m below clear
   water (mosaic tiles, lane lines, rippled surface); `still_sea`, a calm sea over a sandy beach sloping into deep water,
-  boulders, foam along the waterline (shore foam texture's alpha). Zorah's ponds stay still water (`ZorahWater`): as
+  boulders, foam along the waterline (shore foam texture's alpha). Zorah's ponds stay still water (`ZorahWater`, rippled:
+  below): as
   real water (coastal, some 10 - 20 cm over their pale stone) they showed their floors milky through it where the demo's
   ponds are dark mirrors, for 1.2 ms more a frame (trace 13.3 ms against 12.1 at 1280 x 720, `raster=1`); its fountains
   are clustered meshes, which the water's instance mask does not reach.
@@ -6444,6 +6672,187 @@ material hook in `LoadSurface` (and `LoadWaterHit` for the shadow rays that cros
   with eye adaptation 0.10 against the photograph's 0.14. The Clear preset's deep water is pure water's violet-blue
   (blue 12 times green), for pools and lakes, not the sea. The calm still sea mirrors the sky at the horizon more than a
   sea with waves (0.75 of the sky above it against 0.38).
+- **Ripples** (`Material::ripples`, the glTF extra `ripples`; `renderer/shader/Ripples.hlsli`, the shaders' and the CPU
+  reference's code): the small waves on water without waves of its own (a pond, a pool, a basin), any surface's level
+  parts, water medium or not, made after photographs of such water (Wikimedia Commons: the Court of the Myrtles' pool in
+  the Alhambra, a mirror on a still day and near its inflow on a winter one, `Courtyard of Myrtles - Alhambra (4).JPG`;
+  ponds in a breeze, `Vind i vand.jpg`, `Tuuli vedessä.jpg`; a mill pond seen across, `Little Glade Mill Pond`; long
+  ripples in a pond's reflections, `Pond reflections City of London Cemetery 1.jpg`). What they show: a pool's water is
+  never quite still, gentle undulations of some 0.3 - 1 m (slopes of 0.005 - 0.01) bend its reflections into smooth wavy
+  bands; a breeze raises ripples of a few centimetres in patches with ragged edges (cat's paws) that race across the
+  water and change as they go, the water between them a mirror; from afar a patch dulls and darkens the reflection
+  rather than showing grain. The field is a height field over the horizontal plane whose slopes bend the shading normal,
+  the same field seen from either side: 32 of the wind's waves of 50 cm - 5 cm about its heading
+  (`SceneDesc::dynamics.wind`), each at its own speed (omega^2 = g k + sigma / rho k^3: 0.87 - 0.30 m/s), wave numbers
+  at even steps of log k, their slopes' variance a normal curve of log wavelength about 15 cm (0.5 wide), directions
+  from a normal lobe of 30 degrees' deviation for the longest and 60 for the shortest. Where the gusts strike
+  (`RipplePatch`) they rise whole from 4 m/s of wind on: three octaves of periodic gradient noise (cells of 8, 4 and 2 m
+  that drift downwind at a half, three eighths and a quarter of the wind's speed, so that the patches change their shape
+  as they go) and a front of gusts across the wind (43 m apart, at seven eighths of its speed), through a smooth step,
+  scale them between whole and a fifth (`kRippleCalmShare`) in the lulls (a quarter of the water at gustiness 0.5,
+  half at 1); in calm air a fifth is left everywhere: a pool's water never lies quite still, its reflections bent into
+  gentle wobbles rather than a perfect mirror. Their root mean square slope where the gusts strike whole is the
+  material's, times `pathtracer.ripples` (0 stills every one, to compare).
+  Whole cycles over 1024 m and 256 s, the noise's cells whole over 1024 m and its drift wrapped at 8 x 1024 m (where
+  every octave's and the front's share of it is whole tiles): the render origin's moves and the clocks' wraps leave the
+  water as it was. Over a hit's footprint (the camera's pixel for its first surface in real time, 1/32 of its distance
+  for a path's further hits, none when accumulating) the waves shorter than it fade (a Gaussian filter's response,
+  exp(-2 (F / lambda)^2)), and their slopes' variance widens the lobe by the sea's share (`seaLobe`, §8.36), within the
+  textures' bounds: far water dulls its reflections where the gusts ripple it, as in the photographs, instead of
+  sparkling. Each loop stops at the first wave the footprint has faded, the rest's variance taken at once (tables of
+  their sums). The hybrid's rays (§8.35) take every wave's variance into the lobe at their hits (`kSurfaceHit`, as where
+  the gusts strike whole: `RippleVariance`): the loops in their passes held registers whether any water rippled or not
+  (the GI 0.19 ms slower, the reflections 0.25), so with `hybridIndirect=2` accumulated, the GI and reflections of
+  rippled water seen through them are those of a rough surface. The clock runs in real time (the scene's time step, at
+  most 50 ms a frame) and holds while accumulating; the CPU reference takes its start (`aircli reference` takes `--wind`
+  for them). Zorah's ponds take 0.05, its fountains' basins 0.08 (their jets stir them). Three earlier versions missed
+  the photographs: the first, led by longer waves (0.5 m - 1.5 cm, three patch waves carried at the wind's speed), drew
+  a lattice of 0.3 - 0.5 m cells that slid across the pond at 0.9 m/s; the second (ripples of 30 cm - 1.2 cm, a quarter
+  of them left in calm air, under patches made of six long waves) laid a uniform grain over rounded, regular patches and
+  left perfect mirrors between them; the third (a swell of 2.5 m - 30 cm everywhere, a fifth of the ripples' slope, and
+  ripples of 10 cm - 1.2 cm in the patches) was too fine and too coarse at once, two scales with nothing between. The
+  measurements below are the third's. Measured:
+  - Against the reference (a rippled pond of Zorah's water, a glTF of boxes standing in it, 480 x 270, 1024 samples a
+    pixel, `--sun 35,60 --wind 4,35`): the means within 0.11%, 16 x 16 blocks within 0.08% at the median (95% within
+    5.6%: the sun's caustics on the wall, fireflies in both); still water's blocks differed by 1.4% at the median (23%
+    at the 95th percentile).
+  - Motion (a still camera at the long pond's end, `--camera 48.5,5.6,0.5,36,4.3,1.5,60`, the editor's chain and size,
+    frames 1/60 s apart, the pond's water without its lilies): the displayed pond changed by 0.96 levels a pixel from
+    frame to frame and 3.8 over 8 frames (the second version 0.80 and 3.2, the first's lattice 1.88 and 9.4).
+  - Sparkles (the editor's chain and size, 2794 x 1479 from half of it, a camera strafing low over Zorah's long pond,
+    1.5 cm a frame, turning; transient bright dots on the pond, as for RR's hit distance in §8.5): with the scene's
+    breeze 8.2 a frame (still water 12.7, the second version 10.5, the first 9.2: the calm water mirrors sharp edges
+    again, the swell bends them smoothly, the far patches dull rather than break them; the rest gathers on the floating
+    bowls' gold and the lilies); in calm air 14.4, still water's count (a mirror again, with a swell too long to roughen
+    it: the dome's reflected ornament, the bowls' gold, the lilies; the second version, which left a quarter of its
+    ripples in calm air, 7.1).
+  - Cost: the editor's frame on Zorah's default view, 10.62 and 10.42 ms in runs alternating with the second version's
+    10.43 and 10.56 (still water 10.36): the reflections 0.84 ms and the surfaces 0.47, both within 0.01 of it. The
+    noise's three octaves cost what its six patch waves did.
+
+### 8.38 Fog: height fog, local volumes, light shafts
+
+`renderer::Fog` (`Fog.h`, `SceneDesc::fog`, `Scene::SetFog`) is participating media without a grid of their own: a
+**height fog** (`FogLayer`: extinction `density` per metre at `height` and below, falling by e every `falloff` metres
+above it), **local volumes** (`FogVolume`: boxes and ellipsoids, turned by `yaw`, their density fading in over `edge`
+metres from their surface) and the **fluids** of §8.39, each with its single-scattering `albedo` and Henyey-Greenstein
+`anisotropy`. Value noise (3 octaves, `FogLookup.hlsli`) varies every medium's density between `1 - noise` and
+`1 + noise` times, in patches of `noiseScale` metres that drift with the scene's wind (`Fog::drift` times its speed:
+the noise is looked up at `p + drift`, where the drift is the render origin less the wind's travel, accumulated by the
+path tracer in real time only, so an accumulated image stays still; it wraps at 65536 m). The scene writes the media as
+a table of `gpu::FogMedium` (96 bytes, `FogShared.h`, at most `kMaxFogMedia` 24: the layer first, the volumes, the
+fluids, which name their density's 3D texture), relative to the render origin (`GpuScene::fogTable`; a move of the
+origin rewrites it). `aircli render`: `--fog DENSITY[,HEIGHT[,FALLOFF[,ALBEDO[,ANISOTROPY[,NOISE]]]]]` (`--fog off`),
+`--fog-volume X,Y,Z,SX,SY,SZ[,DENSITY[,EDGE[,box|ellipsoid[,YAW]]]]`, repeated; the editor's Fog section edits all of
+it. Test scenes `forest_fog` (morning mist in the forest, the sun low behind an oak: shafts through the canopy),
+`fog_lamps` (the braziers' yard after sunset, a thin fog and a denser bank, two lanterns' light in it) and `fog_fluid`
+(§8.39).
+
+`pathtracer.fog` chooses how the path tracer renders it: `1` (the default) tracks it while accumulating and lights it in
+froxels in real time, `2` froxels always, `3` tracked always, `0` off. The status' `fog` says which ran (`mode`, or why
+not: `off: a debug view`, the white furnace, `guides=0`), the froxel grid and how many light groups lit it.
+
+- **Tracked** (the reference; `aircli reference` renders the layer and the volumes the same way): the volume kernel
+  (`AIR_PT_VOLUME`, §8.12) samples a free flight through the fog's media beside the grids' (`VolumesCollision`: delta
+  tracking, each medium's collision a candidate, the nearest wins and its albedo and phase scatter) and their
+  transmittance on shadow rays (`VolumesTransmittance`: ratio tracking, Russian roulette below 0.1). The volumes'
+  majorant is their density times `1 + noise`; the layer's changes by six orders of magnitude over its height, so a ray
+  crosses it in segments with a majorant each: rising, segments of half the falloff from its height up; sinking from
+  above, of the larger of half the falloff and half its height above the layer; a rising ray stops where what it could
+  still meet is below 1e-4 of optical depth, at most 64 segments. A pixel's estimate is unbiased: compare it with
+  `exp(-optical depth)` (`Fog_TrackingMatchesTheTransmittance` checks both trackers against the integral through every
+  kind of medium, `Fog_LayerOpticalDepthMatchesItsIntegral` the layer's closed form). It is not tracked beside the
+  real-time volumes' march (`volumeMarch`, whose kernel does not track): there the froxels light it.
+- **Froxels** (real time; `FroxelFog.h`, `FogTileDepth.hlsl`, `FogInject.hlsl`, `FogIntegrate.hlsl`): a grid of
+  `fogTile` x `fogTile` (8) pixels by `fogSlices` (128) slices along the view depth, slice `s` beginning at
+  `near (ratio^(s / slices) - 1)` with `ratio = distance / near + 1` (`fogNear` 1 m, `fogDistance` 200 m: fine near the
+  camera, a slice 0.4 m deep at 10 m and 4 m at 100 m). Three passes a frame:
+  - `PathTracer.FogTileDepth`: the farthest view depth of each tile's pixels (the guides' `kViewDepth`), so that
+    columns stop at their surfaces.
+  - `PathTracer.FogInject`, one thread per froxel in front of its tile's surfaces: the media's density at its centre
+    (all of them, with their noise and drift: no history), and their light, kept over frames in a history reprojected
+    through the previous frame's camera (`fogHistory`, 16 frames; a froxel without one traces at once): each traced
+    frame (one of `fogRate`, 4, frames per froxel, staggered by a hash, so that a frame traces a quarter of the grid)
+    casts a ray to a point on the sun's disc (times the clouds' shadow and the transmittance of the local media towards
+    the sun, marched in 8 steps a medium; the layer's own is analytic), a ray in a uniform direction of the upper
+    hemisphere (the sky's openness) and a shadow ray to one of the `fogLights` (8) brightest light groups by power over
+    squared distance, chosen by its contribution there, its light divided by the choice's probability. The light per
+    unit of scattering is the sun's irradiance times the phase function towards the camera times its visibility and the
+    layer's transmittance, plus the sky's openness times the sky's mean radiance
+    (`SkyData::meanRadiance`, the table's mean over the upper hemisphere, made with it on the CPU) and the ground's
+    (`fogGround`, 0.2, of the sun's and the sky's light), each by the share of its hemisphere the phase function turns
+    towards the camera (`FogHemisphereShare`: looking down into fog that scatters forwards, little of the sky's light,
+    0.084 of it at g = 0.7), plus the lights'. The higher orders: the sun's as octaves of its single scattering
+    (Wrenninge 2013; 3 more, `FogSunScattering`), each a share `fogMultiple (0.5) albedo` of the one before, through
+    half the optical depth towards the sun, with half the anisotropy and half as shadowed (light forward scattering
+    carries deeper into the fog, spread wider, from around the shadows too); the sky's and the lights' as that share of
+    theirs (a share that grew with the density around lit the dense fog at the ground too brightly and the thin fog over
+    it too dimly). It writes in-scattered light (in exposed
+    units: the frame's exposure) and extinction per froxel.
+  - `PathTracer.FogIntegrate`, one thread per column: front to back, each slice's light and transmittance integrated
+    over its depth in closed form (`L (1 - T) / extinction`, energy conserving at any slice depth), in place.
+  - `PathTracer.Resolve` composes the lit view, in front of each pixel's surface (`kDebugNone` alone): the colour times
+    the transmittance plus the light, trilinearly from the grid; the first slice from the camera (where the trilinear
+    lookup would blend with nothing) and beyond the grid's distance (the layer's analytic optical depth, with the last
+    slice's light per unit of extinction, kept in the `far` texture) by hand. Sky pixels see the layer to the end.
+  Accumulating with froxels (`fog=2`), every froxel traces every frame and its history is a running mean (65000
+  frames); the last traced frame's froxels and view depth are kept (`FroxelFog::AddKept`), so that a complete
+  accumulation, which traces nothing more, still shows its fog.
+- **Under a denoiser** (§8.13, "Under a denoiser"): the fog lies over the surfaces like the real-time volumes, so it
+  does as they do: with `transparencyGuides` the colour before it goes to `kColorBeforeTransparency` and its
+  transmittance to `kSurfaceTransmittance` (scaling the volumes' march's where both are), so that the denoisers see the
+  surfaces' light and add the fog's after. A scene with fog forces the guides on.
+- **The sun's light on the surfaces** under the froxels: the other kernels multiply the sun's shadow rays by the
+  share of it the layer lets through (`fogSunLayer`, `FogSunLayerTransmittance`): its optical depth towards the sun in
+  closed form, less the part forward scattering keeps going (similarity, `sigma_t (1 - albedo g)`: what tracking finds
+  as the light the paths scatter in the fog above the surface; with `exp(-sigma_t)` alone the ground under forest_fog's
+  low sun got a third of the reference's warm light); the volumes' and the fluids' shadows on the surfaces only show
+  tracked. The rays that leave the scene (but the camera's, which the froxels cover) cross the layer to the sky
+  (`FogEscape`): the sky comes through as its transmittance lets, the rest is the fog's own light, its single
+  scattering (the sun's where the ray has crossed half of the layer, the sky's mean) taken as constant along the ray;
+  the light scattered more than once comes with the sun's shadow rays (the similarity above: with the froxels' octaves
+  here too a fogged plane's ground got 1.4 times the light tracking gives it, without them 1.03, `sunset --sun 16,-160
+  --fog 0.035,0,14,0.97,0.7,0`, the camera 0.6 m over it); the sun's disc dims as its shadow rays do, so that their
+  weights agree. Without it the fog's surfaces were lit by the clear blue sky (the ground of forest_fog 46% too blue
+  against tracking).
+- **Against tracking** (an accumulated `fog=2` image against an accumulated `fog=3` one, the same camera): over an open
+  plain (`sunset --sun 16,-160 --fog 0.035,0,14,0.97,0.7,0`, forest_fog's camera) the froxels' mean is 0.95 of
+  tracking's, every eighth of the rows within -15% (at the horizon) and +18% (the nearest ground); the plain's ground
+  seen from 0.6 m above it 1.03. In forest_fog the fog over the canopy agrees (the top quarter 0.99 - 1.04), the ground
+  in the canopy's shade gets 35 - 57% too much: the light forward scattering carries comes along the sun's shadow rays
+  (the similarity above), lit where the ground sees the sun, where tracking's comes from fog the canopy shades.
+- **God rays** are the sun's visibility traced per froxel: a canopy's or a wall's shadow cuts the fog's light into
+  shafts, which the anisotropy brightens towards the sun. `airShadows` (§8.9) shows the same in the clear air, where at
+  short range the air is too thin to see them; in fog they are what the scene shows. Contact shadows are not needed: the
+  surfaces' shadows are traced (the hybrid's sun visibility, the virtual shadow maps' traced edges, §8.34, §8.32), and
+  grass, in no TLAS, marches the frame for its own (`hybridGrassShadows`).
+
+### 8.39 Fluids: fog that moves
+
+A `renderer::Fluid` (`Fog::fluids`; `aircli render --fluid X,Y,Z,SX,SY,SZ[,RESOLUTION[,INITIAL]]` and
+`--fluid-source X,Y,Z[,RADIUS[,RATE[,HEAT[,VX,VY,VZ]]]]` for the last fluid) is a box of fog whose density a GPU
+simulation moves (`FluidScene`, `FluidStep.hlsl`): a collocated grid of `resolution` cells along its longest side
+(cubic cells), velocity, density and heat, stepped by stable fluids: semi-Lagrangian advection (trilinear), buoyancy
+(`buoyancy` per unit of heat, `weight` per unit of density downwards: cold fog sinks and pools), drag towards the
+scene's wind (`windDrag`), the sources' density, heat and push, the dynamics' bodies (`bodies`: the walker's feet and
+thrown balls, §8.28, from `kDynamicsColliders`, push the flow at their velocity; the walker's feet, a few centimetres
+and smaller than a cell, stand for its legs there: a capsule from the foot up 0.85 m, 0.12 m thick, that moves with it),
+vorticity confinement (`vorticity`),
+then a pressure projection (Jacobi, 24 iterations) that makes the flow free of divergence. The floor and the cells under
+the terrain (its heights, `Terrain::HeightAt`, sampled once per column) are walls; the sides and the top are open, the
+air coming in clean at the wind's velocity. `initialDensity` fills a layer over the ground at the start (a third of the
+box deep on average, at most 1.2 m, its top rolling over patches some 8 m across and its density varying over 3 m: a
+uniform layer showed nothing of how the wind and the bodies moved it),
+`dissipation` and `cooling` take density and heat away. A frame steps it by the scene's time step (`Scene::SetTimeStep`)
+in steps of at most 1/30 s, at most 4; its density (R16F) is a medium of the fog table (`kFogGrid`, sampled trilinearly
+through its 3D texture), tracked and lit in froxels like the others. A step bumps `GpuScene::fluidVersion`: accumulation
+restarts (a still fluid accumulates). The fluids' passes (`Fluid.*`) run before the frame's others; the report's
+`fluids` (per frame: steps, cells) says what ran. Changing a fluid's box starts it again; its other parameters apply
+from the next step. `fog_fluid`: a layer of ground fog in terrain_snow's valley at dawn, carried by a breeze, steam
+rising from a warm spring by the path (a source with heat: it rises, cools and bends over in the breeze), the camera
+looking across the path into the low sun; `--walker-path 94.34,29.83,2.06,101.38,29.83,5.86,1.4,10` walks through it.
+Cost (96 x 32 x 96 cells, 1600 x 900 at 0.667): a step some 0.36 ms on the GPU, most of it the 24 pressure
+iterations.
 
 ---
 

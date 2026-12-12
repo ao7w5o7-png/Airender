@@ -19,6 +19,13 @@ struct TerrainSettings
     u32 vtLevels = 13;             // its levels (at most gpu::kTerrainMaxVtLevels)
     float vtTexel = 1.0f / 256.0f; // level 0's texel, metres
     u32 bakeTilesPerFrame = 24576; // 8 x 8 texel tiles baked per frame at most (all of them in the first)
+    // Bodies press the ground (the dynamics' walker and balls: snow, soil, sand; docs/architecture.md §8.30): a map of
+    // fine units (a 32nd of the sample spacing) deformationResolution a side around the camera, and detailLevels levels
+    // of the quadtree below the samples where it is deformed (at most gpu::kTerrainMaxDetailLevels, and 15 levels in
+    // all). Off, or without a virtual texture: neither.
+    bool deformation = true;
+    u32 deformationResolution = 2048; // 64 m at 1 m spacing
+    u32 detailLevels = 5;
     bool operator==(const TerrainSettings&) const = default;
 };
 
@@ -43,13 +50,23 @@ struct TerrainStats
     u64 clasPoolBytes = 0;
     u64 blasBytes = 0;
     u64 vtBytes = 0;
-    u32 bakedTiles = 0;      // virtual texture tiles baked this frame
-    u32 pendingTiles = 0;    // and still to bake
-    float lodScale = 1.0f;   // the memory-driven scale this frame used (the clustered meshes', or the terrain's own)
-    float slotFill = 0.0f;   // share of the slots the cut takes
-    float neededFill = 0.0f; // share of its fullest pool (slots, pages) the cut needed: what the scale follows
-    u64 triangles = 0;       // in the cut
-    double cpuMs = 0.0;      // the frame's selection and bookkeeping on the CPU
+    u64 deformationBytes = 0; // the map and its cells
+    u32 bakedTiles = 0;       // virtual texture tiles baked this frame
+    u32 pendingTiles = 0;     // and still to bake
+    float lodScale = 1.0f;    // the memory-driven scale this frame used (the clustered meshes', or the terrain's own)
+    float slotFill = 0.0f;    // share of the slots the cut takes
+    float neededFill = 0.0f;  // share of its fullest pool (slots, pages) the cut needed: what the scale follows
+    u64 triangles = 0;        // in the cut
+    // The deformation: its detail levels, the cut's nodes below the samples, the tiles pressed and cleared this frame,
+    // the nodes made again in place over them, the cells (quads) of its window deformed as of the last readback.
+    u32 detailLevels = 0;
+    u32 detailNodes = 0;
+    u32 deformTiles = 0;
+    u32 clearedTiles = 0;
+    u32 remade = 0;
+    u32 deformedCells = 0;
+    float deepest = 0.0f; // metres, as of the last readback
+    double cpuMs = 0.0;   // the frame's selection and bookkeeping on the CPU
 };
 
 } // namespace air::renderer

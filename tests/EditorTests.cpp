@@ -464,6 +464,32 @@ TEST(Editor_DenoiserChoice)
     EXPECT(app.GetLastResult().validationErrors.empty());
 }
 
+// Scenes under the physical sky open with the default clouds over them (EditorOptions::defaultClouds), their base
+// above the scene around its camera; scenes without the sky keep none, and so does every scene with the option off.
+TEST(Editor_DefaultClouds)
+{
+    auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
+    TaskSystem tasks(2);
+    HeadlessUi ui;
+    {
+        editor::EditorApp app(*device, tasks, SmallOptions());
+        EXPECT(app.LoadScene("sunset"));
+        const renderer::Clouds& clouds = app.GetScene()->Desc().clouds;
+        EXPECT(clouds.enabled);
+        EXPECT(clouds.bottom >
+               renderer::HighestPointNear(app.GetScene()->Desc(), app.GetScene()->Desc().camera.position, 2000.0f));
+        ui.Frame(app);
+        EXPECT(app.GetLastResult().validationErrors.empty());
+        EXPECT(app.LoadScene("furnace"));
+        EXPECT(!app.GetScene()->Desc().clouds.enabled);
+    }
+    editor::EditorOptions options = SmallOptions();
+    options.defaultClouds = false;
+    editor::EditorApp app(*device, tasks, options);
+    EXPECT(app.LoadScene("sunset"));
+    EXPECT(!app.GetScene()->Desc().clouds.enabled);
+}
+
 // The Render panel's Hybrid switch (pathtracer.hybrid, docs/architecture.md §8.34, §8.35), on from the start:
 // accumulating the path tracer stays the reference and the editor says why; in real time the frame is the hybrid's
 // own, its three parts on (the rasterized first surface, its direct light, its traced GI and reflections) and ReSTIR GI

@@ -90,9 +90,12 @@ void TracedIndirect::Initialize(const std::filesystem::path& shaderDir)
                    sizeof(gpu::IndirectUpsampleConstants));
     mReflect.Load(mDevice, shaderDir, "IndirectReflect.cs", "PathTracer.Indirect.Reflect", bytes);
     mCacheUpdate.Load(mDevice, shaderDir, "IndirectCacheUpdate.cs", "PathTracer.Indirect.CacheUpdate", bytes);
+    mCacheTrace.Load(mDevice, shaderDir, "IndirectCacheTrace.cs", "PathTracer.Indirect.CacheTrace", bytes);
     mCacheClear.Load(mDevice, shaderDir, "IndirectCacheClear.cs", "PathTracer.Indirect.CacheClear", bytes);
     mComposite.Load(mDevice, shaderDir, "IndirectComposite.cs", "PathTracer.Indirect.Composite", bytes);
     mLight.Load(mDevice, shaderDir, "IndirectLight.cs", "PathTracer.Indirect.Light", bytes);
+    mResolve.Load(mDevice, shaderDir, "IndirectResolve.cs", "PathTracer.Indirect.Resolve",
+                  sizeof(gpu::IndirectReuseConstants));
     mReuse.Load(mDevice, shaderDir, "IndirectReuse.cs", "PathTracer.Indirect.Reuse",
                 sizeof(gpu::IndirectReuseConstants));
     mGiSamples.Load(mDevice, shaderDir, "IndirectGiSamples.cs", "PathTracer.Indirect.GiSamples", bytes);
@@ -108,7 +111,8 @@ bool TracedIndirect::IsAvailable() const
 {
     return mGi.IsAvailable() && mContinue.IsAvailable() && mUpsample.IsAvailable() && mReflect.IsAvailable() &&
            mCacheUpdate.IsAvailable() && mCacheClear.IsAvailable() && mComposite.IsAvailable() &&
-           mLight.IsAvailable() && mReuse.IsAvailable() && mGiSamples.IsAvailable() && mContinueSamples.IsAvailable();
+           mLight.IsAvailable() && mReuse.IsAvailable() && mResolve.IsAvailable() && mGiSamples.IsAvailable() &&
+           mContinueSamples.IsAvailable() && mCacheTrace.IsAvailable();
 }
 
 void TracedIndirect::AllocateCache(u32 slots)
@@ -264,9 +268,12 @@ TracedIndirect::Output TracedIndirect::AddPasses(rdg::RenderGraph& graph, const 
     // (each pixel's normal tilted by its normal map, its jittered point seeing past another edge), and at rate 2 the
     // reuse lost 0.7% of sponza's light with a still camera, 2% while moving (terrain_forest's 5%). At rate 1 while
     // moving, terrain_forest's frame through NRD took 17.4 ms (11.5 ms at rate 2 without reuse); a fixed indirectRate 1
-    // still reuses there.
+    // still reuses there. At half the resolution (reuseHalf) the reuse runs at rate 4 at rest and moving alike: each
+    // traced texel's surface has a sample of its own, and PathTracer.Indirect.Resolve gives every pixel the samples of
+    // the texels around it.
     const bool reuseWanted = settings.reuse == kIndirectReuseAlways ||
                              (settings.reuse == kIndirectReuseAuto && !frame.accumulating && !frame.rayReconstruction);
+    const bool half = reuseWanted && settings.reuseHalf;
     const bool autoRate = settings.rate == kIndirectRateAuto;
     const bool wasMoving = mMoving;
     if (autoRate && !frame.accumulating)
@@ -287,23 +294,29 @@ TracedIndirect::Output TracedIndirect::AddPasses(rdg::RenderGraph& graph, const 
         mMoving = false;
         mStillFrames = 0;
     }
-    const bool reuse = reuseWanted && (autoRate ? !mMoving : settings.rate <= 1);
+    const bool reuse = reuseWanted && (half || (autoRate ? !mMoving : settings.rate <= 1));
     mReused = reuse;
     const bool interleaveWanted = settings.interleave && frame.motionVectors.IsValid() && !frame.accumulating;
     const bool interleaved = interleaveWanted && !reuse;
     const bool keep = autoRate && interleaved && mMoving && !wasMoving;
-    const u32 rate = autoRate ? (mMoving && !keep ? 2u : 1u) : settings.rate >= 4 ? 4u : settings.rate >= 2 ? 2u : 1u;
-    AIR_CHECK(!reuse || rate == 1u, "PathTracer.Indirect.Reuse: the reuse needs every pixel's own sample (rate 1)");
+    const u32 rate = half       ? 4u
+                     : autoRate ? (mMoving && !keep ? 2u : 1u)
+                                : (settings.rate >= 4   ? 4u
+                                   : settings.rate >= 2 ? 2u
+                                                        : 1u);
+    AIR_CHECK(!reuse || rate == 1u || half,
+              "PathTracer.Indirect.Reuse: the reuse needs every pixel's own sample (rate 1) or half the resolution");
     mRate = rate;
     const u32 traceWidth = TracedWidth(width, rate);
     const u32 traceHeight = TracedHeight(height, rate);
     const bool views = frame.view != gpu::kIndirectViewLit;
     const bool newViews = views && (!mViews.IsValid() || mViewsWidth != width || mViewsHeight != height);
     const bool signals = frame.diffuseSignal.IsValid() && frame.specularSignal.IsValid() && !views;
-    // The reservoirs: the previous frame's are reused where it reused too, at this size, and the history holds.
-    if (reuse && (mReservoirsWidth != width || mReservoirsHeight != height || !mReservoirs[0].IsValid()))
+    // The reservoirs (at the traced size): the previous frame's are reused where it reused too, at this size, and the
+    // history holds.
+    if (reuse && (mReservoirsWidth != traceWidth || mReservoirsHeight != traceHeight || !mReservoirs[0].IsValid()))
     {
-        AllocateReservoirs(width, height);
+        AllocateReservoirs(traceWidth, traceHeight);
     }
     else if (!reuse && !(reuseWanted && autoRate) && mReservoirs[0].IsValid()) // kept while a moving camera pauses it
     {
@@ -347,6 +360,8 @@ TracedIndirect::Output TracedIndirect::AddPasses(rdg::RenderGraph& graph, const 
     q.maxAge = std::max(settings.maxAge, 1u);
     q.sampleCap = std::max(settings.sampleCap, 1.0f);
     q.minBlend = std::clamp(settings.minBlend, 0.0f, 1.0f);
+    q.ownRays = settings.cache == kIndirectCacheOff ? 0u : std::min(settings.cacheOwnRays, 8u);
+    q.ownSamples = std::max(settings.cacheOwnSamples, 0.0f);
     q.view = frame.view;
     q.traceWidth = traceWidth;
     q.traceHeight = traceHeight;
@@ -358,6 +373,8 @@ TracedIndirect::Output TracedIndirect::AddPasses(rdg::RenderGraph& graph, const 
     {
         q.reuseHistory = std::clamp(settings.reuseHistory, 1u, 64u);
         q.reuseRounds = std::min(settings.reuseRounds, 4u);
+        q.reuseVisibility = std::min(settings.reuseVisibility, kIndirectReuseVisibilityMax);
+        q.outlierRatio = frame.accumulating ? 0.0f : std::max(settings.reuseOutliers, 0.0f);
         q.historyScale = mReservoirsExposure > 0.0f ? frame.exposure / mReservoirsExposure : 1.0f;
         q.originShift = {float(mReservoirsOrigin.x - frame.origin.x), float(mReservoirsOrigin.y - frame.origin.y),
                          float(mReservoirsOrigin.z - frame.origin.z)};
@@ -621,8 +638,9 @@ TracedIndirect::Output TracedIndirect::AddPasses(rdg::RenderGraph& graph, const 
     const rdg::TextureRef specularAlbedo = frame.specularAlbedo;
     if (reuse)
     {
-        // Every pixel's GI resampled from the GI's samples (this frame's at its traced pixels), the previous frame's
-        // final reservoirs and its neighbours' in its 8 x 8 block (IndirectReuse.hlsl).
+        // Every traced texel's GI resampled from the GI's samples (this frame's at its traced pixels), the previous
+        // frame's final reservoirs and its neighbours' in its 8 x 8 block (IndirectReuse.hlsl); at rate 1 shaded there,
+        // at half the resolution by PathTracer.Indirect.Resolve.
         diffuse = texture(width, height, "PathTracer.Indirect.Diffuse");
         giSpecular = texture(width, height, "PathTracer.Indirect.GiSpecular");
         const rdg::TextureRef outDiffuse = diffuse;
@@ -669,9 +687,13 @@ TracedIndirect::Output TracedIndirect::AddPasses(rdg::RenderGraph& graph, const 
                 {
                     b.Read(motion, Access::SRVCompute);
                 }
+                b.Read(depth, Access::SRVCompute);
                 b.Write(reservoirs, Access::UAVCompute);
-                b.Write(outDiffuse, Access::UAVCompute);
-                b.Write(outSpecular, Access::UAVCompute);
+                if (!half)
+                {
+                    b.Write(outDiffuse, Access::UAVCompute);
+                    b.Write(outSpecular, Access::UAVCompute);
+                }
             },
             [=](rdg::PassContext& ctx)
             {
@@ -681,13 +703,40 @@ TracedIndirect::Output TracedIndirect::AddPasses(rdg::RenderGraph& graph, const 
                 c.previous = last.IsValid() ? ctx.SRV(last) : air::gpu::kInvalidIndex;
                 c.history = ctx.UAV(reservoirs);
                 c.motionVectors = motion.IsValid() ? ctx.SRV(motion) : air::gpu::kInvalidIndex;
-                c.diffuse = ctx.UAV(outDiffuse);
-                c.specular = ctx.UAV(outSpecular);
+                c.diffuse = half ? air::gpu::kInvalidIndex : ctx.UAV(outDiffuse);
+                c.specular = half ? air::gpu::kInvalidIndex : ctx.UAV(outSpecular);
+                c.viewDepth = ctx.SRV(depth);
                 ctx.cmd.SetPipeline(pipeline);
                 ctx.cmd.PushConstants(&c, sizeof(c));
-                // Blocks moved by up to 7 pixels a frame (IndirectReuse.hlsl): a group more each way.
-                ctx.cmd.Dispatch(Groups(width + 7, 8), Groups(height + 7, 8), 1);
+                // Blocks moved by up to 7 texels a frame (IndirectReuse.hlsl): a group more each way.
+                ctx.cmd.Dispatch(Groups(traceWidth + 7, 8), Groups(traceHeight + 7, 8), 1);
             });
+        if (half)
+        {
+            // Every pixel's GI from the final reservoirs of the 2 x 2 texels around it (IndirectResolve.hlsl).
+            const rhi::PipelineHandle resolve = mResolve.Get(mDevice);
+            graph.AddPass(
+                "PathTracer.Indirect.Resolve", async,
+                [&](rdg::PassBuilder& b)
+                {
+                    b.Read(hits, Access::SRVCompute);
+                    b.Read(reservoirs, Access::SRVCompute);
+                    b.Write(outDiffuse, Access::UAVCompute);
+                    b.Write(outSpecular, Access::UAVCompute);
+                },
+                [=](rdg::PassContext& ctx)
+                {
+                    gpu::IndirectReuseConstants c = constants;
+                    c.primaryHits = ctx.SRV(hits);
+                    c.initial = c.previous = c.motionVectors = c.viewDepth = air::gpu::kInvalidIndex;
+                    c.history = ctx.SRV(reservoirs);
+                    c.diffuse = ctx.UAV(outDiffuse);
+                    c.specular = ctx.UAV(outSpecular);
+                    ctx.cmd.SetPipeline(resolve);
+                    ctx.cmd.PushConstants(&c, sizeof(c));
+                    ctx.cmd.Dispatch(Groups(width, 8), Groups(height, 8), 1);
+                });
+        }
     }
     else if (rate > 1)
     {
@@ -848,6 +897,37 @@ TracedIndirect::Output TracedIndirect::AddPasses(rdg::RenderGraph& graph, const 
                 ctx.cmd.SetPipeline(pipeline);
                 ctx.cmd.PushConstants(&c, sizeof(c));
                 ctx.cmd.Dispatch(Groups(width, 8), Groups(height, 8), 1);
+            });
+    }
+
+    // The young cells' own rays, over the frame's list of trained cells, once every pass that trains has run.
+    if (q.ownRays > 0 && q.ownSamples > 0.0f)
+    {
+        const rhi::PipelineHandle pipeline = mCacheTrace.Get(mDevice);
+        graph.AddPass(
+            "PathTracer.Indirect.CacheTrace", async,
+            [&](rdg::PassBuilder& b)
+            {
+                b.Read(list, Access::SRVCompute);
+                b.Read(args, Access::IndirectArgs);
+                b.Read(cells, Access::SRVCompute);
+                b.Write(keys, Access::UAVCompute);
+                b.Write(sums, Access::UAVCompute);
+                if (clouds)
+                {
+                    clouds->DeclareReads(b);
+                }
+            },
+            [=](rdg::PassContext& ctx)
+            {
+                gpu::IndirectConstants c = base;
+                c.cacheList = ctx.SRV(list);
+                c.cacheKeys = ctx.UAV(keys);
+                c.cacheCells = ctx.SRV(cells);
+                c.cacheSums = ctx.UAV(sums);
+                ctx.cmd.SetPipeline(pipeline);
+                ctx.cmd.PushConstants(&c, sizeof(c));
+                ctx.cmd.DispatchIndirect(ctx.Get(args), 0);
             });
     }
 

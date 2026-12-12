@@ -240,7 +240,7 @@ HitContinuation TraceContinuation(IntegratorParams params, IndirectFrame q, floa
             return c;
         }
     }
-    Surface s = LoadSurface(hit, direction, params, kSurfaceCoarse);
+    Surface s = LoadSurface(hit, direction, params, kSurfaceHit);
     if (any(s.emission))
     {
         float weight = 1.0f;
@@ -280,7 +280,7 @@ HitShade ShadeHit(IntegratorParams params, IndirectFrame q, float3 eye, float ex
     }
     r.hit = true;
     r.distance = hit.t;
-    Surface s = LoadSurface(hit, direction, params, kSurfaceCoarse);
+    Surface s = LoadSurface(hit, direction, params, kSurfaceHit);
     Regularize(s.material, pathRoughness);
 #ifdef AIR_PT_HIT_SAMPLE
     r.normal = s.geometricNormal;
@@ -341,7 +341,7 @@ HitShade ShadeHit(IntegratorParams params, IndirectFrame q, float3 eye, float ex
     r.radiance += light.reflected;
     if (train)
     {
-        CacheAddSample(q, slot, kCacheDirect, light.irradiance, exposure, seed);
+        CacheAddDirect(q, slot, light.irradiance, exposure, s.position, ng, seed);
     }
     if (!deep && known)
     {

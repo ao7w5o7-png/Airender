@@ -220,10 +220,11 @@ float VolumePhase(VolumeData v, float u)
     return HgPhase(v.anisotropy, u);
 }
 
-// A direction scattered from `direction` (the way light travels), distributed as VolumePhase.
-float3 SampleVolumePhase(VolumeData v, float3 direction, float2 u)
+// A direction scattered from `direction` (the way light travels), distributed as Henyey-Greenstein's phase function of
+// anisotropy g.
+float3 SampleHgDirection(float g, float3 direction, float2 u)
 {
-    float cosTheta = SampleHgCosine(v.anisotropy, u.x);
+    float cosTheta = SampleHgCosine(g, u.x);
     float sinTheta = sqrt(max(0.0f, 1.0f - cosTheta * cosTheta));
     float phi = 2.0f * kCloudPi * u.y;
     float3 w = direction;
@@ -233,6 +234,12 @@ float3 SampleVolumePhase(VolumeData v, float3 direction, float2 u)
     float3 t = float3(1.0f + s * w.x * w.x * a, s * b, -s * w.x);
     float3 bt = float3(b, s + w.y * w.y * a, -w.y);
     return t * (sinTheta * cos(phi)) + bt * (sinTheta * sin(phi)) + w * cosTheta;
+}
+
+// A direction scattered from `direction` (the way light travels), distributed as VolumePhase.
+float3 SampleVolumePhase(VolumeData v, float3 direction, float2 u)
+{
+    return SampleHgDirection(v.anisotropy, direction, u);
 }
 
 #endif

@@ -376,6 +376,53 @@ SceneDesc MakeTerrainBoulders()
     return scene;
 }
 
+namespace
+{
+
+// Ground the walker presses (terrain_snow, terrain_mud): the world with `look`, the camera 1.8 m above the valley's
+// flat floor (28 m up, a slope of 1 - 2%), looking down at the ground 6 m ahead, the range beyond, where
+// `--walker-path` across the view leaves prints (TerrainScene's deformation; docs/architecture.md §8.30). The walker
+// is on: in the editor its feet step under a camera that moves within 2.5 m of the ground (a still camera's stand out
+// of its view).
+SceneDesc MakeTrampledGround(const char* name, const TerrainLook& look, float ev100)
+{
+    SceneDesc scene;
+    scene.name = name;
+    ProceduralTerrain desc;
+    desc.look = look;
+    const std::shared_ptr<const Terrain> terrain = MakeProceduralTerrain(desc);
+    scene.terrain = terrain;
+    scene.terrainMaterial =
+        AddMaterial(scene, {.name = "Ground", .baseColor = look.plainAlbedo, .roughness = look.plainRoughness});
+    const float3 eye = terrain->Drop({100.0f, 0.0f, 0.0f}, 1.8f);
+    const float3 ahead(-0.476f, 0.0f, 0.879f); // towards the range's highest peak
+    scene.sky = TerrainSky(eye);
+    LookAt(scene.camera, eye, terrain->Drop(eye + ahead * 6.0f, 0.0f));
+    scene.camera.verticalFov = 0.8f;
+    scene.camera.ev100 = ev100;
+    scene.dynamics.walker = true;
+    return scene;
+}
+
+} // namespace
+
+SceneDesc MakeTerrainSnow()
+{
+    // Winter: snow down to the valley (all but the steepest faces), 16 cm of it giving under a boot; exposed for the
+    // snow under the afternoon sun (27 degrees up), which a metered exposure takes for middle grey.
+    TerrainLook look;
+    look.snowLine = -400.0f;
+    return MakeTrampledGround("terrain_snow", look, 13.6f);
+}
+
+SceneDesc MakeTerrainMud()
+{
+    // After rain: the meadow's soil soaked, prints 5 - 9 cm deep in it, a couple in the grass.
+    TerrainLook look;
+    look.mud = 1.0f;
+    return MakeTrampledGround("terrain_mud", look, 14.0f);
+}
+
 SceneDesc MakeTerrainPatch()
 {
     const std::shared_ptr<const Terrain> terrain = MakePatch();

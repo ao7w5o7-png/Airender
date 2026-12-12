@@ -35,7 +35,11 @@ AIR_CONST uint kCacheMaxCount = 4095u;
 AIR_CONST uint kCacheDirect = 0u;  // the trained hits' next event estimation (count: the trained hits)
 AIR_CONST uint kCacheBeyond = 1u;  // the continuations' light beyond (count: the continuations)
 AIR_CONST uint kCacheEmitted = 2u; // the emitters and the sun the continuations reached (their count is kCacheBeyond's)
-AIR_CONST uint kCacheSumBytes = 48u;
+AIR_CONST uint kCacheOwn = 3u;     // the cell's own rays' light beyond (IndirectCacheTrace.hlsl; count: its rays)
+// Not a sum: a point of the cell (xyz, relative to the render origin) and its geometric normal (w, IndirectPackUnit)
+// as the first hit that trained it this frame found them, for its own rays (zero: none, as the water's hits leave it).
+AIR_CONST uint kCachePoint = 4u;
+AIR_CONST uint kCacheSumBytes = 80u;
 // Threads per group of the cache's update pass (its dispatch counts groups as the list grows).
 AIR_CONST uint kCacheUpdateGroup = 64u;
 // View depths from here on are the sky (the kernel writes 65504 where the camera ray met nothing).
@@ -69,6 +73,13 @@ AIR_CONST uint kIndirectEmitterMis = 8192u;
 // Sample reuse (HybridIndirectSettings::reuse; the GI's samples: IndirectGiSamples.hlsl): the previous frame's final
 // reservoirs are there to reuse (PathTracer.Indirect.Reuse).
 AIR_CONST uint kIndirectReuseHistory = 16384u;
+// IndirectFrame::reuseVisibility: how PathTracer.Indirect.Reuse tests whether a surface sees a sample's x2 for the MIS
+// weights and the samples it moves (IndirectReuse.hlsl). Screen: a march over the frame's depth everywhere, no ray;
+// partner: the spatial partner's sample by a ray, the temporal tests (between a surface's points a frame apart) on the
+// screen; rays: every test a ray (unbiased).
+AIR_CONST uint kIndirectReuseVisibilityScreen = 0u;
+AIR_CONST uint kIndirectReuseVisibilityPartner = 1u;
+AIR_CONST uint kIndirectReuseVisibilityRays = 2u;
 // D3D12_RAY_FLAG_FORCE_OMM_2_STATE (DXR 1.2).
 AIR_CONST uint kRayFlagForceTwoState = 0x400u;
 
@@ -137,6 +148,15 @@ struct IndirectFrame
     uint reuseRounds;
     float historyScale;
     float3 originShift;
+    uint reuseVisibility; // kIndirectReuseVisibility*
+    // The cells' own rays (PathTracer.Indirect.CacheTrace): a cell trained this frame whose slow mean holds fewer than
+    // ownSamples samples traces ownRays cosine rays of its own from the point its first trained hit found (0: none).
+    uint ownRays;
+    float ownSamples;
+    // The reuse's outlier filter: a reservoir whose light (its target times W) exceeds this multiple of its 8 x 8
+    // block's mean (over the reservoirs with light) after the temporal step is emptied (0: off; never while
+    // accumulating).
+    float outlierRatio;
     uint pad0;
 };
 
@@ -282,6 +302,7 @@ struct IndirectReuseConstants
     uint motionVectors; // Texture2D<float2> (kInvalidIndex: reprojected with the previous camera)
     uint diffuse;       // RWTexture2D<float4> at the render size, as the GI's outputs (a: the chosen sample's distance)
     uint specular;
+    uint viewDepth; // Texture2D<float>, the guides (the screen's visibility tests)
 };
 
 // Push constants of PathTracer.Indirect.Upsample (IndirectUpsample.hlsl): every pixel's GI from the traced pixels
@@ -316,11 +337,11 @@ struct IndirectUpsampleConstants
 static_assert(double(kCacheMaxSample) * kCacheFixedPoint * kCacheMaxCount < 4294967296.0, "the sums would overflow");
 static_assert(sizeof(CacheCell) == 36);
 static_assert(sizeof(IndirectConstants) == 128);
-static_assert(sizeof(IndirectFrame) == 128 && offsetof(IndirectFrame, originShift) == 112,
+static_assert(sizeof(IndirectFrame) == 144 && offsetof(IndirectFrame, originShift) == 112,
               "a float3 on a 16-byte boundary, as any HLSL packing places it");
 static_assert(sizeof(IndirectReservoir) == 32);
 static_assert(sizeof(IndirectHistory) == 48);
-static_assert(sizeof(IndirectReuseConstants) == 100 &&
+static_assert(sizeof(IndirectReuseConstants) == 104 &&
                   offsetof(IndirectReuseConstants, cacheArgs) == offsetof(IndirectConstants, cacheArgs),
               "the shared code reads IndirectConstants' first fields");
 static_assert(sizeof(IndirectReuseConstants) <= 128, "push constants are limited to 128 bytes");

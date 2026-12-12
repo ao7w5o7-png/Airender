@@ -52,6 +52,7 @@ enum class Format : u16
     D32_FLOAT,
     D24_UNORM_S8_UINT,
     R8_UINT, // appended: the values above keep their numbers
+    R16_UINT,
 };
 
 u32 FormatBytesPerPixel(Format format);

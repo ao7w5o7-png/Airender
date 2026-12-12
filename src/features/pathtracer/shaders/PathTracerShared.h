@@ -6,6 +6,7 @@
 #include "NrcShared.h"
 #include "VolumeMarchShared.h"
 #include "air/renderer/shader/CloudShared.h"
+#include "air/renderer/shader/FogShared.h"
 #include "air/renderer/shader/HlslCompat.h"
 #include "air/renderer/shader/SkyShared.h"
 #include "air/renderer/shader/VolumeShared.h"
@@ -15,6 +16,7 @@ namespace air::pt::gpu
 {
 using namespace air::hlsl;
 using air::gpu::CloudData;
+using air::gpu::FogMedium;
 using air::gpu::SkyData;
 using air::gpu::VolumeData;
 #endif
@@ -259,6 +261,24 @@ struct FrameData
     float waterRoulette;
     float waterBody;
     float seaLobe;
+    // The ripples of rippled materials (IntegratorParams::rippleHeading ..., Ripples.hlsli).
+    float2 rippleHeading;
+    float rippleTime;
+    float rippleWind;
+    float2 rippleDrift;
+    float rippleGusts;
+    float rippleScale;
+    // The fog (docs/architecture.md §8.38): its media the volume kernels track (FogShared.h; 0: none, or the froxels
+    // light it), their table (StructuredBuffer<FogMedium>, GpuScene::fogTable), whether the other kernels dim the sun's
+    // light by the share of it the layer lets through and light the rays that leave the scene through it as the
+    // froxels light the fog (1: the table's first medium is the layer; the froxels' real time) and the media's noise's
+    // drift (metres).
+    uint fogCount;
+    uint fogTable;
+    uint fogSunLayer;
+    uint fogPad;
+    float3 fogDrift;
+    float fogPad1;
     RasterData raster; // with kFlagRaster
     GrassData grass;   // the rasterized first surface's grass (GrassShared.h)
 };
@@ -322,12 +342,29 @@ struct ResolveConstants
     // (Texture2D<float4>, the march's input) resolved into `before` (RWTexture2D<float4>, like output).
     uint surface;
     uint before;
+    // For a denoiser that takes them (kInvalidIndex: none): the specular signal (Texture2D<float4>), whose a, the
+    // specular rays' lengths, goes into specularHitDistance (RWTexture2D<float>, slots::kSpecularHitDistance).
+    uint specularSignal;
+    uint specularHitDistance;
+    // The fog's froxels laid over the lit view (FroxelFogShared.h; kInvalidIndex: none): their light and transmittance
+    // in front of each slice's far boundary (Texture3D<float4>), the light beyond (Texture2D<float4>), their
+    // FroxelFrame (ByteAddressBuffer at fogOffset) and the guides' view depth (Texture2D<float>). The transmittance
+    // (RWTexture2D<float>, slots::kSurfaceTransmittance; kInvalidIndex: none) is written, or with
+    // fogTransmittanceScale multiplied by the fog's.
+    uint fog;
+    uint fogFar;
+    uint fogData;
+    uint fogOffset;
+    uint fogDepth;
+    uint fogTransmittance;
+    uint fogTransmittanceScale;
+    uint pad0;
 };
 
 #ifdef __cplusplus
 static_assert(sizeof(CameraData) == 64);
 static_assert(sizeof(RasterData) == 288);
-static_assert(sizeof(FrameData) == 912 + sizeof(SkyData) + sizeof(GrassData));
+static_assert(sizeof(FrameData) == 992 + sizeof(SkyData) + sizeof(GrassData));
 static_assert(sizeof(FrameData) <= 2048, "a structured buffer's stride is at most 2048 bytes");
 static_assert(sizeof(TraceConstants) <= 128, "push constants are limited to 128 bytes");
 static_assert(sizeof(ResolveConstants) <= 128, "push constants are limited to 128 bytes");

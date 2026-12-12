@@ -553,6 +553,7 @@ void ApplyMaterialExtras(Material& m, const json::Value& air)
     m.undersideOffset = ReadFloat(air, "undersideOffset", m.undersideOffset);
     m.translucency = ReadFloat(air, "translucency", m.translucency);
     m.grass = ReadFloat(air, "grass", m.grass);
+    m.ripples = ReadFloat(air, "ripples", m.ripples);
     // Light beneath the surface is the renderer's only for a dielectric without a coat (Blender's Principled
     // BSDF mixes them): a metal keeps its metal, else the subsurface light wins over the coat.
     if (std::max({m.subsurfaceRadius.x, m.subsurfaceRadius.y, m.subsurfaceRadius.z}) > 0.0f)

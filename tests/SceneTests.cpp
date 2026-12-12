@@ -185,17 +185,21 @@ TEST(Scene_LightAliasTableReproducesProbabilities)
     EXPECT(worst < 1e-5); // relative to the mean probability 1/N
 }
 
-// Only camera rays look for clouds in front of a surface, so Validate keeps the cloud base above
-// every instance.
-TEST(Scene_CloudsStayAboveTheGeometry)
+// Geometry may reach into the clouds (the paths meet them before such surfaces); a layer must be at least
+// 100 m thick. The default clouds open above the scene around its camera, not above a far backdrop.
+TEST(Scene_CloudsMayReachDownToTheGeometry)
 {
     renderer::SceneDesc desc = *renderer::MakeBuiltinScene("cumulus");
     EXPECT(renderer::Validate(desc).empty());
     desc.clouds.bottom = 5.0f; // below the roofs
-    EXPECT(renderer::Validate(desc).find("above every instance") != std::string::npos);
+    EXPECT(renderer::Validate(desc).empty());
     desc.clouds.bottom = 1500.0f;
     desc.clouds.top = 1550.0f; // too thin
     EXPECT(!renderer::Validate(desc).empty());
+    const renderer::float3 camera = desc.camera.position;
+    const float highest = renderer::HighestPoint(desc);
+    EXPECT(renderer::HighestPointNear(desc, camera, 1e6f) == std::max(highest, camera.y));
+    EXPECT(renderer::HighestPointNear(desc, camera + renderer::float3(1e5f, 0.0f, 0.0f), 100.0f) == camera.y);
 }
 
 // Clouds are baked and uploaded when they change and released when they go.

@@ -223,9 +223,11 @@ void CloudMarcher::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& 
         add("Clouds.Shadow", mShadowPipeline, size, size, size, size, {}, {shadow},
             [=](rdg::PassContext& ctx, gpu::CloudMarchConstants& c) { c.target = ctx.UAV(shadow); });
     }
+    // The marches (the sky's, the layer's, and the reconstruction's at edges) read the shadow map: how much cloud lies
+    // along the sun's line through a step (CloudMarch.hlsli).
     const rdg::TextureRef sky = mSkyRef;
     constexpr u32 skySize = gpu::kCloudSkyMapSize;
-    add("Clouds.Sky", mSkyPipeline, skySize, skySize, skySize, skySize, {}, {sky},
+    add("Clouds.Sky", mSkyPipeline, skySize, skySize, skySize, skySize, {mShadowRef}, {sky},
         [=, steps = settings.skySteps, lightSamples = settings.skyLightSamples](rdg::PassContext& ctx,
                                                                                 gpu::CloudMarchConstants& c)
         {
@@ -246,7 +248,8 @@ void CloudMarcher::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& 
     };
     const rdg::TextureRef marched = make(rhi::Format::RGBA32_FLOAT, "Clouds.Marched");
     const rdg::TextureRef marchedDepth = make(rhi::Format::R32_FLOAT, "Clouds.MarchedDepth");
-    add("Clouds.March", mMarchPipeline, marchWidth, marchHeight, marchWidth, marchHeight, {}, {marched, marchedDepth},
+    add("Clouds.March", mMarchPipeline, marchWidth, marchHeight, marchWidth, marchHeight, {mShadowRef},
+        {marched, marchedDepth},
         [=](rdg::PassContext& ctx, gpu::CloudMarchConstants& c)
         {
             c.target = ctx.UAV(marched);
@@ -258,7 +261,7 @@ void CloudMarcher::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& 
     if (past.IsValid())
     {
         add("Clouds.Reconstruct", mReconstructPipeline, marchWidth, marchHeight, mLayerWidth, mLayerHeight,
-            {marched, marchedDepth, past, pastDepth}, {layer, layerDepth},
+            {marched, marchedDepth, past, pastDepth, mShadowRef}, {layer, layerDepth},
             [=](rdg::PassContext& ctx, gpu::CloudMarchConstants& c)
             {
                 c.marched = ctx.SRV(marched);
@@ -272,7 +275,7 @@ void CloudMarcher::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& 
     else
     {
         add("Clouds.Reconstruct", mReconstructPipeline, marchWidth, marchHeight, mLayerWidth, mLayerHeight,
-            {marched, marchedDepth}, {layer, layerDepth},
+            {marched, marchedDepth, mShadowRef}, {layer, layerDepth},
             [=](rdg::PassContext& ctx, gpu::CloudMarchConstants& c)
             {
                 c.marched = ctx.SRV(marched);

@@ -148,6 +148,9 @@ SceneTables BuildSceneTables(const renderer::SceneDesc& scene, TaskSystem* tasks
 {
     SceneTables tables;
     tables.instanceLights = renderer::FirstLightIndices(scene);
+    tables.wind = scene.dynamics.wind;
+    // The fog's layer and volumes (its fluids are the GPU's: the reference leaves them out).
+    tables.fog = renderer::MakeFogMedia(scene.fog, 0.0, 0.0, 0.0, false);
     std::vector<Triangle> triangles;
     for (size_t i = 0; i < scene.instances.size(); ++i)
     {
@@ -227,6 +230,7 @@ ReferenceLighting LightingFor(const SceneTables& tables, const renderer::Camera&
         out.sky.width = 0;
         out.sky.height = 0;
         out.sky.uniformRadiance = environment > 0.0f ? uniform : float3(1.0f);
+        out.sky.meanRadiance = out.sky.uniformRadiance;
         out.sky.sunRadiance = float3(0.0f);
         out.sky.aerialDistance = 0.0f;
         out.exposure = settings.applyExposure ? 0.18f / (environment > 0.0f ? environment : 1.0f) : 1.0f;

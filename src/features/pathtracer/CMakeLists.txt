@@ -2,6 +2,7 @@ air_add_feature(NAME pathtracer
     SOURCES
         src/Bsdf.cpp
         src/CloudMarcher.cpp
+        src/FroxelFog.cpp
         src/TracedIndirect.cpp
         src/Grass.cpp
         src/HybridDirect.cpp
@@ -25,6 +26,7 @@ air_add_feature(NAME pathtracer
     TESTS
         tests/BsdfTests.cpp
         tests/CoatTests.cpp
+        tests/FogTests.cpp
         tests/HybridIndirectTests.cpp
         tests/HybridTests.cpp
         tests/IntegratorTests.cpp

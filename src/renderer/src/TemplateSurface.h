@@ -77,6 +77,12 @@ public:
     void AddToCut(u32 slot) { mCutSlots.push_back(slot); }
     const std::vector<u32>& CutSlots() const { return mCutSlots; }
     u32 Word(u32 slot) const { return mSlotWord[slot]; }
+    // A slot's word changes in place (its template kept: TerrainSlotMask must stay), uploaded with the others.
+    void SetWord(u32 slot, u32 word)
+    {
+        mSlotWord[slot] = word;
+        mSlotsDirty = true;
+    }
     const QuadtreeNode& Node(u32 slot) const { return mSlotNode[slot]; }
     u32 RestingCount() const { return mRestingCount; }
     // The owner's coordinates changed (its nodes' keys name other places now): no node keeps its slot, the cut's slots

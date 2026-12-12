@@ -31,6 +31,8 @@ constexpr float kResizeDelaySeconds = 0.25f;
 constexpr float kMaxResizeTimerStep = 1.0f / 30.0f; // a slow frame counts as at most this
 constexpr u32 kResizeSettleFrames = 5;
 constexpr u32 kMaxShaderLogLines = 40;
+// Metres around a scene's camera whose geometry the default clouds open above.
+constexpr float kCloudsAround = 2000.0f;
 
 std::string ParameterText(const renderer::ParameterSet::Entry& entry)
 {
@@ -125,6 +127,19 @@ bool EditorApp::LoadScene(const std::string& name)
                 name);
         return false;
     }
+    // The default clouds over a sky that has none, at the layer's own default heights unless the scene around its
+    // camera stands higher: then 200 m above it. A backdrop of mountains further out reaches into the layer, as real
+    // mountains do (lifted over Zorah's, up to 13.8 km, its clouds stood at 14 - 19 km, scattered puffs).
+    if (mOptions.defaultClouds && desc->sky.physical && !desc->clouds.enabled)
+    {
+        renderer::Clouds& clouds = desc->clouds;
+        const float around = renderer::HighestPointNear(*desc, desc->camera.position, kCloudsAround);
+        const float lift = std::max(around + 200.0f - clouds.bottom, 0.0f);
+        clouds.enabled = true;
+        clouds.bottom += lift;
+        clouds.top += lift;
+        clouds.cirrusAltitude += lift;
+    }
     // The dynamics: the leaves dropped here (on this scene, loaded again), then balls to throw after them (the leaves
     // must stay the last instances; their small textures are left out of neural compression); the wind and the walker
     // as they were set.
@@ -170,7 +185,7 @@ bool EditorApp::LoadScene(const std::string& name)
     mCamera = mScene->Desc().camera;
     mSceneFileTime = fileTime;
     mSceneFileCamera = mCamera;
-    mSceneTop = renderer::HighestPoint(mScene->Desc());
+    mSceneTop = renderer::HighestPointNear(mScene->Desc(), mScene->Desc().camera.position, kCloudsAround);
     mSkyEdit.reset();
     mCloudsEdit.reset();
     mVolumesEdit.reset();
@@ -1340,6 +1355,11 @@ void EditorApp::BuildScenePanel()
         ImGui::SetItemTooltip("Fraction of the sky under the clouds' outlines.");
         slider("Cloud base", &clouds.bottom, std::max(mSceneTop + 1.0f, 50.0f), 6000.0f, "%.0f m");
         slider("Cloud tops", &clouds.top, clouds.bottom + 100.0f, 12000.0f, "%.0f m");
+        ImGui::SetItemTooltip("The highest tops: the towers of congestus reach up to them; the other cumulus stay "
+                              "within 2 km of the base.");
+        slider("Towering", &clouds.towering, 0.0f, 1.0f, "%.2f");
+        ImGui::SetItemTooltip("The share of the large cumulus that grow into congestus: towers of rising bubbles 2 "
+                              "to 5 km over the base\n(as high as the tops let them). 0: fair-weather cumulus only.");
         slider("Extinction", &clouds.extinction, 0.005f, 0.3f, "%.3f /m", ImGuiSliderFlags_Logarithmic);
         ImGui::SetItemTooltip("Per metre where the density is 1. Cumulus: 0.02 to 0.1 (a mean free path of 10 to "
                               "50 m).\nDenser clouds are whiter, darker below, and slower to render.");
@@ -1371,7 +1391,7 @@ void EditorApp::BuildScenePanel()
                               "clouds).\nOff: it counts as unscattered light (delta-M scaling), which only changes "
                               "the image within a degree or so of the sun.");
     }
-    // A valid layer: above the scene, at least 100 m (times the shape scale) thick.
+    // A valid layer: above the scene around its camera, at least 100 m (times the shape scale) thick.
     clouds.bottom = std::max(clouds.bottom, mSceneTop + 1.0f);
     clouds.top = std::max(clouds.top, clouds.bottom + 100.0f * clouds.scale);
     clouds.cirrusAltitude = std::max(clouds.cirrusAltitude, clouds.top + 100.0f);
@@ -1385,6 +1405,7 @@ void EditorApp::BuildScenePanel()
         mCloudsEdit = clouds;
     }
 
+    BuildFogSection();
     BuildDynamicsSection();
 
     ImGui::SeparatorText("Volumes");
@@ -1541,6 +1562,9 @@ void EditorApp::BuildScenePanel()
         bool changed = ImGui::ColorEdit3("Base color", &m.baseColor.x, ImGuiColorEditFlags_Float);
         changed |= ImGui::SliderFloat("Roughness", &m.roughness, 0.0f, 1.0f);
         changed |= ImGui::SliderFloat("Metallic", &m.metallic, 0.0f, 1.0f);
+        changed |= ImGui::SliderFloat("Ripples", &m.ripples, 0.0f, 0.15f, "%.3f");
+        ImGui::SetItemTooltip("Small waves on still water: the root mean square of their slopes (0: none). The\n"
+                              "scene's wind moves them, its speed raises them and its gusts gather them in patches.");
         changed |= ImGui::ColorEdit3("Emission color", &m.emissionColor.x);
         changed |= ImGui::DragFloat("Emission (nits)", &m.emissionNits, 5.0f, 0.0f, 1e7f, "%.1f",
                                     ImGuiSliderFlags_Logarithmic);
@@ -1589,6 +1613,185 @@ void EditorApp::BuildScenePanel()
         ImGui::TreePop();
     }
     ImGui::End();
+}
+
+void EditorApp::BuildFogSection()
+{
+    ImGui::SeparatorText("Fog");
+    renderer::Fog fog = mScene->Desc().fog;
+    bool changed = false;
+    auto slider = [&](const char* label, float* value, float lo, float hi, const char* format, int flags = 0)
+    { changed |= ImGui::SliderFloat(label, value, lo, hi, format, flags); };
+    // Where a new volume or fluid goes: on what lies a few metres ahead of the camera.
+    auto ahead = [&](float distance)
+    {
+        renderer::float3 forward = mCamera.Forward();
+        forward.y = 0.0f;
+        const float length = hlsl::length(forward);
+        forward = length > 1e-3f ? forward / length : renderer::float3(0.0f, 0.0f, -1.0f);
+        renderer::float3 p = ToDescription(mCamera.position + forward * distance);
+        p.y = ToDescription(mCamera.position).y - 1.7f;
+        return p;
+    };
+    changed |= ImGui::Checkbox("Height fog", &fog.layer.enabled);
+    ImGui::SetItemTooltip("Fog that thins with height over the whole scene (docs/architecture.md, section 8.38): the\n"
+                          "sun's shafts through it where things shadow it (god rays), the lamps' light in it.\n"
+                          "Accumulating, the paths track it; in real time froxels light it (pathtracer.fog).");
+    if (fog.layer.enabled)
+    {
+        renderer::FogLayer& l = fog.layer;
+        slider("Density##fog", &l.density, 0.0005f, 0.5f, "%.4f /m", ImGuiSliderFlags_Logarithmic);
+        ImGui::SetItemTooltip("Extinction per metre at its height and below: you see about 3 / density metres.");
+        slider("Height##fog", &l.height, -100.0f, 500.0f, "%.1f m");
+        slider("Falloff##fog", &l.falloff, 0.5f, 500.0f, "%.1f m", ImGuiSliderFlags_Logarithmic);
+        ImGui::SetItemTooltip("Above its height the density falls by e every falloff metres.");
+        slider("Albedo##fog", &l.albedo, 0.0f, 1.0f, "%.2f");
+        slider("Anisotropy##fog", &l.anisotropy, -0.5f, 0.95f, "%.2f");
+        ImGui::SetItemTooltip("Henyey-Greenstein g: water droplets scatter forwards (0.6 - 0.8): bright towards the "
+                              "sun.");
+        slider("Patchiness##fog", &l.noise, 0.0f, 1.0f, "%.2f");
+        slider("Patch size##fog", &l.noiseScale, 1.0f, 200.0f, "%.0f m", ImGuiSliderFlags_Logarithmic);
+        slider("Drift##fog", &fog.drift, 0.0f, 2.0f, "%.2f");
+        ImGui::SetItemTooltip("How fast its patches drift with the wind (times the wind's speed).");
+    }
+    if (ImGui::Button("Add fog volume ahead"))
+    {
+        renderer::FogVolume v;
+        v.position = ahead(8.0f) + renderer::float3(0.0f, 1.5f, 0.0f);
+        v.size = {8.0f, 3.0f, 8.0f};
+        v.density = 0.3f;
+        v.edge = 1.0f;
+        fog.volumes.push_back(v);
+        changed = true;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Add fluid ahead"))
+    {
+        renderer::Fluid f;
+        f.position = ahead(10.0f) - renderer::float3(0.0f, 0.2f, 0.0f);
+        f.size = {16.0f, 5.0f, 16.0f};
+        f.resolution = 64;
+        f.density = 0.6f;
+        f.initialDensity = 0.7f;
+        f.buoyancy = 0.5f;
+        f.weight = 0.2f;
+        fog.fluids.push_back(f);
+        changed = true;
+    }
+    ImGui::SetItemTooltip("A box of fog a simulation moves (Fluid): the wind carries it, bodies stir it, sources\n"
+                          "add to it. Thrown balls and the feet under the camera push it about.");
+    for (size_t i = 0; i < fog.volumes.size();)
+    {
+        renderer::FogVolume& v = fog.volumes[i];
+        ImGui::PushID(int(i));
+        bool remove = false;
+        if (ImGui::TreeNode("Fog volume", "Fog volume %zu", i))
+        {
+            changed |= ImGui::Checkbox("Enabled", &v.enabled);
+            int shape = v.shape == renderer::FogShape::Ellipsoid ? 1 : 0;
+            if (ImGui::Combo("Shape", &shape, "Box\0Ellipsoid\0"))
+            {
+                v.shape = shape == 1 ? renderer::FogShape::Ellipsoid : renderer::FogShape::Box;
+                changed = true;
+            }
+            changed |= ImGui::DragFloat3("Position", &v.position.x, 0.05f);
+            changed |= ImGui::DragFloat3("Size", &v.size.x, 0.05f, 0.1f, 1000.0f);
+            slider("Yaw", &v.yaw, -180.0f, 180.0f, "%.0f deg");
+            slider("Density", &v.density, 0.001f, 5.0f, "%.3f /m", ImGuiSliderFlags_Logarithmic);
+            slider("Edge", &v.edge, 0.0f, 10.0f, "%.2f m");
+            ImGui::SetItemTooltip("How far in from its surface the density fades in.");
+            slider("Albedo", &v.albedo, 0.0f, 1.0f, "%.2f");
+            slider("Anisotropy", &v.anisotropy, -0.5f, 0.95f, "%.2f");
+            slider("Patchiness", &v.noise, 0.0f, 1.0f, "%.2f");
+            slider("Patch size", &v.noiseScale, 0.2f, 50.0f, "%.1f m", ImGuiSliderFlags_Logarithmic);
+            remove = ImGui::Button("Remove");
+            ImGui::TreePop();
+        }
+        ImGui::PopID();
+        if (remove)
+        {
+            fog.volumes.erase(fog.volumes.begin() + std::ptrdiff_t(i));
+            changed = true;
+            continue;
+        }
+        ++i;
+    }
+    const renderer::FluidStats stats = mScene->GetFluidStats();
+    for (size_t i = 0; i < fog.fluids.size();)
+    {
+        renderer::Fluid& f = fog.fluids[i];
+        ImGui::PushID(int(1000 + i));
+        bool remove = false;
+        if (ImGui::TreeNode("Fluid", "Fluid %zu", i))
+        {
+            changed |= ImGui::Checkbox("Enabled", &f.enabled);
+            changed |= ImGui::DragFloat3("Position", &f.position.x, 0.05f);
+            ImGui::SetItemTooltip("The centre of its bottom face. Changing the box starts the simulation again.");
+            changed |= ImGui::DragFloat3("Size", &f.size.x, 0.05f, 1.0f, 200.0f);
+            int resolution = int(f.resolution);
+            if (ImGui::SliderInt("Resolution", &resolution, 16, 160))
+            {
+                f.resolution = u32(resolution);
+                changed = true;
+            }
+            ImGui::SetItemTooltip("Cells along its longest side.");
+            slider("Density", &f.density, 0.01f, 10.0f, "%.2f /m", ImGuiSliderFlags_Logarithmic);
+            slider("Albedo", &f.albedo, 0.0f, 1.0f, "%.2f");
+            slider("Anisotropy", &f.anisotropy, -0.5f, 0.95f, "%.2f");
+            slider("Buoyancy", &f.buoyancy, 0.0f, 10.0f, "%.2f");
+            slider("Weight", &f.weight, 0.0f, 2.0f, "%.2f");
+            ImGui::SetItemTooltip("Cold fog sinks and pools in hollows.");
+            slider("Vorticity", &f.vorticity, 0.0f, 10.0f, "%.2f");
+            slider("Dissipation", &f.dissipation, 0.0f, 1.0f, "%.3f /s");
+            slider("Wind drag", &f.windDrag, 0.0f, 2.0f, "%.2f /s");
+            slider("Initial layer", &f.initialDensity, 0.0f, 1.0f, "%.2f");
+            changed |= ImGui::Checkbox("Bodies stir it", &f.bodies);
+            if (ImGui::Button("Add source"))
+            {
+                f.sources.push_back({.position = f.position + renderer::float3(0.0f, 0.5f, 0.0f), .radius = 0.6f});
+                changed = true;
+            }
+            for (size_t s = 0; s < f.sources.size();)
+            {
+                renderer::FluidSource& src = f.sources[s];
+                ImGui::PushID(int(s));
+                ImGui::Text("Source %zu", s);
+                changed |= ImGui::DragFloat3("Position", &src.position.x, 0.05f);
+                slider("Radius", &src.radius, 0.05f, 5.0f, "%.2f m");
+                slider("Rate", &src.rate, 0.0f, 10.0f, "%.2f /s");
+                slider("Heat", &src.temperature, 0.0f, 10.0f, "%.2f /s");
+                changed |= ImGui::DragFloat3("Velocity", &src.velocity.x, 0.05f);
+                const bool drop = ImGui::Button("Remove source");
+                ImGui::PopID();
+                if (drop)
+                {
+                    f.sources.erase(f.sources.begin() + std::ptrdiff_t(s));
+                    changed = true;
+                    continue;
+                }
+                ++s;
+            }
+            remove = ImGui::Button("Remove fluid");
+            ImGui::TreePop();
+        }
+        ImGui::PopID();
+        if (remove)
+        {
+            fog.fluids.erase(fog.fluids.begin() + std::ptrdiff_t(i));
+            changed = true;
+            continue;
+        }
+        ++i;
+    }
+    if (!fog.fluids.empty())
+    {
+        ImGui::TextDisabled("%u fluids, %u cells, %u steps this frame%s", stats.fluids, stats.cells, stats.steps,
+                            stats.simulated ? "" : " (not simulated: no shaders)");
+    }
+    if (changed)
+    {
+        mScene->SetFog(fog);
+    }
 }
 
 void EditorApp::BuildDynamicsSection()

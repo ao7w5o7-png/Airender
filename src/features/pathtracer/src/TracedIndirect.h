@@ -12,12 +12,16 @@
 //   PathTracer.Indirect.Continue     the GI's hits' continuations, queued by it (indirectDefer), one thread each
 //   PathTracer.Indirect.Reuse        with sample reuse (HybridIndirectSettings::reuse): every pixel's GI resampled
 //                                    from the GI's samples, the previous frame's and its neighbours' (ReSTIR GI)
+//   PathTracer.Indirect.Resolve      with the reuse at half the resolution: every pixel's GI from the final reservoirs
+//                                    of the 2 x 2 traced texels around it (HybridIndirectSettings::reuseHalf)
 //   PathTracer.Indirect.Upsample     at a reduced rate without reuse: every pixel's GI from the traced ones around it
 //   PathTracer.Indirect.Keep         the automatic rate's first frame of a moving camera, at rate 1: the rays rate 2
 //                                    would have traced, as the next frame's history (HybridIndirectSettings::rate)
 //   PathTracer.Indirect.Reflect      the specular light: screen space first, rays where it has no answer
-//   PathTracer.Indirect.CacheUpdate  folds the frame's training into the cache, on the compute queue
-//   PathTracer.Indirect.Composite    adds both lobes to the accumulation and the denoisers' signals (or a debug view;
+//   PathTracer.Indirect.CacheTrace   the cache's young cells trace rays of their own
+//   (HybridIndirectSettings::cacheOwnRays) PathTracer.Indirect.CacheUpdate  folds the frame's training into the cache,
+//   on the compute queue PathTracer.Indirect.Composite    adds both lobes to the accumulation and the denoisers'
+//   signals (or a debug view;
 //                                    in mode B writes them as the frame's parts)
 // Owns the world radiance cache (WorldCache.hlsli), which lives across frames, and the debug views' accumulation.
 
@@ -163,10 +167,12 @@ private:
     renderer::LazyComputePipeline mUpsample;
     renderer::LazyComputePipeline mReflect;
     renderer::LazyComputePipeline mCacheUpdate;
+    renderer::LazyComputePipeline mCacheTrace;
     renderer::LazyComputePipeline mCacheClear;
     renderer::LazyComputePipeline mComposite;
     renderer::LazyComputePipeline mLight;
     renderer::LazyComputePipeline mReuse;
+    renderer::LazyComputePipeline mResolve;
     renderer::LazyComputePipeline mGiSamples; // the GI and its continuations writing samples for the reuse
     renderer::LazyComputePipeline mContinueSamples;
 
@@ -204,7 +210,7 @@ private:
     float mHistoryExposure = 0.0f;
     renderer::WorldPosition mHistoryOrigin;
 
-    // Sample reuse: the final reservoirs at the render size (IndirectHistory), this frame's written and the previous
+    // Sample reuse: the final reservoirs at the traced size (IndirectHistory), this frame's written and the previous
     // frame's read in turn; made when reuse first runs, released when it stops.
     rhi::BufferHandle mReservoirs[2];
     rhi::Access mReservoirsAccess[2] = {rhi::Access::None, rhi::Access::None};

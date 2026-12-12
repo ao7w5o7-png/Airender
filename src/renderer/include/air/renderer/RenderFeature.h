@@ -83,9 +83,17 @@ inline constexpr std::string_view kColorBeforeTransparency = "guide.colorBeforeT
 // the sky, and media in front of it are in neither.
 inline constexpr std::string_view kDiffuseSignal = "signal.diffuse";
 inline constexpr std::string_view kSpecularSignal = "signal.specular";
+// R16F, metres: the length of the first surface's specular ray (kSpecularSignal's a: to what its reflection shows, 1000
+// where the ray left the scene; 0: no ray). A denoiser of the whole frame moves the reflections' history by it, as the
+// mirror images move, not as the surfaces do (DLSS Ray Reconstruction's specular hit distance).
+inline constexpr std::string_view kSpecularHitDistance = "guide.specularHitDistance";
 // R16F: how much of the surface's light reaches the camera through media in front of it (real-time
 // volumes); absent means 1. sceneColor = what lies in front + this * (emission + diffuse + specular).
 inline constexpr std::string_view kSurfaceTransmittance = "signal.surfaceTransmittance";
+// How many new samples a pixel the signals' noisiest part carries this frame, relative to one (absent: 1): the hybrid's
+// GI at half the resolution traces a ray per 2 x 2 pixels, 0.25. A denoiser that accumulates frames keeps them longer
+// (NRD: 1 / sqrt of it, at most twice as long).
+inline constexpr std::string_view kSignalSampleRate = "signal.sampleRate";
 // RGBA16F, exposed and dimmed by the air like sceneColor: the light the first surface emits towards the
 // camera (0 where the camera ray meets nothing).
 inline constexpr std::string_view kEmission = "guide.emission";

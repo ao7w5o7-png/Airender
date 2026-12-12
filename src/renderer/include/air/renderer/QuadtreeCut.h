@@ -73,10 +73,12 @@ public:
 
 private:
     // Split nodes: a bit per node per level, or a set of keys (open addressing, linear probing).
+    // Per level a bit per node where the level has few enough nodes, else a hash set of the split nodes (the
+    // terrain's detail levels below its samples: split only where it is deformed).
     class SplitSet
     {
     public:
-        void Reset(u32 levels, bool dense, const std::vector<u32>& sides);
+        void Reset(u32 levels, const std::vector<u32>& sides);
         bool Contains(u32 level, u32 x, u32 z) const;
         void Insert(u32 level, u32 x, u32 z);
         u32 Levels() const { return mLevels; }
@@ -86,10 +88,10 @@ private:
         void Grow();
 
         u32 mLevels = 0;
-        bool mDense = true;
-        std::vector<u32> mSides;             // nodes a side per level (dense)
-        std::vector<std::vector<u64>> mBits; // per level (dense)
-        std::vector<u64> mKeys;              // the set (sparse): kEmpty where free
+        std::vector<u32> mSides;             // nodes a side per level
+        std::vector<std::vector<u64>> mBits; // per level: its bits, empty where the level is sparse
+        std::vector<u64> mSet;               // the dense levels' set bits (level, word index), cleared on reset
+        std::vector<u64> mKeys;              // the sparse levels' split nodes: kEmpty where free
         u32 mCount = 0;
     };
 

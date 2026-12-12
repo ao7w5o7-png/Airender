@@ -148,6 +148,10 @@ private:
     bool mMovedLast = false; // the last frame stepped: this one settles the motion vectors even when paused
     u64 mMovingUntil = 0;    // the frames up to this one move instances: they build the TLAS and bump motionVersion
     DynamicsStats mStats;
+    // Where the bodies may press a terrain this frame (TerrainScene::Handover), and the walker's last eyes.
+    std::vector<hlsl::float4> mStampRegions;
+    float3 mLastEyes = {0.0f, 0.0f, 0.0f};
+    u64 mWalkerActiveUntil = 0;
 };
 
 } // namespace air::renderer

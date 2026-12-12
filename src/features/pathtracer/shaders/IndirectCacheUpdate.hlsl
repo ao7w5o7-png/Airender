@@ -39,6 +39,7 @@ void Main(uint id : SV_DispatchThreadID)
     uint4 direct = sums.Load4(at + kCacheDirect * 16u);
     uint4 beyond = sums.Load4(at + kCacheBeyond * 16u);
     uint3 emitted = sums.Load3(at + kCacheEmitted * 16u);
+    uint4 own = sums.Load4(at + kCacheOwn * 16u);
     for (uint part = 0u; part < kCacheSumBytes / 16u; ++part)
     {
         sums.Store4(at + part * 16u, uint4(0u, 0u, 0u, 0u));
@@ -51,6 +52,16 @@ void Main(uint id : SV_DispatchThreadID)
         cell.key = key.x;
     }
     float scale = 1.0f / (kCacheFixedPoint * max(exposure, 1e-30f));
+    // The cell's own rays (kCacheOwn) sample the light beyond too, and only it: they join the slow `beyond` and this
+    // frame's mean of it, while the direct light (the emitters the continuations reached over their count) stays the
+    // hits'.
+    uint count = beyond.w + own.w;
+    float3 beyondMean = float3(0.0f, 0.0f, 0.0f);
+    if (count != 0u)
+    {
+        beyondMean = float3(beyond.xyz + own.xyz) * (scale / float(count));
+        cell.beyond = Fold(cell.beyond, beyondMean, float(count), q.sampleCap, q.minBlend);
+    }
     if (beyond.w != 0u)
     {
         // A share of the trained hits sample the light beyond (a continuation), every one the direct light: the frame's
@@ -59,9 +70,7 @@ void Main(uint id : SV_DispatchThreadID)
         // is the hits' next event estimation plus the emitters the continuations reached (weighed against it by MIS,
         // HitShading.hlsli), each the mean of its own samples: as one sample of the hit that continued, the latter
         // counted as often as a frame folds, which only frames with a continuation do (many_lights' GI 5% too bright).
-        float3 beyondMean = float3(beyond.xyz) * (scale / float(beyond.w));
         float3 directMean = (float3(direct.xyz) / float(max(direct.w, 1u)) + float3(emitted) / float(beyond.w)) * scale;
-        cell.beyond = Fold(cell.beyond, beyondMean, float(beyond.w), q.sampleCap, q.minBlend);
         cell.total = Fold(cell.total, directMean + beyondMean, float(beyond.w), kCacheFastCap, kCacheFastBlend);
     }
     cells[slot] = cell;

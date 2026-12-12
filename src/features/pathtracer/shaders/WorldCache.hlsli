@@ -29,6 +29,27 @@
 #include "HybridIndirectShared.h"
 #include "WorldCacheKey.hlsli"
 
+// A unit vector in 32 bits: octahedral (Cigolle et al. 2014), 16 bits a coordinate.
+uint IndirectPackUnit(float3 n)
+{
+    float2 o = n.xy / (abs(n.x) + abs(n.y) + abs(n.z));
+    if (n.z < 0.0f)
+    {
+        o = (1.0f - abs(o.yx)) * select(o >= 0.0f, 1.0f, -1.0f);
+    }
+    uint2 u = uint2(round(saturate(o * 0.5f + 0.5f) * 65535.0f));
+    return u.x | (u.y << 16);
+}
+
+float3 IndirectUnpackUnit(uint packed)
+{
+    float2 o = float2(float(packed & 0xFFFFu), float(packed >> 16)) * (2.0f / 65535.0f) - 1.0f;
+    float3 n = float3(o, 1.0f - abs(o.x) - abs(o.y));
+    float t = saturate(-n.z);
+    n.xy += select(n.xy >= 0.0f, -t, t);
+    return normalize(n);
+}
+
 // The cell of a point p (relative to the render origin) on a surface of geometric normal n at `distance` from the
 // camera. u jitters the level (u.x: the level's fraction decides between the two nearest) and the position in the
 // surface's plane (u.yz, by up to half a cell), so that lookups and training blend neighbouring cells and levels
@@ -197,9 +218,11 @@ void CacheAddLight(uint slot, uint part, float3 light, float exposure, AIR_INOUT
 
 // Adds a sample of a cell's direct light (kCacheDirect) or of the light beyond (kCacheBeyond) to this frame's sums and
 // counts it; false where the part is full this frame. Every trained hit adds a direct sample: the first of the frame
-// puts the slot on the list of trained cells.
-bool CacheAddSample(IndirectFrame q, uint slot, uint part, float3 light, float exposure, AIR_INOUT(uint) seed)
+// puts the slot on the list of trained cells (`first`).
+bool CacheAddSample(IndirectFrame q, uint slot, uint part, float3 light, float exposure, AIR_INOUT(uint) seed,
+                    out bool first)
 {
+    first = false;
     if (slot == kInvalidIndex)
     {
         return false;
@@ -210,6 +233,7 @@ bool CacheAddSample(IndirectFrame q, uint slot, uint part, float3 light, float e
     sums.InterlockedAdd(at + 12u, 1u, count);
     if (part == kCacheDirect && count == 0u)
     {
+        first = true;
         RWByteAddressBuffer list = ResourceDescriptorHeap[g.cacheList];
         uint index;
         list.InterlockedAdd(0u, 1u, index);
@@ -230,6 +254,26 @@ bool CacheAddSample(IndirectFrame q, uint slot, uint part, float3 light, float e
     }
     CacheAddLight(slot, part, light, exposure, seed);
     return true;
+}
+
+bool CacheAddSample(IndirectFrame q, uint slot, uint part, float3 light, float exposure, AIR_INOUT(uint) seed)
+{
+    bool first;
+    return CacheAddSample(q, slot, part, light, exposure, seed, first);
+}
+
+// A trained hit's direct light sample (CacheAddSample, kCacheDirect); the first of the frame also leaves its point and
+// geometric normal for the cell's own rays (kCachePoint, PathTracer.Indirect.CacheTrace).
+void CacheAddDirect(IndirectFrame q, uint slot, float3 light, float exposure, float3 position, float3 normal,
+                    AIR_INOUT(uint) seed)
+{
+    bool first;
+    CacheAddSample(q, slot, kCacheDirect, light, exposure, seed, first);
+    if (first && q.ownRays > 0u)
+    {
+        RWByteAddressBuffer sums = ResourceDescriptorHeap[g.cacheSums];
+        sums.Store4(slot * kCacheSumBytes + kCachePoint * 16u, uint4(asuint(position), IndirectPackUnit(normal)));
+    }
 }
 
 #endif

@@ -8,6 +8,7 @@
 #define AIR_PT_SCENE_ACCESS_HLSLI
 
 #include "air/renderer/shader/ClusterAccess.hlsli"
+#include "air/renderer/shader/FogShared.h"
 #include "air/renderer/shader/OceanSample.hlsli"
 #include "air/renderer/shader/TerrainAccess.hlsli"
 #include "air/renderer/shader/TerrainSample.hlsli"
@@ -354,6 +355,18 @@ VolumeData LoadVolume(uint table, uint index)
 {
     StructuredBuffer<VolumeData> volumes = ResourceDescriptorHeap[table];
     return volumes[index];
+}
+
+FogMedium LoadFogMedium(uint table, uint index)
+{
+    StructuredBuffer<FogMedium> media = ResourceDescriptorHeap[table];
+    return media[index];
+}
+
+float FogGridSample(FogMedium m, float3 uvw)
+{
+    Texture3D<float> grid = ResourceDescriptorHeap[m.texture];
+    return grid.SampleLevel(gLinearClamp, uvw, 0.0f);
 }
 
 float VolumeDensitySample(VolumeData v, float3 uvw)

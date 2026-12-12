@@ -5,6 +5,7 @@
 //             [--focus WINDOW] [--neural-textures off|load|sample] [--pix] [--crash-dumps off|on|full]
 //             [--lod-error PIXELS[,SHADOW_PIXELS[,OFFSCREEN_SCALE[,MOTION]]]]   (clustered meshes, as aircli's)
 //             [--camera EX,EY,EZ,TX,TY,TZ[,FOV]]   (eye, target, degrees: the view the scene opens with)
+//             [--no-clouds]   (no default cloud layer over scenes under the physical sky)
 //
 // --pix loads PIX's GPU capturer before the device is created, so PIX (Attach) can capture the running
 // editor, and File > Capture GPU frame (PIX) writes the next frame's capture to out/captures; without
@@ -226,6 +227,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
                         options.dlssMode = m;
                     }
                 }
+            }
+            else if (arg == "--no-clouds")
+            {
+                options.defaultClouds = false;
             }
             else if (arg == "--no-vsync")
             {

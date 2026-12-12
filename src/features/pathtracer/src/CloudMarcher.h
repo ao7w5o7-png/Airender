@@ -1,8 +1,8 @@
 #pragma once
 
 // The real-time clouds (docs/architecture.md §8.19): instead of every path walking through the clouds
-// (§8.10: 78 ms for a 960 x 540 frame of `cumulus`), they are ray marched in the manner of Nubis
-// (Schneider, Horizon Zero Dawn and Forbidden West) into three maps the path tracer reads
+// (§8.10: 78 ms for a 960 x 540 frame of `cumulus`), they are ray marched in the manner of
+// Schneider's real-time clouds (SIGGRAPH 2015-2023) into three maps the path tracer reads
 // (kFlagCloudMaps):
 //   Clouds.Shadow       the optical depth along the sun from their base up, over one tile of them;
 //                       rendered when the clouds or the sun change

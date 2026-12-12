@@ -86,6 +86,10 @@ struct EditorOptions
     // How clustered meshes are drawn and streamed, given to every scene loaded; the Scene panel edits the levels
     // of detail's errors (SetClusterLodError).
     renderer::ClusterSettings clusters;
+    // A scene under the physical sky without clouds of its own gets the default layer of cumulus over it
+    // (renderer::Clouds, docs/architecture.md §8.10), its base above the scene's highest point; the Scene panel's
+    // checkbox takes it away. aireditor --no-clouds: none.
+    bool defaultClouds = true;
 };
 
 inline constexpr const char* kHtmlProfilerWindow = "Profiler (HTML)";
@@ -206,6 +210,7 @@ private:
     void PollSceneFile(float deltaSeconds);
     void BuildShaderSection();
     void BuildDynamicsSection();
+    void BuildFogSection();
     // Loads the scene again (the dropped leaves changed), keeping the view.
     bool ReloadScene();
     // A world's render origin follows the camera (Scene::FollowCamera, docs/architecture.md §8.29): mCamera is relative
@@ -259,7 +264,8 @@ private:
     // The sky as being edited: applied to the scene when a control is released, since every change
     // rebuilds the sky table (Scene::SetSky).
     std::optional<renderer::Sky> mSkyEdit;
-    // Likewise the clouds (Scene::SetClouds rebakes them), whose base stays above mSceneTop.
+    // Likewise the clouds (Scene::SetClouds rebakes them), whose base stays above mSceneTop: the highest point
+    // within kCloudsAround of the scene's camera.
     std::optional<renderer::Clouds> mCloudsEdit;
     // And the volumes (Scene::SetVolumes rebuilds the ones that changed).
     std::optional<std::vector<renderer::Volume>> mVolumesEdit;

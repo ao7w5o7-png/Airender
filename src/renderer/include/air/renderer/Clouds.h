@@ -21,8 +21,14 @@ struct Clouds
 {
     bool enabled = false;
     float bottom = 1500.0f; // cloud base, metres above the scene's y = 0
-    float top = 3500.0f;    // the highest tops
+    // The highest tops: the towers of congestus reach up to it; the other cumulus stay within 2 km (times the scale)
+    // of the base.
+    float top = 6500.0f;
     float coverage = 0.35f; // fraction of the sky the clouds cover (seen from straight below)
+    // The share of the largest cumulus (those of the coarsest grid) that grow into congestus where the cloud type's
+    // field is most convective: footprints 1.8 times as wide (1.7 - 3.4 km), towers of rising bubbles 2.2 to 4.8 km
+    // over the base (as high as the layer lets them); 0: fair-weather cumulus only.
+    float towering = 0.3f;
     // Extinction where the density is 1, per metre (cumulus: 0.02 to 0.1, a mean free path of 10 to
     // 50 m; sunlight barely gets through a kilometre of it).
     float extinction = 0.05f;
@@ -80,7 +86,7 @@ struct CloudVolume
 // The threshold of the cirrus' noise that `coverage` of the sky exceeds (CloudData::cirrusThreshold).
 float CirrusThreshold(float coverage);
 
-// Bakes the density (about 0.2 s of CPU in release builds, all threads).
+// Bakes the density (about 0.3 s of CPU in release builds, all threads).
 CloudVolume BuildCloudVolume(const Clouds& clouds);
 
 } // namespace air::renderer

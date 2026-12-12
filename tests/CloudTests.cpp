@@ -244,6 +244,52 @@ TEST(Clouds_VolumeCoversTheRequestedSkyAndMajorantsBoundIt)
     EXPECT(std::abs(reader.CloudAltitude(float3(100000.0f, 0.0f, 0.0f)) - 784.8f) < 1.0f);
 }
 
+// The share of the large cumulus asked for grows into congestus, whose columns rise kilometres above the heaps; without
+// them nothing reaches 3 km over the base. The slices thicken above 2 km, continuously, and the layer's top lies in
+// the last.
+TEST(Clouds_CongestusRiseAboveTheHeaps)
+{
+    renderer::CloudVolume& towering = DefaultVolume();
+    const renderer::CloudVolume fair = renderer::BuildCloudVolume({.enabled = true, .towering = 0.0f});
+    CloudReader reader{towering};
+    const CloudData& c = towering.data;
+    EXPECT(c.sliceHeight == 25.0f && c.sliceLinear == 2000.0f && c.sliceGrowth > 0.0f);
+    EXPECT(std::abs(reader.CloudSlice(c, 1000.0f) - 40.0f) < 1e-4f);
+    EXPECT(std::abs(reader.CloudSlice(c, 2000.0f) - 80.0f) < 1e-4f);
+    EXPECT(std::abs(reader.CloudSlice(c, 2000.5f) - reader.CloudSlice(c, 1999.5f) - 1.0f / 25.0f) < 1e-3f);
+    const float topSlice = reader.CloudSlice(c, c.top - c.bottom);
+    EXPECT(topSlice <= float(c.gridY) && topSlice > float(c.gridY) - 1.0f);
+    EXPECT(c.gridY < 160u && fair.data.gridY == c.gridY); // 200 slices of 25 m
+    // Texels inside the clouds' parts (the distance's 40 m outside map to 0, the surface to a tenth) by height.
+    auto columnsAbove = [&](const renderer::CloudVolume& v, float height)
+    {
+        const u32 first = u32(std::ceil(reader.CloudSlice(v.data, height) - 0.5f));
+        const size_t n = size_t(v.data.gridX) * v.data.gridZ;
+        std::vector<u8> above(n, 0);
+        for (u32 y = first; y < v.data.gridY; ++y)
+        {
+            const u8* slice = v.base.data() + size_t(y + 1) * n;
+            for (size_t i = 0; i < n; ++i)
+            {
+                above[i] |= slice[i] >= 26 ? 1 : 0;
+            }
+        }
+        size_t count = 0;
+        for (u8 a : above)
+        {
+            count += a;
+        }
+        return double(count) / double(n);
+    };
+    const double fair3 = columnsAbove(fair, 3000.0f);
+    const double towering3 = columnsAbove(towering, 3000.0f);
+    const double towering35 = columnsAbove(towering, 3500.0f);
+    std::printf("  sky with cloud above 3 km over the base: %.4f without congestus, %.4f with (above 3.5 km: %.4f)\n",
+                fair3, towering3, towering35);
+    EXPECT(fair3 == 0.0);
+    EXPECT(towering3 > 0.005 && towering3 < 0.1 && towering35 > 0.001);
+}
+
 // The wind carries the density with it, and the majorant cells (anchored to the base) along.
 TEST(Clouds_WindCarriesTheDensityAndItsMajorants)
 {

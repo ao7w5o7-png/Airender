@@ -9,9 +9,11 @@
 
 #include "air/features/pathtracer/Bsdf.h"
 #include "air/features/pathtracer/ReferenceRenderer.h"
+#include "air/renderer/Fog.h"
 #include "air/renderer/Sky.h"
 #include "air/renderer/TextureSampling.h"
 #include "air/renderer/Volume.h"
+#include "air/renderer/shader/FogShared.h"
 #include "air/renderer/shader/OceanShared.h"
 #include "air/renderer/shader/SceneShared.h"
 #include "air/renderer/shader/SkyShared.h"
@@ -20,8 +22,11 @@
 
 #include "PathTracerShared.h"
 
+#include <algorithm>
+#include <cmath>
 #include <functional>
 #include <memory>
+#include <numbers>
 #include <span>
 #include <vector>
 
@@ -110,6 +115,8 @@ struct SceneTables
     // probes (VolumeExplicitGroup); empty: none.
     std::vector<u32> groupMaps;
     std::unique_ptr<Bvh> bvh;
+    renderer::Wind wind;        // the scene's, for its ripples (Ripples.hlsli)
+    std::vector<FogMedium> fog; // the fog's media but its fluids (renderer::MakeFogMedia)
 };
 
 // The tables of a scene that passes renderer::Validate, its BVH included, and the neural coat of its
@@ -138,6 +145,10 @@ Params MakeParams(const SceneTables& tables, const ReferenceSettings& settings, 
     params.clouds = tables.clouds.data;
     params.volumeCount = u32(tables.volumes.size());
     params.volumeTable = 0;
+    params.fogCount = u32(tables.fog.size()); // tracked, as the GPU's accumulating volume kernel does
+    params.fogTable = 0;
+    params.fogSunLayer = 0;
+    params.fogDrift = float3(0.0f, 0.0f, 0.0f);
     params.textureSets = 0;
     params.textureSeed = 0; // the CPU renders neural sets from their decoded texels
     // Without a network (no coated materials) a neural coat is the approximation.
@@ -159,6 +170,18 @@ Params MakeParams(const SceneTables& tables, const ReferenceSettings& settings, 
     params.regularization = settings.regularization;
     params.pixelSpread = 0.0f; // the textures at level 0, as accumulating
     params.seaLobe = 0.0f;     // (no footprint: no lobe)
+    if constexpr (requires { params.rippleWind; })
+    {
+        // The ripples as the GPU's when it accumulates from its first frame: their clock at its start, the gusts'
+        // patches where they began.
+        const double heading = double(tables.wind.heading) * (std::numbers::pi / 180.0);
+        params.rippleHeading = float2(float(std::cos(heading)), float(std::sin(heading)));
+        params.rippleTime = 0.0f;
+        params.rippleWind = std::max(tables.wind.speed, 0.0f);
+        params.rippleDrift = float2(0.0f, 0.0f);
+        params.rippleGusts = std::clamp(tables.wind.gustiness, 0.0f, 1.0f);
+        params.rippleScale = 1.0f;
+    }
     if constexpr (requires { params.waterCamera; })
     {
         params.waterCamera = kInvalidIndex; // the air (water kernels: set from the camera by the caller)
@@ -265,6 +288,8 @@ struct SceneHooks
     float CloudShadowSample(CloudData /*c*/, float2 /*uv*/) const { return 0.0f; }
     float4 CloudSkySample(CloudData /*c*/, float2 /*uv*/) const { return float4(0.0f, 0.0f, 0.0f, 1.0f); }
     VolumeData LoadVolume(uint /*table*/, uint index) const { return tables.volumes[index].data; }
+    FogMedium LoadFogMedium(uint /*table*/, uint index) const { return tables.fog[index]; }
+    float FogGridSample(FogMedium /*m*/, float3 /*uvw*/) const { return 0.0f; } // no fluids on the CPU
     float VolumeDensitySample(VolumeData v, float3 uvw) const
     {
         return renderer::SampleTexture3DClampedR16(tables.volumes[v.density].density.data(), v.sizeX + 2, v.sizeY + 2,

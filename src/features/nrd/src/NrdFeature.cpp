@@ -28,6 +28,7 @@
 
 #include <NRD.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -86,6 +87,7 @@ rhi::Format ToRhiFormat(nrd::Format format)
     case nrd::Format::R8_UINT: return rhi::Format::R8_UINT;
     case nrd::Format::RG8_UNORM: return rhi::Format::RG8_UNORM;
     case nrd::Format::RGBA8_UNORM: return rhi::Format::RGBA8_UNORM;
+    case nrd::Format::R16_UINT: return rhi::Format::R16_UINT; // REBLUR's
     case nrd::Format::R16_SFLOAT: return rhi::Format::R16_FLOAT;
     case nrd::Format::RG16_SFLOAT: return rhi::Format::RG16_FLOAT;
     case nrd::Format::RGBA16_SFLOAT: return rhi::Format::RGBA16_FLOAT;
@@ -126,7 +128,11 @@ public:
         mParameters.Add("view", &mView, "0 the frame, 1 the global illumination alone (the indirect light, denoised)",
                         0, 1);
         mParameters.Group("Filter");
-        mParameters.Add("historyFrames", &mHistoryFrames, "Frames NRD accumulates at most (30: half a second)", 1, 63);
+        mParameters.Add(
+            "historyFrames", &mHistoryFrames,
+            "Frames NRD accumulates at most (30: half a second; up to twice as many where the signals carry "
+            "fewer samples a pixel, slots::kSignalSampleRate)",
+            1, kMaxHistoryFrames);
         mParameters.Add("antiFirefly", &mAntiFirefly,
                         "NRD's firefly suppression (clamps bright samples: 4% of the sphere field's light)");
         mParameters.Add("fastHistorySigma", &mFastHistorySigma,
@@ -134,6 +140,8 @@ public:
         mParameters.Add("phiLuminance", &mPhiLuminance, "RELAX: the diffuse a-trous luminance edge stopping", 0.0f,
                         10.0f);
         mParameters.Add("prepassBlur", &mPrepassBlur, "RELAX: the diffuse pre-pass blur radius, pixels", 0.0f, 60.0f);
+        mParameters.Add("antilag", &mAntilag,
+                        "RELAX: its anti-lag (history reset and acceleration where the input departs)", 0.0f, 1.0f);
     }
 
     ~NrdFeature() override
@@ -187,7 +195,10 @@ public:
     {
         json::Value status = json::Value::MakeObject();
         status["denoised"] = mDenoised;
-        status["denoiser"] = mInstanceKind == gpu::kNrdReblur ? "REBLUR" : "RELAX";
+        status["denoiser"] = mInstanceKind == gpu::kNrdReblur  ? "REBLUR"
+                             : mInstanceKind == gpu::kNrdRelax ? "RELAX"
+                                                               : "none (its instance failed)";
+        status["historyFrames"] = double(mUsedHistoryFrames);
         return status;
     }
 
@@ -219,7 +230,8 @@ public:
             return; // nothing to denoise this frame (accumulating, or a debug view)
         }
         const auto surfaceTransmittance = context.blackboard.FindTexture(slots::kSurfaceTransmittance);
-        if (mDenoiser != mInstanceKind && !CreateInstance(mDenoiser))
+        // A denoiser whose instance failed is not tried again every frame (until another is chosen).
+        if (mDenoiser != mInstanceKind && (mDenoiser == mFailedKind || !CreateInstance(mDenoiser)))
         {
             return;
         }
@@ -339,18 +351,28 @@ public:
         common.denoisingRange = kDenoisingRange;
         common.frameIndex = mFrameIndex++;
         common.accumulationMode = reset ? nrd::AccumulationMode::RESTART : nrd::AccumulationMode::CONTINUE;
+        // Fewer new samples a pixel (the hybrid's GI at half the resolution: a ray per 2 x 2 pixels) are accumulated
+        // longer, by 1 / sqrt of their rate, at most twice: through RELAX, sponza's flickering pixels were 4.6% at 30
+        // frames and 2.9% at 60 (2.8% with a ray a pixel at 30), the frames of a moving camera as far from a still
+        // one's as with a ray a pixel.
+        const double sampleRate = std::clamp(context.blackboard.GetValue(slots::kSignalSampleRate, 1.0), 0.25, 1.0);
+        const u32 historyFrames =
+            std::min(u32(std::lround(double(mHistoryFrames) / std::sqrt(sampleRate))), kMaxHistoryFrames);
+        mUsedHistoryFrames = historyFrames;
         nrd::RelaxSettings relax;
-        relax.diffuseMaxAccumulatedFrameNum = mHistoryFrames;
-        relax.specularMaxAccumulatedFrameNum = mHistoryFrames;
-        relax.diffuseMaxFastAccumulatedFrameNum = std::max(mHistoryFrames / 5, 1u);
-        relax.specularMaxFastAccumulatedFrameNum = std::max(mHistoryFrames / 5, 1u);
+        relax.diffuseMaxAccumulatedFrameNum = historyFrames;
+        relax.specularMaxAccumulatedFrameNum = historyFrames;
+        relax.diffuseMaxFastAccumulatedFrameNum = std::max(historyFrames / 5, 1u);
+        relax.specularMaxFastAccumulatedFrameNum = std::max(historyFrames / 5, 1u);
         relax.enableAntiFirefly = mAntiFirefly;
         relax.fastHistoryClampingSigmaScale = mFastHistorySigma;
         relax.diffusePhiLuminance = mPhiLuminance;
         relax.diffusePrepassBlurRadius = mPrepassBlur;
+        relax.antilagSettings.accelerationAmount *= mAntilag;
+        relax.antilagSettings.resetAmount *= mAntilag;
         nrd::ReblurSettings reblur;
-        reblur.maxAccumulatedFrameNum = mHistoryFrames;
-        reblur.maxFastAccumulatedFrameNum = std::max(mHistoryFrames / 5, 1u);
+        reblur.maxAccumulatedFrameNum = historyFrames;
+        reblur.maxFastAccumulatedFrameNum = std::max(historyFrames / 5, 1u);
         reblur.enableAntiFirefly = mAntiFirefly;
         reblur.hitDistanceParameters = hitDistance;
 
@@ -451,6 +473,7 @@ private:
             mDevice->WaitIdle(); // the GPU may still read what is released
         }
         DestroyInstance();
+        mInstanceKind = ~0u;
         const nrd::DenoiserDesc denoiser{kIdentifier, kind == gpu::kNrdReblur ? nrd::Denoiser::REBLUR_DIFFUSE_SPECULAR
                                                                               : nrd::Denoiser::RELAX_DIFFUSE_SPECULAR};
         nrd::InstanceCreationDesc creation{};
@@ -460,10 +483,26 @@ private:
         {
             AIR_LOG(Error, "NRD", "CreateInstance failed");
             mInstance = nullptr;
+            mFailedKind = kind;
+            return false;
+        }
+        // Only a whole instance is used: one that failed half way (a pipeline, a texture) is released, and the
+        // frames go undenoised rather than dispatch into what is missing.
+        if (!CreateResources(denoiser.denoiser))
+        {
+            DestroyInstance();
+            mFailedKind = kind;
             return false;
         }
         mInstanceKind = kind;
+        mFailedKind = ~0u;
         mFirstFrame = true;
+        return true;
+    }
+
+    // The instance's pipelines, textures, descriptors and constants.
+    bool CreateResources(nrd::Denoiser denoiser)
+    {
         const nrd::InstanceDesc& desc = *nrd::GetInstanceDesc(*mInstance);
 
         // Static samplers in the constant buffer's space.
@@ -621,9 +660,8 @@ private:
             AIR_LOG(Error, "NRD", "constant buffer failed");
             return false;
         }
-        AIR_LOG(Info, "NRD", "{} at {}x{}: {} pipelines, {} + {} textures of its own",
-                nrd::GetDenoiserString(denoiser.denoiser), mWidth, mHeight, desc.pipelinesNum, desc.permanentPoolSize,
-                desc.transientPoolSize);
+        AIR_LOG(Info, "NRD", "{} at {}x{}: {} pipelines, {} + {} textures of its own", nrd::GetDenoiserString(denoiser),
+                mWidth, mHeight, desc.pipelinesNum, desc.permanentPoolSize, desc.transientPoolSize);
         return true;
     }
 
@@ -797,11 +835,14 @@ private:
 
     bool mEnabled = true;
     u32 mDenoiser = gpu::kNrdRelax;
+    static constexpr u32 kMaxHistoryFrames = 63;
     u32 mHistoryFrames = 30;
+    u32 mUsedHistoryFrames = 30; // this frame's, after the signals' sample rate
     bool mAntiFirefly = false;
     float mFastHistorySigma = 2.0f; // RELAX's defaults
     float mPhiLuminance = 2.0f;
     float mPrepassBlur = 30.0f;
+    float mAntilag = 1.0f; // RELAX's anti-lag amounts scaled
     u32 mView = 0;
 
     rhi::Device* mDevice = nullptr;
@@ -814,6 +855,7 @@ private:
 
     nrd::Instance* mInstance = nullptr;
     u32 mInstanceKind = ~0u;
+    u32 mFailedKind = ~0u; // the denoiser whose instance failed last
     std::vector<Pipeline> mPipelines;
     std::vector<PoolTexture> mPermanent;
     std::vector<rhi::TextureDesc> mTransientDescs; // NRD's transient pool, made in each frame's graph

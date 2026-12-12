@@ -117,6 +117,18 @@ TerrainScene::TerrainScene(rhi::Device& device, const SceneDesc& desc, const Ter
         w = gpu::kTerrainNoWindow;
     }
     CreateVirtualTexture(desc);
+    // The detail levels below the samples and the deformation, with a virtual texture (which says how deep the ground
+    // gives); the levels in all, the field's, at most 15 (the slots' words hold 4 bits of them).
+    const bool deforms = mSettings.deformation && mVtColor.IsValid();
+    const u32 detail =
+        deforms ? std::min({mSettings.detailLevels, gpu::kTerrainMaxDetailLevels, 15u - std::min(t.Levels(), 15u)})
+                : 0u;
+    mField = std::make_unique<TerrainDetailField>(t, detail);
+    mStats.detailLevels = detail;
+    if (deforms)
+    {
+        CreateDeformation();
+    }
 
     mStats.pageCapacity = capacity;
     mStats.pagePoolBytes = u64(capacity) * gpu::kTerrainPageBytes;
@@ -198,6 +210,317 @@ void TerrainScene::CreateVirtualTexture(const SceneDesc& desc)
     mHeader.vtTexel = mSettings.vtTexel;
     mHeader.flags &= ~gpu::kTerrainPlainMaterial;
     mStats.vtBytes = 2ull * resolution * resolution * 4 * levels;
+}
+
+void TerrainScene::CreateDeformation()
+{
+    const Terrain::Desc& d = mTerrain->GetDesc();
+    mDeformResolution = std::bit_ceil(std::clamp(mSettings.deformationResolution, 256u, 8192u));
+    mCellSide = mDeformResolution / gpu::kTerrainDeformCellUnits;
+    mDeformMap = mDevice.CreateTexture({.format = rhi::Format::R32_FLOAT,
+                                        .width = mDeformResolution,
+                                        .height = mDeformResolution,
+                                        .usage = rhi::TextureUsage::ShaderResource | rhi::TextureUsage::UnorderedAccess,
+                                        .debugName = std::format("{}.Terrain.Deformation", mName)});
+    AIR_CHECK(mDeformMap.IsValid(), "out of video memory for the terrain's deformation");
+    const u64 cellBytes = u64(mCellSide) * mCellSide * 4;
+    mDeformCells = mDevice.CreateBuffer(
+        {.size = cellBytes,
+         .usage = BufferUsage::ShaderResource | BufferUsage::UnorderedAccess | BufferUsage::CopySrc,
+         .debugName = std::format("{}.Terrain.DeformedCells", mName)});
+    AIR_CHECK(mDeformCells.IsValid(), "out of video memory for the terrain's deformation");
+    mDeformReadbacks.resize(mDevice.GetFramesInFlight() + 1);
+    for (size_t i = 0; i < mDeformReadbacks.size(); ++i)
+    {
+        mDeformReadbacks[i].buffer =
+            mDevice.CreateBuffer({.size = cellBytes,
+                                  .usage = BufferUsage::CopyDst,
+                                  .memory = MemoryLocation::Readback,
+                                  .debugName = std::format("{}.Terrain.DeformReadback[{}]", mName, i)});
+        AIR_CHECK(mDeformReadbacks[i].buffer.IsValid(), "out of memory for the terrain's deformation readback");
+    }
+    const std::array barriers = {rhi::Barrier::Tex(mDeformMap, Access::None, Access::SRVCompute),
+                                 rhi::Barrier::Buf(mDeformCells, Access::None, Access::SRVCompute)};
+    auto cmd = mDevice.CreateCommandList(rhi::QueueType::Graphics);
+    cmd->Begin();
+    cmd->Barriers(barriers);
+    cmd->End();
+    rhi::CommandList* lists[] = {cmd.get()};
+    mDevice.Submit(rhi::QueueType::Graphics, lists);
+    const size_t cells = size_t(mCellSide) * mCellSide;
+    mCellDepth.assign(cells, 0.0f);
+    mCellPending.assign(cells, 0);
+    mFieldCells.assign(TerrainDetailField::PyramidSize(mCellSide), 0.0f);
+    mDeformHeader.map = mDevice.GetBindlessSRV(mDeformMap);
+    mDeformHeader.resolution = mDeformResolution;
+    mDeformHeader.texel = d.spacing / float(1u << gpu::kTerrainFineShift);
+    mDeformHeader.detailLevels = mField->DetailLevels();
+    mDeformHeader.flags = 0; // until the first window
+    mStats.deformationBytes = u64(mDeformResolution) * mDeformResolution * 4 + cellBytes;
+}
+
+i64 TerrainScene::FineUnit(double x, double origin) const
+{
+    return i64(std::floor((x - origin) / double(mDeformHeader.texel)));
+}
+
+void TerrainScene::ReadDeformation()
+{
+    if (mDeformReadbacks.empty())
+    {
+        return;
+    }
+    // The slot this frame's copy reuses: its frame has completed (framesInFlight + 1 frames ago).
+    DeformReadback& r = mDeformReadbacks[mFrame % mDeformReadbacks.size()];
+    if (r.frame == ~0ull)
+    {
+        return;
+    }
+    const float* depths = static_cast<const float*>(mDevice.GetMappedPointer(r.buffer));
+    AIR_CHECK(depths, "the terrain's deformation readback is not mapped");
+    // Only the cells pressed then could have changed, where the window still holds them (it may have moved since:
+    // cells it left are zero, and cleared on the GPU before they are pressed again).
+    const i32 side = i32(mCellSide);
+    const i32 cellX = mWindowX / i32(gpu::kTerrainDeformCellUnits);
+    const i32 cellZ = mWindowZ / i32(gpu::kTerrainDeformCellUnits);
+    for (const CellBox& b : r.boxes)
+    {
+        const CellBox kept = {std::max(b[0], cellX), std::max(b[1], cellZ), std::min(b[2], cellX + side - 1),
+                              std::min(b[3], cellZ + side - 1)};
+        if (kept[0] > kept[2] || kept[1] > kept[3])
+        {
+            continue;
+        }
+        for (i32 cz = kept[1]; cz <= kept[3]; ++cz)
+        {
+            for (i32 cx = kept[0]; cx <= kept[2]; ++cx)
+            {
+                const size_t at = size_t(cz & (side - 1)) * side + size_t(cx & (side - 1));
+                const float depth = std::isfinite(depths[at]) ? depths[at] : 0.0f;
+                mDeformedCells += (depth > 0.0f ? 1u : 0u) - (mCellDepth[at] > 0.0f ? 1u : 0u);
+                mDeepest = std::max(mDeepest, depth);
+                mCellDepth[at] = depth;
+            }
+        }
+        mFieldChanged.push_back(kept);
+    }
+    r.frame = ~0ull;
+    r.boxes.clear();
+}
+
+void TerrainScene::PlanDeformation(const FrameContext& context, const Handover& handover)
+{
+    mClearTiles.clear();
+    mStampTiles.clear();
+    mStampedCells.clear();
+    if (!mRemadeCarry)
+    {
+        mRemadeBoxes.clear();
+    }
+    mDeformWritten = false;
+    mStats.deformTiles = 0;
+    mStats.clearedTiles = 0;
+    if (mDeformResolution == 0)
+    {
+        return;
+    }
+    const Terrain::Desc& d = mTerrain->GetDesc();
+    const i32 res = i32(mDeformResolution);
+    const i32 cellUnits = i32(gpu::kTerrainDeformCellUnits);
+    const i32 side = i32(mCellSide);
+    const i32 tilesPerSide = res / i32(gpu::kTerrainBakeTile);
+    const u64 latency = mDeformReadbacks.size() + 1;
+    // The window: res fine units a side around the camera, in steps of 4 quads.
+    constexpr i32 kSnap = 4 << gpu::kTerrainFineShift;
+    const WorldPosition eye = CameraPosition(context);
+    const i32 wx = i32(FloorDiv(i32(FineUnit(eye.x, d.originX)), kSnap) * kSnap + kSnap / 2 - res / 2);
+    const i32 wz = i32(FloorDiv(i32(FineUnit(eye.z, d.originZ)), kSnap) * kSnap + kSnap / 2 - res / 2);
+    const bool moved = !mWindowSet || wx != mWindowX || wz != mWindowZ;
+    if (moved)
+    {
+        // The tiles it uncovers (every one the first time) back to zero; the deformed cells it leaves are made again
+        // (their vertices sink no more).
+        for (i32 tz = wz / 8; tz < wz / 8 + tilesPerSide; ++tz)
+        {
+            for (i32 tx = wx / 8; tx < wx / 8 + tilesPerSide; ++tx)
+            {
+                const bool held = mWindowSet && tx >= mWindowX / 8 && tx < mWindowX / 8 + tilesPerSide &&
+                                  tz >= mWindowZ / 8 && tz < mWindowZ / 8 + tilesPerSide;
+                if (!held)
+                {
+                    mClearTiles.push_back(u32(tx & (tilesPerSide - 1)) | u32(tz & (tilesPerSide - 1)) << 16);
+                }
+            }
+        }
+        if (mWindowSet)
+        {
+            const i32 cx0 = mWindowX / cellUnits;
+            const i32 cz0 = mWindowZ / cellUnits;
+            const i32 nx0 = wx / cellUnits;
+            const i32 nz0 = wz / cellUnits;
+            for (i32 cz = cz0; cz < cz0 + side; ++cz)
+            {
+                for (i32 cx = cx0; cx < cx0 + side; ++cx)
+                {
+                    const size_t at = size_t(cz & (side - 1)) * side + size_t(cx & (side - 1));
+                    const bool kept = cx >= nx0 && cx < nx0 + side && cz >= nz0 && cz < nz0 + side;
+                    if (kept)
+                    {
+                        continue;
+                    }
+                    if (mCellDepth[at] > 0.0f || mCellPending[at] >= mFrame)
+                    {
+                        mRemadeBoxes.push_back({i64(cx) * cellUnits, i64(cz) * cellUnits, i64(cx + 1) * cellUnits,
+                                                i64(cz + 1) * cellUnits});
+                    }
+                    mDeformedCells -= mCellDepth[at] > 0.0f ? 1u : 0u;
+                    mCellDepth[at] = 0.0f;
+                    mCellPending[at] = 0;
+                }
+            }
+        }
+        mWindowX = wx;
+        mWindowZ = wz;
+        mWindowSet = true;
+        mDeformHeader.windowX = wx;
+        mDeformHeader.windowZ = wz;
+        mDeformHeader.flags = gpu::kTerrainDeformOn;
+        mDeformHeaderDirty = true;
+    }
+
+    // The regions the bodies may press this frame, within the window: their tiles, their cells deformed from now
+    // until a readback holds what they pressed, and the nodes over them made again.
+    if (handover.colliders.IsValid() && handover.balls.IsValid())
+    {
+        const i64 lo[2] = {mWindowX, mWindowZ};
+        for (const hlsl::float4& region : handover.stampRegions)
+        {
+            // (Normals read the deformation a vertex spacing either side: half a quad around.)
+            constexpr i64 kReach = i64(1) << (gpu::kTerrainFineShift - 1);
+            i64 box[4] = {
+                FineUnit(double(region.x) + mOrigin.x, d.originX), FineUnit(double(region.y) + mOrigin.z, d.originZ),
+                FineUnit(double(region.z) + mOrigin.x, d.originX), FineUnit(double(region.w) + mOrigin.z, d.originZ)};
+            for (u32 a = 0; a < 2; ++a)
+            {
+                box[a] = std::max(box[a], lo[a]);
+                box[a + 2] = std::min(box[a + 2], lo[a] + res - 1);
+            }
+            if (box[0] > box[2] || box[1] > box[3])
+            {
+                continue;
+            }
+            for (i64 tz = box[1] >> 3; tz <= box[3] >> 3; ++tz)
+            {
+                for (i64 tx = box[0] >> 3; tx <= box[2] >> 3; ++tx)
+                {
+                    mStampTiles.push_back(u32(tx & (tilesPerSide - 1)) | u32(tz & (tilesPerSide - 1)) << 16);
+                }
+            }
+            static_assert(gpu::kTerrainDeformCellUnits == 8); // (>> 3: floor division, also below zero)
+            const CellBox cells = {i32(box[0] >> 3), i32(box[1] >> 3), i32(box[2] >> 3), i32(box[3] >> 3)};
+            for (i32 cz = cells[1]; cz <= cells[3]; ++cz)
+            {
+                for (i32 cx = cells[0]; cx <= cells[2]; ++cx)
+                {
+                    mCellPending[size_t(cz & (side - 1)) * side + size_t(cx & (side - 1))] = mFrame + latency;
+                }
+            }
+            mStampedCells.push_back(cells);
+            mFieldChanged.push_back(cells);
+            mPendingCells.push_back({mFrame + latency, cells});
+            mRemadeBoxes.push_back({box[0] - kReach, box[1] - kReach, box[2] + kReach, box[3] + kReach});
+        }
+        // Regions overlap (a ball beside the walker): each tile once.
+        std::sort(mStampTiles.begin(), mStampTiles.end());
+        mStampTiles.erase(std::unique(mStampTiles.begin(), mStampTiles.end()), mStampTiles.end());
+    }
+    // Many boxes (a strip of deformed cells left behind): their union.
+    if (mRemadeBoxes.size() > 64)
+    {
+        std::array<i64, 4> all = mRemadeBoxes[0];
+        for (const std::array<i64, 4>& b : mRemadeBoxes)
+        {
+            all = {std::min(all[0], b[0]), std::min(all[1], b[1]), std::max(all[2], b[2]), std::max(all[3], b[3])};
+        }
+        mRemadeBoxes.assign(1, all);
+    }
+
+    // Cells pressed no longer: their depths read back from now on.
+    for (size_t i = 0; i < mPendingCells.size();)
+    {
+        if (mPendingCells[i].until < mFrame)
+        {
+            mFieldChanged.push_back(mPendingCells[i].box);
+            mPendingCells[i] = mPendingCells.back();
+            mPendingCells.pop_back();
+        }
+        else
+        {
+            ++i;
+        }
+    }
+
+    // What the cut's errors see: the depths read back, the cells being pressed at the deepest any ground gives, in
+    // the window's order, and their pyramid of maxima. All of it when the window moved, else where cells changed.
+    const i32 cx0 = mWindowX / cellUnits;
+    const i32 cz0 = mWindowZ / cellUnits;
+    const auto refresh = [&](i32 i0, i32 j0, i32 i1, i32 j1)
+    {
+        for (i32 j = j0; j <= j1; ++j)
+        {
+            const size_t row = size_t((cz0 + j) & (side - 1)) * side;
+            for (i32 i = i0; i <= i1; ++i)
+            {
+                const size_t at = row + size_t((cx0 + i) & (side - 1));
+                mFieldCells[size_t(j) * side + i] =
+                    mCellPending[at] >= mFrame ? gpu::kTerrainDeformMax : mCellDepth[at];
+            }
+        }
+        TerrainDetailField::BuildPyramid(mFieldCells, mCellSide, u32(i0), u32(j0), u32(i1), u32(j1));
+    };
+    if (moved)
+    {
+        refresh(0, 0, side - 1, side - 1);
+        mDeepest = *std::max_element(mCellDepth.begin(), mCellDepth.end());
+        mField->SetDeformation({.pyramid = mFieldCells, .x0 = cx0, .z0 = cz0, .side = mCellSide});
+    }
+    else
+    {
+        for (const CellBox& b : mFieldChanged)
+        {
+            const i32 i0 = std::max(b[0] - cx0, 0);
+            const i32 j0 = std::max(b[1] - cz0, 0);
+            const i32 i1 = std::min(b[2] - cx0, side - 1);
+            const i32 j1 = std::min(b[3] - cz0, side - 1);
+            if (i0 <= i1 && j0 <= j1)
+            {
+                refresh(i0, j0, i1, j1);
+            }
+        }
+    }
+    mFieldChanged.clear();
+    mDeformWritten = !mClearTiles.empty() || !mStampTiles.empty();
+    mStats.deformTiles = u32(mStampTiles.size());
+    mStats.clearedTiles = u32(mClearTiles.size());
+    mStats.deformedCells = mDeformedCells;
+    mStats.deepest = mDeepest;
+}
+
+gpu::TerrainVertexJob TerrainScene::MakeJob(const TerrainNode& n, u32 slot) const
+{
+    const TerrainDetailField& f = *mField;
+    const u32 detail = f.DetailLevels();
+    // The node of the heightfield whose page it reads: itself, or its ancestor at level 0.
+    const TerrainNode a = n.level >= detail ? TerrainNode{n.level - detail, n.x, n.z, 0} : f.Ancestor(n, detail);
+    return {.slot = slot,
+            .page = mPageSlot[mPageBase[a.level] + (a.z / kNodesPerPage) * mTerrain->PagesPerSide(a.level) +
+                              a.x / kNodesPerPage],
+            .pageX = (a.x / kNodesPerPage) * gpu::kTerrainPageQuads,
+            .pageZ = (a.z / kNodesPerPage) * gpu::kTerrainPageQuads,
+            .fineX = f.NodeFineX(n),
+            .fineZ = f.NodeFineZ(n),
+            .step = f.NodeStep(n.level),
+            .mip = f.NodeMip(n.level)};
 }
 
 void TerrainScene::PlanBake(const FrameContext& context, bool first)
@@ -311,14 +634,18 @@ void TerrainScene::PlanBake(const FrameContext& context, bool first)
 
 TerrainScene::~TerrainScene()
 {
-    for (rhi::BufferHandle b : {mPagePool, mPageTable})
+    for (rhi::BufferHandle b : {mPagePool, mPageTable, mDeformCells})
     {
         if (b.IsValid())
         {
             mDevice.DestroyBuffer(b);
         }
     }
-    for (rhi::TextureHandle texture : {mVtColor, mVtNormal, mLayerColor, mLayerSurface})
+    for (const DeformReadback& r : mDeformReadbacks)
+    {
+        mDevice.DestroyBuffer(r.buffer);
+    }
+    for (rhi::TextureHandle texture : {mVtColor, mVtNormal, mLayerColor, mLayerSurface, mDeformMap})
     {
         if (texture.IsValid())
         {
@@ -327,6 +654,7 @@ TerrainScene::~TerrainScene()
     }
     mPipelines.vertices.Destroy(mDevice);
     mPipelines.bake.Destroy(mDevice);
+    mPipelines.deform.Destroy(mDevice);
 }
 
 WorldPosition TerrainScene::CameraPosition(const FrameContext& context) const
@@ -406,7 +734,8 @@ void TerrainScene::LoadPipelines(const std::filesystem::path& shaderRoot)
     mPipelines.vertices.Load(mDevice, dir, "TerrainVertices.cs", "Terrain.Vertices",
                              sizeof(gpu::TerrainVertexConstants));
     mPipelines.bake.Load(mDevice, dir, "TerrainBake.cs", "Terrain.Bake", sizeof(gpu::TerrainBakeConstants));
-    AIR_CHECK(mPipelines.vertices.IsAvailable() && mPipelines.bake.IsAvailable(),
+    mPipelines.deform.Load(mDevice, dir, "TerrainDeform.cs", "Terrain.Deform", sizeof(gpu::TerrainDeformConstants));
+    AIR_CHECK(mPipelines.vertices.IsAvailable() && mPipelines.bake.IsAvailable() && mPipelines.deform.IsAvailable(),
               "the terrain's shaders are missing in {} (build the renderer's shaders)", dir.string());
     mPipelines.loaded = true;
 }
@@ -433,6 +762,18 @@ gpu::ClusterTraversalConstants TerrainScene::MakeView(const FrameContext& contex
 
 u32 TerrainScene::NodePage(u32 level, u32 x, u32 z) const
 {
+    const u32 detail = mField->DetailLevels();
+    if (level < detail)
+    {
+        const u32 up = detail - level;
+        x >>= up;
+        z >>= up;
+        level = 0;
+    }
+    else
+    {
+        level -= detail;
+    }
     return mPageBase[level] + (z / kNodesPerPage) * mTerrain->PagesPerSide(level) + x / kNodesPerPage;
 }
 
@@ -529,6 +870,13 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
     const bool first = !mBuilt;
     mStats.pagesEvicted = 0;
     mPagesUsed = 0;
+    // The deformation's depths read back, its window, the regions the bodies press: before the cut, whose errors see
+    // them.
+    {
+        AIR_PROFILE_SCOPE("Terrain.PlanDeformation");
+        ReadDeformation();
+        PlanDeformation(context, handover);
+    }
 
     // The memory-driven scale: one for the terrain and the clustered meshes, theirs where the scene has them (the
     // terrain's fill joins their feedback, ClusterScene::ReportLodFill, and the terrain follows their scale a frame
@@ -590,7 +938,11 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
         fresh += entering;
         return true;
     };
-    mCut.Select(t, view, refine);
+    const TerrainDetailField& field = *mField;
+    {
+        AIR_PROFILE_SCOPE("Terrain.Select");
+        mCut.Select(field, view, refine);
+    }
 
     // Slots that rested long enough are free again (TerrainScene.h).
     TemplateSurface& surface = *mSurface;
@@ -603,14 +955,14 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
     u32 restitched = 0;
     const auto coverLevel = [&](const TerrainNode& n)
     {
-        for (u32 l = n.level + 1; l <= t.Levels(); ++l)
+        for (u32 l = n.level + 1; l <= field.Levels(); ++l)
         {
             if (surface.SlotOf({l, n.x >> (l - n.level), n.z >> (l - n.level), 0}) != kNone)
             {
                 return l;
             }
         }
-        return std::min(n.level + 1, t.Levels());
+        return std::min(n.level + 1, field.Levels());
     };
     const auto classify = [&]
     {
@@ -634,12 +986,28 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
     if (!complete && !mBuilt)
     {
         // The first cut must be built (the TLAS refers to the BLAS from the start): the root alone, then.
-        mCut.Select(t, view, [](const TerrainNode&, bool) { return false; });
+        mCut.Select(field, view, [](const TerrainNode&, bool) { return false; });
         complete = classify();
     }
     const std::vector<TerrainNode>& cut = mCut.Nodes();
     u32 left = 0;
+    u32 remade = 0;
     mJobs.clear();
+    // A node over a changed part of the deformation map: its fine units' box against the regions'.
+    const auto overRemade = [&](const TerrainNode& n)
+    {
+        const i64 x0 = field.NodeFineX(n);
+        const i64 z0 = field.NodeFineZ(n);
+        const i64 span = i64(gpu::kTerrainGrid) * field.NodeStep(n.level);
+        for (const std::array<i64, 4>& b : mRemadeBoxes)
+        {
+            if (x0 <= b[2] && x0 + span >= b[0] && z0 <= b[3] && z0 + span >= b[1])
+            {
+                return true;
+            }
+        }
+        return false;
+    };
     if (!complete)
     {
         // Not enough slots or pages for the cut: the last one holds (and the scale coarsens).
@@ -647,6 +1015,11 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
         restitched = 0;
         AIR_LOG(Warning, "Terrain", "'{}': a cut of {} nodes does not fit (slots {}, pages {}); keeping the last",
                 mName, cut.size(), mSettings.maxNodes, mPoolPage.size());
+        // Nothing is pressed while the nodes cannot be made again; what the window left waits for the next cut.
+        mStampTiles.clear();
+        mStampedCells.clear();
+        mStats.deformTiles = 0;
+        mDeformWritten = !mClearTiles.empty();
     }
     else
     {
@@ -664,26 +1037,28 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
                 const u32 cover = mEnteringCover[entered++];
                 // How far its surface may lie from what it replaced: both lie within their errors of the heights.
                 const u32 up = cover - n.level;
-                const float change = t.NodeError(n.level, n.x, n.z) + t.NodeError(cover, n.x >> up, n.z >> up);
-                const TerrainNodeBounds bounds = t.NodeBounds(n.level, n.x, n.z);
+                const float change = field.NodeError(n.level, n.x, n.z) + field.NodeError(cover, n.x >> up, n.z >> up);
+                const TerrainNodeBounds bounds = field.NodeBounds(n.level, n.x, n.z);
                 slot = surface.Enter(
                     n, gpu::TerrainSlotWord(n.mask, n.level, FloatToHalf(change * (1.0f + 1.0f / 1024.0f))),
                     {bounds.center.x, bounds.center.y, bounds.center.z, bounds.radius}, frame);
-                const u32 page = mPageSlot[NodePage(n.level, n.x, n.z)];
-                mJobs.push_back({.slot = slot,
-                                 .page = page,
-                                 .localX = (n.x % kNodesPerPage) * gpu::kTerrainGrid,
-                                 .localZ = (n.z % kNodesPerPage) * gpu::kTerrainGrid,
-                                 .sampleX = t.NodeSampleX(n, 0),
-                                 .sampleZ = t.NodeSampleZ(n, 0),
-                                 .step = 1u << n.level,
-                                 .pad = 0});
+                mJobs.push_back(MakeJob(n, slot));
                 surface.Instantiate(slot);
+            }
+            else if (!mRemadeBoxes.empty() && overRemade(n))
+            {
+                // Kept, but the deformation under it changed: its vertices and CLAS again, in place, and its word's
+                // lowest bit flipped so that the virtual shadow maps' pages under it see the change.
+                mJobs.push_back(MakeJob(n, slot));
+                surface.Instantiate(slot);
+                surface.SetWord(slot, surface.Word(slot) ^ (1u << 16));
+                ++remade;
             }
             surface.AddToCut(slot);
         }
     }
     const bool changed = complete && (first || !mJobs.empty() || surface.InstantiateCount() > 0 || left > 0);
+    mRemadeCarry = !complete && !mRemadeBoxes.empty();
     PlanBake(context, first);
 
     // --- The passes ---
@@ -699,6 +1074,13 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
     {
         vtColor = graph.ImportTexture(mVtColor, Access::SRVCompute, Access::SRVCompute);
         vtNormal = graph.ImportTexture(mVtNormal, Access::SRVCompute, Access::SRVCompute);
+    }
+    rdg::TextureRef deformMap;
+    rdg::BufferRef deformCells;
+    if (mDeformMap.IsValid())
+    {
+        deformMap = graph.ImportTexture(mDeformMap, Access::SRVCompute, Access::SRVCompute);
+        deformCells = import(mDeformCells, Access::SRVCompute);
     }
     bool written = false;
 
@@ -779,7 +1161,90 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
     context.blackboard.SetBuffer(slots::kTerrainPagePool, pagePool);
     context.blackboard.SetBuffer(slots::kTerrainPageTable, pageTable);
 
-    // The entering nodes' vertices, a group each.
+    // The deformation: its header (where the shaders find the map and its window), the tiles the window uncovered
+    // cleared, the regions the bodies stand on pressed; before the vertices, which sink by it.
+    if (first || mDeformHeaderDirty)
+    {
+        graph.UploadToBuffer(info, gpu::kTerrainDeformOffset, &mDeformHeader, sizeof(mDeformHeader));
+        mDeformHeaderDirty = false;
+        written = true;
+    }
+    if (deformMap.IsValid() && mDeformWritten)
+    {
+        const Terrain::Desc& d = t.GetDesc();
+        const rhi::PipelineHandle deformPipeline = mPipelines.deform.Get(mDevice);
+        gpu::TerrainDeformConstants c{};
+        c.windowX = mWindowX;
+        c.windowZ = mWindowZ;
+        c.resolution = mDeformResolution;
+        c.texel = mDeformHeader.texel;
+        c.originX = d.originX;
+        c.originZ = d.originZ;
+        c.shift = {float(mOrigin.x), float(mOrigin.y), float(mOrigin.z)};
+        c.heightBase = d.heightBase;
+        c.heightStep = d.heightStep;
+        const auto addDeform = [&](const char* name, u32 mode, const std::vector<u32>& list)
+        {
+            const u32 count = u32(list.size());
+            const rdg::UploadAllocator::Allocation tiles = graph.AllocateUpload(u64(count) * 4, 16);
+            std::memcpy(tiles.cpu, list.data(), u64(count) * 4);
+            gpu::TerrainDeformConstants k = c;
+            k.tiles = tiles.srv;
+            k.tileOffset = u32(tiles.offset);
+            k.tileCount = count;
+            k.mode = mode;
+            const bool stamp = mode == gpu::kTerrainDeformStamp;
+            const rdg::BufferRef colliders = stamp ? handover.colliders : rdg::BufferRef{};
+            const rdg::BufferRef balls = stamp ? handover.balls : rdg::BufferRef{};
+            k.walkerFeet = stamp ? handover.walkerFeet : 0u;
+            k.ballCount = stamp ? handover.ballCount : 0u;
+            graph.AddPass(
+                name, rdg::PassFlags::Compute,
+                [&](rdg::PassBuilder& b)
+                {
+                    b.Write(deformMap, Access::UAVCompute);
+                    b.Write(deformCells, Access::UAVCompute);
+                    if (stamp)
+                    {
+                        b.Read(info, Access::SRVCompute);
+                        b.Read(vtNormal, Access::SRVCompute);
+                        b.Read(pagePool, Access::SRVCompute);
+                        b.Read(pageTable, Access::SRVCompute);
+                        b.Read(colliders, Access::SRVCompute);
+                        b.Read(balls, Access::SRVCompute);
+                    }
+                },
+                [k, deformPipeline, deformMap, deformCells, info, pagePool, pageTable, colliders, balls,
+                 stamp](rdg::PassContext& ctx)
+                {
+                    gpu::TerrainDeformConstants e = k;
+                    e.map = ctx.UAV(deformMap);
+                    e.cells = ctx.UAV(deformCells);
+                    if (stamp)
+                    {
+                        e.info = ctx.SRV(info);
+                        e.pages = ctx.SRV(pagePool);
+                        e.pageTable = ctx.SRV(pageTable);
+                        e.colliders = ctx.SRV(colliders);
+                        e.balls = ctx.SRV(balls);
+                    }
+                    ctx.cmd.SetPipeline(deformPipeline);
+                    ctx.cmd.PushConstants(&e, sizeof(e));
+                    ctx.cmd.Dispatch(std::min(e.tileCount, kMaxGroups), (e.tileCount + kMaxGroups - 1) / kMaxGroups, 1);
+                });
+        };
+        if (!mClearTiles.empty())
+        {
+            addDeform("Terrain.DeformClear", gpu::kTerrainDeformClear, mClearTiles);
+        }
+        if (!mStampTiles.empty())
+        {
+            addDeform("Terrain.Deform", gpu::kTerrainDeformStamp, mStampTiles);
+        }
+        written = true;
+    }
+
+    // The entering nodes' vertices (and those the deformation changed under), a group each.
     if (!mJobs.empty())
     {
         const u32 count = u32(mJobs.size());
@@ -797,11 +1262,16 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
         c.spacing = d.spacing;
         c.heightBase = d.heightBase;
         c.heightStep = d.heightStep;
+        c.deform = mDeformHeader;
         graph.AddPass(
             "Terrain.Vertices", rdg::PassFlags::Compute,
             [&](rdg::PassBuilder& b)
             {
                 b.Read(pagePool, Access::SRVCompute);
+                if (deformMap.IsValid())
+                {
+                    b.Read(deformMap, Access::SRVCompute);
+                }
                 b.Write(vertexPool, Access::UAVCompute);
             },
             [c, verticesPipeline, pagePool, vertexPool](rdg::PassContext& ctx)
@@ -838,6 +1308,7 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
         c.treeLine = t.Look().treeLine;
         c.shoreLine = t.Look().shoreLine;
         c.seaLevel = t.Look().seaLevel;
+        c.mud = t.Look().mud;
         c.seed = 0x5eed7e11u;
         c.layerSize = layers[0].size;
         float tile[8] = {};
@@ -878,6 +1349,24 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
         ++*mGeometryVersion;
         written = true;
     }
+    // The cells' depths back to the CPU, a few frames later (ReadDeformation), in frames that pressed some.
+    if (deformCells.IsValid() && mDeformWritten && !mStampedCells.empty())
+    {
+        DeformReadback& r = mDeformReadbacks[frame % mDeformReadbacks.size()];
+        const rdg::BufferRef readback = import(r.buffer, Access::CopyDst);
+        const u64 bytes = u64(mCellSide) * mCellSide * 4;
+        graph.AddPass(
+            "Terrain.DeformReadback", rdg::PassFlags::Copy | rdg::PassFlags::NeverCull,
+            [&](rdg::PassBuilder& b)
+            {
+                b.Read(deformCells, Access::CopySrc);
+                b.Write(readback, Access::CopyDst);
+            },
+            [readback, deformCells, bytes](rdg::PassContext& ctx)
+            { ctx.cmd.CopyBuffer(ctx.Get(readback), 0, ctx.Get(deformCells), 0, bytes); });
+        r.frame = frame;
+        r.boxes = mStampedCells;
+    }
     if (written)
     {
         // The features read these untracked (the scene's instances name them): back in their states before them. The
@@ -895,6 +1384,11 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
                 {
                     b.Read(vtColor, Access::SRVCompute);
                     b.Read(vtNormal, Access::SRVCompute);
+                }
+                if (deformMap.IsValid())
+                {
+                    b.Read(deformMap, Access::SRVCompute);
+                    b.Read(deformCells, Access::SRVCompute);
                 }
                 if (token.IsValid())
                 {
@@ -929,12 +1423,24 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
     mStats.nodes = u32(cutSlots.size());
     std::fill(std::begin(mStats.levels), std::end(mStats.levels), 0u);
     mStats.triangles = 0;
+    mStats.detailNodes = 0;
+    const u32 detail = field.DetailLevels();
     for (u32 slot : cutSlots)
     {
+        // Per level of the heightfield; the detail levels' nodes apart.
         const u32 word = surface.Word(slot);
-        ++mStats.levels[std::min(gpu::TerrainSlotLevel(word), 15u)];
+        const u32 level = gpu::TerrainSlotLevel(word);
+        if (level < detail)
+        {
+            ++mStats.detailNodes;
+        }
+        else
+        {
+            ++mStats.levels[std::min(level - detail, 15u)];
+        }
         mStats.triangles += surface.TemplateTriangles(gpu::TerrainSlotMask(word));
     }
+    mStats.remade = remade;
     mStats.madeThisFrame = u32(mJobs.size());
     mStats.restitched = restitched;
     mStats.leftThisFrame = left;

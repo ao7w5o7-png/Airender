@@ -9,7 +9,8 @@
 //   - the layers' textures at the texel's footprint (their mips), each read at two scales against tiling; rock over
 //     three planes on cliffs, where the ground's own projection would stretch it;
 //   - their normal maps bent around the ground's normal.
-// Output: sqrt(albedo) and roughness, the normal's x and z and the occlusion (TerrainShared.h).
+// Output: sqrt(albedo) and roughness, the normal's x and z, the occlusion and how deep the ground gives way under a
+// foot (its layers' depths blended, over kTerrainDeformMax: TerrainDeform.hlsl presses it, TerrainShared.h).
 
 #include "air/renderer/shader/TerrainShared.h"
 
@@ -23,6 +24,10 @@ AIR_CONST uint kRock = 2u;
 AIR_CONST uint kScree = 3u;
 AIR_CONST uint kSnow = 4u;
 AIR_CONST uint kSand = 5u;
+
+// How deep each layer gives way under a foot (metres): fresh snow over the pack, soft soil, sand, the soil under grass;
+// rock and scree hold.
+static const float kLayerGives[kTerrainLayers] = {0.02f, 0.05f, 0.0f, 0.0f, 0.16f, 0.03f};
 
 uint Hash(int2 c, uint seed)
 {
@@ -220,6 +225,9 @@ void Main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     weights[kScree] = max(alpine * saturate(0.25f + 0.8f * patch), talus) * (1.0f - weights[kRock]) *
                       (1.0f - weights[kSnow]) * (1.0f - weights[kSand]);
     float soil = saturate(0.35f + 1.2f * patch + 0.5f * fine - 0.4f * broad) * 0.7f + saturate(hollow * 0.6f);
+    // After rain, mud: soil over all but the grass's thickest patches, wetter in the hollows.
+    float rain = g.mud * saturate(0.75f + 0.8f * patch + 0.6f * hollow);
+    soil += 1.5f * rain;
     weights[kSoil] = saturate(soil - 0.35f) * (1.0f - weights[kRock]) * (1.0f - weights[kSnow]) *
                      (1.0f - weights[kScree]) * (1.0f - weights[kSand]);
     weights[kGrass] = (1.0f - weights[kSoil]) * (1.0f - weights[kRock]) * (1.0f - weights[kSnow]) *
@@ -264,6 +272,7 @@ void Main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     float roughness = 0.0f;
     float occlusion = 0.0f;
     float3 bent = float3(0.0f, 0.0f, 0.0f);
+    float gives = 0.0f;
     for (uint m = 0u; m < kTerrainLayers; ++m)
     {
         float w = blend[m] / max(sum, 1e-6f);
@@ -271,6 +280,7 @@ void Main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         roughness += colors[m].a * w;
         occlusion += surfaces[m].w * w;
         bent += normals[m] * w;
+        gives += kLayerGives[m] * w;
     }
     // Variety over hundreds of metres: drier grass high up and in patches, lusher in hollows and elsewhere; the
     // rock's beds banded by height and its tone wandering; the ground's tone wandering.
@@ -291,6 +301,18 @@ void Main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     float wet = coast ? smoothstep(g.seaLevel + 0.9f, g.seaLevel - 0.1f, height + 0.3f * patch + 0.15f * fine) : 0.0f;
     albedo *= lerp(1.0f, 0.55f, wet);
     roughness = lerp(roughness, 0.35f, wet);
+    // Mud: the soil soaked, its stones and grit under a dark brown film, glossy, and softer (a boot sinks deeper);
+    // water standing in its hollows, a mirror over the mud.
+    float soaked = saturate(1.3f * rain * blend[kSoil] / max(sum, 1e-6f));
+    float3 mudColor = float3(0.075f, 0.055f, 0.04f) * (0.8f + 0.25f * patch + 0.1f * fine);
+    albedo = lerp(albedo, mudColor, 0.92f * soaked);
+    roughness = lerp(roughness, 0.24f + 0.12f * fine, soaked);
+    bent = lerp(bent, n, 0.85f * soaked);
+    float puddle = soaked * smoothstep(0.3f, 0.6f, 0.6f * patch + 1.5f * hollow + 0.2f * fine);
+    albedo *= lerp(1.0f, 0.55f, puddle);
+    roughness = lerp(roughness, 0.03f, puddle);
+    bent = lerp(bent, n, puddle);
+    gives += 0.04f * soaked;
     bent = normalize(bent);
     if (bent.y < 0.05f)
     {
@@ -301,5 +323,6 @@ void Main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     RWTexture2DArray<float4> outNormal = ResourceDescriptorHeap[g.vtNormal];
     uint3 at = uint3(uint2(stored), level);
     outColor[at] = float4(sqrt(saturate(albedo)), saturate(roughness));
-    outNormal[at] = float4(bent.x * 0.5f + 0.5f, bent.z * 0.5f + 0.5f, saturate(occlusion), 1.0f);
+    outNormal[at] =
+        float4(bent.x * 0.5f + 0.5f, bent.z * 0.5f + 0.5f, saturate(occlusion), saturate(gives / kTerrainDeformMax));
 }

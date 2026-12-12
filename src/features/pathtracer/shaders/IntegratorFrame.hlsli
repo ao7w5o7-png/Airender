@@ -14,6 +14,10 @@ IntegratorParams FrameIntegratorParams(FrameData f)
     params.clouds = f.clouds;
     params.volumeCount = f.volumeCount;
     params.volumeTable = f.volumeTable;
+    params.fogCount = f.fogCount;
+    params.fogTable = f.fogTable;
+    params.fogSunLayer = f.fogSunLayer;
+    params.fogDrift = f.fogDrift;
     params.textureSets = f.textureSets;
     gTextureSets = f.textureSets;
     params.textureSeed = f.frameIndex;
@@ -33,6 +37,12 @@ IntegratorParams FrameIntegratorParams(FrameData f)
     // The camera rays' angle per pixel, where the frame filters textures over their footprint.
     params.pixelSpread = (f.flags & kFlagTextureFilter) != 0u ? 2.0f * f.camera.position.w / float(f.height) : 0.0f;
     params.seaLobe = f.seaLobe;
+    params.rippleHeading = f.rippleHeading;
+    params.rippleTime = f.rippleTime;
+    params.rippleWind = f.rippleWind;
+    params.rippleDrift = f.rippleDrift;
+    params.rippleGusts = f.rippleGusts;
+    params.rippleScale = f.rippleScale;
 #if AIR_PT_WATER
     params.waterCamera = kInvalidIndex;
 #endif
