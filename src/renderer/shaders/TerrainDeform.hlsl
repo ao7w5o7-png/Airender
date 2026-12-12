@@ -5,8 +5,9 @@
 //     this frame: nothing changes elsewhere). A walker's planted foot presses a boot's sole (29 x 10 cm: a heel and a
 //     wider ball, SoleDistance) down to the depth the ground gives (TerrainBake.hlsl's capacity: snow 16 cm, mud 9 cm,
 //     soil 5 cm, sand 3 cm, grass 2 cm, rock and scree none), heel and ball deeper than the arch, its walls sloping
-//     out from the sole over 2.5 - 3 fine units (FootDepth: steeper walls, 1.5 fine units, showed the triangles of the
-//     3 cm grid as a sawtooth along the curved walls and their shadows), a smooth lip pushed up beyond them; snow's
+//     out from the sole over 4 - 4.5 fine units (FootDepth: steeper walls, 1.5 - 3 fine units, left the rim's convex
+//     edge on one or two of the 3 cm grid's triangles: a sawtooth along the curved walls, corners on the rim, spikes in
+//     the sun's shadows), a smooth lip pushed up beyond them; snow's
 //     walls and lip wander a little (it crumbles), mud's lip is higher. A ball resting on the ground sinks a third of its
 //     radius at most, as deep as the ground gives, its dent the sphere's. Only bodies on the terrain press it (their
 //     lowest point no higher than kGroundAbove over the heightfield there, no deeper than its give below: not a foot
@@ -24,7 +25,7 @@ AIR_CONST float kPlantedSpeed = 0.5f; // m/s: a foot slower than this stands on 
 AIR_CONST float kHeelRadius = 0.046f; // the sole: a circle round the heel (the foot's capsule's back end)
 AIR_CONST float kBallRadius = 0.054f; // and a wider one round the ball, kToeReach beyond the capsule's front end
 AIR_CONST float kToeReach = 0.03f;
-AIR_CONST float kRimWidth = 0.03f; // metres of a print's lip beyond its wall, on either side of its crest
+AIR_CONST float kRimWidth = 0.04f; // metres of a print's lip beyond its wall, on either side of its crest
 AIR_CONST float kBallSink = 0.35f; // of a ball's radius, at most
 
 AIR_CONST float kGroundAbove = 0.04f; // metres a body's lowest point may lie above the ground and still press it
@@ -158,7 +159,7 @@ void Main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     float noise = UnitNoise(unit);
     float wander = snow * 0.004f * (noise - 0.5f) * 2.0f;
     float rimShare = lerp(0.3f, 0.2f * (0.7f + 0.6f * noise), snow);
-    float wall = lerp(2.5f, 3.0f, snow) * g.texel;
+    float wall = lerp(4.0f, 4.5f, snow) * g.texel;
     StructuredBuffer<Collider> colliders = ResourceDescriptorHeap[g.colliders];
     for (uint f = 0u; f < g.walkerFeet; ++f)
     {

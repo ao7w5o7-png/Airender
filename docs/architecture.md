@@ -4789,9 +4789,12 @@ passes), `TerrainScenes.cpp`, `shaders/TerrainVertices.hlsl`, `TerrainBake.hlsl`
     readback, as far as they may have gone since, near the ground), and only their tiles are pressed. A planted foot
     (slower than 0.5 m/s) on the terrain (its lowest point within 4 cm above the heightfield, not on a rock lying on
     it) presses a boot's sole, the hull of a heel's circle and a wider ball's (29 x 10 cm, `SoleDistance`), down to
-    the depth the ground gives, the arch and the toes' tip less, its walls sloping out from the sole over 2.5 - 3 fine
-    units with a smooth lip beyond them (`FootDepth`; walls a fine unit or 1.5 wide showed the 3 cm grid's triangles as
-    a sawtooth along the curved walls and in their shadows); a ball in contact sinks a third of its radius at most, its
+    the depth the ground gives, the arch and the toes' tip less, its walls sloping out from the sole over 4 - 4.5 fine
+    units (mud, snow) with a smooth lip 4 cm to either side of its crest beyond them (`FootDepth`; walls 1.5 - 3 fine
+    units wide left the rim's convex edge, the outline the sun's shadow follows, on one or two of the 3 cm grid's
+    triangles: a sawtooth along the curved walls, corners on the rim and spikes in the shadows; finer triangles are no
+    way out: the 8 km world's 10 levels leave 5 detail levels to the 15 the slots' words hold); a ball in contact sinks
+    a third of its radius at most, its
     dent the sphere's. How deep the ground gives is baked into the virtual texture's fourth normal channel from the
     layers (snow 16 cm, soil 5 cm, sand 3 cm, the soil under grass 2 cm, rock and scree none; `TerrainLook::mud` soaks
     the soil after rain, 9 cm, under a dark glossy film with water standing in its hollows). Snow crumbles (the walls'
