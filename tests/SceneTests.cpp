@@ -69,6 +69,9 @@ TEST(Scene_TestScenesContainWhatTheyTest)
         EXPECT(sky.physical && sky.sunElevation > 0.0f); // daylight from the physical sky
     }
     EXPECT(renderer::MakeBuiltinScene("cumulus")->clouds.enabled);
+    const auto golden = *renderer::MakeBuiltinScene("cumulus_golden");
+    EXPECT(golden.sky.physical && golden.clouds.enabled && golden.clouds.towering > 0.0f);
+    EXPECT(golden.camera.position.y < golden.clouds.bottom);
     const renderer::SceneDesc braziers = *renderer::MakeBuiltinScene("braziers");
     EXPECT(braziers.volumes.size() == 3 && EmissiveInstances(braziers) == 4); // 3 embers and the lantern
     // Generated with a fixed seed: building twice gives the same scene (the last LED's random place).
@@ -77,11 +80,11 @@ TEST(Scene_TestScenesContainWhatTheyTest)
     const auto& a = again.instances.back().transform;
     const auto& b = hall.instances.back().transform;
     EXPECT(std::equal(&a[0][0], &a[0][0] + 12, &b[0][0]));
-    // Of the built-in scenes cornell_box and the showcases of the large worlds and the sea are listed: the others are
-    // test scenes, made by name.
+    // Only the Cornell box and the world, cloud and sea showcases appear in the scene browser.
     const std::set<std::string> listed = {
-        "cornell_box",          "prop_world", "terrain_vista", "forest", "terrain_forest", "terrain_forest_edge",
-        "terrain_forest_vista", "ocean",      "ocean_vista",   "coast",  "coast_cliff",    "coast_vista"};
+        "cornell_box",         "prop_world",           "terrain_vista", "forest",      "terrain_forest",
+        "terrain_forest_edge", "terrain_forest_vista", "ocean",         "ocean_vista", "coast",
+        "coast_cliff",         "coast_vista",          "cumulus_golden"};
     for (const std::string& name : renderer::BuiltinSceneNames())
     {
         EXPECT(renderer::IsTestScene(name) == !listed.contains(name));
@@ -218,6 +221,16 @@ TEST(Scene_CloudResourcesFollowEdits)
         scene.SetClouds(clouds); // unchanged
         scene.Update();
         EXPECT(scene.Get().version == version);
+        const auto base = scene.Get().cloudBase;
+        const auto detail = scene.Get().cloudDetail;
+        clouds.profile = renderer::CloudProfile::Maritime;
+        scene.SetClouds(clouds);
+        scene.Update();
+        EXPECT(scene.Get().cloudBase != base && scene.Get().cloudDetail == detail);
+        ++clouds.seed;
+        scene.SetClouds(clouds);
+        scene.Update();
+        EXPECT(scene.Get().cloudDetail.IsValid() && scene.Get().cloudDetail != detail);
         clouds.enabled = false;
         scene.SetClouds(clouds);
         scene.Update();

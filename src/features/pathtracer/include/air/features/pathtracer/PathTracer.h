@@ -133,13 +133,16 @@ struct CloudMarchSettings
 {
     u32 mode = 1;         // kReSTIROff, kReSTIRRealTime (with accumulate=false), kReSTIRAlways
     u32 steps = 96;       // samples a camera ray may take in the clouds
-    u32 lightSamples = 8; // samples towards the sun from each (steps growing by 1.6 from 20 m, jittered)
+    u32 lightSamples = 8; // jittered samples towards the sun, before the cached far shadow in cumulus
     u32 skySteps = 48;    // the same for the sky map
     u32 skyLightSamples = 4;
     // The clouds' clock: seconds of wind so far (they drift with it, Clouds::windSpeed). Real-time frames
     // advance it by windStep (0 stills them); accumulation holds it.
     float time = 0.0f;
     float windStep = 1.0f / 60.0f;
+    bool neuralLight = true; // learned in-scattering at the default cumulus budget
+    bool neuralSegments = false; // integrate longer camera intervals with the learned light model
+    float motionStride = 2.5f; // pixels between moving cumulus rays, 4 keeps the stationary resolution
 
     bool operator==(const CloudMarchSettings&) const = default;
 };
@@ -428,6 +431,11 @@ public:
     bool Initialize(const std::filesystem::path& shaderDir);
 
     void ResetAccumulation();
+    // Starts a sampling sequence and invalidates temporal histories on the next frame. Call on the
+    // frame thread between frames. Simulation time and scene contents are not rewound.
+    // Unlike ResetAccumulation(), this selects the random seed and real-time jitter sequence.
+    void ResetSampling(u32 firstFrameIndex = 0);
+    u32 GetNextSamplingFrameIndex() const { return mSamplingFrameIndex; }
     // Where the neural coat trains (TrainNeuralCoat) when a scene's coated materials change; null: on
     // the frame thread alone.
     void SetTaskSystem(TaskSystem* tasks) { mTasks = tasks; }
@@ -467,6 +475,7 @@ public:
     // groups besides the sun.
     bool UsesVolumeMarch() const { return mUsedVolumeMarch; }
     bool UsesCloudMarch() const { return mUsedCloudMarch; }
+    bool UsesCloudNeuralSegments() const;
     bool UsesMirrorSea() const { return mUsedMirrorSea; }
     // How the last traced frame rendered the scene's fog: "froxels", "tracked", "" (none), or "off: " and why.
     const char* GetFogMode() const { return mFogMode; }
@@ -590,7 +599,8 @@ private:
     const char* mHybridIndirectReason = "";
 
     u32 mAccumulatedSamples = 0;
-    u32 mFrameIndex = 0;
+    u32 mFrameIndex = 0; // upload ring sequence: never rewound by a sampling reset
+    u32 mSamplingFrameIndex = 0;
     // The ripples' clock (seconds, within their period) and how far the wind has blown (metres, within the drift's
     // wrap, kRippleDriftWrap): Ripples.hlsli.
     double mRippleTime = 0.0;

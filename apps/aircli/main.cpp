@@ -4,6 +4,7 @@
 //
 //   aircli render   [--backend null|d3d12|vulkan] [--features a,b] [--set feature.param=value]...
 //                   [--frames N] [--width W] [--height H] [--render-scale S] [--shaders DIR]
+//                   [--capture-frame N]   (sampling sequence starts here after streaming; default 0)
 //                   [--dump-graph out.dot] [--dump-commands] [--report out.json] [--profile] [--no-validation]
 //                   [--no-async-compute] [--no-transient-pool] [--no-aliasing]   (every transient in memory
 //                                    of its own: rules out aliasing) [--html profile.html]   (report of the last frame)
@@ -19,7 +20,8 @@
 //                   [--camera-motion RIGHT,UP,FORWARD[,YAW[,PITCH[,FRAMES[,START]]]]]   (every frame: metres,
 //                                    degrees; FRAMES: only so many, then still; START: still for so many first)
 //                   [--sun ELEVATION,AZIMUTH] [--aerosols DEPTH]   (physical sky, degrees)
-//                   [--clouds COVERAGE[,BOTTOM,TOP[,WIND[,HEADING[,TOWERING]]]]] [--clouds-exact]
+//                   [--clouds COVERAGE[,BOTTOM,TOP[,WIND[,HEADING[,TOWERING[,SCALE,EXTINCTION]]]]]]
+//                   [--clouds-exact] [--clouds-maritime | --clouds-stratocumulus]
 //                                    (cloud layer; 0: none)
 //                   [--cirrus COVERAGE[,ALTITUDE[,DEPTH]]]   (the high cirrus over the layer; 0: none)
 //                   [--camera EX,EY,EZ,TX,TY,TZ[,FOV]] [--ev EV100]   (eye, target, degrees)
@@ -61,7 +63,8 @@
 //   aircli scenes                           list the scenes (not the test scenes) and their sizes (JSON)
 //   aircli reference --output image.pfm [--scene NAME] [--width W] [--height H] [--spp N] [--bounces N]
 //                    [--furnace] [--no-nee] [--light-tree-bounces N] [--sun E,A] [--aerosols D]
-//                    [--clouds C[,B,T]] [--clouds-exact] [--cirrus C[,A,D]] [--cloud-events N] [--camera ...]
+//                    [--clouds C[,B,T]] [--clouds-exact] [--clouds-maritime | --clouds-stratocumulus]
+//                    [--cirrus C[,A,D]] [--cloud-events N]
 //                    [--ev EV100] [--subsurface-model 0|1|2] [--regularize SHARE] [--water-shadows 0|1]
 //                    [--air-shadows 0|1]
 //                    [--volume ...] [--volume-grid NAME] [--volume-at ...] [--volume-events N]
@@ -97,6 +100,8 @@
 // `render` fails (exit 1) if any frame produced a validation error or the device was lost (the report's
 // deviceLost names the crash dump it left).
 
+#include "CaptureWarmup.h"
+
 #include "air/core/Assert.h"
 #include "air/core/CrashHandler.h"
 #include "air/core/Image.h"
@@ -126,6 +131,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -159,6 +165,7 @@ int Usage()
         "usage:\n"
         "  aircli render [--backend null|d3d12|vulkan] [--features a,b] [--set feature.param=value]...\n"
         "                [--frames N] [--width W] [--height H] [--render-scale S] [--shaders DIR]\n"
+        "                [--capture-frame N]   (first sampling frame after streaming; default 0)\n"
         "                [--dump-graph out.dot] [--dump-commands] [--report out.json] [--profile]\n"
         "                [--no-validation] [--no-async-compute] [--no-transient-pool] [--no-aliasing]\n"
         "                [--alloc-sites N] [--vram-budget MIB]   (cap the video memory budget)\n"
@@ -172,7 +179,8 @@ int Usage()
         "                [--camera-motion RIGHT,UP,FORWARD[,YAW[,PITCH[,FRAMES[,START]]]]]   (every frame: metres,\n"
         "                                 degrees; FRAMES: only so many, then still; START: still for so many first)\n"
         "                [--sun ELEVATION,AZIMUTH] [--aerosols DEPTH]   (physical sky)\n"
-        "                [--clouds COVERAGE[,BOTTOM,TOP[,WIND[,HEADING[,TOWERING]]]]] [--clouds-exact]\n"
+        "                [--clouds COVERAGE[,BOTTOM,TOP[,WIND[,HEADING[,TOWERING[,SCALE,EXTINCTION]]]]]]\n"
+        "                [--clouds-exact] [--clouds-maritime | --clouds-stratocumulus]\n"
         "                                 (cloud layer; 0: none)\n"
         "                [--cirrus COVERAGE[,ALTITUDE[,DEPTH]]]   (high cirrus over the layer; 0: none)\n"
         "                [--camera EX,EY,EZ,TX,TY,TZ[,FOV]] [--ev EV100]   (eye, target, degrees)\n"
@@ -194,6 +202,7 @@ int Usage()
         "                                 (a sea at LEVEL metres, its waves from --wind; render only)\n"
         "                [--lod-error PIXELS[,SHADOW_PIXELS[,OFFSCREEN_SCALE[,MOTION]]]]\n"
         "                [--cluster-memory GEOMETRY_MIB[,CLAS_MIB]] [--stream-frames N]\n"
+        "                [--stream-min-frames N]   (minimum warm-up frames; default 4, capped by --stream-frames)\n"
         "                [--detail-error METRES]   (clustered geometry where leaves rest; 0: off)\n"
         "                [--partitioned-tlas]   (clustered geometry: a TLAS changed in place; traces slower)\n"
         "                [--tlas-refits N]   (a TLAS the GPU builds: N refits in a row at most, 32; 0: built anew)\n"
@@ -210,7 +219,8 @@ int Usage()
         "  aircli reference --output image.pfm [--scene NAME] [--width W] [--height H] [--spp N]\n"
         "                [--bounces N] [--furnace] [--no-nee] [--light-tree-bounces N]\n"
         "                [--sun ELEVATION,AZIMUTH] [--aerosols DEPTH]\n"
-        "                [--clouds COVERAGE[,BOTTOM,TOP[,WIND[,HEADING[,TOWERING]]]]] [--clouds-exact]\n"
+        "                [--clouds COVERAGE[,BOTTOM,TOP[,WIND[,HEADING[,TOWERING[,SCALE,EXTINCTION]]]]]]\n"
+        "                [--clouds-exact] [--clouds-maritime | --clouds-stratocumulus]\n"
         "                [--cloud-events N]\n"
         "                [--subsurface-model 0|1|2]   (neural profile, random walk, Burley's profile)\n"
         "                [--regularize SHARE]   (path regularization, as pathtracer.regularizeShare)\n"
@@ -387,9 +397,21 @@ int CommandScenes()
     return kExitOk;
 }
 
+template <typename T> bool ParseNonNegative(std::string_view value, T& out)
+{
+    if (value.empty())
+    {
+        return false;
+    }
+    const char* end = value.data() + value.size();
+    const auto parsed = std::from_chars(value.data(), end, out);
+    return parsed.ec == std::errc{} && parsed.ptr == end && std::isfinite(out) && double(out) >= 0;
+}
+
 // Changes to a built-in scene:
 //   --sun ELEVATION,AZIMUTH (degrees) and --aerosols DEPTH give it the physical sky (Sky.h);
-//   --clouds COVERAGE[,BOTTOM,TOP[,WIND[,HEADING[,TOWERING]]]] (metres) adds a cloud layer (Clouds.h), 0 removes it;
+//   --clouds COVERAGE[,BOTTOM,TOP[,WIND[,HEADING[,TOWERING[,SCALE,EXTINCTION]]]]] adds a layer, 0 removes it.
+//   --clouds-maritime and --clouds-stratocumulus select the profile. Extinction is in inverse metres.
 //   --clouds-exact keeps their phase function's diffraction peak; --cirrus COVERAGE[,ALTITUDE[,DEPTH]]
 //   sets the high cirrus over them (the fraction of the sky, metres, its vertical optical depth);
 //   --camera EX,EY,EZ,TX,TY,TZ[,FOV] puts the camera at the eye looking at the target (vertical field
@@ -442,6 +464,7 @@ struct SceneOptions
     std::optional<float> aerosols;
     std::vector<std::string> clouds;
     bool cloudsExact = false;
+    std::optional<renderer::CloudProfile> cloudProfile;
     std::vector<std::string> cirrus;
     std::vector<std::string> camera;
     std::optional<float> ev100;
@@ -555,6 +578,20 @@ struct SceneOptions
         if (arg == "--clouds")
         {
             clouds = Split(args.Next(), ',');
+            float scale = 0.0f;
+            float extinction = 0.0f;
+            if (clouds.size() > 6 && (clouds.size() != 8 || !ParseNonNegative(clouds[6], scale) || scale == 0.0f ||
+                                      !ParseNonNegative(clouds[7], extinction)))
+            {
+                AIR_LOG(Error, "aircli", "--clouds expects a positive scale and a non-negative extinction together");
+                return false;
+            }
+            return true;
+        }
+        if (arg == "--clouds-maritime" || arg == "--clouds-stratocumulus")
+        {
+            cloudProfile =
+                arg == "--clouds-maritime" ? renderer::CloudProfile::Maritime : renderer::CloudProfile::Stratocumulus;
             return true;
         }
         if (arg == "--clouds-exact")
@@ -770,10 +807,19 @@ struct SceneOptions
             {
                 scene.clouds.towering = std::stof(clouds[5]);
             }
+            if (clouds.size() >= 8)
+            {
+                scene.clouds.scale = std::stof(clouds[6]);
+                scene.clouds.extinction = std::stof(clouds[7]);
+            }
             // Clouds in a uniform environment would have no sun to light them.
             scene.sky.physical = scene.sky.physical || scene.clouds.enabled;
         }
         scene.clouds.exactPhase = scene.clouds.exactPhase || cloudsExact;
+        if (cloudProfile)
+        {
+            scene.clouds.profile = *cloudProfile;
+        }
         if (!cirrus.empty())
         {
             scene.clouds.cirrus = std::stof(cirrus[0]);
@@ -2418,7 +2464,9 @@ int CommandRender(Args& args)
     renderer::ClusterSettings clusterSettings;
     renderer::TerrainSettings terrainSettings;
     renderer::OceanSettings oceanSettings;
-    u32 streamFrames = 600; // --stream-frames: at most this many frames to let clustered meshes stream in
+    u32 streamFrames = 600;          // --stream-frames: at most this many frames to let clustered meshes stream in
+    std::optional<u32> captureFrame; // --capture-frame: sampling starts here after the streaming warm-up
+    u32 minimumStreamFrames = 4;     // --stream-min-frames: a floor, in addition to stable feedback
     double originReach = renderer::Scene::kOriginStep; // --origin-reach: metres before the render origin follows
 
     while (!args.Done())
@@ -2456,6 +2504,22 @@ int CommandRender(Args& args)
         else if (arg == "--stream-frames")
         {
             streamFrames = u32(std::stoul(std::string(args.Next())));
+        }
+        else if (arg == "--capture-frame")
+        {
+            if (!ParseNonNegative(args.Next(), captureFrame.emplace()))
+            {
+                AIR_LOG(Error, "aircli", "--capture-frame expects an unsigned frame index");
+                return kExitUsage;
+            }
+        }
+        else if (arg == "--stream-min-frames")
+        {
+            if (!ParseNonNegative(args.Next(), minimumStreamFrames))
+            {
+                AIR_LOG(Error, "aircli", "--stream-min-frames expects an unsigned frame count");
+                return kExitUsage;
+            }
         }
         else if (arg == "--origin-reach")
         {
@@ -2826,8 +2890,8 @@ int CommandRender(Args& args)
         u32 streamed = 0;
         const auto streamStart = std::chrono::steady_clock::now();
         const bool streams = scene.Get().clustered || scene.Desc().terrain;
-        while (streamFrames > 0 && streams && streamed < streamFrames &&
-               (streamed < 4 || scene.IsStreamingClusters() || scene.IsStreamingTerrain()))
+        cli::CaptureWarmup warmup(device->GetFramesInFlight(), minimumStreamFrames);
+        while (streams && streamed < streamFrames && !warmup.IsSettled())
         {
             originMoves += scene.FollowCamera(camera) ? 1u : 0u;
             scene.Update();
@@ -2838,6 +2902,7 @@ int CommandRender(Args& args)
                 failed = true;
             }
             ++streamed;
+            warmup.Observe(scene.IsStreamingClusters() || scene.IsStreamingTerrain(), scene.Get().geometryVersion);
             if (streamed % 50 == 0)
             {
                 const renderer::ClusterStats s = scene.GetClusterStats();
@@ -2855,8 +2920,29 @@ int CommandRender(Args& args)
             streaming["frames"] = u64(streamed);
             streaming["seconds"] =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - streamStart).count();
-            streaming["settled"] = !scene.IsStreamingClusters() && !scene.IsStreamingTerrain();
+            streaming["settled"] = warmup.IsSettled();
+            streaming["stableFrames"] = warmup.GetStableFrames();
+            streaming["requiredStableFrames"] = warmup.GetRequiredStableFrames();
+            streaming["minimumFrames"] = minimumStreamFrames;
             report["clusterStreaming"] = std::move(streaming);
+        }
+
+        // Warm-up chooses residency, never the measured frames' seeds or accumulated samples.
+        // The upload ring keeps advancing; only sampling and temporal histories restart.
+        if (auto* tracer = runner.FindFeature("pathtracer"))
+        {
+            if (captureFrame)
+            {
+                runner.SetParameter("pathtracer.captureFrame", std::to_string(*captureFrame));
+            }
+            runner.SetParameter("pathtracer.captureReset", "1");
+            json::Value sampling = json::Value::MakeObject();
+            sampling["firstFrameIndex"] = tracer->Parameters().ToJson()["captureFrame"]["value"];
+            sampling["warmupFrames"] = streamed;
+            sampling["measuredFrames"] = frames;
+            sampling["resetAfterStreaming"] = true;
+            sampling["simulationStep"] = simStep;
+            report["captureSampling"] = std::move(sampling);
         }
 
         json::Value frameReports = json::Value::MakeArray();

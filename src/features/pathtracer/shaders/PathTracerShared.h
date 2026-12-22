@@ -254,6 +254,14 @@ struct FrameData
     // (Texture2D<float>), CloudMarcher's reconstruction.
     uint cloudLayer;
     uint cloudDepth;
+    // Metres the wind carried the clouds' base since the frame before (CloudMarcher::BeginFrame): their motion
+    // vectors follow the layer back along it, as Clouds.Reconstruct does.
+    float cloudWindX;
+    float cloudWindZ;
+    // 1: the view depth guide carries the clouds' depth where they cover the sky, for a denoiser that reprojects its
+    // history by the depth (DLSS Ray Reconstruction); 0: the sky's.
+    uint cloudDepthGuide;
+    uint cloudPadding;
     uint subsurfaceModel; // kSubsurface*: how light beneath subsurface materials finds where it leaves
     // Real time: a sample's indirect light (paths of two bounces or more, ReSTIR GI's) is scaled down to this
     // exposed luminance at most (fireflies a denoiser without history cannot spread); 0: no limit.
@@ -382,7 +390,7 @@ struct MirrorSeaConstants
 #ifdef __cplusplus
 static_assert(sizeof(CameraData) == 64);
 static_assert(sizeof(RasterData) == 288);
-static_assert(sizeof(FrameData) == 992 + sizeof(SkyData) + sizeof(GrassData));
+static_assert(sizeof(FrameData) == 1008 + sizeof(SkyData) + sizeof(GrassData));
 static_assert(sizeof(FrameData) <= 2048, "a structured buffer's stride is at most 2048 bytes");
 static_assert(sizeof(TraceConstants) <= 128, "push constants are limited to 128 bytes");
 static_assert(sizeof(ResolveConstants) <= 128, "push constants are limited to 128 bytes");

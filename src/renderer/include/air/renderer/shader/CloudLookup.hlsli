@@ -79,8 +79,8 @@ float CloudCrossing(CloudCurve q, float level, float tFrom)
 
 uint CloudWrap(int i, uint n)
 {
-    int m = i % int(n);
-    return uint(m < 0 ? m + int(n) : m);
+    // The horizontal majorant dimensions are powers of two, including across the tile seam.
+    return uint(i) & (n - 1u);
 }
 
 // The detail's flow at a point (of the drifting base, metres): a swirl that churns the clouds' fringe in
@@ -144,20 +144,42 @@ float CloudSlice(CloudData c, float height)
     return c.sliceLinear / c.sliceHeight + log(1.0f + c.sliceGrowth * above / c.sliceHeight) / c.sliceGrowth;
 }
 
+// Keep vertical lookups inside the padded layer. The sampler wraps on all three axes.
+float CloudBaseAtHeight(CloudData c, float2 uv, float height)
+{
+    if (height < 0.0f || height > c.top - c.bottom)
+    {
+        return 0.0f;
+    }
+    return CloudBaseSample(c, float3(uv.x, uv.y, (CloudSlice(c, height) + 1.0f) / float(c.gridY + 2u)));
+}
+
+float2 CloudColumn(CloudData c, float3 p)
+{
+    return float2(frac((p.x - c.baseOffsetX) / c.tileSize), frac((p.z - c.baseOffsetZ) / c.tileSize));
+}
+
+// A short vertical optical path for diffuse light. Use the mean erosion of the moving fringe
+// so a single wisp crossing a tap cannot flicker across the neighbouring lobe. The two taps
+// follow the cloud scale, at 75 and 250 metres for a unit-scale cloud.
+float CloudOpening(CloudData c, float2 uv, float height, float direction)
+{
+    float step = direction * c.sliceHeight;
+    float nearBase = CloudBaseAtHeight(c, uv, height + 3.0f * step);
+    float farBase = CloudBaseAtHeight(c, uv, height + 10.0f * step);
+    float erosion = 0.5f * c.detailStrength;
+    float nearCover = saturate((nearBase - erosion * (1.0f - nearBase)) * c.sharpness);
+    float farCover = saturate((farBase - erosion * (1.0f - farBase)) * c.sharpness);
+    return exp(-c.extinction * c.sliceHeight * (3.5f * nearCover + 2.5f * farCover));
+}
+
 // Density (0..1) at a point: the base texture, its fringe eroded by the detail texture, sharpened,
 // each where the wind has carried it (CloudData's offsets). The erosion never raises the density and
 // the sharpening is monotonic, so the majorants of the sharpened base texture bound it.
 float CloudDensity(CloudData c, float3 p)
 {
     float altitude = CloudAltitude(p);
-    float height = altitude - c.bottom;
-    if (height < 0.0f || altitude > c.top)
-    {
-        return 0.0f;
-    }
-    float3 uvw = float3(frac((p.x - c.baseOffsetX) / c.tileSize), frac((p.z - c.baseOffsetZ) / c.tileSize),
-                        (CloudSlice(c, height) + 1.0f) / float(c.gridY + 2u));
-    float base = CloudBaseSample(c, uvw);
+    float base = CloudBaseAtHeight(c, CloudColumn(c, p), altitude - c.bottom);
     if (base <= 0.0f || c.detailStrength <= 0.0f)
     {
         return saturate(base * c.sharpness);
@@ -313,8 +335,12 @@ struct CloudMarch
 // The next altitude boundary of cell y after tFrom, and which one it is.
 void CloudNextAltitudeBoundary(CloudData c, AIR_INOUT(CloudMarch) m, float tFrom)
 {
+    // Compute a shared face from the same integer index on both sides.
+    // Adding the height to a rounded lower face can cross that face twice
+    // at a grazing angle, leaving the ray in the wrong majorant row.
     float lower = c.bottom + float(m.cellY) * m.cellHeight;
-    float up = CloudCrossing(m.curve, lower + m.cellHeight, tFrom);
+    float upper = c.bottom + float(m.cellY + 1) * m.cellHeight;
+    float up = CloudCrossing(m.curve, upper, tFrom);
     float down = CloudCrossing(m.curve, lower, tFrom);
     m.stepY = up <= down ? 1 : -1;
     m.nextY = min(up, down);
@@ -406,11 +432,26 @@ bool NextCloudSegment(CloudData c, AIR_INOUT(CloudMarch) m, AIR_OUT(float) t0, A
     {
         return false;
     }
-    t1 = max(min(min(m.nextX, m.nextY), min(m.nextZ, m.tEnd)), m.t);
     // Rounding can put the DDA one cell off at a boundary; the majorants also bound the voxels
     // around their cell, which covers that.
     uint cy = uint(min(max(m.cellY, 0), int(c.cellsY) - 1));
     majorant = CloudMajorantLoad(c, (cy * c.cellsZ + CloudWrap(m.cellZ, c.cellsZ)) * c.cellsX + CloudWrap(m.cellX, c.cellsX));
+    // Negative entries describe an empty square on this altitude row. Advance
+    // only within the square, stopping at the next curved altitude crossing.
+    // The ordinary DDA below still takes the step out, including boundary ties.
+    if (majorant < 0.0f)
+    {
+        float radius = -majorant;
+        float end = min(min(m.nextX + radius * m.deltaX, m.nextZ + radius * m.deltaZ), min(m.nextY, m.tEnd));
+        int nx = int(clamp(-floor((m.nextX - end) / m.deltaX), 0.0f, radius));
+        int nz = int(clamp(-floor((m.nextZ - end) / m.deltaZ), 0.0f, radius));
+        m.cellX += nx * m.stepX;
+        m.cellZ += nz * m.stepZ;
+        m.nextX += float(nx) * m.deltaX;
+        m.nextZ += float(nz) * m.deltaZ;
+        majorant = 0.0f;
+    }
+    t1 = max(min(min(m.nextX, m.nextY), min(m.nextZ, m.tEnd)), m.t);
     if (m.nextX <= m.nextY && m.nextX <= m.nextZ)
     {
         m.cellX += m.stepX;
@@ -431,10 +472,8 @@ bool NextCloudSegment(CloudData c, AIR_INOUT(CloudMarch) m, AIR_OUT(float) t0, A
     return true;
 }
 
-// The first real collision with the clouds along o + t d within [0, tMax], by delta tracking, then
-// with the cirrus above them (a ray meets the sheet after the layer: it starts below or in the layer,
-// or at the sheet itself heading away from it).
-bool CloudCollision(CloudData c, float3 o, float3 d, float tMax, AIR_INOUT(uint) seed, AIR_OUT(float) tHit)
+// The first collision with the volume alone, or tMax on a miss.
+bool CloudLayerCollision(CloudData c, float3 o, float3 d, float tMax, AIR_INOUT(uint) seed, AIR_OUT(float) tHit)
 {
     tHit = tMax;
     CloudMarch m;
@@ -465,14 +504,25 @@ bool CloudCollision(CloudData c, float3 o, float3 d, float tMax, AIR_INOUT(uint)
             }
         }
     }
-    float t;
-    float depth;
-    if (CirrusCrossing(c, o, d, 1.0f, tMax, t, depth) && Rand(seed) >= exp(-depth))
-    {
-        tHit = t;
-        return true;
-    }
     return false;
+}
+
+// A ray from above can hit the cirrus before a real collision in the volume.
+// Limit the sheet test to the visible segment, including any surface bound.
+bool CloudCollision(CloudData c, float3 o, float3 d, float tMax, AIR_INOUT(uint) seed, AIR_OUT(float) tHit)
+{
+    bool hit = CloudLayerCollision(c, o, d, tMax, seed, tHit);
+    if (!hit || CloudAltitude(o) > c.cirrusAltitude)
+    {
+        float t;
+        float depth;
+        if (CirrusCrossing(c, o, d, 1.0f, tHit, t, depth) && Rand(seed) >= exp(-depth))
+        {
+            tHit = t;
+            return true;
+        }
+    }
+    return hit;
 }
 
 // Transmittance through the clouds along o + t d over [0, tMax], by ratio tracking (and through the

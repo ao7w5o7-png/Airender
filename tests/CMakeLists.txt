@@ -3,6 +3,7 @@ get_property(feature_tests GLOBAL PROPERTY AIR_FEATURE_TESTS)
 add_executable(air_tests
     TestMain.cpp
     CoreTests.cpp
+    CaptureTests.cpp
     MemoryTests.cpp
     CrashContextTests.cpp
     CrashHandlerTests.cpp

@@ -128,7 +128,8 @@ TEST(Sky_DaylightFallsInMeasuredRanges)
     const renderer::SkyTable noon = renderer::BuildSkyTable({.physical = true, .sunElevation = 60.0f}, float3(0.0f));
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     std::printf("  sky table %ux%u built in %.0f ms\n", noon.data.width, noon.data.height, ms);
-    EXPECT(noon.data.width > 0 && noon.radiance.size() == size_t(noon.data.width) * noon.data.height * 3);
+    const size_t elevated = size_t(kCameraSkyWidth) * kCameraSkyHeight * kCameraSkyLayers;
+    EXPECT(noon.data.width > 0 && noon.radiance.size() == (size_t(noon.data.width) * noon.data.height + elevated) * 3);
     // The sun outside the atmosphere is about 1.9e9 nits; at 60 degrees about 80% gets through.
     EXPECT(InRange(Luminance(noon.data.sunRadiance), 1.3e9, 1.75e9, "sun luminance at 60 degrees"));
     // A clear day with the sun 60 degrees high: ~85-95 klux direct and 10-25 klux from the sky on
@@ -143,6 +144,26 @@ TEST(Sky_DaylightFallsInMeasuredRanges)
     // Brighter towards the sun (forward scattering by aerosols) than away from it.
     EXPECT(Luminance(reader.SkyRadiance(noon.data, Direction(50.0, 0.0))) >
            Luminance(reader.SkyRadiance(noon.data, Direction(50.0, 180.0))));
+}
+
+TEST(Sky_CameraHeightUsesTheViewDirection)
+{
+    renderer::Sky sky{.physical = true, .sunElevation = 10.0f};
+    const auto ground = renderer::BuildSkyTable(sky, float3(0.0f));
+    SkyReader reader{ground};
+    const float3 d = Direction(10.0, 4.0);
+    const auto sample = [&](float h) { return Luminance(reader.CameraSkyRadiance(ground.data, d, h)); };
+    EXPECT(sample(0.0f) == Luminance(reader.SkyRadiance(ground.data, d)));
+    const float height = kCameraSkyStep * 25.0f;
+    sky.altitude = height + 1.0f;
+    const auto high = renderer::BuildSkyTable(sky, float3(0.0f));
+    const float actual = sample(height);
+    const float reference = Luminance(SkyReader{high}.SkyRadiance(high.data, d));
+    EXPECT(std::abs(actual - reference) < 0.035f * reference);
+    EXPECT(actual < sample(0.0f));
+    EXPECT(std::abs(sample(height - 0.1f) - sample(height + 0.1f)) < 0.001f * actual);
+    EXPECT(sample(8000.0f) == sample(12000.0f));
+    EXPECT(Luminance(reader.CameraSkyRadiance(ground.data, Direction(-9.0, 4.0), 2500.0f)) > 0.0f);
 }
 
 TEST(Sky_LowSunReddensAndTwilightHasNoSun)

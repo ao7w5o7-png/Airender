@@ -6,6 +6,8 @@
 
 #include "air/renderer/Clouds.h"
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -179,11 +181,97 @@ TEST(Clouds_PhaseSamplingFollowsThePhase)
     }
 }
 
+TEST(Clouds_GpuBricksPreserveTheFilterFootprintAndSkipOnlyEmptyCells)
+{
+    const renderer::CloudVolume& dense = DefaultVolume();
+    const auto packed = renderer::BuildGpuCloudVolume({.enabled = true}, false, true);
+    const CloudData& c = packed.data;
+    EXPECT(c.atlasInvDepth > 0.0f);
+    EXPECT(packed.base.size() + packed.majorants.size() * sizeof(float) < dense.base.size());
+    const size_t cells = dense.majorants.size();
+    constexpr u32 width = kCloudAtlasSide * kCloudBrickPitch;
+    const u32 pages = c.gridX / kCloudBrickSide;
+    const u32 height = (c.gridY + kCloudBrickSide) / kCloudBrickSide;
+    EXPECT(packed.majorants.size() == cells + size_t(pages) * pages * height);
+    // Test the exact R8 texels on both sides of every face, including the
+    // repeating tile seam, the altitude pads and completely absent pages.
+    uint seed = 741u;
+    for (u32 page = 0; page < pages * pages * height; ++page)
+    {
+        const u32 entry = u32(packed.majorants[cells + page]);
+        const u32 bx = page % pages;
+        const u32 bz = page / pages % pages;
+        const u32 by = page / (pages * pages);
+        for (u32 corner = 0; corner < 9; ++corner)
+        {
+            auto offset = [&](u32 bit)
+            {
+                return corner == 8 ? u32(CloudReader::Rand(seed) * float(kCloudBrickPitch))
+                                   : ((corner >> bit) & 1u) * kCloudBrickSide;
+            };
+            const u32 dx = offset(0);
+            const u32 dz = offset(1);
+            const u32 dy = offset(2);
+            const u32 x = (bx * kCloudBrickSide + dx) % c.gridX;
+            const u32 z = (bz * kCloudBrickSide + dz) % c.gridZ;
+            const u32 y = by * kCloudBrickSide + dy;
+            const u8 expected = y < c.gridY + 2 ? dense.base[(size_t(y) * c.gridZ + z) * c.gridX + x] : 0;
+            u8 actual = 0;
+            if (entry != 0)
+            {
+                const u32 slot = entry - 1;
+                const u32 ax = slot % kCloudAtlasSide * kCloudBrickPitch + dx;
+                const u32 az = slot / kCloudAtlasSide % kCloudAtlasSide * kCloudBrickPitch + dz;
+                const u32 ay = slot / (kCloudAtlasSide * kCloudAtlasSide) * kCloudBrickPitch + dy;
+                actual = packed.base[(size_t(ay) * width + az) * width + ax];
+            }
+            EXPECT(actual == expected);
+        }
+    }
+
+    CloudReader original{dense};
+    CloudReader accelerated{packed};
+    u32 before = 0;
+    u32 after = 0;
+    for (int ray = 0; ray < 512; ++ray)
+    {
+        const float3 o =
+            CloudReader::Rand3(seed) * float3(60000.0f, 4000.0f, 60000.0f) - float3(30000.0f, -1600.0f, 30000.0f);
+        const float3 d = ray == 0   ? float3(0, 1, 0)
+                         : ray == 1 ? float3(-1, 0, 0)
+                                    : normalize((CloudReader::Rand3(seed) - 0.5f) * float3(1.0f, 0.2f, 1.0f));
+        CloudReader::CloudMarch a;
+        CloudReader::CloudMarch b;
+        EXPECT(original.BeginCloudMarch(c, o, d, 78000.0f, a));
+        EXPECT(accelerated.BeginCloudMarch(c, o, d, 78000.0f, b));
+        float t0, t1, bound;
+        while (accelerated.NextCloudSegment(c, b, t0, t1, bound))
+        {
+            ++after;
+            EXPECT(t1 >= t0 && bound >= 0.0f);
+            for (float u : {0.1f, 0.5f, 0.9f})
+            {
+                const float t = t0 + (t1 - t0) * u;
+                EXPECT(c.extinction * original.CloudDensity(c, o + d * t) <= bound);
+            }
+        }
+        while (original.NextCloudSegment(c, a, t0, t1, bound))
+        {
+            ++before;
+        }
+        EXPECT(a.t == b.t);
+    }
+    EXPECT(after < before);
+    std::printf("  GPU cloud base %zu bytes, table %zu bytes, DDA segments %u -> %u\n", packed.base.size(),
+                (packed.majorants.size() - cells) * sizeof(float), before, after);
+}
+
 TEST(Clouds_VolumeCoversTheRequestedSkyAndMajorantsBoundIt)
 {
     renderer::CloudVolume& volume = DefaultVolume();
     const CloudData& c = volume.data;
     EXPECT(c.enabled == 1u);
+    EXPECT(c.cumulus == 1u);
     EXPECT(volume.base.size() == size_t(c.gridX) * c.gridZ * (c.gridY + 2));
     EXPECT(volume.detail.size() == size_t(volume.detailSize) * volume.detailSize * volume.detailSize);
     EXPECT(volume.majorants.size() == size_t(c.cellsX) * c.cellsY * c.cellsZ);
@@ -242,6 +330,177 @@ TEST(Clouds_VolumeCoversTheRequestedSkyAndMajorantsBoundIt)
     }
     // 100 km away the layer is 785 m lower.
     EXPECT(std::abs(reader.CloudAltitude(float3(100000.0f, 0.0f, 0.0f)) - 784.8f) < 1.0f);
+}
+
+TEST(Clouds_ShallowRaysReachTheDeckAcrossEmptyAltitudeCells)
+{
+    // Stratocumulus preset. Each 123 1/3 m cell shares both boundaries with
+    // its neighbours. A second crossing of the same face can strand the ray
+    // in a clear cell for the rest of its journey through the deck.
+    renderer::CloudVolume volume;
+    auto& c = volume.data;
+    c.enabled = 1;
+    c.bottom = 840.0f;
+    c.top = 2690.0f;
+    c.cellsY = 15;
+    c.cellsX = c.cellsZ = 1;
+    c.tileSize = 248.0f;
+    volume.majorants.resize(c.cellsY);
+    volume.majorants[5] = 1.0f;
+    CloudReader reader{volume};
+    for (float slope : {-0.05f, -0.10f, -0.20f, 0.05f, 0.10f, 0.20f})
+    {
+        const float3 o(0.0f, slope < 0.0f ? 2500.0f : 900.0f, 0.0f);
+        const float3 d = normalize(float3(1.0f, slope, 0.0f));
+        CloudReader::CloudMarch m;
+        EXPECT(reader.BeginCloudMarch(c, o, d, 78000.0f, m));
+        float t0, t1, bound;
+        float thickness = 0.0f;
+        while (reader.NextCloudSegment(c, m, t0, t1, bound))
+        {
+            if (bound > 0.0f)
+            {
+                thickness += std::abs(reader.CloudAltitude(o + d * t1) - reader.CloudAltitude(o + d * t0));
+            }
+        }
+        EXPECT(std::abs(thickness - m.cellHeight) < 0.01f);
+    }
+}
+
+TEST(Clouds_DiffuseLightSeesTheTwoSidesOfALobe)
+{
+    // A single opaque column in an otherwise empty, horizontally repeating tile.
+    // The upper taps above its crown must not wrap to the underside, or vice versa.
+    renderer::CloudVolume volume;
+    auto& c = volume.data;
+    c.gridX = c.gridZ = 4;
+    c.gridY = 16;
+    c.sliceHeight = 25.0f;
+    c.tileSize = 100.0f;
+    c.bottom = 1200.0f;
+    c.top = c.bottom + float(c.gridY) * c.sliceHeight;
+    c.sharpness = 5.0f;
+    c.detailStrength = 0.4f;
+    c.extinction = 0.02f;
+    const size_t stride = size_t(c.gridX) * c.gridZ;
+    volume.base.resize((c.gridY + 2) * stride);
+    for (u32 y = 1; y <= c.gridY; ++y)
+        volume.base[y * stride] = 255;
+
+    CloudReader reader{volume};
+    const float3 p(12.5f, c.bottom, 12.5f);
+    const float2 uv = reader.CloudColumn(c, p);
+    const float above = reader.CloudOpening(c, uv, 12.5f, 1.0f);
+    EXPECT(above > 0.0f && above < 0.1f);
+    EXPECT(reader.CloudOpening(c, uv, 12.5f, -1.0f) == 1.0f);
+    EXPECT(reader.CloudOpening(c, uv, 387.5f, 1.0f) == 1.0f);
+    EXPECT(reader.CloudOpening(c, uv, 387.5f, -1.0f) == above);
+    c.baseOffsetX = 25.0f;
+    EXPECT(reader.CloudOpening(c, reader.CloudColumn(c, p), 12.5f, 1.0f) == 1.0f);
+    const float3 moved = p + float3(c.baseOffsetX - c.tileSize, 0.0f, 0.0f);
+    EXPECT(reader.CloudOpening(c, reader.CloudColumn(c, moved), 12.5f, 1.0f) == above);
+}
+
+TEST(Clouds_MarineBanksAndBrokenDecksFollowTheSeed)
+{
+    struct Layer
+    {
+        renderer::CloudProfile profile;
+        float depth, scale, coverage, towering, heading;
+    };
+    constexpr Layer layers[] = {{renderer::CloudProfile::Maritime, 3900.0f, 1.0f, 0.22f, 0.3f, 35.0f},
+                                {renderer::CloudProfile::Maritime, 4810.0f, 1.32f, 0.255f, 0.27f, 35.0f},
+                                {renderer::CloudProfile::Maritime, 3520.0f, 1.30f, 0.155f, 0.15f, 64.0f},
+                                {renderer::CloudProfile::Maritime, 2050.0f, 1.14f, 0.192f, 0.04f, -17.0f},
+                                {renderer::CloudProfile::Stratocumulus, 1800.0f, 1.0f, 0.76f, 0.0f, 35.0f}};
+    for (const auto& layer : layers)
+    {
+        const bool deck = layer.profile == renderer::CloudProfile::Stratocumulus;
+        renderer::Clouds settings;
+        settings.enabled = true;
+        settings.seed = 71;
+        settings.profile = layer.profile;
+        settings.coverage = layer.coverage;
+        settings.top = settings.bottom + layer.depth;
+        settings.scale = layer.scale;
+        settings.towering = layer.towering;
+        settings.windHeading = layer.heading;
+        const auto volume = renderer::BuildCloudVolume(settings);
+        std::printf("  layer %.0f m, coverage %.4f (requested %.4f)\n", layer.depth, volume.coverage, settings.coverage);
+        EXPECT(std::abs(volume.coverage - settings.coverage) < (deck ? 0.02f : 0.07f));
+        const auto& c = volume.data;
+        EXPECT(c.cumulus == (deck ? 0u : 1u));
+        if (!deck)
+        {
+            // Compare the lower edges of banks, ignoring the thinnest fringe.
+            // One shared condensation plane produces rows of floating islands.
+            std::vector<u32> floors;
+            const size_t stride = size_t(c.gridX) * c.gridZ;
+            const auto floorAt = [&](size_t column)
+            {
+                for (u32 y = 1; y <= c.gridY; ++y)
+                {
+                    if (volume.base[stride * y + column] >= 26)
+                        return y;
+                }
+                return 0u;
+            };
+            size_t ragged = 0;
+            constexpr u32 across = 8;
+            std::array<size_t, across * across> regions{};
+            for (u32 z = 0; z < c.gridZ; z += 8)
+            {
+                for (u32 x = 0; x < c.gridX; x += 8)
+                {
+                    const size_t column = size_t(z) * c.gridX + x;
+                    const u32 floor = floorAt(column);
+                    if (!floor)
+                        continue;
+                    floors.push_back(floor);
+                    ++regions[(z * across / c.gridZ) * across + x * across / c.gridX];
+                    // Nearby columns in the same bank should vary too. A
+                    // gentle regional slope alone still looks cut with a knife.
+                    const u32 neighbour = floorAt(column + 4);
+                    if (neighbour && std::abs(int(floor) - int(neighbour)) >= 2)
+                        ++ragged;
+                }
+            }
+            std::sort(floors.begin(), floors.end());
+            const size_t n = floors.size();
+            EXPECT(n > 100 && floors[n * 9 / 10] >= floors[n / 10] + 5u);
+            EXPECT(ragged > n / 16);
+            // A uniform scattering of small clouds can meet global coverage but leaves
+            // no open corridors. Look for several dry regions and concentrated banks.
+            std::sort(regions.begin(), regions.end());
+            EXPECT(regions[5] * regions.size() * 2 < n);
+            EXPECT(regions[regions.size() - 6] * regions.size() > n * 2);
+        }
+        CloudReader reader{volume};
+        uint seed = 11;
+        int wet = 0;
+        for (int i = 0; i < 20000; ++i)
+        {
+            const float3 u = CloudReader::Rand3(seed);
+            float3 p(u.x * c.tileSize, c.bottom + u.y * (c.top - c.bottom), u.z * c.tileSize);
+            p.y += p.y - reader.CloudAltitude(p);
+            const float d = reader.CloudDensity(c, p);
+            wet += d > 0.0f;
+            const size_t cell =
+                (size_t(u.y * c.cellsY) * c.cellsZ + size_t(u.z * c.cellsZ)) * c.cellsX + size_t(u.x * c.cellsX);
+            EXPECT(d * c.extinction <= volume.majorants[cell]);
+        }
+        EXPECT(wet > 50);
+        // Changing only the light or weather may reuse the fine grid. Omitting it cannot alter the
+        // density field or the bounds generated for it.
+        {
+            const auto same = renderer::BuildCloudVolume(settings, false);
+            EXPECT(same.detail.empty() && same.base == volume.base && same.majorants == volume.majorants);
+        }
+        ++settings.seed;
+        const auto another = renderer::BuildCloudVolume(settings, false);
+        EXPECT(another.base != volume.base);
+        EXPECT(std::abs(another.coverage - settings.coverage) < (deck ? 0.02f : 0.07f));
+    }
 }
 
 // The share of the large cumulus asked for grows into congestus, whose columns rise kilometres above the heaps; without
@@ -450,6 +709,40 @@ TEST(Clouds_CirrusCoversItsShareAndScattersByItsDepth)
         EXPECT(Near(double(hits) / kSamples, p, 5.0 * std::sqrt(p * (1.0 - p) / kSamples) + 1e-3, "cirrus collisions"));
     }
     EXPECT(tested == 4);
+}
+
+TEST(Clouds_CirrusInFrontOfTheBank)
+{
+    renderer::CloudVolume& volume = DefaultVolume();
+    CloudReader reader{volume};
+    CloudData c = volume.data;
+    c.cirrusDepth = 0.0f;
+    const float3 down(0.0f, -1.0f, 0.0f);
+    uint seed = 39u;
+    for (int i = 0; i < 1000; ++i)
+    {
+        const float x = CloudReader::Rand(seed) * c.tileSize;
+        const float3 eye(x, c.cirrusAltitude + 1200.0f, CloudReader::Rand(seed) * c.tileSize);
+        const uint start = seed;
+        float bank = 0.0f;
+        if (!reader.CloudCollision(c, eye, down, 1e30f, seed, bank))
+        {
+            continue;
+        }
+        // Repeat the same ray through an opaque sheet. The first collision
+        // must move to the sheet even though the volume also has a hit.
+        c.cirrusThreshold = -2.0f;
+        c.cirrusDepth = 200.0f;
+        const float sheet = reader.CloudAltitude(eye) - c.cirrusAltitude;
+        EXPECT(sheet < bank);
+        float hit = 0.0f;
+        seed = start;
+        EXPECT(reader.CloudCollision(c, eye, down, 1e30f, seed, hit));
+        EXPECT(Near(hit, sheet, 0.01, "first cloud from above"));
+        EXPECT(!reader.CloudCollision(c, eye, down, sheet - 1.0f, seed, hit));
+        return;
+    }
+    EXPECT(false); // No ray hit the bank.
 }
 
 TEST(Clouds_DisabledCloudsAreTransparent)

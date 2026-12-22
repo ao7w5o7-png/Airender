@@ -7,7 +7,9 @@
 // that wrapping in y reads nothing; its slices thicker high up) and a small detail texture repeating
 // every detailPeriod metres along each axis. Texture x is world x, texture y is world z, texture z
 // is height. The majorants are one float per cell, x fastest, then z, then height (cells of equal
-// height).
+// height). On the GPU a sparse base stores only nonempty bricks. Each has
+// one extra texel on its positive faces for trilinear filtering. The page
+// table follows the majorants in the same buffer, in x, z, height order.
 #ifndef AIR_RENDERER_CLOUD_SHARED_H
 #define AIR_RENDERER_CLOUD_SHARED_H
 
@@ -18,6 +20,10 @@ namespace air::gpu
 {
 using namespace air::hlsl;
 #endif
+
+AIR_CONST uint kCloudBrickSide = 8;
+AIR_CONST uint kCloudBrickPitch = kCloudBrickSide + 1;
+AIR_CONST uint kCloudAtlasSide = 64; // bricks per row and rows per plane
 
 struct CloudData
 {
@@ -79,8 +85,8 @@ struct CloudData
     float sliceHeight;
     float sliceLinear;
     float sliceGrowth;
-    float slicePad0;
-    float slicePad1;
+    uint cumulus; // cumulus and maritime towers use local sky and ground visibility in the march
+    float atlasInvDepth; // reciprocal depth in texels, zero for a dense base
 };
 
 #ifdef __cplusplus

@@ -49,6 +49,7 @@ SceneDesc MakeVeachMis();
 SceneDesc MakeManyLights();
 SceneDesc MakeSunset();
 SceneDesc MakeCumulus();
+SceneDesc MakeGoldenCumulus();
 SceneDesc MakeSmoke();
 SceneDesc MakeBraziers();
 SceneDesc MakeTextured();

@@ -12,10 +12,9 @@
 // ones (Clouds::towering) grow into congestus: over a broader body a column of thermals some three quarters as wide
 // climbs 2.2 to 4.8 km, one or two lower ones beside it. The base texels hold the distance into the union of those
 // parts, cut flat at the base and leaned by the wind's shear, in slices of 25 m up to 2 km over the base and thicker
-// above (the columns' bubbles are larger); a periodic grid of finer cellular noise (1.024 km, 25 to the tile) erodes
-// the fringe at render time (CloudLookup.hlsli) into the finer cauliflower, and the lookup sharpens the distance into
-// crisp outlines over even interiors. The tile (25.6 km) repeats too far away to show from the ground. Everything is
-// deterministic in the seed.
+// above (the columns' bubbles are larger). Eddies raise the base and carve dry pockets between updrafts. Finer
+// cellular noise erodes the moving fringe at render time (CloudLookup.hlsli). The tile (25.6 km) repeats too far
+// away to show from the ground. Everything is deterministic in the seed.
 
 #include "air/renderer/Clouds.h"
 
@@ -25,6 +24,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <iterator>
 #include <vector>
 
@@ -40,6 +40,7 @@ constexpr float kVoxel = 25.0f;       // their width at scale 1, metres: a 25.6 
 constexpr float kVoxelHeight = 25.0f; // their height at scale 1 in the lowest kHeapTop
 constexpr u32 kCellXZ = 8;            // base voxels per majorant cell (200 m)
 constexpr u32 kCellY = 4;             // kVoxelHeight per majorant cell in height (100 m)
+static_assert(kGridXZ % kCellXZ == 0 && ((kGridXZ / kCellXZ) & (kGridXZ / kCellXZ - 1)) == 0);
 // The fair-weather cumulus' tops stay within this of the base (metres at scale 1): the shear leans them over it, and
 // above it only the towers of congestus rise, in slices growing by kSliceGrowth metres a metre (25 m at 2 km, 85 m at
 // 5 km): their bubbles are hundreds of metres, and the layer up to 6.5 km takes 142 slices instead of 200.
@@ -48,13 +49,7 @@ constexpr float kSliceGrowth = 0.02f;
 // The smallest bubble, of a slice's height (28 m in the lowest kHeapTop): the base's distance interpolates a little
 // over a texel.
 constexpr float kMinBubble = 1.12f;
-constexpr u32 kDetailGrid = 128;         // detail voxels along each axis
-constexpr float kDetailPeriod = 1024.0f; // metres at scale 1 (the tile is 25 of them): detail voxels of 8 m
-// How deep the detail erodes the fringe of the parts' distance, and the sharpening after it: the base's texels of 25 m
-// cannot hold a crisp outline (a steeper distance showed their grid as contours), the detail's cellular noise of 8 m
-// texels carves it. At 0.4 and 5 the outlines came out as soft cotton; sharper than 10, the base's 8 bits stepped.
-constexpr float kDetailStrength = 0.6f;
-constexpr float kSharpness = 10.0f;
+constexpr u32 kDetailGrid = 128; // detail voxels along each axis
 
 // "lowbias32" integer hash (Wellons).
 u32 Hash(u32 x)
@@ -225,7 +220,7 @@ struct Cumulus
 };
 
 // A part of a cloud in the tile's metres (x, z; y above the base): a turret (height > 0: a body that bulges a little
-// above the base, a dome over it) or a bubble (a sphere).
+// above the base, a dome over it), a bubble (a sphere) or the bounds of a dry cleft.
 struct Part
 {
     float x = 0.0f;
@@ -235,11 +230,12 @@ struct Part
     float height = 0.0f;
     float outX = 0.0f; // a bubble's way out from its cloud's middle (horizontal, unit)
     float outZ = 0.0f;
-    bool column = false; // of a congestus' column: fewer, smaller bubbles on it
+    bool column = false;  // of a congestus' column: fewer, smaller bubbles on it
+    float stretch = 1.0f; // wind-aligned horizontal aspect of a low turret
 };
 
 // How far inside the part (metres, negative outside; about, near its surface) the point (x, y, z) lies.
-float PartInside(const Part& part, float x, float y, float z)
+float PartInside(const Part& part, float x, float y, float z, float windU, float windW)
 {
     const float dx = x - part.x;
     const float dz = z - part.z;
@@ -248,7 +244,10 @@ float PartInside(const Part& part, float x, float y, float z)
         const float dy = y - part.y;
         return part.radius - std::sqrt(dx * dx + dy * dy + dz * dz);
     }
-    const float across = std::sqrt(dx * dx + dz * dz);
+    const float along = (windU * dx + windW * dz) / part.stretch;
+    const float lateral = windU * dz - windW * dx;
+    const float across =
+        part.stretch == 1.0f ? std::sqrt(dx * dx + dz * dz) : std::sqrt(along * along + lateral * lateral);
     const float waist = kWaist * part.height;
     if (y < waist)
     {
@@ -263,13 +262,27 @@ float PartInside(const Part& part, float x, float y, float z)
     return (1.0f - std::sqrt(qx * qx + qy * qy)) * std::min(part.radius, up);
 }
 
+// Distance into the cloud from the bent wall of a cleft. Its transverse axis runs
+// from the taller updraft towards the lower one. Taper both ends back into the bank.
+float CleftWall(const Part& gap, float x, float y, float z)
+{
+    const float dx = x - gap.x;
+    const float dz = z - gap.z;
+    const float along = (dx * gap.outZ - dz * gap.outX) / gap.radius;
+    const float bend = gap.radius * (0.13f - 0.29f * along * along);
+    const float across = dx * gap.outX + dz * gap.outZ + bend;
+    const float rise = y - gap.y + 0.18f * across - 0.12f * gap.radius * along;
+    const float radial = std::sqrt(across * across + 1.5f * rise * rise);
+    return std::max(radial - gap.radius * (0.31f - 0.31f * along * along), (std::abs(along) - 0.81f) * gap.radius);
+}
+
 // The parts of one cloud: its turrets, bubbles over their domes and flanks (more towards the top), and on every bubble
 // smaller ones over its upper, outer side, down to a little over a slice's height where they lie. Real cumulus are a
 // thermal's rising bubbles at every scale, a cauliflower whose outline is round bulges with creases between (Bouthors
 // and Neyret 2004 build them from such a hierarchy, after observing real clouds). A congestus' columns are stacks of
 // such bubbles as wide as the column, its head the widest: the photographs' towers are domes on domes up to a
 // cauliflower head, the creases between them filled with smaller bubbles.
-void AddCloudParts(const Cumulus& c, const Slices& slices, std::vector<Part>& parts)
+void AddCloudParts(const Cumulus& c, const Slices& slices, std::vector<Part>& parts, bool marine = false)
 {
     const size_t maxParts = c.congestus ? 12000 : 1200;
     const size_t first = parts.size();
@@ -299,26 +312,39 @@ void AddCloudParts(const Cumulus& c, const Slices& slices, std::vector<Part>& pa
         // around it ending halfway up, a narrow neck under the head.
         const u32 h = Hash(c.hash + 7001u + i);
         const float leanAngle = 6.28318530718f * Unit(h);
-        const float lean = 0.04f * Unit(Hash(h + 1u));
-        const u32 thermals = 3u + Hash(h + 2u) % 2u;
+        const float lean = (marine ? 0.13f : 0.18f) * Unit(Hash(h + 1u));
+        const u32 thermals = (marine ? 6u : 5u) + Hash(h + 2u) % 3u;
         const float turn = Unit(Hash(h + 3u));
         for (u32 j = 0; j < thermals; ++j)
         {
             const u32 hj = Hash(h + 32u + j);
             float tx = t.x;
             float tz = t.z;
-            float radius = 0.62f * t.radius;
+            float radius = (marine ? 0.43f : 0.48f) * t.radius;
             float top = t.top;
             if (j > 0)
             {
                 const float angle = 6.28318530718f * (turn + (float(j) + 0.5f * Unit(hj)) / float(thermals - 1));
-                const float out = t.radius * (0.42f + 0.1f * Unit(Hash(hj + 1u)));
+                // The outer thermals mix with drier air. Some spread into the
+                // shoulder and peter out before reaching the central plume.
+                const float phase = Unit(Hash(hj + 3u));
+                // A pair of adjacent updrafts can share a cauliflower crown.
+                // Stagger their peaks. A uniform halo of short turrets leaves
+                // a lone, round bulb at the top of every deep column.
+                const float reach = j == 1 ? 0.78f + 0.19f * phase : 0.14f + 0.67f * phase;
+                const float out = t.radius * (0.49f + 0.16f * Unit(Hash(hj + 1u)) + 0.48f * (1.0f - reach));
                 tx += out * std::cos(angle);
                 tz += out * std::sin(angle);
-                radius = t.radius * (0.45f + 0.1f * Unit(Hash(hj + 2u)));
-                top = t.height + (t.top - t.height) * (0.72f + 0.26f * Unit(Hash(hj + 3u)));
+                radius = t.radius * ((marine ? 0.28f : 0.32f) + 0.13f * Unit(Hash(hj + 2u)));
+                if (j == 1)
+                {
+                    radius *= 1.19f;
+                }
+                top = t.height + (t.top - t.height) * reach;
             }
-            const float head = radius * (1.05f + 0.2f * Unit(Hash(hj + 4u)));
+            // A rising maritime plume narrows as it mixes with the surrounding
+            // air. Keep the largest thermals in the body, below the crown.
+            const float head = radius * ((marine ? 0.98f : 1.10f) + 0.24f * Unit(Hash(hj + 4u)));
             const float y0 = t.height - 0.3f * t.radius;
             const float y1 = std::max(top - head, y0);
             const u32 count = u32(std::lround((y1 - y0) / radius));
@@ -403,7 +429,7 @@ void AddCloudParts(const Cumulus& c, const Slices& slices, std::vector<Part>& pa
         for (u32 k = 0; k < count && parts.size() - first < maxParts; ++k)
         {
             const u32 h = Hash(c.hash ^ Hash(u32(i - first) * 16u + k + 0x5bd1e995u));
-            const float radius = parent.radius * (parent.column ? 0.3f + 0.12f * Unit(h) : 0.38f + 0.14f * Unit(h));
+            const float radius = parent.radius * (parent.column ? 0.32f + 0.14f * Unit(h) : 0.38f + 0.14f * Unit(h));
             if (radius < minRadius(parent.y))
             {
                 continue;
@@ -428,9 +454,10 @@ void AddCloudParts(const Cumulus& c, const Slices& slices, std::vector<Part>& pa
             }
             Part bubble = parent;
             bubble.radius = radius;
-            bubble.x = parent.x + dx * (parent.radius - 0.45f * radius);
-            bubble.y = parent.y + dy * (parent.radius - 0.45f * radius);
-            bubble.z = parent.z + dz * (parent.radius - 0.45f * radius);
+            const float distance = parent.radius - (0.18f + 0.36f * Unit(Hash(h + 3u))) * radius;
+            bubble.x = parent.x + dx * distance;
+            bubble.y = parent.y + dy * distance;
+            bubble.z = parent.z + dz * distance;
             parts.push_back(bubble);
         }
     }
@@ -493,7 +520,7 @@ void MakeCongestus(Cumulus& c, float depth, float heapDepth, float scale)
             out = 0.4f + 0.15f * Unit(Hash(ht + 1u));
             tower.radius = c.radius * (0.35f + 0.1f * Unit(Hash(ht + 2u)));
             tower.height = body * (0.75f + 0.25f * Unit(Hash(ht + 3u)));
-            tower.top = std::max(c.height * (0.4f + 0.3f * Unit(Hash(ht + 4u))), tower.height);
+            tower.top = std::max(c.height * (0.46f + 0.37f * Unit(Hash(ht + 4u))), tower.height);
         }
         else
         {
@@ -511,6 +538,398 @@ void MakeCongestus(Cumulus& c, float depth, float heapDepth, float scale)
 u8 Texel(float value)
 {
     return u8(std::lround(Saturate(value) * 255.0f));
+}
+
+// Smooth periodic noise in tile coordinates. Separate horizontal slices give the cloud edges eddies
+// at scales between the kilometre-wide thermals and the fine, moving erosion in CloudLookup.
+float MarineNoise(float u, float w, int period, u32 seed)
+{
+    const float x = u * float(period);
+    const float z = w * float(period);
+    const int ix = int(std::floor(x));
+    const int iz = int(std::floor(z));
+    const float tx = Fade(x - float(ix));
+    const float tz = Fade(z - float(iz));
+    const int x0 = Wrap(ix, period);
+    const int x1 = Wrap(ix + 1, period);
+    auto row = [&](int i)
+    {
+        const u32 h = Hash(u32(Wrap(i, period)) ^ seed);
+        const float a = Unit(Hash(u32(x0) ^ h));
+        const float b = Unit(Hash(u32(x1) ^ h));
+        return a + tx * (b - a);
+    };
+    const float a = row(iz);
+    return a + tz * (row(iz + 1) - a) - 0.5f;
+}
+
+// Ripple the signed surface before it is clipped to the density volume. A
+// shared tile makes overlapping bubbles agree at their joins. The tile is
+// temporary: lighting, empty-space bounds and the camera all see the result.
+constexpr u32 kRimGrid = 128;
+static_assert(kGridXZ % kRimGrid == 0);
+
+std::vector<u8> BakeCloudRim(u32 seed)
+{
+    constexpr u32 n = kRimGrid;
+    std::vector<u8> rim(n * n * n);
+    ParallelFor(int(n * n),
+                [&](int row)
+                {
+                    const float v = (float(u32(row) / n) + 0.5f) / float(n);
+                    const float w = (float(u32(row) % n) + 0.5f) / float(n);
+                    for (u32 x = 0; x < n; ++x)
+                    {
+                        const float u = (float(x) + 0.5f) / float(n);
+                        const auto noise = [](float a, float b, float c, int period, u32 key)
+                        {
+                            const float y = b * float(period);
+                            const int iy = int(std::floor(y));
+                            const auto plane = [&](int i)
+                            { return MarineNoise(a, c, period, Hash(key + u32(Wrap(i, period)))); };
+                            return std::lerp(plane(iy), plane(iy + 1), Fade(y - float(iy)));
+                        };
+                        // Bend smaller cells around the larger billows, with a different
+                        // displacement on each axis. Integer periods close all six faces.
+                        const float a = noise(u, v, w, 13, seed);
+                        const float b = noise(w, u, v, 17, seed + 1u);
+                        const float c = noise(v, w, u, 19, seed + 2u);
+                        const float p = u + 0.042f * a;
+                        const float q = v + 0.042f * b;
+                        const float r = w + 0.042f * c;
+                        const float roll = 0.52f - Worley(p * 28.0f, q * 28.0f, r * 28.0f, 28, 28, seed + 3u);
+                        const float curl = noise(p + 0.021f * roll, q - 0.018f * roll, r + 0.014f * b, 52, seed + 4u);
+                        // Keep patches of smooth contour between the torn tips.
+                        const float relief = (1.1f * a + 1.9f * roll + 1.25f * curl) * (0.90f + 0.85f * b);
+                        rim[size_t(row) * n + x] = Texel(0.5f + 0.5f * relief);
+                    }
+                });
+    return rim;
+}
+
+// Deep convection forms a few complexes several kilometres across. Sample the
+// same catchment for all four size classes so the small clouds gather around
+// a head rather than peppering the clear air between two neighbouring banks.
+float MarineConvergence(float u, float w, float windU, float windW, u32 seed)
+{
+    float strongest = 0.0f;
+    for (u32 i = 0; i < 6; ++i)
+    {
+        const u32 h = Hash(seed + 977u + i);
+        const float x = u + 0.5f - Unit(Hash(h));
+        const float z = w + 0.5f - Unit(Hash(h + 1u));
+        const float dx = x - std::round(x);
+        const float dz = z - std::round(z);
+        const float along = (dx * windU + dz * windW) / (0.16f + 0.10f * Unit(Hash(h + 2u)));
+        const float across = (dz * windU - dx * windW) / (0.095f + 0.055f * Unit(Hash(h + 3u)));
+        strongest = std::max(strongest, 1.0f - Smoothstep(0.0f, 1.0f, along * along + across * across));
+    }
+    return strongest;
+}
+
+// A complex has a rising core, a low humid shelf and a dry fringe. The tallest
+// updraft in a neighbourhood feeds on the same air as the nearby smaller cells.
+// Work from the unmodified centres and strengths so order cannot feed back into
+// the result. Distances wrap at both edges of the weather tile.
+void ShapeBanks(std::vector<Cumulus>& clouds, float tile, float streets, float capped)
+{
+    struct Core
+    {
+        float x, z, radius, strength;
+    };
+    std::vector<Core> cores;
+    for (const auto& c : clouds)
+        if (c.congestus)
+            cores.push_back({c.x, c.z, c.radius, c.towers[0].top});
+    for (auto& c : clouds)
+    {
+        float influence = 0, pullX = 0, pullZ = 0;
+        for (const auto& core : cores)
+        {
+            if (core.strength <= c.towers[0].top)
+                continue;
+            const float dx = core.x - c.x - tile * std::round((core.x - c.x) / tile);
+            const float dz = core.z - c.z - tile * std::round((core.z - c.z) / tile);
+            const float reach = (3.1f - 0.8f * streets) * core.radius + c.radius;
+            const float d2 = (dx * dx + dz * dz) / (reach * reach);
+            const float weight = 1.0f - Smoothstep(0.04f, 1.0f, d2);
+            if (weight > influence)
+            {
+                influence = weight;
+                pullX = dx;
+                pullZ = dz;
+            }
+        }
+        const float pull = influence * (0.21f + 0.17f * (1.0f - streets));
+        c.x += pull * pullX;
+        c.z += pull * pullZ;
+        // Draw the lower shoulders together. Suppress secondary heads inside
+        // the main bank instead of stacking a full sphere on every short stem.
+        const float cap = 1.0f - (0.44f - 0.22f * streets) * influence;
+        for (u32 i = 0; i < c.towerCount; ++i)
+        {
+            Tower& t = c.towers[i];
+            t.height *= cap;
+            t.top *= cap;
+            if (i == 0 && t.top > t.height + 0.56f * t.radius)
+                t.top += 0.46f * (1.0f - influence) * (1.0f - capped) * (c.height - t.top);
+        }
+    }
+}
+
+// The bake descends a vertical column. Cache both noise planes while inside
+// a cell, including the shared face when crossing into the cell below.
+struct EddyColumn
+{
+    int level = -1;
+    float low = 0.0f, high = 0.0f;
+
+    float Sample(float u, float y, float w, int period, u32 seed)
+    {
+        const int slice = int(y);
+        if (level != slice)
+        {
+            high = level == slice + 1 ? low : MarineNoise(u, w, period, Hash(seed + u32(slice) + 1u));
+            low = MarineNoise(u, w, period, Hash(seed + u32(slice)));
+            level = slice;
+        }
+        return low + Fade(y - float(slice)) * (high - low);
+    }
+};
+
+// Draw out the turbulent underside along the local breeze. Integrating along a
+// short streamline keeps the pattern periodic in both tile axes, even for a
+// wind blowing diagonally across them. Evaluate once per occupied column.
+float MarineFringe(float u, float w, float windU, float windW, u32 seed)
+{
+    const float bend = 0.011f * MarineNoise(u, w, 23, seed) + 0.003f * MarineNoise(u, w, 77, seed + 3u);
+    const float a = u - windW * bend;
+    const float b = w + windU * bend;
+    const auto strand = [&](float offset)
+    { return MarineNoise(a - windU * offset, b - windW * offset, 156, seed + 1u); };
+    const float broad =
+        strand(0.0f) + strand(0.004f) + strand(0.008f) + strand(0.012f) + strand(0.016f) + strand(0.02f);
+    const float fine =
+        MarineNoise(a, b, 313, seed + 2u) + MarineNoise(a - windU * 0.002f, b - windW * 0.002f, 313, seed + 2u);
+    return std::clamp(0.49f * broad + 0.25f * fine, -1.0f, 1.0f);
+}
+
+// Integrate along the wind instead of rotating the tile, so the rows join across both
+// seams. Keep the taps just under half a cell apart even in the finer mixing layer.
+float CloudStreet(float u, float w, float windU, float windW, u32 seed, int period = 17)
+{
+    float sum = 0.0f;
+    const float step = 0.493f / float(period);
+    for (int i = 0; i < 7; ++i)
+    {
+        const float distance = float(i) * step;
+        sum += MarineNoise(u - distance * windU, w - distance * windW, period, seed);
+    }
+    return sum / 7.0f;
+}
+
+// A low deck with broad openings and smaller rifts. Wind bends the field before the shorter
+// wavelengths are added. Pick its water content at the requested percentile so changing seed
+// rearranges the breaks without inadvertently turning an overcast day into a clear one.
+std::vector<float> MarineDeck(u32 seed, float coverage, float windU, float windW)
+{
+    constexpr u32 n = kGridXZ;
+    std::vector<float> moisture(size_t(n) * n);
+    ParallelFor(int(n),
+                [&](int z)
+                {
+                    for (u32 x = 0; x < n; ++x)
+                    {
+                        const float u = (float(x) + 0.5f) / float(n);
+                        const float w = (float(z) + 0.5f) / float(n);
+                        const float bend =
+                            0.054f * MarineNoise(u, w, 9, seed + 21u) + 0.014f * MarineNoise(u, w, 32, seed + 22u);
+                        const float a = u + windU * bend + 0.016f * MarineNoise(u, w, 19, seed + 23u);
+                        const float b = w + windW * bend + 0.016f * MarineNoise(u, w, 17, seed + 24u);
+                        // The surface wind stretches rifts in the inversion layer
+                        // into lanes. Keep their ragged edges at a much smaller scale.
+                        const float lane = CloudStreet(a, b, windU, windW, seed + 26u);
+                        moisture[size_t(z) * n + x] = 0.59f * MarineNoise(a, b, 5, seed + 25u) + 1.02f * lane +
+                                                      0.17f * MarineNoise(a, b, 29, seed + 27u) +
+                                                      0.12f * MarineNoise(a, b, 63, seed + 28u) +
+                                                      0.08f * MarineNoise(a, b, 117, seed + 29u);
+                    }
+                });
+    auto sorted = moisture;
+    const size_t cut = std::min(size_t((1.0f - coverage) * float(sorted.size())), sorted.size() - 1);
+    std::nth_element(sorted.begin(), sorted.begin() + std::ptrdiff_t(cut), sorted.end());
+    for (float& m : moisture)
+    {
+        m -= sorted[cut];
+    }
+    return moisture;
+}
+
+// Lift the local condensation level coherently across each bank. Work down each row from above:
+// every sample comes from the same slice or a lower one still untouched, with no second 3D grid.
+// The broken deck uses the same turbulent erosion but grows out of a moisture field, with no towers.
+void ShapeClouds(CloudVolume& volume, const Clouds& clouds, float windU, float windW, const std::vector<u32>& tops)
+{
+    constexpr u32 n = kGridXZ;
+    constexpr size_t stride = size_t(n) * n;
+    const u32 seed = clouds.seed + 4801u;
+    const bool deck = clouds.profile == CloudProfile::Stratocumulus;
+    const bool marine = clouds.profile == CloudProfile::Maritime;
+    const auto moisture = deck ? MarineDeck(seed, Saturate(clouds.coverage), windU, windW) : std::vector<float>{};
+    const int rows = int(volume.data.gridY);
+    const float liftRange = std::min(1.0f, float(rows) / 110.0f);
+    ParallelFor(
+        int(n),
+        [&](int z)
+        {
+            const float w = (float(z) + 0.5f) / float(n);
+            for (u32 x = 0; x < n; ++x)
+            {
+                const size_t column = size_t(z) * n + x;
+                const float u = (float(x) + 0.5f) / float(n);
+                const float m = deck ? moisture[column] : 0.0f;
+                if (m < 0.0f || (!deck && tops[column] == 0))
+                {
+                    continue;
+                }
+                const float roll = MarineNoise(u, w, 8, seed) + 0.54f * MarineNoise(u, w, 27, seed + 1u) +
+                                   0.24f * MarineNoise(u, w, 91, seed + 2u);
+                // Vary the lifting level over whole banks. A drier pocket raises the base
+                // and thins its shallow fragments while the columns of deep cloud survive.
+                float base = 5.0f + 2.7f * roll;
+                float opacity = 1.0f;
+                float plume = 0.0f;
+                if (marine)
+                {
+                    float dry = MarineNoise(u, w, 4, seed + 47u);
+                    dry += 0.45f * MarineNoise(u, w, 7, seed + 48u);
+                    base = liftRange * (12.0f + 4.0f * roll + 21.0f * dry);
+                    const float shallow = 1.0f - Smoothstep(7.0f, 26.0f, float(tops[column]));
+                    opacity -= 0.73f * shallow * Smoothstep(-0.21f, 0.37f, dry);
+                    // Lift neighbouring parts of a deep crown together over a
+                    // humid core. Individual spheres should not all terminate
+                    // at the same level. Deflect only upward so the in-place
+                    // column walk always reads unmodified slices below it.
+                    const float depth = Smoothstep(18.0f, 66.0f, float(tops[column]));
+                    if (depth > 0.0f)
+                    {
+                        const float core =
+                            MarineNoise(u, w, 29, seed + 131u) + 0.43f * MarineNoise(u, w, 72, seed + 132u);
+                        plume = 26.0f * depth * Smoothstep(-0.26f, 0.34f, core - 0.30f * dry);
+                    }
+                }
+                else if (!deck)
+                {
+                    // The flanks of a deep updraft evaporate higher than its moist centre.
+                    // Lift the underside coherently, leaving small, shallow heaps intact.
+                    const float depth = Smoothstep(12.0f, 45.0f, float(tops[column]));
+                    const float dry = MarineNoise(u, w, 18, seed + 47u) + 0.44f * MarineNoise(u, w, 58, seed + 48u);
+                    base += 2.7f * roll + depth * (4.5f + 16.0f * dry);
+                }
+                // A broad lifting surface joins neighbouring thermals under
+                // a mature bank. Farther out, evaporation separates the wet
+                // strands again. Use the depth before displacement, so the
+                // transition follows the cloud rather than a world height.
+                const float bank = marine ? Smoothstep(13.0f, 38.0f, float(tops[column])) : 0.0f;
+                float wet = MarineFringe(u, w, windU, windW, seed + 71u);
+                if (bank > 0.0f)
+                {
+                    // Bend the wet lanes across the bank on a smaller scale than
+                    // the cloud itself. The dry lanes thin it from below.
+                    const float bend = 0.009f * roll;
+                    const float flow = CloudStreet(u - windW * bend, w + windU * bend, windU, windW, seed + 86u, 35);
+                    wet = std::lerp(wet, 2.0f * flow, 0.65f * bank);
+                    base -= 9.5f * liftRange * bank * flow;
+                }
+                // The dampest filaments condense lower. The noise displaces only the
+                // lowest few hundred metres, leaving the updraft and its head intact.
+                const float lift = std::clamp(base, 0.0f, float(rows) * 0.3f);
+                // Vary the extinction more than the height at short wavelengths.
+                // Deep, equally steep lobes read as teeth against a low sun.
+                const float fringeDepth =
+                    deck ? 1.55f : 0.9f + 2.9f * (1.0f - Smoothstep(9.0f, 35.0f, float(tops[column])));
+                const float foot = std::clamp(lift - wet * fringeDepth, 0.0f, float(rows) * 0.3f);
+                // A moist filament can stay dense down to its foot. In the gaps, mixed
+                // air evaporates the bottom of the cloud over a longer vertical distance.
+                const float entrainment = Smoothstep(-0.6f, 0.62f, 0.52f * roll - wet);
+                const float dryRift = bank * Smoothstep(0.45f, 0.97f, entrainment);
+                const float mixing = 2.7f * bank - 1.8f * dryRift;
+                const float fadeDepth = 6.0f + 7.0f * entrainment + mixing + 4.0f * dryRift;
+                const float damping = 0.89f + 0.09f * bank - 0.08f * dryRift;
+                const float moistureBias = 0.12f * wet - 0.34f * entrainment + 0.08f * bank - 0.33f * dryRift;
+                // Carry the eddies around the same bends as the visible shreds
+                // beneath the cloud. A column keeps the same horizontal offset
+                // over its full height, allowing the noise planes to be reused.
+                const float bend = 0.010f * roll + 0.0019f * wet;
+                const float a = u - windW * bend;
+                const float b = w + windU * bend;
+                EddyColumn broad, fine, fringe, dryAir, shreds;
+                const float depth = deck ? std::min(0.51f * float(rows), 2.5f + 27.0f * Saturate(m * 1.9f)) : 0.0f;
+                const int first =
+                    std::min(rows, deck ? int(lift + depth + 9.0f)
+                                        : int(tops[column]) + int(std::ceil(std::max(lift, foot) + plume)));
+                for (int y = first; y > 0; --y)
+                {
+                    const float h = float(y) - 0.5f;
+                    u8& texel = volume.base[stride * size_t(y) + column];
+                    float value;
+                    if (deck)
+                    {
+                        const float inside = std::min(h - foot, lift + depth - h);
+                        if (inside < -6.0f)
+                        {
+                            continue;
+                        }
+                        value = std::min(0.12f + inside * 0.044f, 0.09f + 1.45f * m);
+                    }
+                    else
+                    {
+                        // Fade the displacement before the top of the layer, preserving headroom over a
+                        // thermal.
+                        const float crown = plume * Smoothstep(14.0f, 63.0f, h - lift);
+                        const float displacement = std::lerp(foot, lift, Smoothstep(0.0f, 14.0f, h - lift)) + crown;
+                        const float source =
+                            std::max(0.0f, float(y) - displacement * Saturate(2.0f * (1.0f - h / float(rows))));
+                        const size_t upper = size_t(std::ceil(source));
+                        const float high = float(volume.base[stride * upper + column]);
+                        const float low = upper ? float(volume.base[stride * (upper - 1) + column]) : 0.0f;
+                        value = (high + (low - high) * (float(upper) - source)) / 255.0f;
+                    }
+                    if (deck ? (value > -0.14f && value < 0.8f) : value > 0.0f)
+                    {
+                        const float billow = broad.Sample(a, h / 15.0f, b, 47, seed + 3u);
+                        const float eddy = fine.Sample(a, h / 6.0f, b, 136, seed + 17u);
+                        const float wisp = fringe.Sample(a, h / 3.0f, b, 291, seed + 43u);
+                        float rough = 0.37f * billow + 0.29f * eddy + 0.15f * wisp;
+                        if (!deck)
+                        {
+                            // Pull thin strands off the boundary at a finer scale than the
+                            // lobes. Their moving, cellular erosion is applied at lookup.
+                            const float strand = shreds.Sample(a, h * 0.63f, b, 517, seed + 157u);
+                            rough += (0.13f * wisp + 0.12f * strand) * (1.0f - Smoothstep(0.3f, 0.8f, value));
+                        }
+                        // Gradually replace the cellular relief with streaks below
+                        // the rising core. Mixed air near the condensation level
+                        // thins the base instead of cutting deep pits in it.
+                        const float underside = 1.0f - Smoothstep(mixing, fadeDepth, h - foot);
+                        const float breakup = deck ? 0.48f : (marine ? 1.83f : 1.68f) * Saturate(value * 8.0f);
+                        value += rough * breakup * (1.0f - damping * underside);
+                        value *= 1.0f + moistureBias * underside;
+                        if (!deck)
+                        {
+                            // Bend connected pockets of dry air between updrafts. Thin the joins
+                            // most, sparing the dense cores and the shared condensation shelf.
+                            const float bendY = 0.5f + 0.48f * eddy + 0.26f * billow;
+                            const float pocket = dryAir.Sample(a, h / 22.0f + bendY, b, 24, seed + 107u);
+                            const float dry = pocket - 0.46f * billow - 0.32f * eddy - 0.17f * wisp;
+                            const float exposed = 1.0f - 0.46f * Smoothstep(0.4f, 1.0f, value);
+                            value *= 1.0f - Smoothstep(0.13f, 0.42f, dry) * exposed * (1.0f - underside);
+                        }
+                    }
+                    texel = Texel(value * opacity);
+                }
+            }
+        });
 }
 
 } // namespace
@@ -563,7 +982,7 @@ float CirrusThreshold(float coverage)
     return float(0.509 + 0.172 * z);
 }
 
-CloudVolume BuildCloudVolume(const Clouds& clouds)
+CloudVolume BuildCloudVolume(const Clouds& clouds, bool bakeDetail)
 {
     CloudVolume volume;
     gpu::CloudData& data = volume.data;
@@ -613,9 +1032,14 @@ CloudVolume BuildCloudVolume(const Clouds& clouds)
     data.sliceGrowth = slices.growth;
     data.cellsZ = n / kCellXZ;
     data.enabled = 1;
-    data.detailPeriod = kDetailPeriod * scale;
-    data.detailStrength = kDetailStrength;
-    data.sharpness = kSharpness;
+    // An integral number of periods over the tile keeps the moving fringe seamless. The
+    // larger features are already in the base, so only the last few metres need sharpening.
+    const bool deck = clouds.profile == CloudProfile::Stratocumulus;
+    const bool marine = clouds.profile == CloudProfile::Maritime;
+    data.cumulus = deck ? 0u : 1u;
+    data.detailPeriod = data.tileSize / (deck ? 39.0f : marine ? 43.0f : 37.0f);
+    data.detailStrength = deck ? 0.38f : marine ? 0.37f : 0.45f;
+    data.sharpness = deck ? 3.2f : marine ? 4.6f : 6.5f;
     const CloudPhaseParams phase = FitCloudPhase(clouds.dropletDiameter);
     data.gHg = phase.gHg;
     data.gDraine = phase.gDraine;
@@ -643,7 +1067,16 @@ CloudVolume BuildCloudVolume(const Clouds& clouds)
     // ranked by a random number less the regional moisture, so that clouds gather into fields.
     const float tileSize = data.tileSize;
     const float heapDepth = std::min(thickness, kHeapTop * scale);
+    const float depthRatio = thickness / (kHeapTop * scale);
+    const float streets = marine ? 1.0f - Smoothstep(0.9f, 1.3f, depthRatio) : 0.0f;
+    // As the mixed layer contracts the convergence front moves across the
+    // prevailing wind. Deep thermals and shallow cloud streets retain their
+    // original catchments. Move each intervening bank as a unit before baking
+    // its turbulent fringe, keeping the seeded fine texture reusable.
+    const float capped = marine ? (1.0f - streets) * (1.0f - Smoothstep(1.2f, 1.6f, depthRatio)) : 0.0f;
+    const float front = tileSize * 0.15f * capped;
     std::vector<Cumulus> candidates;
+    if (!deck)
     {
         struct Scale
         {
@@ -664,13 +1097,64 @@ CloudVolume BuildCloudVolume(const Clouds& clouds)
                     const u32 h = Hash(cx, int(si), cz, clouds.seed + 301u);
                     Cumulus c;
                     c.hash = h;
-                    c.x = (float(cx) + 0.15f + 0.7f * Unit(h)) * cell;
-                    c.z = (float(cz) + 0.15f + 0.7f * Unit(Hash(h + 1u))) * cell;
+                    const float margin = marine ? -0.16f : 0.15f;
+                    const float jitter = marine ? 1.32f : 0.7f;
+                    c.x = (float(cx) + margin + jitter * Unit(h)) * cell;
+                    c.z = (float(cz) + margin + jitter * Unit(Hash(h + 1u))) * cell;
                     c.radius = sc.radiusMin * scale * std::pow(sc.radiusMax / sc.radiusMin, Unit(Hash(h + 2u)));
+                    if (marine && si == 0u)
+                    {
+                        // Allow neighbouring large thermals to share a broad base. Their heads
+                        // still develop separately. Most stay small, a few grow past their cell.
+                        const float plume = Unit(Hash(h + 84u));
+                        c.radius *= 0.92f + 0.94f * plume * plume * plume;
+                    }
                     const float u = c.x / tileSize;
                     const float w = c.z / tileSize;
                     // (The smaller scales a little later: fields of a few large clouds, the smallest between.)
-                    c.rank = Unit(Hash(h + 3u)) - 1.6f * Regional(u, w, clouds.seed) + 0.1f * float(si);
+                    const float region = Regional(u, w, clouds.seed);
+                    c.rank = Unit(Hash(h + 3u)) - 1.6f * region + 0.1f * float(si);
+                    float growth = 1.0f, convergence = 0.0f;
+                    if (marine)
+                    {
+                        // Follow a meandering convergence band. Sample twice upwind along the
+                        // same periodic field, so the lee scraps collect in banks separated by dry
+                        // air. A constant rank bonus for all scales scattered tiny isolated puffs
+                        // across gaps which should be blue right down to the horizon.
+                        const float bend = 0.035f * MarineNoise(u, w, 5, clouds.seed + 91u);
+                        const float a = u - windW * bend;
+                        const float b = w + windU * bend;
+                        const auto humidity = [&](float d)
+                        { return MarineNoise(a - d * windU, b - d * windW, 9, clouds.seed + 75u); };
+                        const float bank = 0.50f * humidity(0.0f) + 0.32f * humidity(0.043f) + 0.18f * humidity(0.09f);
+                        // A wider humid sector feeds several neighbouring banks. Let small
+                        // fragments survive there while keeping the dry corridors clear.
+                        const float sector = MarineNoise(a, b, 3, clouds.seed + 413u);
+                        const float moisture = 0.65f * bank + 0.35f * sector;
+                        c.rank += 0.12f * float(si) - 1.18f * region - (2.1f + 0.44f * float(si)) * moisture;
+                        if (streets < 1.0f)
+                        {
+                            convergence = (1.0f - streets) * MarineConvergence(a, b, windU, windW, clouds.seed);
+                            c.rank -= (1.86f + 0.18f * float(si)) * convergence;
+                        }
+                        // Small thermals evaporate first in dry sectors. Leave a few large
+                        // isolated heads on the edge of the bank and open sky between them.
+                        c.rank += 0.14f * float(si) * Smoothstep(0.04f, 0.39f, -sector);
+                        if (streets > 0.0f)
+                        {
+                            const float lane = CloudStreet(a, b, windU, windW, clouds.seed + 414u);
+                            c.rank -= streets * (3.6f * lane + 0.08f * float(si));
+                        }
+                        // Broad swathes of sinking air cap convection. Stretch the cloud there
+                        // into a thin shelf and let the stronger updrafts rise in groups.
+                        const float updraft = MarineNoise(a, b, 5, clouds.seed + 337u);
+                        const float buoyancy = Smoothstep(-0.31f, 0.32f, updraft + 0.32f * bank);
+                        growth = (0.31f + 0.68f * buoyancy) * (0.63f + 0.75f * Unit(Hash(h + 8u)));
+                        growth *= 1.0f - 0.36f * streets;
+                        growth *= 1.0f + (0.50f * convergence - 0.19f) * (1.0f - streets);
+                        if (si == 0u)
+                            c.radius *= 0.92f + 0.47f * Smoothstep(-0.14f, 0.28f, moisture);
+                    }
                     // Height to width by type (the photographs' fair-weather fields): humilis (0.35) flat heaps,
                     // mediocris (0.7), congestus (1.1) as tall as wide; each cloud a little apart from its
                     // neighbours. (Taller ones, up to 1.75, stood as a row of pillars towards the horizon.) Within
@@ -679,9 +1163,11 @@ CloudVolume BuildCloudVolume(const Clouds& clouds)
                     const float aspect =
                         (0.35f + 0.35f * Smoothstep(0.1f, 0.6f, type) + 0.4f * Smoothstep(0.75f, 1.0f, type)) *
                         (0.75f + 0.5f * Unit(Hash(h + 4u)));
-                    c.height = std::clamp(aspect * 2.0f * c.radius, 60.0f * scale, 0.97f * heapDepth);
+                    c.height = std::min(std::max(growth * aspect * 2.0f * c.radius, 60.0f * scale), 0.97f * heapDepth);
                     // The large ones where the type is most convective grow into congestus first.
                     c.convection = si == 0u ? type + 0.35f * Unit(Hash(h + 7u)) : -1.0f;
+                    if (marine && si == 0u)
+                        c.convection += 0.74f * growth + 0.48f * convergence;
                     PlaceTurrets(c, scale);
                     candidates.push_back(c);
                 }
@@ -709,6 +1195,21 @@ CloudVolume BuildCloudVolume(const Clouds& clouds)
                 if (c.convection >= threshold)
                 {
                     MakeCongestus(c, thickness, heapDepth, scale);
+                    if (marine)
+                    {
+                        // Stagger the heads even in a shallow layer where many hit the same inversion.
+                        const float pulse = Unit(Hash(c.hash + 101u));
+                        const float growth = 0.34f + 0.66f * pulse * pulse;
+                        for (u32 i = 0; i < c.towerCount; ++i)
+                        {
+                            Tower& tower = c.towers[i];
+                            if (tower.top > tower.height)
+                            {
+                                const float reach = i == 0 ? growth : 0.32f + 0.66f * Unit(Hash(c.hash + 102u + i));
+                                tower.top = tower.height + (tower.top - tower.height) * reach;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -755,19 +1256,261 @@ CloudVolume BuildCloudVolume(const Clouds& clouds)
 
     // The clouds' parts, down to bubbles of a little over a texel (the detail's cellular noise carves the finer
     // cauliflower at render time).
+    if (marine)
+        ShapeBanks(cumuli, tileSize, streets, capped);
     std::vector<Part> parts;
+    for (Cumulus& c : cumuli)
+    {
+        if (!marine)
+        {
+            // Spread the older, lower updrafts into an asymmetric shoulder. The central
+            // plume stays over its source while the smaller heads separate from it.
+            if (c.congestus)
+            {
+                for (u32 i = 1; i < c.towerCount; ++i)
+                {
+                    Tower& t = c.towers[i];
+                    const float spread = 1.30f + 0.74f * Unit(Hash(c.hash + 941u + i));
+                    t.x *= spread;
+                    t.z *= spread;
+                    t.radius *= t.top > t.height ? 1.38f : 1.24f;
+                }
+            }
+            AddCloudParts(c, slices, parts);
+            continue;
+        }
+        // A rising head, lower lobes stretching downwind and separated scraps at the dry end.
+        // Keep the head intact. The amount of spread and the local direction vary per thermal.
+        const float angle = heading + (1.3f - 0.9f * streets) * (Unit(Hash(c.hash + 89u)) - 0.5f);
+        const float spread = 0.21f + 1.42f * Unit(Hash(c.hash + 90u)) + 0.44f * streets;
+        const float dx = std::cos(angle);
+        const float dz = std::sin(angle);
+        // Coherent shear within a bank. Sheltered clouds stay compact. In more exposed
+        // air stretch the smaller lobes into a low skirt under the main updraft.
+        const float exposure = 0.5f + MarineNoise(c.x / tileSize, c.z / tileSize, 6, clouds.seed + 721u);
+        // Subsiding air caps several neighbouring thermals at once. This breaks
+        // up the succession of equally tall domes along the horizon without
+        // scattering isolated holes through the individual updrafts.
+        const float subsidence =
+            Smoothstep(-0.28f, 0.32f, MarineNoise(c.x / tileSize, c.z / tileSize, 4, clouds.seed + 872u));
+        const float shelf = (1.0f - streets) * subsidence * (0.32f + 0.58f * exposure);
+        // In sinking air the updraft fans out below the inversion. A single
+        // convergence band can span several otherwise independent thermals.
+        const float outflow = (1.0f - streets) * Smoothstep(0.56f, 0.94f, subsidence);
+        // Shallow rows follow a meandering sea-breeze front. Bend a whole
+        // stretch of a row together so aligned cells do not pile up end-on.
+        const float bend = streets > 0.0f ? streets * tileSize * 0.117f *
+                                                MarineNoise(c.x / tileSize, c.z / tileSize, 5, clouds.seed + 610u)
+                                          : 0.0f;
+        c.x -= windW * (front + bend);
+        c.z += windU * (front + bend);
+        // Drier, small thermals flatten below the inversion. The large, moist
+        // heads retain their full vertical range.
+        const float apron = c.congestus ? 0.0f : 1.0f - Smoothstep(170.0f, 690.0f, c.radius / scale);
+        // A deep column needs a substantial feeder underneath it. Below the
+        // inversion, blend shorter columns back into their lower deck so the
+        // horizon alternates long, shallow banks and isolated rising towers.
+        const float activity = Unit(Hash(c.hash + 97u));
+        const float feeder = Smoothstep(1230.0f, 1720.0f, c.radius / scale);
+        const float lift = c.congestus ? Smoothstep(0.42f, 0.67f, c.towers[0].top / thickness) * (1.0f - outflow) *
+                                             (1.0f - streets) * (feeder + (1.0f - feeder) * 0.47f * activity * activity)
+                                       : 0.0f;
+        // Growing towers are vertically organised. Mature ones shed condensate
+        // downwind and spread out under the inversion. Give their neighbours a
+        // common crosswind while retaining the local gust of each thermal.
+        const float mature = lift * Smoothstep(0.37f, 0.82f, activity);
+        const float gust = MarineNoise(c.x / tileSize, c.z / tileSize, 5, clouds.seed + 881u);
+        // The young updraft stays over its source. Shallow cells drift together
+        // in a gust, while an older storm follows the veering upper wind farther
+        // across the front. Move each whole complex before growing its parts.
+        const float freeLayer = (1.0f - streets) * (1.0f - capped);
+        const float alongWind = 0.08f * gust * (1.0f - lift) + 0.04f * mature;
+        const float crossWind = 0.10f * (exposure - 0.5f) * (1.0f - lift) + 0.20f * (1.0f - subsidence) * mature;
+        c.x += tileSize * freeLayer * (windU * alongWind - windW * crossWind);
+        c.z += tileSize * freeLayer * (windW * alongWind + windU * crossWind);
+        const float shear = 0.52f * exposure + 0.22f * Unit(Hash(c.hash + 93u)) - 0.29f + 0.41f * gust + 0.49f * mature;
+        const float veer = (0.35f + 0.30f * exposure + 0.34f * gust) * lift - 0.86f * mature;
+        // In high shear even an active but shallow thermal fans out, its
+        // neighbours sharing the same inversion instead of forming separate caps.
+        const float fan = (1.0f - lift) * (1.0f - streets) * Smoothstep(0.04f, 0.36f, std::abs(gust));
+        // Partly developed columns fill in the gaps between shallow scraps
+        // and the tall heads. Spread their shoulders without shrinking the heads.
+        const float spreading = 4.0f * lift * (1.0f - lift) * freeLayer;
+        const float flatten =
+            (1.0f - lift) * (1.0f - 0.55f * streets) * (0.69f - (0.64f - 0.45f * fan) * activity * activity);
+        const float cap =
+            (1.0f - 0.15f * spreading) * (1.0f - flatten) * (1.0f - shelf * (c.congestus ? 0.43f : 0.83f));
+        // A strong inversion limits the vertical reach of the whole row.
+        // Viewed end-on, tall individual turrets otherwise stack into a
+        // vertical plume where two cloud streets meet.
+        const float ceiling = 135.0f * scale + (0.16f + 0.12f * activity) * c.radius;
+        for (u32 i = 0; i < c.towerCount; ++i)
+        {
+            Tower& t = c.towers[i];
+            t.height *= cap;
+            t.top *= cap;
+            t.height = std::lerp(t.height, std::min(ceiling, t.height), streets);
+            const float rise = std::max(t.top - t.height, 0.0f) * lift * (1.0f - 0.33f * mature);
+            if (rise < 0.58f * t.radius)
+            {
+                t.height += 0.72f * rise;
+                t.top = 0;
+            }
+            else
+            {
+                t.top = t.height + rise;
+                t.height += 0.29f * rise;
+            }
+        }
+        c.towers[0].height *= (1.0f - apron * (0.22f + 0.22f * exposure)) * (1.0f - 0.15f * capped);
+        for (u32 i = 1; i < c.towerCount; ++i)
+        {
+            Tower& t = c.towers[i];
+            const float tail = Saturate(0.36f + (t.x * dx + t.z * dz) / c.radius);
+            // Keep larger lobes near their parent. Long, detached spheres
+            // otherwise read as a line of beads from the water.
+            // In a capped column the lower lobes remain attached under the
+            // spreading top. Only the small, shallow scraps drift free.
+            const float reach = tail * spread *
+                                (t.top > 0.0f ? 0.45f : 0.65f + 1.25f * exposure + 0.8f * apron * capped) *
+                                (1.0f - 0.54f * capped * (1.0f - apron));
+            const float drift = reach / (1.0f + 0.48f * reach) * (1.0f - 0.8f * lift + 0.35f * mature);
+            const float curl = lift * tail * 0.25f;
+            t.x += c.radius * (dx * drift + windW * curl);
+            t.z += c.radius * (dz * drift - windU * curl);
+            t.height *= (1.0f - (0.36f + 0.46f * exposure) * tail) * (1.0f - 0.26f * apron - 0.25f * capped);
+            const float shoulder = 0.39f + 0.62f * Unit(Hash(c.hash + 200u + i));
+            t.height = std::max(t.height, c.towers[0].height * shoulder * lift * (1.0f - tail * 0.46f));
+            t.radius *= 1.0f + (0.26f - 0.46f * tail) * lift;
+        }
+        // A broad, moist skirt bridges the low turrets of developed columns.
+        // It fans across the wind at the lifting level, below the veering
+        // towers. Keep the outflow shallow to leave room for the blue gaps.
+        if (lift > 0.25f)
+        {
+            Part skirt;
+            const float offset = 0.42f + 0.22f * gust - 0.75f * mature;
+            skirt.x = c.x - c.radius * (0.4f * windU + offset * windW);
+            skirt.z = c.z - c.radius * (0.4f * windW - offset * windU);
+            skirt.radius = c.radius * (0.99f + 0.54f * lift);
+            skirt.stretch = 0.43f + 0.23f * mature + 0.28f * spreading;
+            skirt.height = c.towers[0].height * (0.18f + 0.16f * activity);
+            parts.push_back(skirt);
+
+            // The low bank in WMO plate 5740 runs well past the outline of
+            // the rising tower. Spread a broken line of shallow shelves along
+            // the lifting front. Leave gaps at the dry end of each complex.
+            if (lift > 0.48f && freeLayer > 0.32f)
+            {
+                const float side = gust < 0.f ? -1.f : 1.f;
+                for (u32 lobe = 0; lobe < 4; ++lobe)
+                {
+                    const u32 id = Hash(c.hash + 1869u + lobe * 5u);
+                    const float moisture = Unit(id);
+                    if (lobe > 0 && moisture < 0.23f)
+                        continue;
+                    const float lateral = side * (0.82f + 0.66f * float(lobe) + 0.21f * Unit(Hash(id + 1u)));
+                    const float lee = 0.24f * lateral * gust + 0.49f * Unit(Hash(id + 2u)) - 0.45f;
+                    Part bank;
+                    bank.x = c.x + c.radius * (windU * lee - windW * lateral);
+                    bank.z = c.z + c.radius * (windW * lee + windU * lateral);
+                    bank.radius = c.radius * (0.37f + 0.42f * moisture);
+                    bank.stretch = 0.38f + 0.35f * Unit(Hash(id + 3u));
+                    bank.height = std::max(88.f * scale, bank.radius * (0.16f + 0.27f * Unit(Hash(id + 4u))));
+                    parts.push_back(bank);
+                }
+            }
+        }
+        const size_t first = parts.size();
+        AddCloudParts(c, slices, parts, true);
+        // Wind stretches thin remnants further than active columns. Distort the
+        // whole body, moving its surface bubbles together and leaving the rising
+        // core rounder than the low sheets alongside.
+        const float elongation = 0.26f * spreading + 0.42f * fan +
+                                 (c.congestus ? 0.12f + 0.24f * shelf + 0.55f * outflow + 0.32f * streets
+                                              : 0.20f + 0.42f * exposure + 0.05f * streets + 0.26f * capped);
+        const float width = 1.0f / (1.0f + 0.56f * elongation);
+        for (size_t i = first; i < parts.size(); ++i)
+        {
+            Part& p = parts[i];
+            const float along = ((p.x - c.x) * windU + (p.z - c.z) * windW) * elongation;
+            const float lateral = ((p.z - c.z) * windU - (p.x - c.x) * windW) * (width - 1.0f);
+            p.x += windU * along - windW * lateral;
+            p.z += windW * along + windU * lateral;
+            if (p.height > 0)
+            {
+                p.stretch = (1.0f + elongation) / width;
+                p.radius *= width;
+            }
+            else if (!p.column)
+            {
+                // Pin secondary bubbles to the lee face of the stretched body.
+                // Otherwise even a slight stretch can detach a line of pearls.
+                p.x -= 0.22f * windU * along;
+                p.z -= 0.22f * windW * along;
+                p.radius *= (0.65f + 0.35f * width) * (1.0f - 0.55f * flatten);
+            }
+            // The general wind shear below leans every cloud alike. A local gust catches
+            // only the exposed upper thermals. Bend their bubbles together so they stay
+            // attached to the updraft beneath, with less drift in sheltered banks.
+            if (p.column)
+            {
+                // The downwind flank is lower and offset across the flow.
+                // Deform the smaller lobes with their parent, not individually.
+                const float lee = Smoothstep(0.18f, 0.76f, ((p.x - c.x) * windU + (p.z - c.z) * windW) / c.radius);
+                const float sway = 0.14f * lift * lee * c.radius;
+                p.x += windW * sway;
+                p.z -= windU * sway;
+                p.y *= 1.0f - 0.25f * lee;
+                const float rise = std::max(p.y - 0.62f * c.towers[0].height, 0.0f);
+                p.x += (dx * shear - windW * veer) * rise;
+                p.z += (dz * shear + windU * veer) * rise;
+                const float upper =
+                    Smoothstep(0.86f * c.towers[0].height, std::max(c.towers[0].height, c.towers[0].top), p.y);
+                p.radius *= (1.10f - 0.23f * upper) * (1.0f - 0.17f * lee);
+            }
+        }
+    }
+
+    // Entrain dry air along the join between the two strongest updrafts. A sloping,
+    // curved cleft can open through a narrow bank but only dents a broad one. Stamp
+    // these last, before the same turbulent displacement as the surrounding lobes.
+    const size_t solidParts = parts.size();
     for (const Cumulus& c : cumuli)
     {
-        AddCloudParts(c, slices, parts);
+        const Tower& head = c.towers[0];
+        if (!c.congestus || head.top < 1550.0f * scale)
+        {
+            continue;
+        }
+        const Tower& shoulder = c.towers[1];
+        const float dx = shoulder.x - head.x;
+        const float dz = shoulder.z - head.z;
+        const float distance = std::max(std::sqrt(dx * dx + dz * dz), 1.0f);
+        const float offset = c.radius * (0.15f + 0.35f * Unit(Hash(c.hash + 961u)));
+        Part gap;
+        gap.outX = dx / distance;
+        gap.outZ = dz / distance;
+        gap.x = c.x + head.x + offset * gap.outX;
+        gap.z = c.z + head.z + offset * gap.outZ;
+        gap.y = head.top * (0.35f + 0.19f * Unit(Hash(c.hash + 962u)));
+        gap.radius = std::min(1.14f * c.radius, 0.62f * head.top);
+        parts.push_back(gap);
     }
 
     // The base texels hold how far inside the clouds they lie, mapped from `outside` metres outside (0) over `span`
-    // metres (1): the lookup erodes the fringe with the detail and sharpens what is left (times kSharpness: uneroded,
-    // the density is full at the parts' surface). The texels' trilinear filter interpolates a distance well: bubbles
+    // metres (1). The lookup erodes the fringe with the detail and sharpens what is left.
+    // The texels' trilinear filter interpolates a distance well: bubbles
     // keep their round outlines between texels. (A density smoothed over 90 m before, and turrets without bubbles,
     // made soft blobs.)
     const float outside = 40.0f * scale;
     const float span = 10.0f * outside;
+    // A shallow cloud street has many small edges per unit of cover. Favour
+    // inward cuts there so neighbouring wisps do not fill the clear lanes.
+    const float rimWidth = (marine ? std::lerp(52.0f, 32.0f, streets) : 78.0f) * scale;
+    const float outward = 1.0f - streets;
+    const float rimScale = (1.0f + outward) / 255.0f; // map a byte to [-1, outward]
+    const auto rim = solidParts ? BakeCloudRim(clouds.seed + 5149u) : std::vector<u8>{};
     // The wind's shear leans them: 500 m over the heaps' height (the layer's, if thinner) downwind, 150 m across
     // (veering), and the columns of congestus on at half that rate (at the full rate they leaned like the
     // photographs' few sheared towers, all of them).
@@ -782,6 +1525,7 @@ CloudVolume BuildCloudVolume(const Clouds& clouds)
     {
         int z0, z1, y0, y1; // texel ranges, unwrapped in z
         float x0, x1;       // metres, unsheared
+        float rim;          // maximum displacement of this part's surface
     };
     std::vector<Reach> reaches(parts.size());
     constexpr u32 kSlabRows = 8;
@@ -790,20 +1534,25 @@ CloudVolume BuildCloudVolume(const Clouds& clouds)
     for (u32 i = 0; i < parts.size(); ++i)
     {
         const Part& part = parts[i];
-        const float yLow = part.height > 0.0f ? 0.0f : std::max(part.y - part.radius - outside, 0.0f);
-        const float yHigh =
-            std::min(part.height > 0.0f ? part.height + outside : part.y + part.radius + outside, thickness);
         Reach& r = reaches[i];
+        r.rim = i < solidParts ? std::min(rimWidth, 0.7f * part.radius) : 0.0f;
+        const float margin = outside + r.rim * outward;
+        const float yLow = part.height > 0.0f ? 0.0f : std::max(part.y - part.radius - margin, 0.0f);
+        const float yHigh =
+            std::min(part.height > 0.0f ? part.height + margin : part.y + part.radius + margin, thickness);
         r.y0 = std::max(int(std::floor(slices.At(yLow) - 0.5f)), 0);
         r.y1 = std::min(int(std::ceil(slices.At(yHigh) - 0.5f)), int(data.gridY) - 1);
         const float shear0 = leanAt(std::min(yLow, yHigh));
         const float shear1 = leanAt(std::max(yLow, yHigh));
-        const float zLow = part.z - part.radius - outside + std::min(shearZ * shear0, shearZ * shear1);
-        const float zHigh = part.z + part.radius + outside + std::max(shearZ * shear0, shearZ * shear1);
+        const float extra = part.stretch * part.stretch - 1.0f;
+        const float rx = (part.radius + margin) * std::sqrt(1.0f + windU * windU * extra);
+        const float rz = (part.radius + margin) * std::sqrt(1.0f + windW * windW * extra);
+        const float zLow = part.z - rz + std::min(shearZ * shear0, shearZ * shear1);
+        const float zHigh = part.z + rz + std::max(shearZ * shear0, shearZ * shear1);
         r.z0 = int(std::floor(zLow / voxel - 0.5f));
         r.z1 = int(std::ceil(zHigh / voxel - 0.5f));
-        r.x0 = part.x - part.radius - outside;
-        r.x1 = part.x + part.radius + outside;
+        r.x0 = part.x - rx;
+        r.x1 = part.x + rx;
         for (int z = r.z0; z <= r.z1; ++z)
         {
             std::vector<u32>& list = slabParts[u32(Wrap(z, int(n))) / kSlabRows];
@@ -816,6 +1565,7 @@ CloudVolume BuildCloudVolume(const Clouds& clouds)
 
     // Base texels; slice y + 1 holds height y (the first and last slices stay empty).
     volume.base.assign(size_t(n) * n * (data.gridY + 2), 0);
+    std::vector<u32> tops(deck ? 0 : size_t(n) * n);
     auto baseTexel = [&](u32 x, u32 y, u32 z) -> u8& { return volume.base[(size_t(y + 1) * n + z) * n + x]; };
     ParallelFor(int(slabs),
                 [&](int slab)
@@ -836,6 +1586,8 @@ CloudVolume BuildCloudVolume(const Clouds& clouds)
                             for (int y = r.y0; y <= r.y1; ++y)
                             {
                                 const float height = slices.HeightOf(float(y) + 0.5f);
+                                const float relief = r.rim * Smoothstep(0.0f, 180.0f * scale, height);
+                                const size_t rimRow = (u32(y) % kRimGrid * kRimGrid + u32(row) % kRimGrid) * kRimGrid;
                                 const float lean = leanAt(height);
                                 const float pz = (float(zi) + 0.5f) * voxel - shearZ * lean;
                                 const int x0 = int(std::floor((r.x0 + shearX * lean) / voxel - 0.5f));
@@ -843,46 +1595,71 @@ CloudVolume BuildCloudVolume(const Clouds& clouds)
                                 for (int xi = x0; xi <= x1; ++xi)
                                 {
                                     const float px = (float(xi) + 0.5f) * voxel - shearX * lean;
-                                    // The flat base: the condensation level cuts every part.
-                                    const float inside = std::min(PartInside(part, px, height, pz), height);
+                                    const u32 x = u32(Wrap(xi, int(n)));
+                                    u8& texel = baseTexel(x, u32(y), u32(row));
+                                    if (i >= solidParts)
+                                    {
+                                        if (texel != 0)
+                                        {
+                                            const float wall = CleftWall(part, px, height, pz);
+                                            texel = std::min(texel, Texel((wall + outside) / span));
+                                        }
+                                        continue;
+                                    }
+                                    float inside = PartInside(part, px, height, pz, windU, windW);
+                                    if (inside <= -outside - relief * outward)
+                                        continue;
+                                    // Leave the core and the condensation level alone.
+                                    const float ripple = float(rim[rimRow + x % kRimGrid]) * rimScale - 1.0f;
+                                    inside += relief * ripple * (1.0f - Smoothstep(0.0f, 180.0f * scale, inside));
+                                    inside = std::min(inside, height);
                                     const float value = Saturate((inside + outside) / span);
                                     if (value <= 0.0f)
                                     {
                                         continue;
                                     }
-                                    u8& texel = baseTexel(u32(Wrap(xi, int(n))), u32(y), u32(row));
                                     texel = std::max(texel, Texel(value));
+                                    u32& top = tops[size_t(row) * n + x];
+                                    top = std::max(top, u32(y + 1));
                                 }
                             }
                         }
                     }
                 });
 
+    if (coverage > 0.0f)
+    {
+        ShapeClouds(volume, clouds, windU, windW, tops);
+    }
+
     // Detail texels: cellular noise repeating in all three axes, high between its points.
-    volume.detailSize = kDetailGrid;
-    volume.detail.assign(size_t(kDetailGrid) * kDetailGrid * kDetailGrid, 0);
-    ParallelFor(int(kDetailGrid * kDetailGrid),
-                [&](int row)
-                {
-                    const u32 y = u32(row) / kDetailGrid;
-                    const u32 z = u32(row) % kDetailGrid;
-                    for (u32 x = 0; x < kDetailGrid; ++x)
+    if (bakeDetail)
+    {
+        volume.detailSize = kDetailGrid;
+        volume.detail.assign(size_t(kDetailGrid) * kDetailGrid * kDetailGrid, 0);
+        ParallelFor(int(kDetailGrid * kDetailGrid),
+                    [&](int row)
                     {
-                        const float g = float(kDetailGrid);
-                        const float px = (float(x) + 0.5f) / g;
-                        const float py = (float(y) + 0.5f) / g;
-                        const float pz = (float(z) + 0.5f) / g;
-                        float detail = 0.0f;
-                        const float weights[3] = {0.625f, 0.25f, 0.125f};
-                        for (int octave = 0, period = 6; octave < 3; ++octave, period *= 2)
+                        const u32 y = u32(row) / kDetailGrid;
+                        const u32 z = u32(row) % kDetailGrid;
+                        for (u32 x = 0; x < kDetailGrid; ++x)
                         {
-                            const float p = float(period);
-                            detail += weights[octave] *
-                                      Worley(px * p, py * p, pz * p, period, period, clouds.seed + 201u + u32(octave));
+                            const float g = float(kDetailGrid);
+                            const float px = (float(x) + 0.5f) / g;
+                            const float py = (float(y) + 0.5f) / g;
+                            const float pz = (float(z) + 0.5f) / g;
+                            float detail = 0.0f;
+                            const float weights[3] = {0.625f, 0.25f, 0.125f};
+                            for (int octave = 0, period = 6; octave < 3; ++octave, period *= 2)
+                            {
+                                const float p = float(period);
+                                detail += weights[octave] * Worley(px * p, py * p, pz * p, period, period,
+                                                                   clouds.seed + 201u + u32(octave));
+                            }
+                            volume.detail[(size_t(y) * kDetailGrid + z) * kDetailGrid + x] = Texel(detail);
                         }
-                        volume.detail[(size_t(y) * kDetailGrid + z) * kDetailGrid + x] = Texel(detail);
-                    }
-                });
+                    });
+    }
 
     // Majorants: the largest density among the texels any point of the cell interpolates, which
     // reach one texel beyond the cell on every side (in height the slices the cell's heights fall between, and a
@@ -945,6 +1722,162 @@ CloudVolume BuildCloudVolume(const Clouds& clouds)
                             data.extinction * std::min(float(m) * (1.0f / 255.0f) * data.sharpness, 1.0f) * 1.00001f;
                     }
                 });
+    return volume;
+}
+
+namespace
+{
+
+// A multi-source flood on the torus gives the Chebyshev distance to the
+// nearest occupied cell, including diagonal neighbours across the tile seam.
+// Store the radius of the strictly empty square in otherwise zero entries.
+void BakeCloudClearance(CloudVolume& volume)
+{
+    const u32 n = volume.data.cellsX;
+    const u32 plane = n * n;
+    ParallelFor(int(volume.data.cellsY),
+                [&](int y)
+                {
+                    float* bounds = volume.majorants.data() + size_t(y) * plane;
+                    std::vector<u32> queue;
+                    queue.reserve(plane);
+                    std::vector<u8> distance(plane, u8(n));
+                    for (u32 i = 0; i < plane; ++i)
+                    {
+                        if (bounds[i] > 0.0f)
+                        {
+                            distance[i] = 0;
+                            queue.push_back(i);
+                        }
+                    }
+                    for (size_t head = 0; head < queue.size(); ++head)
+                    {
+                        const u32 i = queue[head];
+                        for (int dz = -1; dz <= 1; ++dz)
+                        {
+                            const u32 row = ((i / n + u32(dz)) & (n - 1)) * n;
+                            for (int dx = -1; dx <= 1; ++dx)
+                            {
+                                const u32 j = row + ((i + u32(dx)) & (n - 1));
+                                if (distance[j] == n)
+                                {
+                                    distance[j] = u8(distance[i] + 1);
+                                    queue.push_back(j);
+                                }
+                            }
+                        }
+                    }
+                    for (u32 i = 0; i < plane; ++i)
+                    {
+                        if (distance[i] > 1)
+                        {
+                            bounds[i] = -float(distance[i] - 1);
+                        }
+                    }
+                });
+}
+
+// Each brick owns 8^3 interpolation cells, including the texel on the far
+// side of every cell. Wrapping applies to x and z only. Both altitude pads
+// are already in the source, and the final brick may be partially filled.
+void PackCloudBase(CloudVolume& volume)
+{
+    constexpr u32 side = gpu::kCloudBrickSide;
+    constexpr u32 pitch = gpu::kCloudBrickPitch;
+    constexpr u32 across = gpu::kCloudAtlasSide;
+    constexpr u32 width = across * pitch;
+    constexpr u32 pages = kGridXZ / side;
+    static_assert(kGridXZ % side == 0);
+    const u32 height = volume.data.gridY + 2;
+    const u32 layers = (height - 1 + side - 1) / side;
+    std::vector<float> table(size_t(layers) * pages * pages);
+    // With no wrapping in x the whole source row is contiguous. At the last
+    // brick fetch its final texel from the first column of the same row.
+    auto source = [&](u32 x, u32 z, u32 y)
+    { return volume.base.data() + (size_t(y) * kGridXZ + z % kGridXZ) * kGridXZ + x; };
+    ParallelFor(int(layers * pages),
+                [&](int row)
+                {
+                    const u32 z = u32(row) % pages * side;
+                    const u32 y = u32(row) / pages * side;
+                    constexpr u8 zero[side] = {};
+                    for (u32 bx = 0; bx < pages; ++bx)
+                    {
+                        const u32 x = bx * side;
+                        bool occupied = false;
+                        for (u32 dy = 0; dy < pitch && y + dy < height && !occupied; ++dy)
+                        {
+                            for (u32 dz = 0; dz < pitch; ++dz)
+                            {
+                                const u8* src = source(x, z + dz, y + dy);
+                                if (std::memcmp(src, zero, side) || *source((x + side) % kGridXZ, z + dz, y + dy))
+                                {
+                                    occupied = true;
+                                    break;
+                                }
+                            }
+                        }
+                        table[size_t(row) * pages + bx] = occupied ? 1.0f : 0.0f;
+                    }
+                });
+    u32 count = 0;
+    for (float& slot : table)
+    {
+        if (slot != 0.0f)
+        {
+            slot = float(++count); // zero denotes a completely empty footprint
+        }
+    }
+    const u32 depth = pitch * std::max(1u, (count + across * across - 1) / (across * across));
+    const size_t bytes = size_t(width) * width * depth;
+    if (depth > 2048 || bytes + table.size() * sizeof(float) >= volume.base.size())
+    {
+        return;
+    }
+    std::vector<u8> atlas(bytes);
+    ParallelFor(int(table.size()),
+                [&](int page)
+                {
+                    const u32 entry = u32(table[size_t(page)]);
+                    if (entry == 0)
+                    {
+                        return;
+                    }
+                    const u32 slot = entry - 1;
+                    const u32 x = u32(page) % pages * side;
+                    const u32 z = u32(page) / pages % pages * side;
+                    const u32 y = u32(page) / (pages * pages) * side;
+                    const u32 ax = slot % across * pitch;
+                    const u32 az = slot / across % across * pitch;
+                    const u32 ay = slot / (across * across) * pitch;
+                    for (u32 dy = 0; dy < pitch && y + dy < height; ++dy)
+                    {
+                        for (u32 dz = 0; dz < pitch; ++dz)
+                        {
+                            u8* dst = atlas.data() + ((size_t(ay + dy) * width + az + dz) * width + ax);
+                            std::memcpy(dst, source(x, z + dz, y + dy), side);
+                            dst[side] = *source((x + side) % kGridXZ, z + dz, y + dy);
+                        }
+                    }
+                });
+    volume.base = std::move(atlas);
+    volume.majorants.insert(volume.majorants.end(), table.begin(), table.end());
+    volume.data.atlasInvDepth = 1.0f / float(depth);
+}
+
+} // namespace
+
+CloudVolume BuildGpuCloudVolume(const Clouds& clouds, bool bakeDetail, bool sparse)
+{
+    CloudVolume volume = BuildCloudVolume(clouds, bakeDetail);
+    if (volume.data.enabled != 0 && volume.data.cumulus != 0)
+    {
+        BakeCloudClearance(volume);
+        if (sparse)
+        {
+            PackCloudBase(volume);
+        }
+    }
     return volume;
 }
 

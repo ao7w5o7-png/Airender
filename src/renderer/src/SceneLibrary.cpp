@@ -363,6 +363,7 @@ constexpr BuiltinScene kBuiltinScenes[] = {
     {"many_lights", detail::MakeManyLights, true},
     {"sunset", detail::MakeSunset, true},
     {"cumulus", detail::MakeCumulus, true},
+    {"cumulus_golden", detail::MakeGoldenCumulus, false},
     {"smoke", detail::MakeSmoke, true},
     {"braziers", detail::MakeBraziers, true},
     {"textured", detail::MakeTextured, true},

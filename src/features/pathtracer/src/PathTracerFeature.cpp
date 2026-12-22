@@ -207,6 +207,10 @@ public:
         mParameters.Add("targetSamples", &mSettings.targetSamples,
                         "Samples per pixel at which the image is final and tracing stops", 1, 1u << 20);
         mParameters.Group("Sampling");
+        mParameters.Add("captureFrame", &mCaptureFrame,
+                        "First sampling frame index used when captureReset is requested", 0, ~0u);
+        mParameters.Add("captureReset", &mCaptureReset,
+                        "Restart sampling and temporal histories at captureFrame on the next frame (one shot)");
         mParameters.Add("nee", &mSettings.nextEventEstimation,
                         "Next event estimation with MIS (off: BSDF sampling only, for comparison)");
         mParameters.Add("airShadows", &mSettings.airShadows,
@@ -509,9 +513,16 @@ public:
                         "(0 off, 1 when not accumulating, 2 always)",
                         0, 2);
         mParameters.Add("cloudSteps", &mSettings.cloudMarch.steps,
-                        "Real-time clouds: samples a camera ray may take in them", 8, 512);
+                        "Real-time clouds: lighting samples per ray (only positive density counts)", 8, 512);
         mParameters.Add("cloudLightSamples", &mSettings.cloudMarch.lightSamples,
-                        "Real-time clouds: samples towards the sun from each (steps growing by 1.6 from 20 m)", 1, 12);
+                        "Real-time clouds: samples towards the sun, before the cached far shadow in cumulus", 1, 12);
+        mParameters.Add("cloudNeuralLight", &mSettings.cloudMarch.neuralLight,
+                        "Use learned cumulus in-scattering when cloudLightSamples is 8");
+        mParameters.Add("cloudNeuralSegments", &mSettings.cloudMarch.neuralSegments,
+                        "Experimental longer camera steps with learned transmission and in-scattering "
+                        "(requires cloudNeuralLight and cloudLightSamples=8)");
+        mParameters.Add("cloudMotionStride", &mSettings.cloudMarch.motionStride,
+                        "Pixels between moving cloud rays (2 for detail, 3 balanced, 4 for lower cost)", 2.0f, 4.0f);
         mParameters.Add("cloudTime", &mSettings.cloudMarch.time,
                         "Clouds: seconds of wind so far (real-time frames advance it; accumulation holds it)", 0.0f,
                         1e7f);
@@ -668,6 +679,11 @@ public:
 
     void AddPasses(renderer::FrameContext& context) override
     {
+        if (mCaptureReset)
+        {
+            mTracer->ResetSampling(mCaptureFrame);
+            mCaptureReset = false;
+        }
         // Parameters write into mSettings; the tracer restarts accumulation when they change the image.
         PathTracerSettings& live = mTracer->MutableSettings();
         const u32 width = live.width;
@@ -723,6 +739,7 @@ public:
     {
         json::Value status = json::Value::MakeObject();
         status["accumulatedSamples"] = mTracer ? mTracer->GetAccumulatedSamples() : 0u;
+        status["nextSamplingFrameIndex"] = mTracer ? mTracer->GetNextSamplingFrameIndex() : 0u;
         status["converged"] = mTracer && mTracer->IsConverged();
         status["ser"] = mTracer && mTracer->UsesShaderExecutionReordering();
         status["restirDi"] = mTracer && mTracer->UsesReSTIRDI();
@@ -733,6 +750,7 @@ public:
         status["neuralCoatLoss"] = mTracer ? mTracer->GetNeuralCoatLoss() : 0.0f;
         status["nrc"] = mTracer && mTracer->UsesRadianceCache();
         status["cloudMarch"] = mTracer && mTracer->UsesCloudMarch();
+        status["cloudNeuralSegments"] = mTracer && mTracer->UsesCloudNeuralSegments();
         status["mirrorSea"] = mTracer && mTracer->UsesMirrorSea();
         status["hybridIndirect"] = mTracer && mTracer->UsesHybridIndirect();
         status["hybridIndirectReason"] = std::string(mTracer ? mTracer->GetHybridIndirectReason() : "");
@@ -780,6 +798,8 @@ public:
 private:
     PathTracerSettings mSettings;
     std::unique_ptr<PathTracer> mTracer;
+    u32 mCaptureFrame = 0;
+    bool mCaptureReset = false;
 };
 
 } // namespace

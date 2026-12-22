@@ -36,7 +36,7 @@ hlsl::float3 SunDirection(const Sky& sky);
 struct SkyTable
 {
     gpu::SkyData data{};         // all zero: without a physical sky only the sun and the uniform radiance are set
-    std::vector<float> radiance; // data.width * data.height texels, 3 floats each (linear sRGB, nits)
+    std::vector<float> radiance; // ground sky then kCameraSkyLayers compact skies, RGB in nits (SkyShared.h)
     // Aerial perspective (SkyShared.h): aerialWidth * aerialHeight * data.aerialSlices RGBA16F texels
     // each, x fastest; empty without a physical sky. aerialMultiple: the part of aerialInscatter the air
     // scattered more than once (its light from the whole sky), at most aerialInscatter channel by channel.

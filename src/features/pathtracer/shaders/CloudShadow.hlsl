@@ -8,6 +8,7 @@
 
 [[vk::push_constant]] ConstantBuffer<CloudMarchConstants> g : register(b0);
 
+#define AIR_CLOUD_SHADOW_MAP 1
 #include "CloudMarch.hlsli"
 
 [numthreads(8, 8, 1)]
@@ -36,7 +37,9 @@ void Main(uint3 id : SV_DispatchThreadID)
             float t0;
             float t1;
             float majorant;
-            while (NextCloudSegment(c, m, t0, t1, majorant))
+            // Only the deck uses the whole optical depth for multiple scattering.
+            // Cumulus transmission is already below 0.000007 at depth 12.
+            while ((c.cumulus == 0u || depth * c.extinction < 12.0f) && NextCloudSegment(c, m, t0, t1, majorant))
             {
                 if (majorant <= 0.0f)
                 {

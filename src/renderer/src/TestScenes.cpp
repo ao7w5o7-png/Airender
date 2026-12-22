@@ -279,6 +279,23 @@ SceneDesc MakeCumulus()
     return scene;
 }
 
+// A low sun across the congestus, with room to fly into the layer.
+SceneDesc MakeGoldenCumulus()
+{
+    SceneDesc scene = MakeCumulus();
+    scene.name = "cumulus_golden";
+    AddSky(scene, 10.0f, 144.0f);
+    scene.clouds.coverage = 0.23f;
+    scene.clouds.top = 5500.0f;
+    scene.clouds.windHeading = 15.0f;
+    scene.clouds.towering = 0.25f;
+    scene.clouds.cirrus = 0.0f;
+    LookAt(scene.camera, {0.0f, 240.0f, 0.0f}, {-230.0f, 436.0f, -1000.0f});
+    scene.camera.verticalFov = 21.0f * kPi / 180.0f;
+    scene.camera.ev100 = 13.2f;
+    return scene;
+}
+
 // Smoke rising from a brazier in a walled yard in the evening (Volume.h): the low sun behind the
 // plume lights it above the wall's shadow (forward scattering), the embers light it from below and
 // the sky from everywhere. Next event estimation of triangles and the sun from inside the medium,

@@ -840,7 +840,7 @@ private:
     bool mSkyTableBuilt = false;
     // The cloud and aerial perspective resources never change once written: new clouds or a new sky
     // get new ones.
-    void DestroyClouds();
+    void DestroyClouds(bool keepDetail = false);
     void DestroyAerial();
     void UpdateVolumes();
     Clouds mCloudsFor;

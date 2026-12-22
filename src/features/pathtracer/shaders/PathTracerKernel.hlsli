@@ -1043,7 +1043,7 @@ void TracePixel(uint2 pixel)
         }
         float3 direction = CameraRayDirection(f.camera, firstPixel, size);
         float z = first.hit ? first.hitDistance * dot(direction, f.camera.forward.xyz) : 65504.0f;
-        viewDepth[pixel] = z;
+        viewDepth[pixel] = first.hit ? z : CloudGuideDepth(f, pixel, direction, z);
         bool moving = false;
         // Motion: the camera's, and a moving instance's own (a leaf in the wind: where its point was in the frame
         // before, InstanceData::previousToWorld). Misses reproject their direction.
@@ -1085,6 +1085,10 @@ void TracePixel(uint2 pixel)
         }
         float2 previousPixel = first.hit ? CameraProject(f.previousCamera, previousPosition, 1.0f, size)
                                          : CameraProject(f.previousCamera, direction, 0.0f, size);
+        if (!first.hit)
+        {
+            previousPixel = CloudPreviousPixel(f, pixel, direction, size, previousPixel);
+        }
         float priorZ = dot(previousPosition - f.previousCamera.position.xyz, f.previousCamera.forward.xyz);
         StoreMotion(g.motionVectors, pixel, f.motionDepth, previousPixel - firstPixel, first.hit ? priorZ - z : 0.0f,
                     moving, sea);

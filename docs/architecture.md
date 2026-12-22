@@ -1701,7 +1701,9 @@ same size all over the sky.) The furnace and scenes lit otherwise keep their ski
   scatters there with probability 1 - exp(-tau / mu) (its vertical optical depth over the cosine at
   which the ray crosses it, at least 0.05), with the clouds' phase function and albedo (ice crystals
   scatter forward like droplets; their halos are not modelled); the transmittance through it is
-  exp(-tau / mu), exact. Its optical depth (up to 1 by default) is procedural, so nothing is baked
+  exp(-tau / mu), exact. For rays starting above the sheet, `CloudCollision` tests it up to the
+  nearest volume collision or surface, so a foreground wisp can obscure either one.
+  Its optical depth (up to 1 by default) is procedural, so nothing is baked
   and the CPU reference evaluates the same code. Cirrus is wisps of ice drawn out by the wind's shear:
   filaments a few hundred metres across and kilometres long that curl into hooks and taper, in patches
   with clear sky between and a faint veil among them. So: ridges of gradient noise (`1 - |n|`, thin
@@ -2642,21 +2644,89 @@ reads with `kFlagCloudMaps` (`CloudMaps.hlsli`):
   scale of 0.67 a ninth of the output's): the clouds were soft and their outlines blocky against the
   sky. At the render's size with a 4 x 4 pattern the march lights as many pixels a frame as before,
   and a still view is sharp after 16 frames, its outlines antialiased by the jittered rays.
-- **Cirrus**: the march crosses the sheet behind the layer once (`MarchCirrus`): the sun's single
+- **Cirrus**. The march compares the distance to the sheet with the start of the curved cloud
+  interval. Looking down from above both, the sheet attenuates the bank. Looking up from below,
+  the bank attenuates the sheet. The same transmittance weights the farther layer's light and its
+  depth moments for reprojection. `MarchCirrus` evaluates the sun's single
   scattering through a thin slab in closed form, `p (1 / muV) exp(-tau / muV) (1 - exp(-tau (1 / muS -
   1 / muV))) / (1 / muS - 1 / muV)` for the cosines muV and muS of the view and the sun, and the sky's
-  light from above scattered as much as the sheet dims, through the air in front of it. It dims the sun
-  of the layer's steps (taken where the ray enters the layer) and of the shadow map's lookups (exactly:
-  the map does not hold it, its wind is not the layer's). The sun's term grows by `1 + 0.6 tau / muV`
+  light from above scattered as much as the sheet dims, through the air in front of it. Each occupied
+  step traces sunlight through the sheet from its scattering point. Using the layer entry would apply
+  the cirrus shadow at the camera to the entire bank when flying inside it. Shadow map lookups also
+  evaluate the sheet separately because it has its own wind. The sun's term grows by `1 + 0.6 tau / muV`
   for the light the sheet scatters on forwards more than once. Matched to the path traced sheet
   (`cumulus` without its layer, `--clouds 0.00001`): +0.4% (the upper sky 0.0%), +0.1% with the sun
   at 25 degrees, azimuth 160.
-- **Fine structure**: clamping the history to the sparse march (texels 4 pixels apart) erased
-  whatever was finer, the cirrus' fibres most (they came out smeared and 18% dark in places). The
-  clamp only guards against parallax, clouds at other depths coming into view: where the cloud's
-  depth moves the reprojection less than a quarter of a pixel from that of a point at infinity the
-  history is kept as it is (a camera that turns, or stands still), and fully clamped from a pixel.
-  A camera flying 30 m a frame while turning shows no trails.
+- **Flying through cumulus**. Near the camera, sample distances in metres follow
+  `t(n) = q (3.5 + 0.022 q)` with `q = 0.67 n` and a common fractional offset along each ray. After an empty
+  cell the march inverts this curve to find the next sample, keeping the spacing independent
+  of cell faces. The spacing blends back to 20.1 m between 1.8 and 5.8 km. Near extinction increases
+  gradually over the first 1050 m. Air is applied at each scattering distance. The aerial perspective
+  tables start at scene height, so the march approximates downward air paths with the matching
+  upward column. The camera background uses the height-dependent sky tables of §8.9.
+  The physical sky used for lighting, the sun disc and actual surface hits keep their original values.
+  The gallery scene `cumulus_golden` uses low sunlight. Try
+  `--camera -1500,2450,-11100,-3800,2600,-21100,32` inside its layer.
+- **Adaptive integration**. Inside cumulus, 96 consecutive lit samples on the fine grid reach only
+  316 m, so the march can show sky through a cloud before extinction recovers. `CloudNearStep` keeps
+  the first quarter of the lighting budget at full detail. Over the middle half it raises the minimum
+  spacing quadratically to cross the 1050 m transition. This adjustment fades out by 2100 m.
+  Empty probes do not advance the ramp. The erosion filter follows the adjusted spacing.
+  With up to eight sun samples, transmission below 30% also widens the integration step nearby.
+  The threshold increases to 55% between 1.55 and 3.9 km. Below the threshold
+  the step grows smoothly to 2.65 times its original length at 4% transmission.
+  This transmission adjustment leaves the erosion filter unchanged. Between 11 and 21.5 km the march also
+  increases spacing by up to 16% and fades local sunlight and diffuse queries into the
+  baked volumes. The actual step, capped at 250 m, controls both extinction and ray
+  advancement. Empty cells still skip directly to their boundary. The 9–12 sample
+  mode omits the transmittance and distant lighting adjustments.
+- **Fine structure and motion**. With a still camera the Bayer offsets cover the full image
+  over 16 frames. During a pan the sampling grid follows the previous central ray
+  projected into the new view, wrapping by the moving block size. For translation it estimates
+  a representative bank distance from the layer height and viewing angle and accounts
+  for wind. During motion, the RG32F depth texture holds the first two
+  opacity-weighted moments of inverse distance, including the cirrus. Reprojection
+  uses their spread to follow the nearer cloud when multiple depths contribute
+  to a pixel. Clear sky carries no weight in this estimate.
+  The grid stays in motion mode through seven still frames to bridge gaps in mouse input.
+  During a turn, eight subpixel positions cycle over each block without accumulating in
+  the grid's drift. Neighbouring rays start at different phases of the view march and
+  the phase advances by 9/16 per frame, so a projected ray does not repeatedly sample
+  the same slices. Reconstruction favours the nearby samples. Between 0.15 and 1.1
+  pixels of estimated translation the temporal pattern fades into a fixed spatial
+  stagger over the middle 68% of each starting interval. This breaks up coherent
+  slices without cycling the phase when history is unreliable. The sun march keeps
+  its stable midpoint during motion. Spacing is independent of camera speed.
+  During motion a five-tap cubic correction reduces changes in contrast when
+  a contour crosses the bilinear grid. The reconstruction limits the result
+  to the range of the nine rays already fetched for history clipping.
+  The distant view step grows by 0.268% of distance, reduced to 0.228% at narrow fields of view.
+  The density field follows the wind in world space. Erosion frequencies fade out as
+  the footprint at the sample distance approaches their cell size. Filtering uses the larger
+  of 2.2/6 of the unoccluded step and the projected width of 2.15 pixels.
+  Cumulus reuses the cellular texture at relative frequencies 1, sqrt(10), 8 and
+  approximately 17. The skewed octaves use integer coefficients. Each finer octave
+  follows the filtered displacement of the coarser ones, including across tile seams.
+  Camera cuts discard both history textures. Ordinary turns keep the reprojected
+  image even when the whole view moves more than five pixels. Each pixel compares
+  its own displacement against the motion of the same direction at infinity.
+  During translation, conflicting history is rejected even at low parallax
+  when the foreground moves away. Matching depth, opacity and light permit a
+  short history which fades out from 10 to 32 pixels. A five-tap
+  cross approximates Catmull-Rom by adding the horizontal and vertical filters and subtracting
+  their shared central sample. The stationary deck keeps the full nine taps. Reconstruction uses the
+  change in opacity, depth and parallax to reject stale samples even on pixels that were
+  not marched. During translation a newly exposed background may have very little
+  parallax of its own. As interleaving fades, depth, opacity and relative luminance
+  disagreements can independently reject the old foreground there.
+  To reduce stair steps, reconstruction follows the local contour of
+  transmittance or, between opaque lobes, the relative radiance gradient. It filters
+  new light and transmittance together along the contour, with less filtering on
+  directly traced samples while the view settles. This needs no extra rays or history.
+  Both hybrid and path traced sky motion vectors account for the cloud's depth
+  and wind displacement. Ray reconstruction also receives the depth of clouds
+  covering the sky. See [Cloud history](clouds/history.md) for the reprojection
+  rules and [motion comparisons](playbooks/cloud-motion.md) for the test procedure.
 - **Flow** (`Clouds::flow`, 250 m, `flowPeriod`, 16 s; `CloudDetailFlow`): while the bodies drift, their
   fringe churns in place. The detail's coordinates move along a swirl (the curl of two products of
   sines, cells of 300 to 600 m, rising at 0.2 to 0.6 of it) by up to `flow` metres; two phases half a
@@ -6928,7 +6998,14 @@ not: `off: a debug view`, the white furnace, `guides=0`), the froxel grid and ho
   - `PathTracer.Resolve` composes the lit view, in front of each pixel's surface (`kDebugNone` alone): the colour times
     the transmittance plus the light, trilinearly from the grid; the first slice from the camera (where the trilinear
     lookup would blend with nothing) and beyond the grid's distance (the layer's analytic optical depth, with the last
-    slice's light per unit of extinction, kept in the `far` texture) by hand. Sky pixels see the layer to the end.
+    occupied slice's light per unit of extinction, kept in the `far` texture) by hand. When a column is entirely
+    above the fog, `FogIntegrate` estimates the layer's light one optical depth into it and includes the air on
+    the way there. At the horizon it blends into the camera's sky. At a translucent cloud fringe, the
+    real-time view samples the fog at both the cloud and the surface or sky behind it. For premultiplied
+    cloud light `C`, cloud transmittance `t` and background `B`, the result is
+    `T_cloud C + (1 - t) L_cloud + t (T_back B + L_back)`, where `L` and `T` are the fog's light and
+    transmittance to each depth. The denoiser's half-coverage depth guide never selects the blend.
+    `tools/clouds/check_height_fog.py` checks the horizon, cloud tops, gaps and new sharp edges.
   Accumulating with froxels (`fog=2`), every froxel traces every frame and its history is a running mean (65000
   frames); the last traced frame's froxels and view depth are kept (`FroxelFog::AddKept`), so that a complete
   accumulation, which traces nothing more, still shows its fog.

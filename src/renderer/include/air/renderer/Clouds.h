@@ -17,6 +17,13 @@
 namespace air::renderer
 {
 
+enum class CloudProfile : u8
+{
+    Cumulus,
+    Maritime,
+    Stratocumulus
+};
+
 struct Clouds
 {
     bool enabled = false;
@@ -39,6 +46,7 @@ struct Clouds
     // albedo), which removes most of the noise of sunlit clouds and only changes the image within
     // a degree or so of the sun. true: keep it as scattering (the reference).
     bool exactPhase = false;
+    CloudProfile profile = CloudProfile::Cumulus;
     float scale = 1.0f; // size of the cloud shapes, relative
     u32 seed = 1;
     // The wind at the clouds: they drift with it in real time (the renderer's clock; still when
@@ -79,14 +87,19 @@ struct CloudVolume
     std::vector<u8> base;
     std::vector<u8> detail;
     u32 detailSize = 0;
-    std::vector<float> majorants; // cellsX * cellsZ * cellsY
+    std::vector<float> majorants; // cellsX * cellsZ * cellsY, followed by page indices for a GPU atlas
     float coverage = 0.0f;        // fraction of base texel columns with any cloud
 };
 
 // The threshold of the cirrus' noise that `coverage` of the sky exceeds (CloudData::cirrusThreshold).
 float CirrusThreshold(float coverage);
 
-// Bakes the density (about 0.3 s of CPU in release builds, all threads).
-CloudVolume BuildCloudVolume(const Clouds& clouds);
+// Bakes the density (about 0.3 s of CPU in release builds, all threads). The scene can skip the
+// seed-only detail grid when that exact texture is still resident. CPU readers need the full bake.
+CloudVolume BuildCloudVolume(const Clouds& clouds, bool bakeDetail = true);
+
+// For scene upload only. Packs the base when profitable and annotates empty
+// majorant cells with the radius of a clear square on their altitude row.
+CloudVolume BuildGpuCloudVolume(const Clouds& clouds, bool bakeDetail, bool sparse);
 
 } // namespace air::renderer

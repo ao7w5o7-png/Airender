@@ -338,6 +338,10 @@ void SurfacePass(uint2 pixel)
         previousViewDepth = dot(previousPosition - f.previousCamera.position.xyz, f.previousCamera.forward.xyz);
     }
     float2 previousPixel = CameraProject(f.previousCamera, previousPosition, surface ? 1.0f : 0.0f, size);
+    if (!surface)
+    {
+        previousPixel = CloudPreviousPixel(f, pixel, direction, size, previousPixel);
+    }
     float2 motion = previousPixel - pixelPos;
 
     RWTexture2D<float4> sunLight = ResourceDescriptorHeap[g.sunLight];
@@ -403,7 +407,7 @@ void SurfacePass(uint2 pixel)
         diffuseOut[pixel] = float4(diffuseAlbedo, 1.0f);
         specularOut[pixel] = float4(specularAlbedo, 1.0f);
         normalRoughness[pixel] = float4(surface ? s.shadingNormal : float3(0.0f, 0.0f, 0.0f), guide.roughness);
-        viewDepthOut[pixel] = viewDepth;
+        viewDepthOut[pixel] = surface ? viewDepth : CloudGuideDepth(f, pixel, direction, viewDepth);
         StoreMotion(g.motionVectors, pixel, f.motionDepth, motion, previousViewDepth - viewDepth, moving);
     }
     if (g.emission != kInvalidIndex)

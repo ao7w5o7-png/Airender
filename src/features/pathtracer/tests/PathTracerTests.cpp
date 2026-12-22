@@ -1,6 +1,25 @@
 #include "TestHelpers.h"
 
+#include "air/features/pathtracer/PathTracer.h"
+#include "air/renderer/shader/HlslCompat.h"
+
+#include "../shaders/CloudMarchShared.h" // the moving layer's history (CloudReconstruct.hlsl)
+#include "../shaders/PathTracerShared.h"
+
+#include <algorithm>
+#include <cmath>
+#include <initializer_list>
+#include <limits>
+#include <utility>
+
 using namespace airtest;
+
+namespace cloudmotion
+{
+using namespace air::hlsl;
+using air::pt::gpu::CameraData;
+#include "../shaders/Camera.hlsli"
+} // namespace cloudmotion
 
 TEST(PathTracer_AccumulatesAcrossFrames)
 {
@@ -66,6 +85,103 @@ TEST(PathTracer_StopsTracingWhenConverged)
     EXPECT(CountLines(converged.commands, "DispatchRays") == 0);
     EXPECT(CountLines(converged.commands, "BeginEvent 'PathTracer.Resolve'") == 1);
     EXPECT(converged.validationErrors.empty());
+}
+
+TEST(PathTracer_CaptureSamplingIgnoresWarmup)
+{
+    // Different warm-ups, including one that has already converged, choose the same capture state.
+    for (const int warmup : {0, 9, 14})
+    {
+        Headless h({"pathtracer"});
+        EXPECT(h.runner->SetParameter("pathtracer.targetSamples", "12"));
+        for (int frame = 0; frame < warmup; ++frame)
+        {
+            EXPECT(h.Frame().validationErrors.empty());
+        }
+        EXPECT(h.runner->SetParameter("pathtracer.captureFrame", "37"));
+        EXPECT(h.runner->SetParameter("pathtracer.captureReset", "1"));
+        for (int frame = 0; frame < 3; ++frame)
+        {
+            h.scene->Update();
+            double reset = -1;
+            const auto result = h.runner->RenderFrame(
+                h.scene->Get(), h.camera, [&](air::renderer::FrameContext& context)
+                { reset = context.blackboard.GetValue(air::renderer::slots::kHistoryReset, -1); });
+            EXPECT(result.validationErrors.empty());
+            EXPECT(reset == (frame == 0 ? 1.0 : 0.0));
+            EXPECT(CountLines(result.commands, "DispatchRays") == 1);
+            auto status = h.runner->FindFeature("pathtracer")->GetStatus();
+            EXPECT(status["accumulatedSamples"].AsNumber() == (frame + 1) * 4);
+            EXPECT(status["nextSamplingFrameIndex"].AsNumber() == 38 + frame);
+        }
+        EXPECT(CountLines(h.Frame().commands, "DispatchRays") == 0);
+        // The request is consumed; asking again at the same index still restarts a converged image.
+        EXPECT(h.runner->SetParameter("pathtracer.captureReset", "1"));
+        EXPECT(CountLines(h.Frame().commands, "DispatchRays") == 1);
+        auto status = h.runner->FindFeature("pathtracer")->GetStatus();
+        EXPECT(status["accumulatedSamples"].AsNumber() == 4);
+        EXPECT(status["nextSamplingFrameIndex"].AsNumber() == 38);
+    }
+}
+
+TEST(PathTracer_CaptureRestartsRealtimeJitter)
+{
+    double firstX = 0, firstY = 0;
+    for (const int warmup : {0, 9, 14})
+    {
+        Headless h({"pathtracer"});
+        EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
+        for (int frame = 0; frame < warmup; ++frame)
+        {
+            EXPECT(h.Frame().validationErrors.empty());
+        }
+        EXPECT(h.runner->SetParameter("pathtracer.captureReset", "1"));
+        for (int frame = 0; frame < 2; ++frame)
+        {
+            h.scene->Update();
+            double x = 0, y = 0;
+            const auto result =
+                h.runner->RenderFrame(h.scene->Get(), h.camera,
+                                      [&](air::renderer::FrameContext& context)
+                                      {
+                                          x = context.blackboard.GetValue(air::renderer::slots::kJitterX);
+                                          y = context.blackboard.GetValue(air::renderer::slots::kJitterY);
+                                      });
+            EXPECT(result.validationErrors.empty());
+            if (warmup == 0 && frame == 0)
+            {
+                firstX = x;
+                firstY = y;
+            }
+            EXPECT(frame == 0 ? x == firstX && y == firstY : x != firstX || y != firstY);
+        }
+    }
+}
+
+TEST(PathTracer_AccumulationResetPreservesSamplingSequence)
+{
+    Headless h({});
+    air::pt::PathTracer tracer(*h.device, {.width = 64, .height = 32});
+    EXPECT(tracer.Initialize(std::filesystem::path(AIR_BUILD_SHADER_DIR) / "pathtracer"));
+    auto render = [&]
+    {
+        return h.runner->RenderFrame(h.scene->Get(), h.camera,
+                                     [&](air::renderer::FrameContext& context) {
+                                         tracer.AddPasses(context.graph, context.scene, context.camera,
+                                                          context.blackboard, context.sceneColor);
+                                     });
+    };
+    EXPECT(render().validationErrors.empty());
+    EXPECT(tracer.GetNextSamplingFrameIndex() == 1);
+    tracer.ResetAccumulation();
+    EXPECT(render().validationErrors.empty());
+    EXPECT(tracer.GetNextSamplingFrameIndex() == 2);
+    EXPECT(tracer.GetAccumulatedSamples() == 4);
+    tracer.ResetSampling(100);
+    EXPECT(tracer.GetAccumulatedSamples() == 0);
+    EXPECT(render().validationErrors.empty());
+    EXPECT(tracer.GetNextSamplingFrameIndex() == 101);
+    h.device->WaitIdle();
 }
 
 namespace
@@ -471,12 +587,27 @@ TEST(PathTracer_RealTimeCloudsMarchIntoMaps)
         EXPECT(result.validationErrors.empty());
         const std::string& graph = result.graphText;
         EXPECT((graph.find("Clouds.Shadow (Compute)") != std::string::npos) == (frame == 0));
+        const size_t light = graph.find("Clouds.Light (Compute)");
+        EXPECT((light != std::string::npos) == (frame == 0));
         const size_t sky = graph.find("Clouds.Sky (Compute)");
         const size_t march = graph.find("Clouds.March (Compute)");
         const size_t reconstruct = graph.find("Clouds.Reconstruct (Compute)");
         const size_t trace = graph.find("PathTracer.Trace");
-        EXPECT(sky != std::string::npos && march != std::string::npos && reconstruct != std::string::npos);
+        EXPECT((sky != std::string::npos) == (frame == 0));
+        EXPECT(march != std::string::npos && reconstruct != std::string::npos);
         EXPECT(reconstruct < trace && march < reconstruct);
+        EXPECT(frame > 0 || light < sky);
+        for (const char* volume : {"Clouds.LightVolume", "Clouds.LightBounce"})
+        {
+            const std::string read = std::string("read  ") + volume + " as SRVCompute";
+            if (sky != std::string::npos)
+            {
+                EXPECT(graph.find(read, sky) < march);
+            }
+            EXPECT(graph.find(read, march) < reconstruct);
+            EXPECT(graph.find(read, reconstruct) >= trace);
+        }
+        EXPECT(graph.find("read  Clouds.SkyMap", trace) != std::string::npos);
         EXPECT(graph.find("read  Clouds.Layer[" + std::to_string(frame % 2) + "] as SRVCompute", trace) !=
                std::string::npos);
         const std::string past = "read  Clouds.Layer[" + std::to_string((frame + 1) % 2) + "] as SRVCompute";
@@ -493,8 +624,468 @@ TEST(PathTracer_RealTimeCloudsMarchIntoMaps)
     EXPECT(h.runner->SetParameter("pathtracer.cloudWindStep", "10"));
     for (int frame = 0; frame < 2; ++frame)
     {
-        EXPECT(h.Frame().graphText.find("Clouds.Shadow (Compute)") != std::string::npos);
+        const auto moving = h.Frame();
+        EXPECT(moving.graphText.find("Clouds.Shadow (Compute)") != std::string::npos);
+        EXPECT(moving.graphText.find("Clouds.Sky (Compute)") != std::string::npos);
+        EXPECT(moving.graphText.find("Clouds.Light (Compute)") == std::string::npos);
     }
     EXPECT(h.runner->SetParameter("pathtracer.cloudWindStep", "0"));
     EXPECT(h.Frame().graphText.find("Clouds.Shadow (Compute)") == std::string::npos);
+}
+
+TEST(PathTracer_CloudMarchTracksMotionStrideAndDropsHistoryOnCuts)
+{
+    Headless h({"pathtracer"});
+    h.camera.verticalFov = 0.36f;
+    air::renderer::Clouds clouds;
+    clouds.enabled = true;
+    h.scene->SetClouds(clouds);
+    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
+    // At 64 x 32 stationary frames need 2 x 1 groups. At 2.5 pixels the moving grid
+    // has ceil(64/2.5) x ceil(32/2.5) rays and needs 4 x 2 workgroups.
+    EXPECT(h.runner->SetParameter("pathtracer.cloudWindStep", "0"));
+    auto check = [&](bool history, bool updateSky, bool neural = true, bool fineGrid = false, bool segments = false)
+    {
+        const auto result = h.Frame();
+        EXPECT(result.validationErrors.empty());
+        const auto& commands = result.commands;
+        const auto pass = std::find_if(commands.begin(), commands.end(), [](const std::string& command)
+                                       { return command.find("BeginEvent 'Clouds.March'") != std::string::npos; });
+        const auto dispatch = std::find_if(pass, commands.end(), [](const std::string& command)
+                                           { return command.find("Dispatch ") != std::string::npos; });
+        const char* groups = fineGrid ? "Dispatch 4x2x1" : "Dispatch 2x1x1";
+        EXPECT(dispatch != commands.end() && dispatch->find(groups) != std::string::npos);
+        EXPECT(CountLines(commands, "SetPipeline pipeline 'Clouds.March.Neural") == (neural ? 1u : 0u));
+        EXPECT(CountLines(commands, "SetPipeline pipeline 'Clouds.March.NeuralSegment") == (segments ? 1u : 0u));
+        const auto& graph = result.graphText;
+        EXPECT((graph.find("Clouds.Sky (Compute)") != std::string::npos) == updateSky);
+        const auto start = graph.find("Clouds.Reconstruct (Compute)");
+        const auto end = graph.find("PathTracer.Trace", start);
+        EXPECT(start != std::string::npos && end != std::string::npos);
+        EXPECT((graph.find("read  Clouds.Layer[", start) < end) == history);
+        EXPECT((graph.find("read  Clouds.LayerDepth[", start) < end) == history);
+    };
+    check(false, true);
+    check(true, false);
+    // Switching the lighting model must not blend the previous model's output.
+    EXPECT(h.runner->SetParameter("pathtracer.cloudNeuralSegments", "1"));
+    check(false, true, true, false, true);
+    check(true, false, true, false, true);
+    EXPECT(h.runner->SetParameter("pathtracer.cloudLightSamples", "9"));
+    check(false, true, false);
+    EXPECT(h.runner->SetParameter("pathtracer.cloudLightSamples", "8"));
+    check(false, true, true, false, true);
+    EXPECT(h.runner->SetParameter("pathtracer.cloudNeuralLight", "0"));
+    check(false, true, false);
+    check(true, false, false);
+    EXPECT(h.runner->SetParameter("pathtracer.cloudNeuralSegments", "0"));
+    EXPECT(h.runner->SetParameter("pathtracer.cloudNeuralLight", "1"));
+    check(false, true);
+    check(true, false);
+    // At this FOV a turn by 0.08 rad moves the image more than five pixels,
+    // but does not introduce any parallax. Both histories should survive.
+    h.camera.yaw += 0.08f;
+    check(true, false, true, true);
+    check(true, false, true, true);
+    EXPECT(h.runner->SetParameter("pathtracer.cloudMotionStride", "2.25"));
+    check(false, true);
+    h.camera.yaw += 0.08f;
+    check(true, false, true, true);
+    EXPECT(h.runner->SetParameter("pathtracer.cloudMotionStride", "4"));
+    check(false, true);
+    h.camera.yaw += 0.08f;
+    check(true, false);
+    check(true, false);
+    h.camera.yaw += 0.6f;
+    check(false, false);
+    check(true, false);
+    h.camera.position.y = clouds.bottom + 100.0f;
+    check(false, true);
+    check(true, false);
+    clouds.profile = air::renderer::CloudProfile::Maritime;
+    h.scene->SetClouds(clouds);
+    check(false, true);
+    check(true, false);
+    h.camera.position.x += 500.0f;
+    check(false, true);
+    EXPECT(h.runner->SetParameter("pathtracer.cloudLightSamples", "10"));
+    check(false, true, false);
+    EXPECT(h.runner->SetParameter("pathtracer.cloudLightSamples", "8"));
+    clouds.extinction = 0.005f;
+    h.scene->SetClouds(clouds);
+    check(false, true, false);
+    clouds.extinction = 0.05f;
+    clouds.profile = air::renderer::CloudProfile::Stratocumulus;
+    h.scene->SetClouds(clouds);
+    check(false, true, false);
+    check(true, true, false);
+    // A deck needs the moving grid and the depth history too. A fast cut
+    // must not carry the departing bank into the newly visible sky.
+    EXPECT(h.runner->SetParameter("pathtracer.cloudMotionStride", "2.5"));
+    check(false, true, false);
+    h.camera.position.x += 40.0f;
+    check(true, true, false, true);
+    h.camera.position.x += 150.0f;
+    check(false, true, false, true);
+    for (int i = 0; i < 7; ++i)
+        check(true, true, false, true);
+    check(true, true, false);
+    h.camera.yaw += 0.6f;
+    check(false, true, false, true);
+}
+
+TEST(PathTracer_CloudLightingFollowsDensityAndSun)
+{
+    Headless h({"pathtracer"});
+    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
+    air::renderer::Clouds clouds;
+    clouds.enabled = true;
+    clouds.top = clouds.bottom + 800.0f;
+    clouds.profile = air::renderer::CloudProfile::Maritime;
+    h.scene->SetClouds(clouds);
+    auto check = [&](bool bake, bool read)
+    {
+        const auto result = h.Frame();
+        EXPECT(result.validationErrors.empty());
+        EXPECT((result.graphText.find("Clouds.Light (Compute)") != std::string::npos) == bake);
+        EXPECT((result.graphText.find("read  Clouds.LightVolume") != std::string::npos) == read);
+    };
+    check(true, true);
+    h.camera.position.x += 130.0f;
+    check(false, true);
+    auto sky = h.scene->Desc().sky;
+    sky.physical = true;
+    sky.sunElevation = 13.0f;
+    h.scene->SetSky(sky);
+    check(true, true);
+    check(false, true);
+    ++clouds.seed;
+    h.scene->SetClouds(clouds);
+    check(true, true);
+    clouds.profile = air::renderer::CloudProfile::Stratocumulus;
+    h.scene->SetClouds(clouds);
+    check(false, false);
+    clouds.profile = air::renderer::CloudProfile::Cumulus;
+    h.scene->SetClouds(clouds);
+    check(true, true);
+}
+
+TEST(PathTracer_CloudMarchReachesPastTheSoftenedNearField)
+{
+    using namespace air::pt::gpu;
+    // A camera inside a translucent bank spends a lighting sample at every probe. The original fine grid
+    // ended while extinction was still reduced, exposing clear sky even with another bank at 1.2 km.
+    const air::u32 budget = air::pt::CloudMarchSettings{}.steps;
+    constexpr float first = 3.5f * 0.67f;
+    constexpr float growth = 0.022f * 0.67f * 0.67f;
+    float t = 0.0f;
+    bool reachedBank = false;
+    for (air::u32 i = 0; i < budget; ++i)
+    {
+        if (i == 3 * budget / 4)
+        {
+            EXPECT(t >= kCloudNearReach);
+        }
+        reachedBank |= t >= 1200.0f && t < 1400.0f;
+        const float fine = std::sqrt(first * first + 4.0f * growth * t) + growth;
+        const float step = CloudNearStep(fine, t, i, budget);
+        EXPECT(step >= fine && step <= 250.0f);
+        if (i < budget / 4)
+        {
+            EXPECT(step == fine);
+        }
+        t += step;
+    }
+    EXPECT(reachedBank);
+    EXPECT(CloudNearStep(8.0f, 2500.0f, budget - 1, budget) == 8.0f);
+    EXPECT(CloudNearStep(3.0f, 100.0f, 95, 512) == 3.0f);
+    EXPECT(CloudNearStep(3.0f, 100.0f, 7, 8) <= 250.0f);
+}
+
+// The moving layer's history (CloudMarchShared.h, docs/clouds/history.md): a thin edge that moved by a fraction of a
+// pixel keeps its history, however much the opacity it shows changed; newly exposed sky, a stale layer behind and an
+// invalid depth take this frame's march.
+TEST(PathTracer_CloudHistoryKeepsTheSameLayerAndDropsAStaleOne)
+{
+    using namespace air::pt::gpu;
+    // Transmittance now and in the history, the range of the nine rays around the pixel, the history's luminance and
+    // the luminance range of those rays (nits), and the depth mismatch.
+    struct Case
+    {
+        const char* name;
+        float now, then, lo, hi, luma, lumaLo, lumaHi, mismatch;
+    };
+    const Case thinEdge{"subpixel move of a thin edge", 0.55f, 0.25f, 0.08f, 0.96f, 900.0f, 40.0f, 2600.0f, 0.02f};
+    const Case uncertain{"translucent edge, uncertain depth", 0.82f, 0.88f, 0.30f, 0.98f, 400.0f, 30.0f, 900.0f, 0.6f};
+    const Case revealed{"newly exposed sky", 0.98f, 0.10f, 0.95f, 1.0f, 2400.0f, 30.0f, 80.0f, 0.02f};
+    const Case behind{"a layer behind the old one", 0.04f, 0.06f, 0.0f, 0.2f, 1500.0f, 1100.0f, 2000.0f, 0.55f};
+    const Case brighter{"light the rays no longer see", 0.05f, 0.05f, 0.0f, 0.1f, 5200.0f, 900.0f, 1400.0f, 0.01f};
+    auto conflict = [](const Case& c, float mismatch)
+    { return CloudHistoryConflict(c.now, c.then, c.lo, c.hi, c.luma, c.lumaLo, c.lumaHi, mismatch); };
+    // The test before: the change of opacity against the interpolated march rejected the thin edge outright.
+    EXPECT(CloudRamp(0.085f, 0.32f, std::abs(thinEdge.now - thinEdge.then)) > 0.9f);
+    EXPECT(conflict(thinEdge, thinEdge.mismatch) < 0.01f);
+    EXPECT(conflict(uncertain, uncertain.mismatch) < 0.01f);
+    for (const Case& c : {revealed, behind, brighter})
+    {
+        EXPECT(conflict(c, c.mismatch) > 0.99f);
+        EXPECT(CloudMovingRefresh(conflict(c, c.mismatch), 3.0f, 0.0f) > 0.99f);
+    }
+    // A depth never written or not finite matches nothing, even where the opacity agrees.
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    for (float invalid : {0.0f, -1.0f, nan, inf})
+    {
+        EXPECT(CloudDepthMismatch(invalid, 3000.0f) >= 1e30f);
+        EXPECT(conflict(uncertain, CloudDepthMismatch(invalid, 3000.0f)) == 1.0f);
+    }
+    EXPECT(std::abs(CloudDepthMismatch(3100.0f, 3000.0f) - 100.0f / 3040.0f) < 1e-6f);
+    // The same layer keeps a share of its history under large projected motion, more of it between the rays
+    // than on them; parallax across many blocks takes the march.
+    float last = 0.0f;
+    for (float parallax : {0.5f, 1.5f, 3.0f, 5.0f, 8.0f, 16.0f, 32.0f})
+    {
+        const float between = CloudMovingRefresh(conflict(thinEdge, thinEdge.mismatch), parallax, 0.0f);
+        const float onRay = CloudMovingRefresh(conflict(thinEdge, thinEdge.mismatch), parallax, 1.0f);
+        EXPECT(between >= last && between < onRay + 1e-6f);
+        EXPECT(parallax > 10.0f || between <= 0.41f);
+        last = between;
+    }
+    EXPECT(last == 1.0f);
+    EXPECT(CloudMovingRefresh(0.0f, 8.0f, 0.0f) < 0.45f);
+}
+
+// Where a near cloud moved on, the pixel sees past it to a depth near the horizon, without parallax, while its
+// history still holds the cloud (CloudMovingReplace): that history conflicts with the clear rays around it and takes
+// the march, or it trails behind the cloud as specks. The same layer keeps the still camera's share below a tenth of
+// a pixel of parallax and the moving refresh from half a pixel; a turn's interleaved rays keep the stationary tests.
+TEST(PathTracer_CloudConflictTakesTheMarchWithoutParallax)
+{
+    using namespace air::pt::gpu;
+    // The fringe of the near cloud in the history; clear rays around the pixel now, at the same depth.
+    const float movedOn = CloudHistoryConflict(0.99f, 0.55f, 0.97f, 1.0f, 900.0f, 0.0f, 40.0f, 0.02f);
+    EXPECT(movedOn > 0.99f);
+    const float stationary = 0.18f; // what a still camera's tests take of the march for that change of opacity
+    for (float parallax : {0.0f, 0.02f, 0.1f, 0.3f, 0.5f, 3.0f})
+    {
+        EXPECT(CloudMovingReplace(stationary, movedOn, parallax, 0.0f, 0.0f) > 0.99f);
+        const float same = CloudMovingReplace(stationary, 0.0f, parallax, 0.0f, 0.0f);
+        EXPECT(parallax > 0.1f || std::abs(same - stationary) < 1e-6f);
+        EXPECT(parallax < 0.5f || std::abs(same - CloudMovingRefresh(0.0f, parallax, 0.0f)) < 1e-6f);
+    }
+    EXPECT(std::abs(CloudMovingReplace(stationary, movedOn, 0.0f, 0.0f, 1.0f) - stationary) < 1e-6f);
+}
+
+// A moving pixel's light comes from the distances its rays cross (CloudMarchShared.h): from one distance it has no
+// spread and the layer follows it there; from two, translation moves the parts apart by the difference of their
+// parallaxes, and the layer follows the nearer part, which it carries furthest.
+TEST(PathTracer_CloudDepthSpreadFollowsTheNearerLight)
+{
+    using namespace air::pt::gpu;
+    // The opacity-weighted means of 1 / distance and 1 / distance^2 the march writes (Clouds.MarchedDepth), of light
+    // from the distances `t` with the weights `w`.
+    struct Moments
+    {
+        float m1 = 0.0f;
+        float m2 = 0.0f;
+    };
+    auto moments = [](std::initializer_list<std::pair<float, float>> parts)
+    {
+        Moments m;
+        float weights = 0.0f;
+        for (const auto& [t, w] : parts)
+        {
+            weights += w;
+            m.m1 += w / t;
+            m.m2 += w / (t * t);
+        }
+        m.m1 /= weights;
+        m.m2 /= weights;
+        return m;
+    };
+    for (float t : {300.0f, 3000.0f, 30000.0f})
+    {
+        const Moments one = moments({{t, 0.7f}});
+        EXPECT(CloudDepthSpread(one.m1, one.m2) < 1e-3f);
+        EXPECT(std::abs(CloudFrontDepth(one.m1, one.m2) - t) < 1e-3f * t);
+    }
+    // Light from 2 and 6 km in equal parts: a harmonic mean of 3 km, whose parallax the parts' parallaxes (1.5 and
+    // 0.5 times it) leave by half on either side. The layer follows the nearer part.
+    const Moments two = moments({{2000.0f, 0.5f}, {6000.0f, 0.5f}});
+    EXPECT(std::abs(1.0f / two.m1 - 3000.0f) < 1.0f);
+    EXPECT(std::abs(CloudDepthSpread(two.m1, two.m2) - 0.5f) < 1e-3f);
+    EXPECT(std::abs(CloudFrontDepth(two.m1, two.m2) - 2000.0f) < 2.0f);
+    // The further apart the parts, the more the light spreads and the nearer the layer lies to the camera.
+    float spread = 0.0f;
+    float front = 1e30f;
+    for (float far : {2500.0f, 4000.0f, 8000.0f, 20000.0f})
+    {
+        const Moments m = moments({{2000.0f, 0.6f}, {far, 0.4f}});
+        EXPECT(CloudDepthSpread(m.m1, m.m2) > spread);
+        EXPECT(CloudFrontDepth(m.m1, m.m2) < 1.0f / m.m1 && CloudFrontDepth(m.m1, m.m2) < front);
+        spread = CloudDepthSpread(m.m1, m.m2);
+        front = CloudFrontDepth(m.m1, m.m2);
+    }
+    // The wind carries the detail half its step past the base the history follows, and lifts it a quarter of it.
+    const air::hlsl::float3 slip = CloudDetailSlip(air::hlsl::float3(6.0f, 0.0f, -8.0f));
+    EXPECT(std::abs(slip.x - 3.0f) < 1e-6f && std::abs(slip.y - 2.5f) < 1e-6f && std::abs(slip.z + 4.0f) < 1e-6f);
+}
+
+// A history that drifts from its light each frame trails it (CloudDriftRefresh): the share of the march it takes
+// keeps that trail at kCloudDriftBound pixels however fast the drift, from translation across a spread of depths
+// and from the wind's slip alike; a breeze's slip of a twentieth of a pixel or less keeps the history whole.
+TEST(PathTracer_CloudDriftRefreshBoundsTheTrail)
+{
+    using namespace air::pt::gpu;
+    EXPECT(CloudDriftRefresh(0.0f, 0.0f) == 0.0f);
+    EXPECT(CloudDriftRefresh(0.0f, 0.05f) == 0.0f);
+    EXPECT(std::abs(CloudDriftRefresh(kCloudDriftBound, 0.0f) - 0.5f) < 1e-6f);
+    EXPECT(std::abs(CloudDriftRefresh(0.0f, kCloudDriftBound + 0.05f) - 0.5f) < 1e-6f);
+    EXPECT(std::abs(CloudDriftRefresh(0.3f, 0.45f) - CloudDriftRefresh(0.5f, 0.05f)) < 1e-6f);
+    float last = 0.0f;
+    for (float drift : {0.02f, 0.1f, 0.3f, 1.0f, 4.0f, 20.0f})
+    {
+        const float refresh = CloudDriftRefresh(drift, 0.0f);
+        EXPECT(refresh > last && CloudDriftRefresh(drift, 0.3f) > refresh);
+        last = refresh;
+        // The trail of a history taking that share of a march without it, frame after frame.
+        float trail = 0.0f;
+        for (int frame = 0; frame < 400; ++frame)
+        {
+            trail = (1.0f - refresh) * (trail + drift);
+        }
+        EXPECT(std::abs(trail - kCloudDriftBound) < 1e-3f);
+    }
+    EXPECT(last > 0.99f);
+}
+
+// The clouds' motion vectors follow the layer back along the camera's motion and the wind's step, as the
+// reconstruction finds their history (CloudPreviousPixel in Integrator.hlsli, Clouds.Reconstruct): flying,
+// strafing and panning, a point of the layer projects where it was in the frame before.
+TEST(PathTracer_CloudMotionFollowsTheWindAndTheCamera)
+{
+    using cloudmotion::CameraProject;
+    using cloudmotion::CameraRayDirection;
+    using namespace air::hlsl;
+    auto camera = [](float3 eye, float3 forward)
+    {
+        forward = normalize(forward);
+        const float3 right = normalize(cross(forward, float3(0.0f, 1.0f, 0.0f)));
+        const float3 up = cross(right, forward);
+        air::pt::gpu::CameraData c{};
+        c.position = float4(eye.x, eye.y, eye.z, std::tan(0.5f * 1.0472f));
+        c.forward = float4(forward.x, forward.y, forward.z, 1280.0f / 720.0f);
+        c.right = float4(right.x, right.y, right.z, 0.0f);
+        c.up = float4(up.x, up.y, up.z, 0.0f);
+        return c;
+    };
+    const float2 size(1280.0f, 720.0f);
+    const float3 eye(0.0f, 2000.0f, 0.0f);
+    const float3 view(0.0f, 0.02f, -1.0f);
+    struct Motion
+    {
+        const char* name;
+        float3 eye;
+        float3 forward;
+        float3 wind;
+    };
+    const Motion motions[] = {
+        {"fly", eye + float3(0.0f, 0.0f, -8.0f), view, float3(0.0f, 0.0f, 0.0f)},
+        {"strafe", eye + float3(8.0f, 0.0f, 0.0f), view, float3(0.0f, 0.0f, 0.0f)},
+        {"pan", eye, float3(0.035f, 0.02f, -1.0f), float3(0.0f, 0.0f, 0.0f)},
+        {"wind", eye, view, float3(20.0f, 0.0f, -6.0f)},
+        {"fly in the wind", eye + float3(0.0f, 0.0f, -8.0f), view, float3(20.0f, 0.0f, -6.0f)},
+    };
+    const auto before = camera(eye, view);
+    for (const Motion& m : motions)
+    {
+        const auto now = camera(m.eye, m.forward);
+        for (float2 pixel : {float2(640.5f, 360.5f), float2(1100.5f, 500.5f), float2(150.5f, 120.5f)})
+        {
+            // A point of the layer 4 km away along this pixel's ray, and where the wind had it a frame before.
+            const float3 d = CameraRayDirection(now, pixel, size);
+            const float depth = 4000.0f;
+            const float3 point = m.eye + d * depth;
+            const float2 truth = CameraProject(before, point - m.wind, 1.0f, size);
+            const float3 p = cloudmotion::Xyz(now.position) + d * depth - float3(m.wind.x, 0.0f, m.wind.z);
+            const float2 previous = CameraProject(before, p, 1.0f, size);
+            EXPECT(length(previous - truth) < 2e-3f);
+            // Without the wind's step the vector misses the history by the step's projection.
+            const float2 still = CameraProject(before, point, 1.0f, size);
+            EXPECT(length(m.wind) == 0.0f || length(still - truth) > 1.0f);
+        }
+    }
+}
+
+// The layer's history through a flight (Null backend): it survives a turn, translation, its start and stop, and
+// wind steps that wrap the clouds' tile; a cut, a reset of the scene and a change of its stride drop it.
+TEST(PathTracer_CloudHistoryFollowsMotionAndWindAndDropsOnCuts)
+{
+    Headless h({"pathtracer", "tonemap"});
+    air::renderer::Clouds clouds;
+    clouds.enabled = true;
+    h.scene->SetClouds(clouds);
+    h.camera.position = {0.0f, 2000.0f, 0.0f};
+    h.camera.pitch = 0.02f;
+    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
+    EXPECT(h.runner->SetParameter("pathtracer.cloudWindStep", "0"));
+    // history: the reconstruction reads the layer and depth of the frame before; moving: the march runs on the moving
+    // grid (ceil(64 / 2.5) x ceil(32 / 2.5) rays, 4 x 2 groups) instead of one ray per 4 x 4 block (2 x 1 groups).
+    auto check = [&](bool history, bool moving)
+    {
+        const auto result = h.Frame();
+        EXPECT(result.validationErrors.empty());
+        const auto& commands = result.commands;
+        const auto pass = std::find_if(commands.begin(), commands.end(), [](const std::string& command)
+                                       { return command.find("BeginEvent 'Clouds.March'") != std::string::npos; });
+        const auto dispatch = std::find_if(pass, commands.end(), [](const std::string& command)
+                                           { return command.find("Dispatch ") != std::string::npos; });
+        EXPECT(dispatch != commands.end() &&
+               dispatch->find(moving ? "Dispatch 4x2x1" : "Dispatch 2x1x1") != std::string::npos);
+        const auto& graph = result.graphText;
+        const auto start = graph.find("Clouds.Reconstruct (Compute)");
+        const auto end = graph.find("PathTracer.Trace", start);
+        EXPECT(start != std::string::npos && end != std::string::npos);
+        EXPECT((graph.find("read  Clouds.Layer[", start) < end) == history);
+        EXPECT((graph.find("read  Clouds.LayerDepth[", start) < end) == history);
+    };
+    check(false, false); // start
+    check(true, false);  // still
+    // Flying forward 8 m a frame below the layer, and strafing: translation keeps the history on the moving grid.
+    for (int frame = 0; frame < 4; ++frame)
+    {
+        h.camera.position.z -= 8.0f;
+        check(true, true);
+    }
+    h.camera.position.x += 8.0f;
+    check(true, true);
+    // A fast pan, more than five pixels a frame at this size.
+    h.camera.yaw += 0.08f;
+    check(true, true);
+    // The stop: the grid stays in motion through seven still frames, then returns to the Bayer pattern.
+    for (int frame = 0; frame < 7; ++frame)
+    {
+        check(true, true);
+    }
+    check(true, false);
+    // Wind steps across the wrap of the clouds' tile keep the history: at 12 m/s the base offset reaches half the
+    // 25.6 km tile after 1066.7 s, and a step of 10 s carries it 120 m, not a tile.
+    EXPECT(h.runner->SetParameter("pathtracer.cloudTime", "1060"));
+    check(true, false);
+    EXPECT(h.runner->SetParameter("pathtracer.cloudWindStep", "10"));
+    for (int frame = 0; frame < 3; ++frame)
+    {
+        check(true, false);
+    }
+    EXPECT(h.runner->SetParameter("pathtracer.cloudWindStep", "0"));
+    check(true, false);
+    // A cut: a jump of 400 m.
+    h.camera.position.x += 400.0f;
+    check(false, true);
+    check(true, true);
+    // A reset of the scene also restarts the grid.
+    ++clouds.seed;
+    h.scene->SetClouds(clouds);
+    check(false, false);
+    check(true, false);
 }

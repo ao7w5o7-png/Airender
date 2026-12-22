@@ -11,24 +11,44 @@
 #include "air/renderer/shader/SkyShared.h"
 
 // Radiance of the sky (without the sun's disc) towards `direction`, bilinear between texel centres.
-float3 SkyRadiance(SkyData sky, float3 direction)
+float3 SkyLayerRadiance(float2 uv, uint width, uint height, uint offset)
 {
-    if (sky.width == 0u)
-    {
-        return sky.uniformRadiance;
-    }
-    float2 uv = SkyTableUv(direction, sky.sunDirection);
-    float x = clamp(uv.x * float(sky.width) - 0.5f, 0.0f, float(sky.width - 1u));
-    float y = clamp(uv.y * float(sky.height) - 0.5f, 0.0f, float(sky.height - 1u));
-    uint x0 = min(uint(x), sky.width - 2u);
-    uint y0 = min(uint(y), sky.height - 2u);
+    float x = clamp(uv.x * float(width) - 0.5f, 0.0f, float(width - 1u));
+    float y = clamp(uv.y * float(height) - 0.5f, 0.0f, float(height - 1u));
+    uint x0 = min(uint(x), width - 2u);
+    uint y0 = min(uint(y), height - 2u);
     float fx = x - float(x0);
     float fy = y - float(y0);
-    uint row0 = y0 * sky.width;
-    uint row1 = row0 + sky.width;
+    uint row0 = offset + y0 * width;
+    uint row1 = row0 + width;
     float3 bottom = lerp(SkyTableLoad(row0 + x0), SkyTableLoad(row0 + x0 + 1u), fx);
     float3 top = lerp(SkyTableLoad(row1 + x0), SkyTableLoad(row1 + x0 + 1u), fx);
     return lerp(bottom, top, fy);
+}
+
+float3 SkyRadiance(SkyData sky, float3 direction)
+{
+    if (sky.width == 0u)
+        return sky.uniformRadiance;
+    return SkyLayerRadiance(SkyTableUv(direction, sky.sunDirection), sky.width, sky.height, 0u);
+}
+
+// Keep the actual angle to the sun on both sides of the horizon. Interpolate
+// in physical height, including the interval from the scene to the first layer.
+float3 CameraSkyRadiance(SkyData sky, float3 direction, float height)
+{
+    if (sky.width == 0u || height <= 0.0f)
+        return SkyRadiance(sky, direction);
+    float2 uv = SkyTableUv(direction, sky.sunDirection);
+    float h = min(height / kCameraSkyStep, float(kCameraSkyLayers * kCameraSkyLayers));
+    uint layer = min(uint(sqrt(h)), kCameraSkyLayers - 1u);
+    float blend = saturate((h - float(layer * layer)) / float(2u * layer + 1u));
+    uint stride = kCameraSkyWidth * kCameraSkyHeight;
+    uint upper = sky.width * sky.height + layer * stride;
+    float3 lo = layer == 0u ? SkyLayerRadiance(uv, sky.width, sky.height, 0u)
+                            : SkyLayerRadiance(uv, kCameraSkyWidth, kCameraSkyHeight, upper - stride);
+    float3 hi = SkyLayerRadiance(uv, kCameraSkyWidth, kCameraSkyHeight, upper);
+    return lerp(lo, hi, blend);
 }
 
 // The air between a viewer in the scene and what it sees at `distance` along `direction`: the light

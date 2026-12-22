@@ -593,7 +593,7 @@ SkyTable BuildSkyTable(const Sky& sky, float3 uniform)
         return table;
     }
 
-    const Atmosphere atmosphere = MakeAtmosphere(sky);
+    Atmosphere atmosphere = MakeAtmosphere(sky);
     Tables tables;
     tables.atmosphere = &atmosphere;
     BuildTables(tables);
@@ -602,32 +602,47 @@ SkyTable BuildSkyTable(const Sky& sky, float3 uniform)
     const double sunElevation = double(sky.sunElevation) * kPi / 180.0;
     const double sunY = std::sin(sunElevation);
     const double sunZ = std::cos(sunElevation);
-    table.radiance.resize(size_t(kSkyWidth) * kSkyHeight * 3);
-    ParallelFor(int(kSkyHeight),
-                [&](int y)
+    constexpr size_t groundTexels = size_t(kSkyWidth) * kSkyHeight;
+    constexpr size_t layerTexels = size_t(gpu::kCameraSkyWidth) * gpu::kCameraSkyHeight;
+    table.radiance.resize((groundTexels + layerTexels * gpu::kCameraSkyLayers) * 3);
+    const auto fillSky = [&](u32 width, u32 height, size_t offset)
+    {
+        ParallelFor(int(height), [&](int y)
+        {
+            const double v = (y + 0.5) / height;
+            const double w = 2.0 * v - 1.0;
+            const double elevation = (w < 0.0 ? -1.0 : 1.0) * 0.5 * kPi * w * w;
+            for (u32 x = 0; x < width; ++x)
+            {
+                const double u = (x + 0.5) / width;
+                const double phi = kPi * u * u;
+                const double dx = std::cos(elevation) * std::sin(phi);
+                const double dy = std::sin(elevation);
+                const double dz = std::cos(elevation) * std::cos(phi);
+                Spectrum radiance = SkySpectrum(tables, dx, dy, dz, 0.0, sunY, sunZ);
+                for (int b = 0; b < kBins; ++b)
                 {
-                    const double v = (y + 0.5) / kSkyHeight;
-                    const double w = 2.0 * v - 1.0;
-                    const double elevation = (w < 0.0 ? -1.0 : 1.0) * 0.5 * kPi * w * w;
-                    for (u32 x = 0; x < kSkyWidth; ++x)
-                    {
-                        const double u = (x + 0.5) / kSkyWidth;
-                        const double phi = kPi * u * u;
-                        const double dx = std::cos(elevation) * std::sin(phi);
-                        const double dy = std::sin(elevation);
-                        const double dz = std::cos(elevation) * std::cos(phi);
-                        Spectrum radiance = SkySpectrum(tables, dx, dy, dz, 0.0, sunY, sunZ);
-                        for (int b = 0; b < kBins; ++b)
-                        {
-                            radiance[b] *= atmosphere.solar[b];
-                        }
-                        const float3 rgb = ToRgb(atmosphere, radiance);
-                        const size_t texel = (size_t(y) * kSkyWidth + x) * 3;
-                        table.radiance[texel] = rgb.x;
-                        table.radiance[texel + 1] = rgb.y;
-                        table.radiance[texel + 2] = rgb.z;
-                    }
-                });
+                    radiance[b] *= atmosphere.solar[b];
+                }
+                const float3 rgb = ToRgb(atmosphere, radiance);
+                const size_t texel = (offset + size_t(y) * width + x) * 3;
+                table.radiance[texel] = rgb.x;
+                table.radiance[texel + 1] = rgb.y;
+                table.radiance[texel + 2] = rgb.z;
+            }
+        });
+    };
+    fillSky(kSkyWidth, kSkyHeight, 0);
+    // The transmittance and multiple-scattering tables already span the
+    // atmosphere. Only the origin of the spectral view integral moves.
+    const double sceneRadius = atmosphere.viewRadius;
+    for (u32 layer = 1; layer <= gpu::kCameraSkyLayers; ++layer)
+    {
+        atmosphere.viewRadius = std::min(sceneRadius + double(gpu::kCameraSkyStep) * layer * layer,
+                                         atmosphere.top - 1.0);
+        fillSky(gpu::kCameraSkyWidth, gpu::kCameraSkyHeight, groundTexels + (layer - 1) * layerTexels);
+    }
+    atmosphere.viewRadius = sceneRadius;
     table.data.width = kSkyWidth;
     table.data.height = kSkyHeight;
     // The upper hemisphere's mean: texels weighed by their solid angle (elevation (pi / 2) w^2, w = 2 v - 1; azimuth

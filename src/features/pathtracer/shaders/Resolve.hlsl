@@ -20,16 +20,10 @@ float FogGridSample(FogMedium m, float3 uvw)
 
 #include "air/renderer/shader/FogLookup.hlsli"
 
-// The froxels' light and transmittance in front of the pixel (FroxelFogShared.h): at its depth between the slices'
-// boundaries, and beyond the froxels the layer's in closed form, lit as the column's farthest froxels are.
-float4 FogInFront(FrameData f, uint2 pixel)
+// The fog's light and transmittance to a view depth, including the layer beyond the grid.
+float4 FogAtDepth(FroxelFrame fr, float2 uv, float depth, float eyeY, float directionY, float perDepth)
 {
-    ByteAddressBuffer data = ResourceDescriptorHeap[g.fogData];
-    FroxelFrame fr = data.Load<FroxelFrame>(g.fogOffset);
-    Texture2D<float> viewDepth = ResourceDescriptorHeap[g.fogDepth];
     Texture3D<float4> fog = ResourceDescriptorHeap[g.fog];
-    float depth = viewDepth[pixel];
-    float2 uv = (float2(pixel) + 0.5f) / (float2(fr.gridX, fr.gridY) * float(fr.tile));
     float slice = float(fr.gridZ) * log(min(depth, fr.farDepth) / fr.nearDepth + 1.0f) / log(fr.depthRatio);
     float4 v = fog.SampleLevel(gLinearClamp, float3(uv, (max(slice, 1.0f) - 0.5f) / float(fr.gridZ)), 0.0f);
     if (slice < 1.0f)
@@ -41,16 +35,57 @@ float4 FogInFront(FrameData f, uint2 pixel)
         StructuredBuffer<FogMedium> media = ResourceDescriptorHeap[fr.mediaTable];
         FogMedium layer = media[0];
         Texture2D<float4> far = ResourceDescriptorHeap[g.fogFar];
-        float3 direction = CameraRayDirection(f.camera, float2(pixel) + 0.5f + f.jitter, float2(f.width, f.height));
-        float perDepth = 1.0f / max(dot(direction, f.camera.forward.xyz), 1e-4f);
-        float y = f.camera.position.y + direction.y * fr.farDepth * perDepth;
+        float y = eyeY + directionY * fr.farDepth * perDepth;
         float length = depth >= 65000.0f ? 1e30f : (depth - fr.farDepth) * perDepth;
-        float beyond = exp(-FogLayerOpticalDepth(layer, y, direction.y, length));
+        float beyond = exp(-FogLayerOpticalDepth(layer, y, directionY, length));
         float3 farLight = far.SampleLevel(gLinearClamp, uv, 0.0f).rgb;
         v.rgb += v.a * farLight * (1.0f - beyond);
         v.a *= beyond;
     }
     return v;
+}
+
+float4 FogInFront(FrameData f, uint2 pixel)
+{
+    ByteAddressBuffer data = ResourceDescriptorHeap[g.fogData];
+    FroxelFrame fr = data.Load<FroxelFrame>(g.fogOffset);
+    Texture2D<float> viewDepth = ResourceDescriptorHeap[g.fogDepth];
+    float depth = viewDepth[pixel];
+    float2 uv = (float2(pixel) + 0.5f) / (float2(fr.gridX, fr.gridY) * float(fr.tile));
+    float2 size = float2(f.width, f.height);
+    float2 samplePixel = float2(pixel) + 0.5f + f.jitter;
+    float3 direction = CameraRayDirection(f.camera, samplePixel, size);
+    float cosine = max(dot(direction, f.camera.forward.xyz), 1e-4f);
+    float perDepth = rcp(cosine);
+
+    // Match the jittered cloud layer already in the colour. CloudGuideDepth can substitute
+    // the unfiltered cloud distance for the sky in the denoiser guide, but the sky behind
+    // that layer still sees the full fog column.
+    float4 cloud = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    float cloudDepth = 0.0f;
+    if (f.fogSunLayer != 0u && (f.flags & kFlagCloudMaps) != 0u && (f.flags & kFlagGlobalJitter) != 0u)
+    {
+        Texture2D<float4> layer = ResourceDescriptorHeap[f.cloudLayer];
+        Texture2D<float> front = ResourceDescriptorHeap[f.cloudDepth];
+        if (f.cloudDepthGuide != 0u && abs(depth - front[pixel] * cosine) <= 1e-6f * depth && layer[pixel].a < 0.5f)
+        {
+            depth = 65504.0f;
+        }
+        cloudDepth = front.SampleLevel(gLinearClamp, samplePixel / size, 0.0f) * cosine;
+        if (depth >= 65000.0f || cloudDepth < depth)
+        {
+            cloud = layer.SampleLevel(gLinearClamp, samplePixel / size, 0.0f);
+        }
+    }
+    float4 fog = FogAtDepth(fr, uv, depth, f.camera.position.y, direction.y, perDepth);
+    if (cloud.a < 1.0f)
+    {
+        float4 nearFog = FogAtDepth(fr, uv, cloudDepth, f.camera.position.y, direction.y, perDepth);
+        // The input already contains cloud.rgb + cloud.a * background. Replace just the
+        // cloud's share of the fog and its attenuation. The cloud radiance is premultiplied.
+        fog.rgb = lerp(nearFog.rgb, fog.rgb, cloud.a) + (nearFog.a - fog.a) * (cloud.rgb * f.exposure);
+    }
+    return fog;
 }
 
 float3 SrgbToLinear(float3 c)

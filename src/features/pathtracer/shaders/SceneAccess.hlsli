@@ -358,11 +358,7 @@ float4 AerialMultipleSample(SkyData sky, float3 uvw)
     return table.SampleLevel(gLinearClamp, uvw, 0.0f);
 }
 
-float CloudBaseSample(CloudData c, float3 uvw)
-{
-    Texture3D<float> base = ResourceDescriptorHeap[c.baseTexture];
-    return base.SampleLevel(gLinearWrap, uvw, 0.0f);
-}
+#include "CloudBase.hlsli"
 
 float CloudDetailSample(CloudData c, float3 uvw)
 {
@@ -373,7 +369,8 @@ float CloudDetailSample(CloudData c, float3 uvw)
 float CloudMajorantLoad(CloudData c, uint cell)
 {
     StructuredBuffer<float> majorants = ResourceDescriptorHeap[c.majorants];
-    return majorants[cell];
+    // Negative entries encode empty radii for the real-time march.
+    return max(majorants[cell], 0.0f);
 }
 
 float CloudShadowSample(CloudData c, float2 uv)

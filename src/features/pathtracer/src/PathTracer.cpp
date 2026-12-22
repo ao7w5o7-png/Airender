@@ -416,6 +416,18 @@ void PathTracer::ResetAccumulation()
     mAccumulatedSamples = 0;
 }
 
+void PathTracer::ResetSampling(u32 firstFrameIndex)
+{
+    ResetAccumulation();
+    mSamplingFrameIndex = firstFrameIndex;
+    mLastCamera.reset(); // the next frame publishes a history reset to temporal consumers
+}
+
+bool PathTracer::UsesCloudNeuralSegments() const
+{
+    return mUsedCloudMarch && mCloudMarcher && mCloudMarcher->UsedNeuralSegments();
+}
+
 void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& scene, const renderer::Camera& camera,
                            renderer::Blackboard& blackboard, rdg::TextureRef output)
 {
@@ -805,7 +817,7 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     }
     else if (!mSettings.accumulate)
     {
-        const u32 phase = u32(mFrameIndex % std::max(mSettings.jitterPhases, 1u)) + 1;
+        const u32 phase = u32(mSamplingFrameIndex % std::max(mSettings.jitterPhases, 1u)) + 1;
         frame.jitter = {Halton(phase, 2) - 0.5f, Halton(phase, 3) - 0.5f};
     }
     else if (march || raster)
@@ -816,7 +828,7 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     }
     blackboard.SetValue(slots::kJitterX, frame.jitter.x);
     blackboard.SetValue(slots::kJitterY, frame.jitter.y);
-    frame.frameIndex = mFrameIndex++;
+    frame.frameIndex = mSamplingFrameIndex++;
     // The first surface's light split by lobe, for a denoiser of the surfaces (real time): in the lit view, and
     // in the views of the GI's lobes, whose light the signals then carry for the denoiser to show it denoised
     // (slots::kSignalView; accumulating, the views converge themselves).
@@ -905,6 +917,10 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     }
     frame.cloudLayer = air::gpu::kInvalidIndex;
     frame.cloudDepth = air::gpu::kInvalidIndex;
+    // With the sky's depth in its guide, Ray Reconstruction's history of the clouds trailed in flight as if they lay
+    // at infinity, whatever their motion vectors said (measured: docs/clouds/history.md). Give it the clouds' depth
+    // where they cover the sky; the other denoisers keep the sky's.
+    frame.cloudDepthGuide = cloudMarch && mSettings.rayReconstruction ? 1u : 0u;
     if (cloudMarch && spp > 0)
     {
         mCloudMarcher->BeginFrame(scene, mSettings.width, mSettings.height, !historyInvalid, frame);
@@ -912,7 +928,8 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
 
     PrimaryRaster::Output rasterOutput;
     Grass::Output grassOutput;
-    const u32 slot = frame.frameIndex % mFrameRingSize;
+    // Sampling may restart while earlier GPU frames are still using the upload ring.
+    const u32 slot = mFrameIndex++ % mFrameRingSize;
     frame.grass = {};
     if (raster)
     {
@@ -1766,6 +1783,10 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
             {
                 b.Read(fogOut.fog, Access::SRVCompute);
                 b.Read(fogOut.far, Access::SRVCompute);
+                if (cloudMarch && frame.fogSunLayer != 0u && (frame.flags & gpu::kFlagGlobalJitter) != 0u)
+                {
+                    mCloudMarcher->DeclareReads(b);
+                }
                 if (fogTransmittance.IsValid())
                 {
                     b.Write(fogTransmittance, Access::UAVCompute);

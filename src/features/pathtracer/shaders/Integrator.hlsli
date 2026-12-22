@@ -1018,6 +1018,46 @@ struct Escape
     bool surface;
 };
 
+#ifndef __cplusplus
+// A sky miss normally reprojects at infinity. For the upscaler, let a cloud carry its own
+// translation and its wind (where Clouds.Reconstruct finds its history), retaining the sky
+// vector in the holes. A translucent fringe moves with its cloud: the sky behind it has no
+// detail a cloud's vector could misplace.
+float2 CloudPreviousPixel(FrameData f, uint2 pixel, float3 direction, float2 size, float2 previous)
+{
+    if ((f.flags & kFlagCloudMaps) != 0u)
+    {
+        Texture2D<float4> layer = ResourceDescriptorHeap[f.cloudLayer];
+        Texture2D<float> depth = ResourceDescriptorHeap[f.cloudDepth];
+        float opacity = 1.0f - layer[pixel].a;
+        float3 p = Xyz(f.camera.position) + direction * depth[pixel] - float3(f.cloudWindX, 0.0f, f.cloudWindZ);
+        if (dot(p - Xyz(f.previousCamera.position), Xyz(f.previousCamera.forward)) > 0.01f)
+        {
+            float2 cloud = CameraProject(f.previousCamera, p, 1.0f, size);
+            previous = lerp(previous, cloud, smoothstep(0.01f, 0.12f, opacity));
+        }
+    }
+    return previous;
+}
+
+// The view depth guide of a sky miss: with FrameData::cloudDepthGuide the clouds' where they hide
+// most of the sky, so that a denoiser which reprojects its history by depth moves them as their
+// motion vectors do (CloudPreviousPixel). Others keep the sky's.
+float CloudGuideDepth(FrameData f, uint2 pixel, float3 direction, float sky)
+{
+    if ((f.flags & kFlagCloudMaps) != 0u && f.cloudDepthGuide != 0u)
+    {
+        Texture2D<float4> layer = ResourceDescriptorHeap[f.cloudLayer];
+        Texture2D<float> depth = ResourceDescriptorHeap[f.cloudDepth];
+        if (layer[pixel].a < 0.5f)
+        {
+            return min(depth[pixel] * dot(direction, Xyz(f.camera.forward)), sky);
+        }
+    }
+    return sky;
+}
+#endif
+
 // With the real-time clouds' maps (kFlagCloudMaps) a camera ray (`camera`) sees the sky alone: the clouds
 // over it come from FrameData::cloudLayer (TracePixel). Any other ray takes them from the sky map.
 Escape EscapeRadianceClear(IntegratorParams params, float3 origin, float3 direction, float tMax, bool camera,
@@ -1037,7 +1077,8 @@ Escape EscapeRadianceClear(IntegratorParams params, float3 origin, float3 direct
             {
                 escape.sun = params.sky.sunRadiance;
             }
-            escape.rest = SkyRadiance(params.sky, direction);
+            escape.rest = camera ? CameraSkyRadiance(params.sky, direction, origin.y)
+                                 : SkyRadiance(params.sky, direction);
             if (!camera)
             {
                 float4 clouds = CloudSkyMapLookup(c, direction);
@@ -1072,7 +1113,8 @@ Escape EscapeRadianceClear(IntegratorParams params, float3 origin, float3 direct
             {
                 sun = params.sky.sunRadiance;
             }
-            float3 sky = SkyRadiance(params.sky, d);
+            float3 sky = event == 0u && camera ? CameraSkyRadiance(params.sky, d, origin.y)
+                                                : SkyRadiance(params.sky, d);
             if (event == 0u)
             {
                 escape.sun = sun;

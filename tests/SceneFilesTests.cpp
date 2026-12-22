@@ -327,12 +327,12 @@ TEST(SceneFiles_NamesAndMissingAssets)
 {
     const std::vector<std::string> names = renderer::SceneNames();
     auto listed = [&](const char* name) { return std::find(names.begin(), names.end(), name) != names.end(); };
-    for (const char* name : {"cornell_box", "terrain_forest", "ocean", "coast", "prop_world", "picapica", "sponza",
-                             "zorah", "zorah_courtyard"})
+    for (const char* name : {"cornell_box", "cumulus_golden", "terrain_forest", "ocean", "coast", "prop_world",
+                             "picapica", "sponza", "zorah", "zorah_courtyard"})
     {
         EXPECT(listed(name));
     }
-    EXPECT(names.size() == 16);
+    EXPECT(names.size() == 17);
     EXPECT(names.front() == "cornell_box" && names.back() == "zorah_courtyard"); // the built-in scenes first
     EXPECT(!listed("coated") && renderer::MakeScene("coated").has_value());
     EXPECT(renderer::MakeScene("cornell_box").has_value());

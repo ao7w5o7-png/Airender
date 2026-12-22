@@ -18,6 +18,8 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <format>
 #include <numbers>
@@ -1420,18 +1422,29 @@ void Scene::Update()
     mUploads->Trim();
     // Rebuilds that finished off the frame thread: their task is done with the result, which is swapped
     // in now and reaches the GPU through this Update like an edit.
-    if (mSkyRebuild.IsDone())
+    // A paired lighting and density edit (a weather change) becomes visible in one frame. Do not
+    // light yesterday's clouds with the new sun while the second half is still being baked.
+    const bool skyReady = mSkyRebuild.IsDone();
+    const bool cloudReady = mCloudRebuild.IsDone();
+    if (skyReady && (!mCloudRebuild.task.IsValid() || cloudReady))
     {
         const std::unique_ptr<SkyBuild> build = std::move(mSkyRebuild.result);
         mSkyRebuild = {};
-        ApplySky(std::move(build->table), build->sky);
+        if (build->sky == mDesc.sky)
+        {
+            ApplySky(std::move(build->table), build->sky);
+        }
         mDirty = true;
     }
-    if (mCloudRebuild.IsDone())
+    if (cloudReady && (!mSkyRebuild.task.IsValid() || skyReady))
     {
         const std::unique_ptr<CloudBuild> build = std::move(mCloudRebuild.result);
         mCloudRebuild = {};
-        ApplyClouds(build->volume, build->clouds);
+        if (build->clouds == mDesc.clouds && (!build->volume.detail.empty() || !build->clouds.enabled ||
+                                              (mGpu.cloudDetail.IsValid() && mCloudsFor.seed == build->clouds.seed)))
+        {
+            ApplyClouds(build->volume, build->clouds);
+        }
         mDirty = true;
     }
     if (mVolumeRebuild.IsDone())
@@ -1559,16 +1572,28 @@ void Scene::WriteDynamicData()
     // is done with them).
     if (!mCloudsBuilt || !(mCloudsFor == mDesc.clouds))
     {
+        const bool bakeDetail = !mGpu.cloudDetail.IsValid() || mCloudsFor.seed != mDesc.clouds.seed;
+        // An atlas saves memory, but costs a dependent lookup per density tap.
+        // Decide only at a bake, never in response to frame-to-frame fluctuations.
+        bool sparse = !mDevice.GetVideoMemoryBudget().Pressure().IsRelaxed();
+        if (const char* mode = std::getenv("AIR_CLOUD_STORAGE"))
+        {
+            if (std::strcmp(mode, "sparse") == 0 || std::strcmp(mode, "dense") == 0)
+            {
+                sparse = std::strcmp(mode, "sparse") == 0;
+            }
+        }
         if (!mAsyncRebuilds || !mCloudsBuilt)
         {
-            ApplyClouds(BuildCloudVolume(mDesc.clouds), mDesc.clouds);
+            ApplyClouds(BuildGpuCloudVolume(mDesc.clouds, bakeDetail, sparse), mDesc.clouds);
         }
         else if (!mCloudRebuild.task.IsValid())
         {
             mCloudRebuild.result = std::make_unique<CloudBuild>(CloudBuild{mDesc.clouds, {}});
             mCloudRebuild.task = TaskSystem::Global().Launch(
-                "Scene.BuildClouds", [build = mCloudRebuild.result.get()]
-                { build->volume = BuildCloudVolume(build->clouds); }, {}, TaskPriority::Background);
+                "Scene.BuildClouds", [build = mCloudRebuild.result.get(), bakeDetail, sparse]
+                { build->volume = BuildGpuCloudVolume(build->clouds, bakeDetail, sparse); }, {},
+                TaskPriority::Background);
         }
     }
 
@@ -1622,25 +1647,31 @@ void Scene::ApplySky(SkyTable table, const Sky& sky)
 void Scene::ApplyClouds(const CloudVolume& volume, const Clouds& clouds)
 {
     // The old resources go once the GPU is done with them.
-    DestroyClouds();
+    const bool keepDetail = clouds.enabled && volume.detail.empty();
+    DestroyClouds(keepDetail);
     mGpu.clouds = volume.data;
     if (volume.data.enabled != 0)
     {
         const gpu::CloudData& c = volume.data;
+        const u32 width = c.atlasInvDepth > 0.0f ? gpu::kCloudAtlasSide * gpu::kCloudBrickPitch : c.gridX;
+        const u32 rows = c.atlasInvDepth > 0.0f ? width : c.gridZ;
         mGpu.cloudBase = UploadTexture({.dimension = rhi::TextureDimension::Tex3D,
                                         .format = rhi::Format::R8_UNORM,
-                                        .width = c.gridX,
-                                        .height = c.gridZ,
-                                        .depthOrArraySize = c.gridY + 2,
+                                        .width = width,
+                                        .height = rows,
+                                        .depthOrArraySize = u32(volume.base.size() / (size_t(width) * rows)),
                                         .debugName = std::format("{}.CloudBase", mDesc.name)},
                                        volume.base.data());
-        mGpu.cloudDetail = UploadTexture({.dimension = rhi::TextureDimension::Tex3D,
-                                          .format = rhi::Format::R8_UNORM,
-                                          .width = volume.detailSize,
-                                          .height = volume.detailSize,
-                                          .depthOrArraySize = volume.detailSize,
-                                          .debugName = std::format("{}.CloudDetail", mDesc.name)},
-                                         volume.detail.data());
+        if (!keepDetail)
+        {
+            mGpu.cloudDetail = UploadTexture({.dimension = rhi::TextureDimension::Tex3D,
+                                              .format = rhi::Format::R8_UNORM,
+                                              .width = volume.detailSize,
+                                              .height = volume.detailSize,
+                                              .depthOrArraySize = volume.detailSize,
+                                              .debugName = std::format("{}.CloudDetail", mDesc.name)},
+                                             volume.detail.data());
+        }
         mGpu.cloudMajorants = UploadBuffer({.stride = sizeof(float),
                                             .usage = BufferUsage::ShaderResource,
                                             .debugName = std::format("{}.CloudMajorants", mDesc.name)},
@@ -1959,16 +1990,19 @@ void Scene::DestroyVolume(LoadedVolume& volume)
     volume.ao = {};
 }
 
-void Scene::DestroyClouds()
+void Scene::DestroyClouds(bool keepDetail)
 {
     if (mGpu.cloudBase.IsValid())
     {
         mDevice.DestroyTexture(mGpu.cloudBase);
-        mDevice.DestroyTexture(mGpu.cloudDetail);
         mDevice.DestroyBuffer(mGpu.cloudMajorants);
     }
+    if (!keepDetail && mGpu.cloudDetail.IsValid())
+    {
+        mDevice.DestroyTexture(mGpu.cloudDetail);
+        mGpu.cloudDetail = {};
+    }
     mGpu.cloudBase = {};
-    mGpu.cloudDetail = {};
     mGpu.cloudMajorants = {};
 }
 

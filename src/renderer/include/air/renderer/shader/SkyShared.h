@@ -45,6 +45,12 @@ static_assert(sizeof(SkyData) == 80);
 #endif
 
 AIR_CONST float kSkyPi = 3.14159265358979f;
+// Compact camera skies follow the ground table in the same buffer. Heights
+// above the scene are quadratic to resolve the lowest aerosol scale heights.
+AIR_CONST uint kCameraSkyWidth = 64;
+AIR_CONST uint kCameraSkyHeight = 80;
+AIR_CONST uint kCameraSkyLayers = 8;
+AIR_CONST float kCameraSkyStep = 125.0f;
 // The inscatter table holds nits over this: towards a low sun the air scatters past half precision's
 // 65504 nits over tens of kilometres (an infinite texel, then NaN wherever the clouds' light went
 // through it); scaled, the table reaches 1.7e7 nits and its faintest texels keep their precision.
