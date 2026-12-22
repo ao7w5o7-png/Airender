@@ -145,14 +145,23 @@ std::optional<TlsfAllocator::Allocation> TlsfAllocator::Allocate(u64 size, u64 a
     AIR_CHECK(IsPow2(alignment), "alignment {} is not a power of two", alignment);
     size = AlignUp(size, kMinBlockSize);
 
-    // Offsets are multiples of kMinBlockSize, so worst-case front padding is alignment - kMinBlockSize.
-    const u64 searchSize = size + alignment - kMinBlockSize;
-    if (searchSize > mCapacity)
-    {
-        return std::nullopt;
-    }
     u32 fl, sl;
-    MapSearch(searchSize, fl, sl);
+    if (IsEmpty())
+    {
+        // One coalesced range at offset zero needs no padding. A heap sized
+        // to the remaining budget can fall below the rounded-up search class.
+        if (size > mCapacity)
+            return std::nullopt;
+        MapInsert(mCapacity, fl, sl);
+    }
+    else
+    {
+        // Offsets are multiples of kMinBlockSize, so worst-case front padding is alignment - kMinBlockSize.
+        const u64 searchSize = size + alignment - kMinBlockSize;
+        if (searchSize > mCapacity)
+            return std::nullopt;
+        MapSearch(searchSize, fl, sl);
+    }
     const u32 index = FindSuitable(fl, sl);
     if (index == kNull)
     {

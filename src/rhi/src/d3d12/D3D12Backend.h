@@ -5,6 +5,7 @@
 //   D3D12Device.cpp        adapter / device / queues / memory / resources / descriptors / frames
 //   D3D12CommandList.cpp   command recording and barrier translation
 //   D3D12RayTracing.cpp    acceleration structures, ray tracing state objects, shader tables
+//   D3D12PipelineCache.cpp device-local reuse and driver pipeline library
 //   D3D12Swapchain.cpp     DXGI flip-model swapchain
 //   D3D12CrashDumps.cpp    GPU crash dumps (DirectX dump files) and what they carry of ours
 //
@@ -184,6 +185,7 @@ struct D3D12AccelStruct
     u64 scratchSize = 0;
     BindlessIndex srv = kInvalidBindless;
     std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> geometries; // BLAS
+    u32 blasBuilt = 0; // an updatable BLAS needs a first build before it can refit (std::atomic_ref)
     // A BLAS's geometries with opacity micromaps point at their triangles and linkage, kept here (D3D12OpacityMicromaps
     // .cpp, LinkOpacityMicromaps); an array of opacity micromaps (`micromaps`) keeps its description.
     std::vector<D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC> ommTriangles;
@@ -325,6 +327,7 @@ LocalSegments FindLocalSegments(LUID adapter);
 u64 ResidentBytes(LUID adapter, const LocalSegments& segments);
 
 class D3D12Device;
+class D3D12PipelineCache;
 
 class D3D12CommandList final : public CommandList
 {
@@ -350,6 +353,7 @@ public:
     void DispatchRays(u32 width, u32 height, u32 depth) override;
 
     void BuildBlas(AccelStructHandle blas, BufferHandle scratch) override;
+    void BuildBlasBatch(std::span<const BlasBuild> builds, BufferHandle scratch) override;
     void BuildOpacityMicromapArray(AccelStructHandle array, BufferHandle scratch) override;
     void BuildTlas(AccelStructHandle tlas, std::span<const TlasInstance> instances, BufferHandle scratch) override;
     void BuildTlasFromBuffer(AccelStructHandle tlas, BufferHandle instances, u64 offset, u32 count,
@@ -384,6 +388,7 @@ public:
 
 private:
     void BindRootState();
+    void RecordBlas(D3D12AccelStruct& as, D3D12_GPU_VIRTUAL_ADDRESS scratch, bool refit);
     // Formats the line only while capturing: formatting costs more than recording the command.
     template <typename... Args> void Capture(std::format_string<Args...> format, Args&&... args)
     {
@@ -479,6 +484,7 @@ public:
     void AddOpacityMicromaps(D3D12AccelStruct& as, const RayTracingGeometryTriangles& g, const std::string& name);
     static void LinkOpacityMicromaps(const D3D12AccelStruct& as, std::span<D3D12_RAYTRACING_GEOMETRY_DESC> geometries);
     void DestroyAccelStruct(AccelStructHandle as) override;
+    u64 GetAccelStructSize(AccelStructHandle as) override;
     u64 GetAccelStructScratchSize(AccelStructHandle as) override;
     ClusterOpSizes GetClusterOperationSizes(const ClusterOpLimits& limits) override;
     u64 GetGpuAddress(BufferHandle buffer) override;
@@ -489,6 +495,7 @@ public:
     PipelineHandle CreateRayTracingPipeline(const RayTracingPipelineDesc& desc) override;
     PipelineHandle CreateGraphicsPipeline(const GraphicsPipelineDesc& desc) override;
     void DestroyPipeline(PipelineHandle pipeline) override;
+    D3D12PipelineCache& PipelineCache() { return *mPipelineCache; }
 
     std::unique_ptr<Swapchain> CreateSwapchain(const SwapchainDesc& desc) override;
     std::unique_ptr<FileReader> CreateFileReader() override; // D3D12FileReads.cpp: DirectStorage
@@ -720,6 +727,7 @@ private:
     Queue mQueues[size_t(QueueType::Count)];
 
     ComPtr<ID3D12RootSignature> mRootSignature;
+    std::unique_ptr<D3D12PipelineCache> mPipelineCache;
     ComPtr<ID3D12CommandSignature> mDispatchSignature;     // DispatchIndirect: one D3D12_DISPATCH_ARGUMENTS
     ComPtr<ID3D12CommandSignature> mDispatchMeshSignature; // DispatchMeshIndirect (meshShaders)
 

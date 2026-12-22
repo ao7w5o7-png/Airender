@@ -52,7 +52,7 @@ public:
     };
     Grid GetGrid(size_t i) const;
     FluidStats GetStats() const { return mStats; }
-    static constexpr u32 kIterations = 24; // Jacobi iterations of the pressure a step
+    static constexpr u32 kIterations = 6; // red-black sweeps per step
 
     void AddFramePasses(FrameContext& context, const std::filesystem::path& shaderRoot) override;
 
@@ -64,13 +64,12 @@ private:
         float cellSize = 1.0f;
         std::array<rhi::TextureHandle, 2> velocity;
         std::array<rhi::TextureHandle, 2> scalars;
-        std::array<rhi::TextureHandle, 2> pressure;
-        rhi::TextureHandle divergence;
-        rhi::TextureHandle curl;
+        rhi::TextureHandle pressure;
         rhi::TextureHandle density;
         std::vector<float> floor; // per column (x fastest): the ground's height above the box's floor, in cells
-        u32 current = 0;          // the velocity and scalars of the last step
-        bool started = false;     // made with kFluidInit
+        u32 velocityIndex = 0;
+        u32 scalarIndex = 0;
+        bool started = false; // made with kFluidInit
     };
     void Make(Sim& sim);
     void Release(Sim& sim);

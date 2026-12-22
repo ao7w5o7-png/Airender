@@ -93,46 +93,113 @@ bool EditParameter(const renderer::ParameterSet::Entry& entry);
 
 } // namespace
 
-bool EditParameters(renderer::ParameterSet& parameters, std::string_view filter,
+std::string_view RenderCategory(std::string_view feature, std::string_view group, std::string_view name)
+{
+    if (feature == "pathtracer")
+    {
+        if (group.empty() || group == "Sampling")
+            return "Path Tracing";
+        if (group == "Raster")
+        {
+            if (name.starts_with("grass"))
+                return "Grass";
+            if (name.starts_with("shadow") || name.starts_with("virtualShadow") || name == "rasterShadows")
+                return "Shadows";
+        }
+        if (group == "Materials" && (name.starts_with("water") || name == "seaLobe" || name == "ripples"))
+            return "Water";
+        if (group == "Hybrid")
+            return "Hybrid Direct Lighting";
+        if (group == "Hybrid indirect light")
+            return "Hybrid Indirect Lighting";
+        if (group == "Denoiser inputs")
+            return "Denoiser Inputs";
+        if (group == "Neural radiance cache")
+            return "Neural Radiance Cache";
+        return group;
+    }
+    if (feature == "dlss")
+        return "DLSS";
+    if (feature == "nrd")
+        return "NRD";
+    if (feature == "tonemap")
+        return "Tone Mapping";
+    if (feature == "exposure")
+        return "Exposure";
+    if (feature == "probe_gi")
+        return "Probe GI";
+    return feature;
+}
+
+bool EditParameters(std::string_view feature, renderer::ParameterSet& parameters, std::string_view filter,
                     const std::function<bool(std::string_view)>& hidden)
 {
-    auto shown = [&](const renderer::ParameterSet::Entry& entry)
-    { return (!hidden || !hidden(entry.name)) && (filter.empty() || ContainsNoCase(entry.name, filter)); };
-    // The groups in the order their first parameter was added; the main parameters first.
-    std::vector<std::string_view> groups;
-    for (const renderer::ParameterSet::Entry& entry : parameters.Entries())
+    using Entry = renderer::ParameterSet::Entry;
+    struct Section
     {
-        if (shown(entry) && std::find(groups.begin(), groups.end(), entry.group) == groups.end())
+        std::string_view title;
+        std::vector<const Entry*> entries;
+    };
+    std::vector<Section> sections;
+    for (const Entry& entry : parameters.Entries())
+    {
+        if (hidden(entry.name))
+            continue;
+        const auto title = RenderCategory(feature, entry.group, entry.name);
+        if (!filter.empty() && !ContainsNoCase(title, filter) && !ContainsNoCase(entry.name, filter) &&
+            !ContainsNoCase(entry.group, filter))
+            continue;
+        auto section = std::ranges::find(sections, title, &Section::title);
+        if (section == sections.end())
         {
-            groups.push_back(entry.group);
+            sections.push_back({title, {&entry}});
+        }
+        else
+        {
+            section->entries.push_back(&entry);
         }
     }
-    std::stable_partition(groups.begin(), groups.end(), [](std::string_view g) { return g.empty(); });
+    // Keep related controls together regardless of their registration order.
+    constexpr std::string_view order[] = {"Path Tracing",
+                                          "Raster",
+                                          "Shadows",
+                                          "Grass",
+                                          "Hybrid Direct Lighting",
+                                          "Hybrid Indirect Lighting",
+                                          "ReSTIR",
+                                          "Neural Radiance Cache",
+                                          "Clouds",
+                                          "Fog",
+                                          "Volumes",
+                                          "Materials",
+                                          "Water",
+                                          "Denoiser Inputs"};
+    std::stable_sort(sections.begin(), sections.end(), [&](const Section& a, const Section& b)
+                     { return std::ranges::find(order, a.title) < std::ranges::find(order, b.title); });
     bool changed = false;
-    for (std::string_view group : groups)
+    for (const auto& section : sections)
     {
-        const bool folded = !group.empty() && filter.empty();
-        if (folded && !ImGui::TreeNode(std::string(group).c_str()))
-        {
+        const auto label = std::string(section.title);
+        if (!filter.empty())
+            ImGui::SeparatorText(label.c_str());
+        else if (!ImGui::CollapsingHeader(label.c_str()))
             continue;
-        }
-        for (const renderer::ParameterSet::Entry& entry : parameters.Entries())
+        std::string_view subgroup;
+        for (const Entry* entry : section.entries)
         {
-            if (entry.group == group && shown(entry))
+            if (feature != "pathtracer" && entry->group != subgroup)
             {
-                changed |= EditParameter(entry);
+                subgroup = entry->group;
+                ImGui::TextDisabled("%s", entry->group.c_str());
             }
-        }
-        if (folded)
-        {
-            ImGui::TreePop();
+            changed |= EditParameter(*entry);
         }
     }
     if (changed)
     {
         parameters.Touch();
     }
-    return changed;
+    return !sections.empty();
 }
 
 namespace

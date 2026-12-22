@@ -1,6 +1,6 @@
 # HLSL compilation with DXC at build time.
 #
-#   air_compile_shaders(TARGET <target> NAME <feature> SOURCES <a.hlsl> ... INCLUDE_DIRS <dir> ...)
+#   air_compile_shaders(TARGET <target> NAME <feature> DIRECTORY <shader-root> INCLUDE_DIRS <dir> ...)
 #
 # Each .hlsl file holds one entry point (docs/coding-standards.md §8). Its kind is detected from the
 # source: files with [shader("...")] attributes are ray tracing libraries (lib_6_6), files with
@@ -15,8 +15,9 @@
 #   <build>/shaders/<feature>/<Stem>.lib.dxil | <Stem>.cs.dxil      (always)
 #   <build>/shaders/<feature>/<Stem>.lib.spv  | <Stem>.cs.spv       (AIR_RHI_VULKAN only)
 #   <build>/shaders/pdb/<hash>.pdb   debug information and sources (AIR_SHADER_DEBUG=pdb, the default)
-# Every .h / .hlsli next to the sources or in an include dir is a dependency, so editing shared
-# headers recompiles. Without a dxc (AIR_DXC_EXECUTABLE) this is a no-op.
+# With Python available, each feature validates its shader content cache on every build.
+# This also catches a restored file with an older timestamp. Without a dxc
+# (AIR_DXC_EXECUTABLE) this is a no-op.
 #
 # air_write_shader_manifest() (called once at the end of the top-level CMakeLists.txt) writes
 # <build>/shaders/manifest.json: per output, its compiler, arguments and the files it
@@ -25,6 +26,44 @@
 
 set(AIR_SHADER_OUTPUT_DIR "${CMAKE_BINARY_DIR}/shaders")
 set(AIR_SHADER_COMMON_INCLUDE "${PROJECT_SOURCE_DIR}/src/renderer/include")
+
+set(AIR_SHADER_CACHE_TOOL "${PROJECT_SOURCE_DIR}/tools/shader_cache.py")
+set(AIR_SHADER_CACHE_JOBS 2 CACHE STRING "Concurrent DXC jobs per feature (1 to 8)")
+if(AIR_DXC_EXECUTABLE)
+    find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        file(TO_CMAKE_PATH "${Python3_EXECUTABLE}" AIR_SHADER_PYTHON)
+        message(STATUS "Airender: shader content cache with ${AIR_SHADER_PYTHON}")
+    else()
+        message(STATUS "Airender: Python 3.9+ unavailable, using direct DXC rules")
+    endif()
+endif()
+
+# These options drive both the live registry and the direct DXC fallback.
+set(AIR_SHADER_COMMON_ARGS -HV 2021 -WX -Wno-ignored-attributes -Zpr)
+set(AIR_SHADER_PREVIEW_ARGS -enable-16bit-types -I "${AIR_DXC_PREVIEW_INCLUDE}")
+set(AIR_SHADER_SPIRV_ARGS "")
+if(AIR_RHI_VULKAN)
+    set(AIR_SHADER_SPIRV_ARGS -spirv -fspv-target-env=vulkan1.3 -fvk-use-scalar-layout)
+endif()
+set(AIR_SHADER_DXIL_ARGS "")
+if(AIR_D3D12_PREVIEW)
+    list(APPEND AIR_SHADER_DXIL_ARGS -D AIR_CLUSTERED_GEOMETRY=1)
+endif()
+set(AIR_SHADER_DEBUG_ARGS "")
+if(AIR_SHADER_DEBUG STREQUAL "pdb")
+    # Use hash-named PDBs so a recompile never overwrites a different binary's symbols.
+    set(AIR_SHADER_DEBUG_ARGS -Zi -Qstrip_debug -Fd "${AIR_SHADER_OUTPUT_DIR}/pdb/")
+elseif(AIR_SHADER_DEBUG STREQUAL "embed")
+    set(AIR_SHADER_DEBUG_ARGS -Zi -Qembed_debug)
+endif()
+if(NOT AIR_SHADER_OPTIMIZE)
+    list(APPEND AIR_SHADER_DEBUG_ARGS -Od)
+endif()
+set(AIR_SHADER_PREVIEW_DEBUG_ARGS ${AIR_SHADER_DEBUG_ARGS})
+if(AIR_SHADER_DEBUG STREQUAL "embed")
+    set(AIR_SHADER_PREVIEW_DEBUG_ARGS "") # misplaced loop scopes in the preview verifier
+endif()
 
 # JSON array of strings from the remaining arguments.
 function(air_json_strings outVar)
@@ -53,34 +92,90 @@ function(air_write_shader_manifest)
     if(NOT AIR_DXC_EXECUTABLE)
         return()
     endif()
+    set(manifest "${AIR_SHADER_OUTPUT_DIR}/manifest.json")
+    if(AIR_SHADER_PYTHON)
+        get_property(groups GLOBAL PROPERTY AIR_SHADER_REGISTRY)
+        list(JOIN groups ",\n    " registry)
+        air_json_strings(common ${AIR_SHADER_COMMON_ARGS})
+        air_json_strings(dxil ${AIR_SHADER_DXIL_ARGS} ${AIR_SHADER_DEBUG_ARGS})
+        air_json_strings(spirv ${AIR_SHADER_SPIRV_ARGS})
+        air_json_strings(preview ${AIR_SHADER_PREVIEW_ARGS})
+        air_json_strings(previewDxil ${AIR_SHADER_DXIL_ARGS} ${AIR_SHADER_PREVIEW_DEBUG_ARGS})
+        set(previewCompiler "")
+        if(AIR_DXC_PREVIEW_EXECUTABLE)
+            set(previewCompiler "${AIR_DXC_PREVIEW_EXECUTABLE}")
+        endif()
+        file(WRITE "${manifest}.in" "{\n"
+            "  \"compiler\": \"${AIR_DXC_EXECUTABLE}\",\n"
+            "  \"python\": \"${AIR_SHADER_PYTHON}\", \"cacheTool\": \"${AIR_SHADER_CACHE_TOOL}\",\n"
+            "  \"profiles\": {\"common\": ${common}, \"dxil\": ${dxil}, \"spirv\": ${spirv},\n"
+            "    \"previewCompiler\": \"${previewCompiler}\", \"previewInclude\": \"${AIR_DXC_PREVIEW_INCLUDE}\",\n"
+            "    \"preview\": ${preview}, \"previewDxil\": ${previewDxil}},\n"
+            "  \"registry\": [\n    ${registry}\n  ], \"shaders\": []\n}\n")
+        # A fresh build needs its full entry list before the first compile. In
+        # an existing build, hot reload may be using the last working entries.
+        execute_process(
+            COMMAND "${AIR_SHADER_PYTHON}" -I "${AIR_SHADER_CACHE_TOOL}"
+                    --manifest "${manifest}" --configure "${manifest}.in"
+            RESULT_VARIABLE result OUTPUT_QUIET ERROR_VARIABLE diagnostics)
+        if(NOT result EQUAL 0)
+            message(FATAL_ERROR "Shader registration failed: ${diagnostics}")
+        endif()
+        return()
+    endif()
     get_property(entries GLOBAL PROPERTY AIR_SHADER_MANIFEST)
     list(JOIN entries ",\n    " body)
-    set(manifest "${AIR_SHADER_OUTPUT_DIR}/manifest.json")
     file(WRITE "${manifest}.in" "{\n  \"compiler\": \"${AIR_DXC_EXECUTABLE}\",\n  \"shaders\": [\n    ${body}\n  ]\n}\n")
-    configure_file("${manifest}.in" "${manifest}" COPYONLY) # rewritten only when it changes
+    configure_file("${manifest}.in" "${manifest}" COPYONLY)
 endfunction()
 
 function(air_compile_shaders)
-    cmake_parse_arguments(ARG "" "TARGET;NAME" "SOURCES;INCLUDE_DIRS" ${ARGN})
-    if(NOT AIR_DXC_EXECUTABLE OR NOT ARG_SOURCES)
+    cmake_parse_arguments(ARG "" "TARGET;NAME;DIRECTORY" "INCLUDE_DIRS" ${ARGN})
+    if(NOT AIR_DXC_EXECUTABLE)
         return()
     endif()
     set(outDir "${AIR_SHADER_OUTPUT_DIR}/${ARG_NAME}")
-    set(includeDirs ${ARG_INCLUDE_DIRS} ${AIR_SHADER_COMMON_INCLUDE})
+    set(includeDirs "${ARG_DIRECTORY}" ${ARG_INCLUDE_DIRS} "${AIR_SHADER_COMMON_INCLUDE}")
+    set(watchDirs "${ARG_DIRECTORY}" ${ARG_INCLUDE_DIRS} "${AIR_SHADER_COMMON_INCLUDE}/air/renderer/shader")
+    if(AIR_SHADER_PYTHON)
+        air_json_strings(includeJson ${includeDirs})
+        air_json_strings(watchJson ${watchDirs})
+        set_property(GLOBAL APPEND PROPERTY AIR_SHADER_REGISTRY
+            "{\"name\": \"${ARG_NAME}\", \"directory\": \"${ARG_DIRECTORY}\", \"includeDirs\": ${includeJson}, \"watchDirs\": ${watchJson}}")
+        # Validate the directory every time, including a previously empty group.
+        # No static output list or source timestamps are required by the generator.
+        add_custom_target(${ARG_TARGET}_shaders
+            COMMAND "${AIR_SHADER_PYTHON}" -I "${AIR_SHADER_CACHE_TOOL}"
+                    --manifest "${AIR_SHADER_OUTPUT_DIR}/manifest.json"
+                    --feature "${ARG_NAME}" --jobs "${AIR_SHADER_CACHE_JOBS}"
+            COMMENT "Checking cached shaders for ${ARG_NAME}"
+            VERBATIM)
+        add_dependencies(${ARG_TARGET} ${ARG_TARGET}_shaders)
+        return()
+    endif()
 
+    # Without Python, rerun configuration on additions, removals and stage changes.
+    file(GLOB_RECURSE sources CONFIGURE_DEPENDS "${ARG_DIRECTORY}/*.hlsl")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${sources})
+    # The editor needs a superset so it can discover a newly introduced include.
+    # The content cache uses DXC's actual include list for each variant.
     set(depends "")
-    foreach(dir IN LISTS includeDirs)
-        file(GLOB_RECURSE headers CONFIGURE_DEPENDS "${dir}/*.h" "${dir}/*.hlsli")
+    foreach(dir IN LISTS watchDirs)
+        file(GLOB_RECURSE headers CONFIGURE_DEPENDS "${dir}/*.h" "${dir}/*.hlsli" "${dir}/*.hpp" "${dir}/*.inc")
         list(APPEND depends ${headers})
     endforeach()
+    if(AIR_DXC_PREVIEW_INCLUDE)
+        file(GLOB_RECURSE previewHeaders CONFIGURE_DEPENDS
+            "${AIR_DXC_PREVIEW_INCLUDE}/*.h" "${AIR_DXC_PREVIEW_INCLUDE}/*.hlsli")
+    endif()
     set(includeArgs "")
     foreach(dir IN LISTS includeDirs)
         list(APPEND includeArgs -I "${dir}")
     endforeach()
 
     set(outputs "")
-    foreach(source IN LISTS ARG_SOURCES)
-        get_filename_component(stem "${source}" NAME_WE)
+    foreach(source IN LISTS sources)
+        get_filename_component(stem "${source}" NAME_WLE)
         get_filename_component(dir "${source}" DIRECTORY)
         file(READ "${source}" text)
         if(text MATCHES "// air-shader-target: (lib|cs|vs|ps|ms|as)_([0-9]+_[0-9]+)")
@@ -101,30 +196,14 @@ function(air_compile_shaders)
         endif()
         set(compiler "${AIR_DXC_EXECUTABLE}")
         set(previewArgs "")
-        # Debug information (AIR_SHADER_DEBUG): pdb writes it and the sources to pdb/<hash>.pdb, named
-        # after the shader's hash (the DXIL keeps only that name, ILDN), so recompiles with the same
-        # command line (hot reload, air.py shaders) never overwrite a PDB another binary refers to; GPU
-        # debuggers find it through their PDB search path. Embedded, the driver's DXIL verifier prints,
-        # at every pipeline creation, the scopes the compilers misplace for loops in inlined functions
-        # (the ray queries' candidate loops of alpha cutouts, Cutout.hlsli).
-        set(debugArgs "")
-        if(AIR_SHADER_DEBUG STREQUAL "pdb")
-            set(debugArgs -Zi -Qstrip_debug -Fd "${AIR_SHADER_OUTPUT_DIR}/pdb/")
-        elseif(AIR_SHADER_DEBUG STREQUAL "embed")
-            set(debugArgs -Zi -Qembed_debug)
-        endif()
-        if(NOT AIR_SHADER_OPTIMIZE)
-            list(APPEND debugArgs -Od)
-        endif()
+        set(debugArgs ${AIR_SHADER_DEBUG_ARGS})
         if(profile MATCHES "_6_1[0-9]$")
             if(NOT AIR_DXC_PREVIEW_EXECUTABLE)
                 continue() # no preview compiler: the feature falls back to its portable kernels
             endif()
             set(compiler "${AIR_DXC_PREVIEW_EXECUTABLE}")
-            set(previewArgs -enable-16bit-types -I "${AIR_DXC_PREVIEW_INCLUDE}")
-            if(AIR_SHADER_DEBUG STREQUAL "embed")
-                set(debugArgs "") # the preview compiler's misplaced scopes, as above
-            endif()
+            set(previewArgs ${AIR_SHADER_PREVIEW_ARGS})
+            set(debugArgs ${AIR_SHADER_PREVIEW_DEBUG_ARGS})
         endif()
         set(profileArgs -T ${profile})
         if(NOT kind STREQUAL "lib")
@@ -134,36 +213,28 @@ function(air_compile_shaders)
             # struct compiles the same way for every target.
             list(APPEND profileArgs -enable-payload-qualifiers)
         endif()
-        file(GLOB localHeaders CONFIGURE_DEPENDS "${dir}/*.h" "${dir}/*.hlsli")
-        # Hot reload watches the source, its directory and the shader headers it can include (not the
-        # C++ headers that happen to live in the same include roots).
-        set(watch "${source}" ${localHeaders})
-        foreach(includeDir IN LISTS ARG_INCLUDE_DIRS)
-            file(GLOB extra CONFIGURE_DEPENDS "${includeDir}/*.h" "${includeDir}/*.hlsli")
-            list(APPEND watch ${extra})
-        endforeach()
-        file(GLOB commonShaderHeaders CONFIGURE_DEPENDS "${AIR_SHADER_COMMON_INCLUDE}/air/renderer/shader/*.h")
-        list(APPEND watch ${commonShaderHeaders})
+        file(GLOB localHeaders CONFIGURE_DEPENDS "${dir}/*.h" "${dir}/*.hlsli" "${dir}/*.hpp" "${dir}/*.inc")
+        set(watch "${source}" ${localHeaders} ${depends})
+        if(previewArgs)
+            list(APPEND watch ${previewHeaders})
+        endif()
         list(REMOVE_DUPLICATES watch)
 
-        set(common ${profileArgs} -HV 2021 -WX -Wno-ignored-attributes -Zpr ${previewArgs} ${includeArgs} -I "${dir}")
-        # The preview runtime has DXR clustered geometry: ray queries of Shader Model 6.9 and later opt into
-        # it themselves (ClusterShared.h, AIR_RAYQUERY), earlier ones through their pipeline.
-        set(dxilArgs "")
-        if(AIR_D3D12_PREVIEW)
-            set(dxilArgs -D AIR_CLUSTERED_GEOMETRY=1)
-        endif()
+        set(common ${profileArgs} ${AIR_SHADER_COMMON_ARGS} ${previewArgs} ${includeArgs} -I "${dir}")
         set(dxil "${outDir}/${stem}.${kind}.dxil")
+        if(dxil IN_LIST outputs)
+            message(FATAL_ERROR "${source}: duplicate shader output ${dxil}")
+        endif()
         add_custom_command(
             OUTPUT "${dxil}"
             COMMAND ${CMAKE_COMMAND} -E make_directory "${outDir}" "${AIR_SHADER_OUTPUT_DIR}/pdb"
-            COMMAND "${compiler}" ${common} ${dxilArgs} ${debugArgs} "${source}" -Fo "${dxil}"
-            DEPENDS "${source}" ${localHeaders} ${depends}
+            COMMAND "${compiler}" ${common} ${AIR_SHADER_DXIL_ARGS} ${debugArgs} "${source}" -Fo "${dxil}"
+            DEPENDS ${watch}
             COMMENT "dxc ${ARG_NAME}/${stem}.${kind}.dxil"
             VERBATIM)
         list(APPEND outputs "${dxil}")
         air_add_shader_manifest_entry(NAME ${ARG_NAME} SOURCE "${source}" OUTPUT "${dxil}" FORMAT dxil
-                                      COMPILER "${compiler}" ARGS ${common} ${dxilArgs} ${debugArgs} WATCH ${watch})
+                                      COMPILER "${compiler}" ARGS ${common} ${AIR_SHADER_DXIL_ARGS} ${debugArgs} WATCH ${watch})
 
         if(AIR_RHI_VULKAN AND NOT text MATCHES "// air-shader-dxil-only" AND NOT previewArgs
            AND NOT kind MATCHES "^(vs|ps|ms|as)$")
@@ -171,19 +242,16 @@ function(air_compile_shaders)
             add_custom_command(
                 OUTPUT "${spv}"
                 COMMAND ${CMAKE_COMMAND} -E make_directory "${outDir}"
-                COMMAND "${AIR_DXC_EXECUTABLE}" ${common} -spirv -fspv-target-env=vulkan1.3 -fvk-use-scalar-layout
-                        "${source}" -Fo "${spv}"
-                DEPENDS "${source}" ${localHeaders} ${depends}
+                COMMAND "${AIR_DXC_EXECUTABLE}" ${common} ${AIR_SHADER_SPIRV_ARGS} "${source}" -Fo "${spv}"
+                DEPENDS ${watch}
                 COMMENT "dxc ${ARG_NAME}/${stem}.${kind}.spv"
                 VERBATIM)
             list(APPEND outputs "${spv}")
             air_add_shader_manifest_entry(NAME ${ARG_NAME} SOURCE "${source}" OUTPUT "${spv}" FORMAT spirv
                                           COMPILER "${AIR_DXC_EXECUTABLE}"
-                                          ARGS ${common} -spirv -fspv-target-env=vulkan1.3 -fvk-use-scalar-layout
-                                          WATCH ${watch})
+                                          ARGS ${common} ${AIR_SHADER_SPIRV_ARGS} WATCH ${watch})
         endif()
     endforeach()
-
     add_custom_target(${ARG_TARGET}_shaders DEPENDS ${outputs})
     add_dependencies(${ARG_TARGET} ${ARG_TARGET}_shaders)
 endfunction()

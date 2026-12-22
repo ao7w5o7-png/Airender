@@ -32,6 +32,7 @@
 #include "RasterShared.h"
 #include "VirtualShadowMaps.h"
 
+#include <array>
 #include <filesystem>
 #include <memory>
 #include <string_view>
@@ -50,6 +51,7 @@ public:
     PrimaryRaster& operator=(const PrimaryRaster&) = delete;
 
     void Initialize(const std::filesystem::path& shaderDir);
+    u32 PrewarmGraphics();
     // The device rasterizes the scene: its meshes, and its clustered meshes, terrain and sea with mesh shaders.
     bool IsAvailable(const renderer::GpuScene& scene) const;
     // The device rasterizes any scene's (IsAvailable for a scene with clustered meshes).
@@ -69,11 +71,19 @@ public:
     // under the frame's sky (no sun: no shadow maps); fills `raster` (FrameData::raster).
     Output AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& scene, const renderer::Blackboard& blackboard,
                      const gpu::CameraData& camera, hlsl::float2 jitter, u32 width, u32 height,
-                     const air::gpu::SkyData& sky, const RasterSettings& settings, gpu::RasterData& raster);
+                     const air::gpu::SkyData& sky, const RasterSettings& settings, gpu::RasterData& raster,
+                     bool omitPanes);
     // What PathTracer.Trace declares reading.
     static void DeclareReads(rdg::PassBuilder& builder, const Output& output);
 
 private:
+    auto VertexPipelines() { return std::array{&mVisibilityInstances, &mShadowInstances, &mShadowInstancesCutout}; }
+    auto MeshPipelines()
+    {
+        return std::array{&mVisibilityClusters,     &mVisibilityClustersCutout, &mVisibilityHalves,
+                          &mVisibilityHalvesCutout, &mVisibilityMeshlets,       &mVisibilityMeshletsCutout,
+                          &mShadowClusters,         &mShadowClustersCutout};
+    }
     bool MeshesAvailable() const;
     bool ClustersAvailable() const; // with mesh shaders
 
@@ -93,7 +103,7 @@ private:
         u32 count = 0;
         u32 indexCount = 0;
     };
-    void UpdateInstances(const renderer::SceneDesc& desc, u64 version);
+    void UpdateInstances(const renderer::SceneDesc& desc, u64 version, bool omitPanes);
     // The mesh instances' meshlets (RasterMeshlets.h) on the GPU, made again with the instances.
     void UpdateMeshlets(const renderer::SceneDesc& desc);
     // RasterArgs.hlsl over lists firstList .. + listCount - 1.
@@ -142,6 +152,7 @@ private:
     MeshletBuffers mMeshlets;
     u64 mMeshletsBuilt = 0;           // the mInstancesBuilt they were made for
     hlsl::float3 mDescriptionToGpu{}; // this frame's GpuScene::DescriptionToGpu (the render origin)
+    bool mOmitPanes = false;
     u64 mInstancesVersion = ~0ull;
     const renderer::SceneDesc* mInstancesDesc = nullptr;
     u64 mInstancesBuilt = 0; // how many times mInstances was made

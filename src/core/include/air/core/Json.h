@@ -59,6 +59,8 @@ public:
     double AsNumber(double fallback = 0.0) const;
     const std::string& AsString() const;
     const Array& AsArray() const;
+    // The members in key order (empty when this is not an object): for readers that must name unknown keys.
+    const Object& AsObject() const;
     // Object member, or nullptr when missing or when this is not an object.
     const Value* Find(const std::string& key) const;
 

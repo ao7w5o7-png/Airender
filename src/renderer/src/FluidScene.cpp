@@ -108,15 +108,13 @@ void FluidScene::Make(Sim& sim)
     {
         sim.velocity[i] = make(rhi::Format::RGBA16_FLOAT, i == 0 ? "Velocity0" : "Velocity1");
         sim.scalars[i] = make(rhi::Format::RG16_FLOAT, i == 0 ? "Scalars0" : "Scalars1");
-        sim.pressure[i] = make(rhi::Format::R32_FLOAT, i == 0 ? "Pressure0" : "Pressure1");
     }
-    sim.divergence = make(rhi::Format::R32_FLOAT, "Divergence");
-    sim.curl = make(rhi::Format::RGBA16_FLOAT, "Curl");
+    sim.pressure = make(rhi::Format::R32_FLOAT, "Pressure");
     sim.density = make(rhi::Format::R16_FLOAT, "Density");
     // Every texture in the state the frames import it in (FluidInit writes them in the first frame).
     std::vector<rhi::Barrier> barriers;
-    for (rhi::TextureHandle t : {sim.velocity[0], sim.velocity[1], sim.scalars[0], sim.scalars[1], sim.pressure[0],
-                                 sim.pressure[1], sim.divergence, sim.curl, sim.density})
+    for (rhi::TextureHandle t :
+         {sim.velocity[0], sim.velocity[1], sim.scalars[0], sim.scalars[1], sim.pressure, sim.density})
     {
         barriers.push_back(rhi::Barrier::Tex(t, Access::None, Access::SRVCompute));
     }
@@ -142,7 +140,7 @@ void FluidScene::Make(Sim& sim)
             }
         }
     }
-    sim.current = 0;
+    sim.velocityIndex = sim.scalarIndex = 0;
     sim.started = false;
 }
 
@@ -152,10 +150,8 @@ void FluidScene::Release(Sim& sim)
     {
         mDevice.DestroyTexture(sim.velocity[i]);
         mDevice.DestroyTexture(sim.scalars[i]);
-        mDevice.DestroyTexture(sim.pressure[i]);
     }
-    mDevice.DestroyTexture(sim.divergence);
-    mDevice.DestroyTexture(sim.curl);
+    mDevice.DestroyTexture(sim.pressure);
     mDevice.DestroyTexture(sim.density);
 }
 
@@ -233,7 +229,8 @@ void FluidScene::AddFramePasses(FrameContext& context, const std::filesystem::pa
         f.vorticity = d.vorticity;
         f.dissipation = d.dissipation;
         f.cooling = d.cooling;
-        f.colliderCount = d.bodies && colliders ? gpu::kMaxColliders : 0u;
+        if (d.bodies && colliders)
+            f.colliderCount = u32(context.blackboard.GetValue(slots::kDynamicsColliderCount));
         f.initialDensity = d.initialDensity;
         f.sourceCount = u32(std::min<size_t>(d.sources.size(), gpu::kMaxFluidSources));
         for (u32 i = 0; i < f.sourceCount; ++i)
@@ -252,10 +249,28 @@ void FluidScene::AddFramePasses(FrameContext& context, const std::filesystem::pa
         { return graph.ImportTexture(t, Access::SRVCompute, Access::SRVCompute); };
         rdg::TextureRef velocity[2] = {import(sim.velocity[0]), import(sim.velocity[1])};
         rdg::TextureRef scalars[2] = {import(sim.scalars[0]), import(sim.scalars[1])};
-        rdg::TextureRef pressure[2] = {import(sim.pressure[0]), import(sim.pressure[1])};
-        const rdg::TextureRef divergence = import(sim.divergence);
-        const rdg::TextureRef curl = import(sim.curl);
+        const rdg::TextureRef pressure = import(sim.pressure);
+        // The two scratch fields have disjoint lifetimes even across substeps.
+        const auto scratch = [&](rhi::Format format, const char* name)
+        {
+            return graph.CreateTexture({.dimension = rhi::TextureDimension::Tex3D,
+                                        .format = format,
+                                        .width = sim.cells[0],
+                                        .height = sim.cells[1],
+                                        .depthOrArraySize = sim.cells[2],
+                                        .usage = rhi::TextureUsage::UnorderedAccess | rhi::TextureUsage::ShaderResource,
+                                        .debugName = name});
+        };
+        rdg::TextureRef divergence, curl;
         const rdg::TextureRef density = import(sim.density);
+        // The fog table names the SRV through a bindless index. Transition it before those
+        // untracked reads, including on the frame that initializes a paused fluid.
+        const auto ready = [&]
+        {
+            graph.AddPass(
+                "Fluid.Ready", rdg::PassFlags::Compute | rdg::PassFlags::NeverCull,
+                [&](rdg::PassBuilder& b) { b.Read(density, Access::SRVCompute); }, [](rdg::PassContext&) {});
+        };
         const rdg::TextureRef floor = graph.UploadTexture({.format = rhi::Format::R32_FLOAT,
                                                            .width = sim.cells[0],
                                                            .height = sim.cells[2],
@@ -268,8 +283,10 @@ void FluidScene::AddFramePasses(FrameContext& context, const std::filesystem::pa
         // One pass: `reads` and `writes` by role, the constants' indices from them.
         struct Bind
         {
-            rdg::TextureRef velocityIn, velocityOut, scalarIn, scalarOut, pressureIn, pressureOut;
+            rdg::TextureRef velocityIn, velocityOut, scalarIn, scalarOut;
             bool divergenceOut = false, divergenceIn = false, curlOut = false, curlIn = false, densityOut = false;
+            u32 colour = 0;
+            float secondsAgo = 0;
         };
         const auto pass = [&](const char* name, u32 mode, const Bind& bind)
         {
@@ -278,15 +295,20 @@ void FluidScene::AddFramePasses(FrameContext& context, const std::filesystem::pa
                 name, rdg::PassFlags::Compute | rdg::PassFlags::NeverCull,
                 [&](rdg::PassBuilder& b)
                 {
-                    b.Read(floor, Access::SRVCompute);
-                    for (rdg::TextureRef t : {bind.velocityIn, bind.scalarIn, bind.pressureIn})
+                    if (mode != gpu::kFluidPressure)
+                        b.Read(floor, Access::SRVCompute);
+                    if (mode == gpu::kFluidPressure || mode == gpu::kFluidInit)
+                        b.Write(pressure, Access::UAVCompute);
+                    if (mode == gpu::kFluidProject)
+                        b.Read(pressure, Access::SRVCompute);
+                    for (rdg::TextureRef t : {bind.velocityIn, bind.scalarIn})
                     {
                         if (t.IsValid())
                         {
                             b.Read(t, Access::SRVCompute);
                         }
                     }
-                    for (rdg::TextureRef t : {bind.velocityOut, bind.scalarOut, bind.pressureOut})
+                    for (rdg::TextureRef t : {bind.velocityOut, bind.scalarOut})
                     {
                         if (t.IsValid())
                         {
@@ -331,53 +353,65 @@ void FluidScene::AddFramePasses(FrameContext& context, const std::filesystem::pa
                     c.velocityOut = uav(bind.velocityOut);
                     c.scalarIn = srv(bind.scalarIn);
                     c.scalarOut = uav(bind.scalarOut);
-                    c.pressureIn = srv(bind.pressureIn);
-                    c.pressureOut = uav(bind.pressureOut);
+                    if (mode == gpu::kFluidPressure || mode == gpu::kFluidInit)
+                        c.pressure = ctx.UAV(pressure);
+                    if (mode == gpu::kFluidProject)
+                        c.pressure = ctx.SRV(pressure);
+                    c.colour = bind.colour;
+                    c.secondsAgo = bind.secondsAgo;
                     c.divergence = bind.divergenceOut  ? ctx.UAV(divergence)
                                    : bind.divergenceIn ? ctx.SRV(divergence)
                                                        : gpu::kInvalidIndex;
                     c.curl = bind.curlOut ? ctx.UAV(curl) : bind.curlIn ? ctx.SRV(curl) : gpu::kInvalidIndex;
-                    c.floor = ctx.SRV(floor);
+                    if (mode != gpu::kFluidPressure)
+                        c.floor = ctx.SRV(floor);
                     c.densityOut = bind.densityOut ? ctx.UAV(density) : gpu::kInvalidIndex;
                     ctx.cmd.SetPipeline(pipeline);
                     ctx.cmd.PushConstants(&c, sizeof(c));
-                    ctx.cmd.Dispatch(groups[0], groups[1], groups[2]);
+                    ctx.cmd.Dispatch(mode == gpu::kFluidPressure ? (groups[0] + 1) / 2 : groups[0], groups[1],
+                                     groups[2]);
                 });
         };
 
         if (!sim.started)
         {
-            u32 c = 0;
             pass("Fluid.Init", gpu::kFluidInit,
-                 {.velocityOut = velocity[c], .scalarOut = scalars[c], .pressureOut = pressure[0], .densityOut = true});
+                 {.velocityOut = velocity[0], .scalarOut = scalars[0], .densityOut = true});
+            ready();
             sim.started = true;
-            sim.current = c;
             ++*mVersion;
             continue;
         }
         for (u32 step = 0; step < simSteps; ++step)
         {
-            const u32 c = sim.current;
-            const u32 n = 1 - c;
+            const u32 v = sim.velocityIndex;
+            const u32 s = sim.scalarIndex;
             pass("Fluid.Advect", gpu::kFluidAdvect,
-                 {.velocityIn = velocity[c],
-                  .velocityOut = velocity[n],
-                  .scalarIn = scalars[c],
-                  .scalarOut = scalars[n]});
-            pass("Fluid.Curl", gpu::kFluidCurl, {.velocityIn = velocity[n], .curlOut = true});
-            pass("Fluid.Confine", gpu::kFluidConfine,
-                 {.velocityIn = velocity[n], .velocityOut = velocity[c], .curlIn = true});
-            pass("Fluid.Divergence", gpu::kFluidDivergence, {.velocityIn = velocity[c], .divergenceOut = true});
-            for (u32 i = 0; i < kIterations; ++i) // an even number: the pressure ends in pressure[0]
+                 {.velocityIn = velocity[v],
+                  .velocityOut = velocity[1 - v],
+                  .scalarIn = scalars[s],
+                  .scalarOut = scalars[1 - s],
+                  .densityOut = step + 1 == simSteps,
+                  .secondsAgo = dt * float(simSteps - step - 1)});
+            sim.scalarIndex = 1 - s;
+            u32 advected = 1 - v;
+            if (d.vorticity > 0.0f)
             {
-                pass("Fluid.Pressure", gpu::kFluidJacobi,
-                     {.pressureIn = pressure[i & 1], .pressureOut = pressure[1 - (i & 1)], .divergenceIn = true});
+                curl = scratch(rhi::Format::RGBA16_FLOAT, "Fluid.Curl");
+                pass("Fluid.Curl", gpu::kFluidCurl, {.velocityIn = velocity[advected], .curlOut = true});
+                pass("Fluid.Confine", gpu::kFluidConfine,
+                     {.velocityIn = velocity[advected], .velocityOut = velocity[v], .curlIn = true});
+                advected = v;
             }
+            divergence = scratch(rhi::Format::RG32_FLOAT, "Fluid.Divergence");
+            pass("Fluid.Divergence", gpu::kFluidDivergence, {.velocityIn = velocity[advected], .divergenceOut = true});
+            for (u32 i = 0; i < kIterations * 2; ++i)
+                pass("Fluid.Pressure", gpu::kFluidPressure, {.divergenceIn = true, .colour = i & 1u});
+            sim.velocityIndex = 1 - advected;
             pass("Fluid.Project", gpu::kFluidProject,
-                 {.velocityIn = velocity[c], .velocityOut = velocity[n], .pressureIn = pressure[0]});
-            sim.current = n;
+                 {.velocityIn = velocity[advected], .velocityOut = velocity[sim.velocityIndex]});
         }
-        pass("Fluid.Output", gpu::kFluidOutput, {.scalarIn = scalars[sim.current], .densityOut = true});
+        ready();
         mStats.steps = std::max(mStats.steps, simSteps);
         ++*mVersion;
     }

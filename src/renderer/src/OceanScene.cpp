@@ -429,8 +429,11 @@ OceanScene::WakeRefs OceanScene::AddWake(FrameContext& context, float dt, float3
     const float height = m[1][3] - mDesc.level;
     // A new emitter, a tow or a long stall invalidates the patch. An airborne float
     // cannot inject a line of white water across the sea on its next landing.
+    const bool refresh = mPipelines.wake.Refresh(mDevice);
+    if (refresh)
+        mWakeDetailReady = false;
     if (!mBuilt || mWakeMover != mSettings.wakeMover || hull != mWakeHull || dt > 0.125f ||
-        distance > 0.5f + 40.0f * dt || std::abs(height) > 2.5f)
+        distance > 0.5f + 40.0f * dt || std::abs(height) > 2.5f || refresh)
     {
         mWakeMover = mSettings.wakeMover;
         mWakePosition = p;
@@ -901,6 +904,16 @@ rdg::BufferRef OceanScene::AddOceanPasses(FrameContext& context, const std::file
     AIR_PROFILE_SCOPE("Ocean.AddPasses");
     const auto start = std::chrono::steady_clock::now();
     LoadPipelines(shaderRoot);
+    if (mPipelines.depth.Refresh(mDevice))
+    {
+        mDepthBaked[0] = mDepthBaked[1] = false;
+    }
+    // Even a paused sea needs one simulation step after a kernel was replaced.
+    for (auto* kernel :
+         {&mPipelines.spectrum, &mPipelines.fft, &mPipelines.foam, &mPipelines.mips, &mPipelines.vertices})
+    {
+        mWavesChanged |= kernel->Refresh(mDevice);
+    }
     rdg::RenderGraph& graph = context.graph;
     const u64 frame = ++mFrame;
     const bool first = !mBuilt;

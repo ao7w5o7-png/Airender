@@ -31,8 +31,10 @@
 //                   [--fog-volume X,Y,Z,SX,SY,SZ[,DENSITY[,EDGE[,SHAPE[,YAW]]]]]...   (fog banks)
 //                   [--fluid X,Y,Z,SX,SY,SZ[,RESOLUTION[,INITIAL]]]... [--fluid-source X,Y,Z[,RADIUS[,RATE
 //                   [,HEAT[,VX,VY,VZ]]]]]...   (fog moved by a simulation; render only)
-//                   [--neural-textures off|load|sample[,BPP[,STEPS]]] [--ntc-cache DIR]   (LibNTC)
 //                   [--model FILE[,X,Y,Z[,HEIGHT[,YAW]]]]...   (a glTF, FBX or OBJ model into the scene)
+//                   [--anim-clip NAME] [--anim-time SECONDS] [--anim-step SECONDS[,FRAMES]]
+//                   [--anim-rebuild all|refit]                 (force a skinned BLAS policy)
+//                   [--figures N]                              (skinned or skinned_sample)
 //                   [--cluster-meshes [--cluster-cache FILE]]   (the scene's meshes as clustered meshes)
 //                   [--lod-error PIXELS[,SHADOW_PIXELS[,OFFSCREEN_SCALE[,MOTION]]]]
 //                   [--cluster-memory GEOMETRY_MIB[,CLAS_MIB]]
@@ -66,9 +68,8 @@
 //                    [--clouds C[,B,T]] [--clouds-exact] [--clouds-maritime | --clouds-stratocumulus]
 //                    [--cirrus C[,A,D]] [--cloud-events N]
 //                    [--ev EV100] [--subsurface-model 0|1|2] [--regularize SHARE] [--water-shadows 0|1]
-//                    [--air-shadows 0|1]
+//                    [--air-shadows 0|1] [--camera ...]
 //                    [--volume ...] [--volume-grid NAME] [--volume-at ...] [--volume-events N]
-//                    [--neural-textures ...] [--ntc-cache DIR]
 //                    [--volume-march [--frames N] [--probe-frames N] [--volume-step S]
 //                    [--volume-shadow-size N] [--volume-lights N]]   (the real-time volumes' method)
 //   aircli vdb FILE.vdb [--read GRID] [--max-resolution N]   the grids of an OpenVDB file (JSON); --read
@@ -87,10 +88,9 @@
 //                    --features pathtracer --set pathtracer.debugView=20 --output IMAGE.pfm
 //   aircli mlp-check [--backend d3d12] [--shaders DIR] [--samples N]   the GPU's neural network kernels
 //                    (float32 and linear algebra) against the CPU's (JSON; exit 1 when they disagree)
-//   aircli ocean-check [--backend d3d12] [--shaders DIR] [--frames N] [--shelter]   the sea's GPU fields and vertices against
+//   aircli ocean-check [--backend d3d12] [--shaders DIR] [--frames N] [--shelter]   the sea's GPU fields and vertices
+//   against
 //                    its CPU twin (JSON; exit 1 when they disagree)
-//   aircli ntc-check [--backend d3d12] [--shaders DIR] [--bpp B] [--steps N] [--ntc-cache DIR]   neural
-//                    texture decoding in the shader (as on sample) against LibNTC's on CUDA (JSON)
 //   aircli coat-check [--scene NAME] [--directions N]   the neural coat of a scene's coated materials
 //   aircli subsurface-fit [--walks N] [--steps N] [--write FILE]   the neural subsurface profile against
 //                         the half-space walk; --write fits it anew and writes the header (the
@@ -117,26 +117,28 @@
 #include "air/renderer/Diagnostics.h"
 #include "air/renderer/FrameRunner.h"
 #include "air/renderer/NeuralNetwork.h"
-#include "air/renderer/NeuralTextures.h"
 #include "air/renderer/Ocean.h"
 #include "air/renderer/ProfileReport.h"
 #include "air/renderer/RenderFeature.h"
 #include "air/renderer/Scene.h"
 #include "air/renderer/SceneFiles.h"
+#include "air/renderer/ShaderLoader.h"
 #include "air/renderer/Transfer.h"
 #include "air/renderer/Vdb.h"
 #include "air/renderer/World.h"
+#include "air/renderer/shader/UpscaleShared.h"
 #include "air/rhi/RHIDevice.h"
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -190,8 +192,12 @@ int Usage()
         "                [--fog-volume X,Y,Z,SX,SY,SZ[,DENSITY[,EDGE[,SHAPE[,YAW]]]]]...   (fog banks)\n"
         "                [--fluid X,Y,Z,SX,SY,SZ[,RESOLUTION[,INITIAL]]]...   (fog moved by a simulation)\n"
         "                [--fluid-source X,Y,Z[,RADIUS[,RATE[,HEAT[,VX,VY,VZ]]]]]...\n"
-        "                [--neural-textures off|load|sample[,BPP[,STEPS]]] [--ntc-cache DIR]\n"
         "                [--model FILE[,X,Y,Z[,HEIGHT[,YAW]]]]...   (glTF, FBX, OBJ)\n"
+        "                [--anim-clip NAME] [--anim-time SECONDS]   (initial glTF pose)\n"
+        "                [--anim-step SECONDS[,FRAMES]]             (advance after frame 0, then hold)\n"
+        "                [--anim-rebuild all|refit]                 (force a skinned BLAS policy)\n"
+        "                [--figures N]                              (1..50 in skinned or skinned_sample)\n"
+        "                [--features pathtracer,motion_vectors]     (guide in pixels, use .pfm)\n"
         "                [--cluster-meshes [--cluster-cache FILE]]   (the scene's meshes as clustered meshes)\n"
         "                [--wind SPEED[,HEADING[,GUSTINESS[,TURBULENCE]]]]   (m/s at 2 m; degrees from +x to +z)\n"
         "                [--leaves X,Y,Z,RADIUS,COUNT[,SEED]]...   (dry leaves dropped onto the scene) [--walker]\n"
@@ -229,8 +235,9 @@ int Usage()
         "                [--cirrus COVERAGE[,ALTITUDE[,DEPTH]]]\n"
         "                [--camera EX,EY,EZ,TX,TY,TZ[,FOV]] [--ev EV100]\n"
         "                [--volume ...] [--volume-grid NAME] [--volume-at ...] [--volume-events N]\n"
-        "                [--neural-textures off|load|sample[,BPP[,STEPS]]] [--ntc-cache DIR]\n"
         "                [--model FILE[,X,Y,Z[,HEIGHT[,YAW]]]]...   (glTF, FBX, OBJ)\n"
+        "                [--anim-clip NAME] [--anim-time SECONDS]   (fixed glTF pose)\n"
+        "                [--figures N]                              (1..50 in skinned or skinned_sample)\n"
         "                [--volume-march [--frames N] [--probe-frames N] [--volume-step S]\n"
         "                [--volume-shadow-size N] [--volume-lights N]]\n"
         "  aircli features | scenes\n"
@@ -243,7 +250,6 @@ int Usage()
         "  aircli triangle-sizes IMAGE.pfm   (a debugView=20 image's visible triangles, JSON)\n"
         "  aircli mlp-check [--backend d3d12] [--shaders DIR] [--samples N]\n"
         "  aircli ocean-check [--backend d3d12] [--shaders DIR] [--frames N] [--shelter]\n"
-        "  aircli ntc-check [--backend d3d12] [--shaders DIR] [--bpp B] [--steps N] [--ntc-cache DIR]\n"
         "  aircli coat-check [--scene NAME] [--directions N]\n"
         "  aircli subsurface-fit [--walks N] [--steps N] [--write SubsurfaceProfileNetwork.h]\n"
         "  aircli tasks-bench [--workers N] [--foreground N] [--runs N]   (task system overheads, JSON)\n",
@@ -336,6 +342,37 @@ json::Value WorldJson(const renderer::WorldStats& s)
     return w;
 }
 
+json::Value FiguresJson(const renderer::FigureStats& s, float seconds)
+{
+    json::Value f = json::Value::MakeObject();
+    f["time"] = double(seconds); // requested time of the first figure, before wrapping the clip
+    f["figures"] = u64(s.figures);
+    f["visible"] = u64(s.visible);
+    f["joints"] = u64(s.joints);
+    f["posed"] = u64(s.posed);
+    f["skinnedVertices"] = u64(s.skinnedVertices);
+    f["refits"] = u64(s.refits);
+    f["rebuilds"] = u64(s.rebuilds);
+    f["refitTriangles"] = u64(s.refitTriangles);
+    f["rebuildTriangles"] = u64(s.rebuildTriangles);
+    f["levelSwitches"] = u64(s.levelSwitches);
+    f["levels"] = json::Value::MakeArray();
+    for (u32 count : s.levels)
+    {
+        f["levels"].Push(u64(count));
+    }
+    f["rates"] = json::Value::MakeArray();
+    for (u32 count : s.rates)
+    {
+        f["rates"].Push(u64(count));
+    }
+    f["cpuMs"] = s.cpuMs;
+    f["vertexBytes"] = s.vertexBytes;
+    f["blasBytes"] = s.blasBytes;
+    f["sharedBytes"] = s.sharedBytes;
+    return f;
+}
+
 json::Value DescribeScene(const std::string& name, const renderer::SceneDesc& desc)
 {
     u64 triangles = 0;
@@ -397,6 +434,83 @@ int CommandScenes()
     return kExitOk;
 }
 
+// E1. One skin, clip and rest mesh set shared by the whole crowd. A clean checkout can use the
+// pinned validation asset (tools/air.py fetch-scenes skinned) without building the H4 character.
+std::optional<renderer::SceneDesc> MakeSkinnedScene(const std::string& name, u32 count, std::string* error)
+{
+    const std::filesystem::path worker = "out/H4/final/neutral_lod0.glb";
+    const bool sample = name == "skinned_sample" || !std::filesystem::is_regular_file(worker);
+    const auto model =
+        sample ? renderer::SceneAssetsDirectory() / "skinned/Models/CesiumMan/glTF-Binary/CesiumMan.glb" : worker;
+    if (!std::filesystem::is_regular_file(model))
+    {
+        *error = std::format("{} missing. Run python tools/air.py fetch-scenes skinned", model.string());
+        return std::nullopt;
+    }
+    AIR_LOG(Info, "aircli", "{}: {} figures from {}", name, count, model.string());
+    renderer::SceneDesc scene;
+    scene.name = name;
+    scene.sky = {.physical = true, .sunElevation = 36.0f, .sunAzimuth = -42.0f};
+    scene.camera.ev100 = 14.0f;
+    scene.textureSets.push_back(renderer::MakePavingTextures(512));
+    scene.materials.push_back({.name = "Paving", .baseColor = {1, 1, 1}, .roughness = 1, .textures = 0, .uvScale = 64});
+    scene.meshes.push_back(
+        renderer::MakeQuad("Ground", {-64, 0, 64}, {64, 0, 64}, {64, 0, -64}, {-64, 0, -64}, {0, 1, 0}));
+    scene.instances.push_back({.name = "Ground"});
+    const auto imported = renderer::ImportModel(scene, model, {}, error);
+    if (!imported)
+    {
+        return std::nullopt;
+    }
+    if (scene.figures.size() != 1 || scene.figures.front().InstanceCount() != imported->instanceCount ||
+        scene.figures.front().levels.size() != 1 || scene.clips.empty())
+    {
+        *error = std::format("{}: expected one animated figure with one level", model.string());
+        return std::nullopt;
+    }
+    scene.figures.reserve(count);
+    renderer::Figure& prototype = scene.figures.front();
+    if (!sample)
+    {
+        prototype.clip = renderer::FindClip(scene, "Walk", prototype.skeleton);
+        if (prototype.clip == renderer::kNoClip)
+        {
+            *error = "skinned: the H4 worker has no Walk clip";
+            return std::nullopt;
+        }
+        prototype.rootMotion = true;
+    }
+    const u32 columns = std::min(count, u32(std::ceil(std::sqrt(1.5f * float(count)))));
+    const u32 rows = (count + columns - 1) / columns;
+    const float distance = count == 1 ? 4.0f : 1.9f * float(columns) + 0.85f * float(rows);
+    const float yaw = count == 1 ? 0.65f : 0.0f;
+    const float lift = count == 1 ? 0.38f : 0.38f * distance;
+    scene.camera.position = {distance * std::sin(yaw), 0.92f + lift, distance * std::cos(yaw) + (sample ? 0.0f : 0.7f)};
+    scene.camera.yaw = yaw;
+    scene.camera.pitch = -std::atan2(lift, distance);
+    scene.instances.reserve(scene.instances.size() + (count - 1) * imported->instanceCount);
+    for (u32 i = 0; i < count; ++i)
+    {
+        if (i != 0)
+        {
+            scene.figures.push_back(prototype);
+            scene.figures.back().levels.front().firstInstance = u32(scene.instances.size());
+            for (u32 j = 0; j < imported->instanceCount; ++j)
+            {
+                scene.instances.push_back(scene.instances[imported->firstInstance + j]);
+            }
+            scene.moverCount += imported->instanceCount;
+        }
+        const float x = 1.25f * (float(i % columns) - 0.5f * float(columns - 1));
+        const float z = 2.10f * (0.5f * float(rows - 1) - float(i / columns));
+        for (u32 j = 0; j < imported->instanceCount; ++j)
+        {
+            renderer::SetTransform(scene.instances[scene.figures.back().FirstInstance() + j], {x, 0, z});
+        }
+    }
+    return scene;
+}
+
 template <typename T> bool ParseNonNegative(std::string_view value, T& out)
 {
     if (value.empty())
@@ -431,10 +545,6 @@ template <typename T> bool ParseNonNegative(std::string_view value, T& out)
 //   of fog a simulation moves (its bottom centred on the point; RESOLUTION cells along its longest side, 64; INITIAL
 //   density in its lowest third, 0.6), which the bodies (--walker, --throw) stir; --fluid-source X,Y,Z[,RADIUS[,RATE
 //   [,HEAT[,VX,VY,VZ]]]] gives the last one a source of smoke (metres, density and heat per second, m/s);
-//   --neural-textures off|load|sample[,BPP[,STEPS]] puts its texture sets through neural texture
-//   compression (NeuralTextures.h) at about BPP bits per texel (4) with STEPS training steps (20000),
-//   decoded on load or by the shader on sample; compressed sets are kept in --ntc-cache DIR (a
-//   directory in the temporary files; "" keeps none);
 //   --model FILE[,X,Y,Z[,HEIGHT[,YAW]]] adds a model file (glTF, FBX, OBJ; SceneFiles.h) standing on the
 //   point (the origin), HEIGHT metres tall (its own size: 0), turned YAW degrees about +y; repeated for
 //   several; --cluster-meshes (render) makes the scene's mesh instances, the models' among them, clustered meshes
@@ -476,9 +586,13 @@ struct SceneOptions
     };
     std::vector<VolumeOption> volumes;
     std::vector<std::vector<std::string>> models;
+    std::optional<float> animationTime;
+    std::optional<std::string> animationClip;
+    std::optional<float> animationStep;
+    u32 animationFrames = ~0u;
+    std::optional<u32> figureCount;
     bool clusterMeshes = false;
     std::string clusterCache;
-    renderer::NeuralTextureOptions neural;
     std::vector<std::string> wind;
     std::vector<std::string> sea;
     std::vector<std::string> swell;
@@ -498,6 +612,23 @@ struct SceneOptions
     // True when `arg` was one of these options.
     bool Parse(std::string_view arg, Args& args)
     {
+        if (arg == "--anim-time")
+        {
+            args.error |= !ParseNonNegative(args.Next(), animationTime.emplace());
+            return true;
+        }
+        if (arg == "--figures")
+        {
+            args.error |=
+                !ParseNonNegative(args.Next(), figureCount.emplace()) || *figureCount < 1 || *figureCount > 50;
+            return true;
+        }
+        if (arg == "--anim-clip")
+        {
+            animationClip = std::string(args.Next());
+            args.error = args.error || animationClip->empty();
+            return true;
+        }
         if (arg == "--world-offset")
         {
             const std::vector<std::string> v = Split(args.Next(), ',');
@@ -531,35 +662,6 @@ struct SceneOptions
         if (arg == "--world-drop")
         {
             worldDrop = std::stof(std::string(args.Next()));
-            return true;
-        }
-        if (arg == "--neural-textures")
-        {
-            const std::vector<std::string> spec = Split(args.Next(), ',');
-            const std::string mode = spec.empty() ? std::string() : spec[0];
-            if (mode == "off" || mode == "load" || mode == "sample")
-            {
-                neural.mode = mode == "off"    ? renderer::NeuralTextureMode::Off
-                              : mode == "load" ? renderer::NeuralTextureMode::OnLoad
-                                               : renderer::NeuralTextureMode::OnSample;
-            }
-            else
-            {
-                args.error = true;
-            }
-            if (spec.size() >= 2)
-            {
-                neural.bitsPerPixel = std::stof(spec[1]);
-            }
-            if (spec.size() >= 3)
-            {
-                neural.steps = u32(std::stoul(spec[2]));
-            }
-            return true;
-        }
-        if (arg == "--ntc-cache")
-        {
-            neural.cache = std::string(args.Next());
             return true;
         }
         if (arg == "--sun")
@@ -715,12 +817,19 @@ struct SceneOptions
 
     // The scene by name (--world-size, --world-hlod, --world-drop: prop_world so made; --world-fixed: without the
     // HLODs, which only streamed cells show).
-    std::optional<renderer::SceneDesc> MakeScene(const std::string& name, std::string* error) const
+    std::optional<renderer::SceneDesc> MakeScene(const std::string& name, std::string* error,
+                                                 bool reference = false) const
     {
-        const bool fixedPropWorld = worldFixed && name == "prop_world";
-        if (!worldSize && !worldHlod && !worldDrop && !fixedPropWorld)
+        const bool skinned = name == "skinned" || name == "skinned_sample";
+        if (figureCount && !skinned)
         {
-            return renderer::MakeScene(name, error);
+            *error = "--figures requires --scene skinned or skinned_sample";
+            return std::nullopt;
+        }
+        const bool fixedPropWorld = worldFixed && name == "prop_world";
+        if (reference || (!worldSize && !worldHlod && !worldDrop && !fixedPropWorld))
+        {
+            return skinned ? MakeSkinnedScene(name, figureCount.value_or(1), error) : renderer::MakeScene(name, error);
         }
         if (name != "prop_world")
         {
@@ -753,6 +862,52 @@ struct SceneOptions
             renderer::PlaceModel(scene, *model, height > 0.0f && size > 0.0f ? height / size : 1.0f, value(5, 0.0f),
                                  {value(1, 0.0f), value(2, 0.0f), value(3, 0.0f)});
         }
+        if (scene.figures.empty() && (animationTime || animationClip || animationStep))
+        {
+            AIR_LOG(Error, "aircli", "animation options require a skinned glTF model");
+            return false;
+        }
+        for (u32 index = 0; index < scene.figures.size(); ++index)
+        {
+            renderer::Figure& f = scene.figures[index];
+            if (animationClip)
+            {
+                f.clip = renderer::FindClip(scene, *animationClip, f.skeleton);
+                if (f.clip == renderer::kNoClip)
+                {
+                    AIR_LOG(Error, "aircli", "figure '{}' has no clip '{}'", f.name, *animationClip);
+                    return false;
+                }
+            }
+            if (animationTime)
+            {
+                f.time = *animationTime;
+                f.loop = false; // allow sampling the last key
+            }
+            // Stagger copies after choosing the clip. The first figure stays at the exact requested time.
+            if (index > 0 && index < figureCount.value_or(1) && f.clip != renderer::kNoClip)
+            {
+                f.time += scene.clips[f.clip].duration * (float(index) / float(*figureCount));
+                f.loop = true;
+            }
+            if (animationStep.value_or(0) > 0)
+            {
+                if (f.clip == renderer::kNoClip)
+                {
+                    AIR_LOG(Error, "aircli", "--anim-step: figure '{}' has no clip", f.name);
+                    return false;
+                }
+                f.loop = true;
+            }
+        }
+        if (!scene.figures.empty())
+        {
+            if (const std::string problem = renderer::Validate(scene); !problem.empty())
+            {
+                AIR_LOG(Error, "aircli", "invalid animated scene: {}", problem);
+                return false;
+            }
+        }
         return true;
     }
 
@@ -763,6 +918,12 @@ struct SceneOptions
         {
             return true;
         }
+        if (animationStep.value_or(0) > 0)
+        {
+            AIR_LOG(Error, "aircli", "--cluster-meshes requires a fixed pose, omit --anim-step");
+            return false;
+        }
+        renderer::PoseFigures(scene); // clusters use the same fixed snapshot as reference
         renderer::ClusterMeshOptions options;
         options.cache = clusterCache;
         std::string problem;
@@ -1082,44 +1243,6 @@ struct SceneOptions
         }
         return true;
     }
-
-    // Neural texture compression of the scene's texture sets (--neural-textures), its results in
-    // report["neuralTextures"]. False (logged) when they could not be compressed.
-    bool ApplyNeuralTextures(renderer::SceneDesc& scene, json::Value* report) const
-    {
-        std::vector<renderer::NeuralTextureReport> sets;
-        std::string error;
-        const auto start = std::chrono::steady_clock::now();
-        if (!renderer::ApplyNeuralTextures(scene, neural, &sets, &error))
-        {
-            AIR_LOG(Error, "aircli", "--neural-textures: {}", error);
-            return false;
-        }
-        json::Value list = json::Value::MakeArray();
-        for (const renderer::NeuralTextureReport& set : sets)
-        {
-            AIR_LOG(Info, "aircli", "neural textures '{}': {:.2f} bpp, PSNR {:.2f} dB, {} -> {} bytes{}", set.name,
-                    set.bitsPerPixel, set.psnr, set.sourceBytes, set.compressedBytes, set.cached ? " (cached)" : "");
-            json::Value item = json::Value::MakeObject();
-            item["name"] = set.name;
-            item["bitsPerPixel"] = set.bitsPerPixel;
-            item["psnr"] = set.psnr;
-            item["sourceBytes"] = set.sourceBytes;
-            item["compressedBytes"] = set.compressedBytes;
-            item["cached"] = set.cached;
-            list.Push(std::move(item));
-        }
-        if (!sets.empty())
-        {
-            AIR_LOG(Info, "aircli", "neural textures: {:.1f} s",
-                    std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
-        }
-        if (report)
-        {
-            (*report)["neuralTextures"] = std::move(list);
-        }
-        return true;
-    }
 };
 
 // ---------------------------------------------------------------------------
@@ -1234,14 +1357,18 @@ int CommandReference(Args& args)
             return Usage();
         }
     }
+    if (args.error || outputPath.empty())
+    {
+        return Usage();
+    }
     std::string sceneError;
-    std::optional<renderer::SceneDesc> scene = renderer::MakeScene(sceneName, &sceneError);
+    std::optional<renderer::SceneDesc> scene = sceneOptions.MakeScene(sceneName, &sceneError, true);
     if (!scene && !sceneError.empty())
     {
         AIR_LOG(Error, "aircli", "{}", sceneError);
         return kExitUsage;
     }
-    if (args.error || outputPath.empty() || !scene)
+    if (!scene)
     {
         return Usage();
     }
@@ -1259,6 +1386,7 @@ int CommandReference(Args& args)
     {
         return kExitUsage;
     }
+    renderer::PoseFigures(*scene); // reference bakes the same clip and time as the GPU's initial pose
     sceneOptions.Apply(*scene);
     if (sceneOptions.clusterMeshes)
     {
@@ -1277,10 +1405,6 @@ int CommandReference(Args& args)
     {
         // Its surface is made on the GPU every frame (docs/architecture.md §8.36).
         AIR_LOG(Error, "aircli", "reference: scene '{}' has a sea, which only the GPU draws", sceneName);
-        return kExitUsage;
-    }
-    if (!sceneOptions.ApplyNeuralTextures(*scene, nullptr))
-    {
         return kExitUsage;
     }
     if (volumeMarch && scene->volumes.empty())
@@ -2175,7 +2299,8 @@ int CommandOceanCheck(Args& args)
         return kExitUsage;
     }
     device->SetCrashContext("commandLine", gCommandLine);
-    const renderer::OceanCheckResult r = renderer::CheckOcean(*device, TaskSystem::Global(), shaderRoot, frames, shelter);
+    const renderer::OceanCheckResult r =
+        renderer::CheckOcean(*device, TaskSystem::Global(), shaderRoot, frames, shelter);
     json::Value report = json::Value::MakeObject();
     report["adapter"] = device->GetCapabilities().adapterName;
     report["ran"] = r.ran;
@@ -2356,65 +2481,76 @@ int CommandCoatCheck(Args& args)
 }
 
 // ---------------------------------------------------------------------------
-// ntc-check
-// ---------------------------------------------------------------------------
-int CommandNtcCheck(Args& args)
-{
-    rhi::Backend backend = rhi::Backend::D3D12;
-    std::filesystem::path shaderRoot = renderer::FrameRunnerDesc{}.shaderRoot;
-    renderer::NeuralTextureOptions options;
-    options.steps = 20000;
-    while (!args.Done())
-    {
-        const std::string_view arg = args.Take();
-        if (arg == "--backend")
-        {
-            const std::string_view b = args.Next();
-            backend = b == "d3d12" ? rhi::Backend::D3D12 : b == "vulkan" ? rhi::Backend::Vulkan : rhi::Backend::Null;
-        }
-        else if (arg == "--shaders")
-        {
-            shaderRoot = std::string(args.Next());
-        }
-        else if (arg == "--bpp")
-        {
-            options.bitsPerPixel = std::stof(std::string(args.Next()));
-        }
-        else if (arg == "--steps")
-        {
-            options.steps = u32(std::stoul(std::string(args.Next())));
-        }
-        else if (arg == "--ntc-cache")
-        {
-            options.cache = std::string(args.Next());
-        }
-        else
-        {
-            args.error = true;
-        }
-    }
-    if (args.error)
-    {
-        return Usage();
-    }
-    auto device =
-        rhi::CreateDevice({.backend = backend, .enableValidation = true, .crashDumpDirectory = kCrashDumpDirectory});
-    if (!device)
-    {
-        AIR_LOG(Error, "aircli", "could not create a {} device", rhi::ToString(backend));
-        return kExitUsage;
-    }
-    device->SetCrashContext("commandLine", gCommandLine);
-    json::Value report = renderer::CheckNeuralTextures(*device, shaderRoot / "renderer", options);
-    report["adapter"] = device->GetCapabilities().adapterName;
-    const bool passed = report["passed"].AsBool();
-    std::puts(report.Dump().c_str());
-    return passed ? kExitOk : kExitCheckFailed;
-}
-
-// ---------------------------------------------------------------------------
 // render
 // ---------------------------------------------------------------------------
+// Copy the actual RG16F denoiser guide (previous pixel minus current pixel) into the two
+// first channels of a float output. At 1:1 the existing upscale kernel samples texel centres.
+class MotionVectors final : public renderer::RenderFeature
+{
+public:
+    ~MotionVectors() override
+    {
+        if (mPipeline.IsValid())
+        {
+            mDevice->DestroyPipeline(mPipeline);
+        }
+    }
+
+    bool Initialize(const renderer::FeatureInitContext& context) override
+    {
+        if (context.width != context.renderWidth || context.height != context.renderHeight)
+        {
+            AIR_LOG(Error, "aircli", "motion_vectors requires native resolution");
+            return false;
+        }
+        mDevice = &context.device;
+        mPipeline = mDevice->CreateComputePipeline(
+            {.shader =
+                 renderer::LoadShader(*mDevice, context.shaderDir.parent_path() / "renderer", "Upscale.cs", "Main"),
+             .pushConstantBytes = sizeof(gpu::UpscaleConstants),
+             .debugName = "MotionVectors.Copy"});
+        return mPipeline.IsValid();
+    }
+
+    std::vector<std::string_view> ConsumedSlots() const override { return {renderer::slots::kMotionVectors}; }
+
+    void AddPasses(renderer::FrameContext& context) override
+    {
+        const auto motion = context.blackboard.FindTexture(renderer::slots::kMotionVectors);
+        if (!motion)
+        {
+            missing = true;
+            return;
+        }
+        const auto output = context.output;
+        const auto pipeline = mPipeline;
+        gpu::UpscaleConstants c{};
+        c.sourceWidth = c.destinationWidth = context.width;
+        c.sourceHeight = c.destinationHeight = context.height;
+        context.graph.AddPass(
+            "MotionVectors.Copy", rdg::PassFlags::Compute,
+            [&](rdg::PassBuilder& b)
+            {
+                b.Read(*motion, rhi::Access::SRVCompute);
+                b.Write(output, rhi::Access::UAVCompute);
+            },
+            [=](rdg::PassContext& ctx) mutable
+            {
+                c.source = ctx.SRV(*motion);
+                c.destination = ctx.UAV(output);
+                ctx.cmd.SetPipeline(pipeline);
+                ctx.cmd.PushConstants(&c, sizeof(c));
+                ctx.cmd.Dispatch((c.destinationWidth + 7) / 8, (c.destinationHeight + 7) / 8, 1);
+            });
+    }
+
+    bool missing = false;
+
+private:
+    rhi::Device* mDevice = nullptr;
+    rhi::PipelineHandle mPipeline;
+};
+
 int CommandRender(Args& args)
 {
     rhi::Backend backend = rhi::Backend::Null;
@@ -2447,6 +2583,7 @@ int CommandRender(Args& args)
     };
     std::vector<Throw> throws;
     float simStep = 1.0f / 60.0f;
+    std::string_view animationRebuild;
     // --walker-path: the walker's eyes from `from` to `to` at `speed` m/s, from frame `start` on.
     struct WalkerPath
     {
@@ -2595,6 +2732,25 @@ int CommandRender(Args& args)
         else if (arg == "--sim-step")
         {
             simStep = std::stof(std::string(args.Next()));
+        }
+        else if (arg == "--anim-step")
+        {
+            const std::string_view value = args.Next();
+            const size_t comma = value.find(',');
+            sceneOptions.animationFrames = ~0u;
+            if (!ParseNonNegative(value.substr(0, comma), sceneOptions.animationStep.emplace()) ||
+                (comma != std::string_view::npos &&
+                 (!ParseNonNegative(value.substr(comma + 1), sceneOptions.animationFrames) ||
+                  sceneOptions.animationFrames == 0)))
+            {
+                AIR_LOG(Error, "aircli", "--anim-step expects SECONDS[,FRAMES], with FRAMES positive");
+                return kExitUsage;
+            }
+        }
+        else if (arg == "--anim-rebuild")
+        {
+            animationRebuild = args.Next();
+            args.error |= animationRebuild != "all" && animationRebuild != "refit";
         }
         else if (arg == "--leaf-dump")
         {
@@ -2812,10 +2968,6 @@ int CommandRender(Args& args)
         {
             renderer::AddBalls(*sceneDesc, u32(std::min<size_t>(throws.size(), gpu::kMaxBalls)));
         }
-        if (!sceneOptions.ApplyNeuralTextures(*sceneDesc, &report))
-        {
-            return kExitUsage;
-        }
         if ((!sceneDesc->clusterInstances.empty() || sceneDesc->world || sceneDesc->terrain ||
              sceneDesc->sea.enabled) &&
             !device->GetCapabilities().clusteredGeometry)
@@ -2827,7 +2979,44 @@ int CommandRender(Args& args)
                     sceneName);
             return kExitUsage;
         }
+        // The time base is immutable. Stream warm-up and the time spent rendering never advance a clip.
+        std::vector<float> initialTimes;
+        const float step = sceneOptions.animationStep.value_or(0);
+        if (step > 0)
+        {
+            const u32 last = std::min(frames > 0 ? frames - 1 : 0u, sceneOptions.animationFrames);
+            for (const renderer::Figure& f : sceneDesc->figures)
+            {
+                if (!std::isfinite(f.time + step * float(last)))
+                {
+                    AIR_LOG(Error, "aircli", "--anim-step exceeds the representable time range");
+                    return kExitUsage;
+                }
+                initialTimes.push_back(f.time);
+            }
+        }
         renderer::Scene scene(*device, std::move(*sceneDesc), clusterSettings, terrainSettings);
+        if (!animationRebuild.empty())
+        {
+            if (scene.Desc().figures.empty())
+            {
+                AIR_LOG(Error, "aircli", "--anim-rebuild requires a scene with animated figures");
+                return kExitUsage;
+            }
+            if (animationRebuild == "all")
+            {
+                scene.SetFigureRebuildPolicy(0.0f, ~0u);
+            }
+            else
+            {
+                scene.SetFigureRebuildPolicy(1.0e20f, 0);
+            }
+        }
+        if (initialTimes.size() > scene.Desc().figures.size())
+        {
+            AIR_LOG(Error, "aircli", "--anim-step requires a scene that supports real-time skinning");
+            return kExitUsage;
+        }
         renderer::Camera camera = scene.Desc().camera;
         scene.SetOriginReach(originReach);
         u32 originMoves = 0;
@@ -2835,9 +3024,16 @@ int CommandRender(Args& args)
         scene.SetOceanSettings(oceanSettings);
         report["scene"] = sceneName;
 
+        MotionVectors* motion = nullptr;
         for (const std::string& name : featureNames)
         {
             auto feature = registry.Create(name);
+            if (name == "motion_vectors")
+            {
+                auto guide = std::make_unique<MotionVectors>();
+                motion = guide.get();
+                feature = std::move(guide);
+            }
             if (!feature)
             {
                 AIR_LOG(Error, "aircli", "unknown feature '{}' (see `aircli features`)", name);
@@ -2948,6 +3144,22 @@ int CommandRender(Args& args)
         json::Value frameReports = json::Value::MakeArray();
         json::Value commands = json::Value::MakeArray();
         std::shared_ptr<const renderer::FrameCapture> capture; // the last frame's, for --html
+        struct History
+        {
+            double reset = -1.0;
+            double jitterX = 0.0;
+            double jitterY = 0.0;
+        } history;
+        std::function<void(renderer::FrameContext&)> readHistory;
+        if (!scene.Desc().figures.empty())
+        {
+            readHistory = [&](renderer::FrameContext& context)
+            {
+                history.reset = context.blackboard.GetValue(renderer::slots::kHistoryReset, -1.0);
+                history.jitterX = context.blackboard.GetValue(renderer::slots::kJitterX);
+                history.jitterY = context.blackboard.GetValue(renderer::slots::kJitterY);
+            };
+        }
         for (u32 frame = 0; frame < frames; ++frame)
         {
             if (!htmlPath.empty() && frame + 1 == frames)
@@ -2997,8 +3209,20 @@ int CommandRender(Args& args)
             // The render origin follows the camera (docs/architecture.md §8.29): it may move it back by its step.
             const bool originMoved = scene.FollowCamera(camera);
             originMoves += originMoved ? 1u : 0u;
+            if (frame != 0 && frame <= sceneOptions.animationFrames)
+            {
+                for (u32 i = 0; i < initialTimes.size(); ++i)
+                {
+                    scene.SetFigureTime(i, initialTimes[i] + step * float(frame));
+                }
+            }
             scene.Update();
-            renderer::FrameResult result = runner.RenderFrame(scene.Get(), camera);
+            renderer::FrameResult result = runner.RenderFrame(scene.Get(), camera, readHistory);
+            if (motion && motion->missing)
+            {
+                AIR_LOG(Error, "aircli", "motion_vectors requires a producer of the motion guide");
+                return kExitUsage;
+            }
             if (trackSites)
             {
                 memory::SetCallSiteTracking(false);
@@ -3061,6 +3285,24 @@ int CommandRender(Args& args)
                 failed = true;
             }
             json::Value frameJson = result.ToJson();
+            if (!scene.Desc().figures.empty())
+            {
+                const float time =
+                    initialTimes.empty()
+                        ? scene.Desc().figures.front().time
+                        : initialTimes.front() + step * float(std::min(frame, sceneOptions.animationFrames));
+                frameJson["figures"] = FiguresJson(scene.GetFigureStats(), time);
+                if (history.reset >= 0.0)
+                {
+                    frameJson["figures"]["historyReset"] = history.reset != 0.0;
+                    frameJson["figures"]["jitterX"] = history.jitterX;
+                    frameJson["figures"]["jitterY"] = history.jitterY;
+                }
+                if (frame + 1 == frames)
+                {
+                    report["figures"] = frameJson["figures"];
+                }
+            }
             if (scene.Get().clustered)
             {
                 // Streaming frame by frame (a moving camera's cut catching up; the level of detail's scale).
@@ -3642,10 +3884,6 @@ int main(int argc, char** argv)
     if (command == "ocean-check")
     {
         return CommandOceanCheck(args);
-    }
-    if (command == "ntc-check")
-    {
-        return CommandNtcCheck(args);
     }
     if (command == "coat-check")
     {

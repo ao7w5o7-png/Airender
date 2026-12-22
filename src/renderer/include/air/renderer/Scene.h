@@ -12,6 +12,7 @@
 // Units: metres, radiance in nits (cd/m^2), camera exposure as EV100.
 
 #include "air/core/TaskSystem.h"
+#include "air/renderer/Animation.h"
 #include "air/renderer/Clouds.h"
 #include "air/renderer/Dynamics.h"
 #include "air/renderer/Fog.h"
@@ -64,9 +65,8 @@ float ExposureScale(float ev100);
 
 inline constexpr u32 kNoTextures = ~0u;
 
-struct NeuralTextureGpuData; // NeuralTextures.h
-class ClusterGeometry;       // ClusterGeometry.h
-class Terrain;               // Terrain.h
+class ClusterGeometry; // ClusterGeometry.h
+class Terrain;         // Terrain.h
 
 struct Material
 {
@@ -157,10 +157,6 @@ struct MaterialTextures
     // surface: the tangent-space normal's x and y mapped to [0, 1] (z follows), roughness, metallic.
     std::vector<u32> color;
     std::vector<u32> surface;
-    // Set when the GPU decodes the texels on sample from neural texture compression's latents and
-    // weights (ApplyNeuralTextures, NeuralTextures.h): `color` and `surface` then hold the same texels
-    // decoded, for the CPU renderers, and are not uploaded.
-    std::shared_ptr<const NeuralTextureGpuData> neural;
     bool operator==(const MaterialTextures&) const = default;
 };
 
@@ -172,6 +168,8 @@ struct Mesh
     // Its triangles are leaf cards (a glTF mesh's `airender.leafCards`, cut out): clustered, its levels of detail
     // aggregate them (ClusterMeshPart::leafCards, docs/architecture.md §8.31).
     bool leafCards = false;
+    u32 skin = kNoSkin;                      // SceneDesc::skins, or a rigid mesh
+    std::vector<gpu::SkinVertex> influences; // one per rest vertex when skinned
 };
 
 struct Instance
@@ -255,7 +253,7 @@ struct SceneDesc
     // clustered geometry.
     std::shared_ptr<const Terrain> terrain;
     u32 terrainMaterial = 0;
-    // At sea, let the first mover (a small motor launch, bow along -Z) leave a trail of disturbed water and foam.
+    // Enable the mover-driven wake and foam patch; the reference hull has its bow along -Z.
     bool firstMoverWake = false;
     // A sea to the horizon (OceanSettings.h, docs/architecture.md §8.36), after the terrain (InstanceData index and
     // TLAS instance ID the terrain's plus one, or its place without a terrain; its TLAS instance the last regular one),
@@ -267,6 +265,11 @@ struct SceneDesc
     // surfaces or GPU-simulated bodies. The mesh, material assignment and instance indices stay fixed.
     u32 firstMover = 0;
     u32 moverCount = 0;
+    // Animated parts occupy consecutive movers. The CPU reference bakes a copy with PoseFigures.
+    std::vector<Skeleton> skeletons;
+    std::vector<Skin> skins;
+    std::vector<Clip> clips;
+    std::vector<Figure> figures;
 
     bool IsMover(size_t i) const { return i >= firstMover && i - firstMover < moverCount; }
     bool IsDynamic(size_t i) const
@@ -587,10 +590,9 @@ struct GpuScene
     rhi::AccelStructHandle tlas;
     rhi::BufferHandle instances; // StructuredBuffer<gpu::InstanceData>, indexed by InstanceID()
     rhi::BufferHandle materials; // StructuredBuffer<gpu::MaterialData>
-    // StructuredBuffer<gpu::TextureSetData> (bindless indices of RGBA8 SRGB / UNORM Texture2Ds, or of a
-    // neural set's latents and data), one per SceneDesc::textureSets entry, at least one element.
+    // StructuredBuffer<gpu::TextureSetData> of bindless colour, surface and normal spread indices.
+    // One per SceneDesc::textureSets entry, at least one element.
     rhi::BufferHandle textureSetTable;
-    bool neuralTextures = false;      // some set is decoded on sample (TextureSetData::latents)
     bool coatedMaterials = false;     // some material wears a clear coat (Material::coat)
     bool mirrorMaterials = false;     // some material is a mirror (Material::mirror)
     bool subsurfaceMaterials = false; // some material scatters beneath its surface (Material::subsurfaceRadius)
@@ -776,7 +778,14 @@ public:
     // the last pose set between rendered frames contributes to motion. False for a bad index or invalid transform.
     bool SetMoverTransform(u32 instance, const float (&transform)[3][4]);
 
-
+    // Absolute clip time, or an explicit set of model-space joint matrices. Like movers, only
+    // the last pose submitted before rendering contributes to motion. SetFigureTime resumes clip playback.
+    void SetFigureTime(u32 figure, float seconds);
+    bool SetFigurePose(u32 figure, std::span<const gpu::JointMatrix> model);
+    // Rebuild after a joint has travelled this fraction of the figure extent. A zero
+    // triangle budget always refits. A zero distance asks for a rebuild on every pose.
+    void SetFigureRebuildPolicy(float distance, u32 triangles);
+    const FigureStats& GetFigureStats() const;
 
     // The dynamics (SceneDesc::dynamics, docs/architecture.md §8.28), from the next frame on: the wind, the walker
     // under the camera (or under `eyes`, where its eyes are: a scripted walk), how many seconds the next frames advance
@@ -792,6 +801,7 @@ public:
     std::vector<gpu::LeafState> ReadLeaves();
 
 private:
+    friend class FigureScene;
     void Upload();
     // Instance i of the description as the GPU holds it, relative to the render origin.
     void MakeRegularInstance(size_t i, gpu::InstanceData& data, rhi::TlasInstance& tlas) const;
@@ -819,8 +829,7 @@ private:
     SceneDesc mDesc;
     GpuScene mGpu;
     std::vector<GpuMesh> mMeshes;
-    std::vector<rhi::TextureHandle> mTextures;  // of the texture sets: two each, or a neural set's latents
-    std::vector<rhi::BufferHandle> mNeuralData; // the neural sets' constants and weights
+    std::vector<rhi::TextureHandle> mTextures; // colour, surface and normal spread per set
     rhi::BufferHandle mInstances;
     // Host-visible rings, one slot per frame in flight + 1, so writing a slot never races the GPU.
     std::vector<rhi::BufferHandle> mMaterialRing;
@@ -924,7 +933,8 @@ private:
     ClusterSettings mClusterSettings;
     std::unique_ptr<class ClusterOpacityMicromapSet> mClusterMicromaps; // outlives mClusters, whose CLAS link it
     std::unique_ptr<class ClusterScene> mClusters;                      // with clustered meshes
-    std::unique_ptr<class DynamicScene> mDynamics;                      // with leaves or balls
+    std::unique_ptr<class FigureScene> mFigures;                        // with live skeletal animation
+    std::unique_ptr<class DynamicScene> mDynamics;                      // with GPU dynamics or CPU movers
     std::unique_ptr<class OpacityMicromapSet> mMicromaps; // with cut out meshes, where the device has them
     std::unique_ptr<class WorldStreamer> mWorld;          // with a world of cells
     WorldPosition mOrigin; // the render origin in the description's coordinates (GpuScene::origin - desc.origin)

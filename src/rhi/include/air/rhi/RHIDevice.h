@@ -62,6 +62,9 @@ public:
     virtual void DispatchRays(u32 width, u32 height, u32 depth) = 0;
 
     virtual void BuildBlas(AccelStructHandle blas, BufferHandle scratch) = 0;
+    // Distinct BLAS, with nonoverlapping scratch ranges in ascending order, each starting on
+    // kBlasScratchAlignment. GetAccelStructScratchSize covers both build and refit. One barrier at the end.
+    virtual void BuildBlasBatch(std::span<const BlasBuild> builds, BufferHandle scratch) = 0;
     // DeviceCaps::opacityMicromaps: builds an array of micromaps (Device::CreateOpacityMicromapArray) from its data and
     // descriptions, before the BLAS that use it; it ends with a UAV barrier like BuildBlas.
     virtual void BuildOpacityMicromapArray(AccelStructHandle array, BufferHandle scratch)
@@ -387,6 +390,8 @@ public:
         return {};
     }
     virtual void DestroyAccelStruct(AccelStructHandle as) = 0;
+    // Bytes allocated for the result, including alignment and excluding scratch. Zero on the Null device.
+    virtual u64 GetAccelStructSize(AccelStructHandle as) = 0;
     virtual u64 GetAccelStructScratchSize(AccelStructHandle as) = 0;
     // The memory operations within `limits` need (DeviceCaps::clusteredGeometry).
     virtual ClusterOpSizes GetClusterOperationSizes(const ClusterOpLimits& limits) = 0;

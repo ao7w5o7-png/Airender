@@ -74,7 +74,7 @@ public:
         bool ownFrame = false;      // the kernel does not run: the surface pass writes what its first vertex does
         bool lightSample = false;   // with ownFrame and without ReSTIR DI: a light sample for the emissive triangles
         bool march = false;         // with ownFrame under real-time volumes: the samples carry the hit distance
-        bool neural = false;        // the surfaces need the neural parts (coats, subsurface, neural textures)
+        bool neural = false;        // the surfaces need coats or subsurface scattering
         bool volumeShadows = false; // the sun reaches the surfaces through the real-time volumes' shadow maps
         bool historyValid = false;  // last frame's visibility may be reused (not after a reset)
         bool cameraStill = false;   // the camera stands where it stood last frame, and no cut of the scene changed

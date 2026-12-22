@@ -232,6 +232,15 @@ void Main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     weights[kGrass] = (1.0f - weights[kSoil]) * (1.0f - weights[kRock]) * (1.0f - weights[kSnow]) *
                       (1.0f - weights[kScree]) * (1.0f - weights[kSand]) * (1.0f - alpine * 0.8f);
 
+    // Keep meadow out of the swash, including the gaps where a steep
+    // bank is already too rocky for sand. Coarser fragments collect on
+    // sloping beaches. Leave broad flat sand flats intact.
+    float swash = coast ? 1.0f - smoothstep(0.65f, 2.2f, height - g.seaLevel + 0.55f * patch + 0.17f * fine) : 0.0f;
+    float shingle = swash * (1.0f - smoothstep(0.921f, 0.993f, n.y + 0.048f * patch + 0.014f * fine));
+    weights[kScree] = max(weights[kScree], (shingle + swash * weights[kGrass]) * (1.0f - weights[kRock]));
+    weights[kGrass] *= 1.0f - swash;
+    weights[kSand] *= 1.0f - shingle;
+
     // Their textures; the blend sharpened by their heights (the scree's stones stand out of what lies around most).
     float mix2 = saturate(0.5f + 0.6f * patch);
     float4 colors[kTerrainLayers];
@@ -298,7 +307,8 @@ void Main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     albedo *= 1.0f + 0.12f * Fbm(xz / 173.0f, g.seed + 307u, 3);
     // Near a sea's level the ground is wet: darker and smoother (the waves' swash, the spray), under it soaked.
     float wet = coast ? smoothstep(g.seaLevel + 0.9f, g.seaLevel - 0.1f, height + 0.3f * patch + 0.15f * fine) : 0.0f;
-    albedo *= lerp(1.0f, 0.55f, wet);
+    wet = max(wet, 0.82f * swash);
+    albedo *= lerp(1.0f, 0.55f - 0.24f * shingle, wet);
     roughness = lerp(roughness, 0.35f, wet);
     // Mud: the soil soaked, its stones and grit under a dark brown film, glossy, and softer (a boot sinks deeper);
     // water standing in its hollows, a mirror over the mud.

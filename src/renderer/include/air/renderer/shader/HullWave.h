@@ -26,8 +26,8 @@ AIR_INLINE float HullPacket(float front, float across, float entry, float planin
     float transom = saturate(1.f - (front + 2.32f) * (front + 2.32f) / 1.69f);
     float bow = HullSection((x - (1.48f - .24f * (front - entry))) / 1.14f);
     float aft = HullSection((x - (1.64f - .17f * (front + 2.32f))) / 1.36f);
-    return load * ((.69f - .16f * planing) * shoulder * shoulder * bow +
-                   (.26f + .22f * planing) * transom * transom * aft);
+    return load *
+           ((.69f - .16f * planing) * shoulder * shoulder * bow + (.26f + .22f * planing) * transom * transom * aft);
 }
 #ifdef __cplusplus
 } // namespace air::gpu

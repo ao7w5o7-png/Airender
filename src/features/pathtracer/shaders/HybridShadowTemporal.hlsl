@@ -1,6 +1,6 @@
 // PathTracer.HybridShadowTemporal (docs/architecture.md §8.34): the sun's visibility accumulated over frames along the
 // surfaces' motion. Last frame's history is read where this pixel's point was (HybridSurfaces' motion), from the taps
-// around it that held the same surface (the point's depth in that view, the normal: Catmull-Rom's 4 x 4 where all did,
+// around it that held the same surface (depth in that view, normal: one texel at rest, else Catmull-Rom where all did,
 // else those of the bilinear 2 x 2), and takes this frame's ray, up to maxHistory rays (8 frames while the surface
 // moves across the screen). A pixel at rest (the camera and its point still) holds the mean over its footprint instead,
 // whatever surfaces the frame's jitter puts its samples on: a canopy's leaves and the sky between them, grass blades
@@ -109,7 +109,10 @@ void Main(uint2 pixel : SV_DispatchThreadID)
     bool own = OwnRay(pixel, f.frameIndex, ray);
     bool past = g.previousHistory != kInvalidIndex;
     bool resting = past && g.stillFrames > 0u && dot(motion.xy, motion.xy) <= kRestingMotion * kRestingMotion;
-    if (!(depth < kHybridSkyDepth) || (own && ray.x < 0.0f))
+    // An untraced pixel with no incident surface light cannot use a neighbour's
+    // visibility. Otherwise a back face can acquire a bright history between rays.
+    bool unlit = own ? ray.x < 0.0f : motion.w <= 0.0f;
+    if (!(depth < kHybridSkyDepth) || unlit)
     {
         // The sky, or no sun on this side of the surface: nothing to add. A pixel at rest keeps its history for the
         // samples of its footprint the sun reaches (a canopy's leaves against the sky between them).
@@ -128,11 +131,43 @@ void Main(uint2 pixel : SV_DispatchThreadID)
     }
     float3 normal = HybridOctDecode(normalTexture[pixel]);
     uint2 size = uint2(f.width, f.height);
+    bool movers = (f.flags & kFlagRasterMovers) != 0u;
+    float4 previous = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float pastWeight = 0.0f;
+    float previousSun = 0.0f;
+    bool footprint = false;
+    // At rest the current pixel centre maps onto itself. Sample jitter belongs to
+    // the footprint, not the velocity. Interpolating even tiny projection errors
+    // here slowly diffuses a still edge and needlessly loads fifteen more texels.
+    [branch]
+    if (resting)
+    {
+        bool strict;
+        bool jittered = any(f.jitter != 0.0f);
+        if (SameSurface(int2(pixel), size, motion.z, normal, jittered, previous, strict))
+        {
+            Texture2D<float> previousSunMean = ResourceDescriptorHeap[g.previousSunMean];
+            previousSun = previousSunMean[pixel];
+            pastWeight = 1.0f;
+            footprint = !strict;
+            // A settled open patch with no known blocker and a matching ray
+            // needs only the light and sample count update.
+            if (strict && previous.x == 1.0f && previous.y == 1.0f && previous.z == 0.0f && previous.w >= 4.0f && own &&
+                ray.x == 1.0f)
+            {
+                previous.w = min(previous.w + 1.0f, float(g.maxHistory));
+                previousSun = lerp(previousSun, HybridCappedLight(motion.w, previousSun), rcp(previous.w));
+                history[pixel] = previous;
+                sunMeanOut[pixel] = previousSun;
+                return;
+            }
+        }
+    }
 
     // The rays around the pixel on its surface (3 x 3 pixels, or blocks at rate 2; at rest those over its footprint, as
     // its history): their mean and deviation bound a stale history, and where the pixel has no ray of its own this
     // frame (rate 2) and no history they stand for it. Each is also measured against last frame's history where its
-    // point was (along this pixel's motion): rays are draws of the visibility their histories estimate, so their sum
+    // point was (along each tap's own motion): rays are draws of the visibility their histories estimate, so their sum
     // departs from the histories' by its deviation at most a few times, unless what casts the shadow moved
     // (HybridIsStale). At rest a ray counts there by its sample's light over its history's mean of it, whose
     // expectation is the history (HybridLightShare), and the range is the light-weighted rays': plain rays of one
@@ -166,10 +201,14 @@ void Main(uint2 pixel : SV_DispatchThreadID)
             uint2 at = g.rate == 2u ? min(uint2(q) * 2u + offset, size - 1u) : uint2(q);
             float2 r = rays[uint2(q)];
             float d = depthTexture[at];
+            float4 tapMotion = motionTexture[at];
+            // Keep the vote on one moving surface. A shoe can be almost
+            // coplanar with the ground while moving several pixels per frame.
+            float2 relative = tapMotion.xy - motion.xy;
             bool near = resting ? HybridSameFootprint(d, depth)
                                 : abs(d - depth) <= kDepthTolerance * depth &&
                                       dot(HybridOctDecode(normalTexture[at]), normal) >= kNormalTolerance;
-            if (r.x < 0.0f || !near)
+            if (r.x < 0.0f || !near || (movers && dot(relative, relative) > 1.0f))
             {
                 continue;
             }
@@ -180,7 +219,7 @@ void Main(uint2 pixel : SV_DispatchThreadID)
             if (past)
             {
                 Texture2D<float4> previousHistory = ResourceDescriptorHeap[g.previousHistory];
-                int2 was = int2(floor(float2(at) + 0.5f + motion.xy));
+                int2 was = int2(floor(float2(at) + 0.5f + tapMotion.xy));
                 if (all(was >= 0) && all(was < int2(size)))
                 {
                     h = previousHistory[uint2(was)];
@@ -197,7 +236,7 @@ void Main(uint2 pixel : SV_DispatchThreadID)
             [branch]
             if (resting)
             {
-                light = HybridCappedLight(max(motionTexture[at].w, 1e-6f), lightMean);
+                light = HybridCappedLight(max(tapMotion.w, 1e-6f), lightMean);
             }
             sum += light * r.x;
             sumSquares += light * r.x * r.x;
@@ -208,7 +247,7 @@ void Main(uint2 pixel : SV_DispatchThreadID)
                 blocker += r.y;
                 blockers += 1.0f;
             }
-            if (h.x >= 0.0f)
+            if (h.w >= 1.0f && h.x >= 0.0f)
             {
                 float frames = max(h.w, 1.0f);
                 float likely = (h.x * frames + 0.5f) / (frames + 1.0f); // never quite 0 or 1 after a few frames
@@ -225,18 +264,13 @@ void Main(uint2 pixel : SV_DispatchThreadID)
 
     // Last frame's history where the point was, from the taps that held its surface: through Catmull-Rom's 4 x 4 where
     // all of them did (clamped to the 2 x 2 around the point: no ringing at a shadow's edge), else bilinear over those
-    // of the 2 x 2 that did. At rest its mean sun light bilinear (moving, the rays count alike).
-    float4 previous = float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float pastWeight = 0.0f;
-    float previousSun = 0.0f;
-    float sunWeight = 0.0f;
-    bool footprint = false; // at rest, a tap that held another surface than this frame's sample
-    if (past)
+    // of the 2 x 2 that did. Moving, the rays count alike.
+    [branch]
+    if (past && !resting)
     {
         // Where the pixel was: a history holds the mean of its pixel's jittered rays (over its footprint), so it is
         // read along the motion alone. Read where each frame's jitter put the point, it was resampled between texels
         // every frame, a still camera's too, and its taps blurred the shadows over the frames it spans.
-        Texture2D<float> previousSunMean = ResourceDescriptorHeap[g.previousSunMean];
         float2 st = float2(pixel) + motion.xy;
         float2 base = floor(st);
         float2 fraction = st - base;
@@ -249,22 +283,15 @@ void Main(uint2 pixel : SV_DispatchThreadID)
             float4 h;
             bool strict;
             int2 tap = int2(base) + int2(k & 1u, k >> 1u);
-            bool same = SameSurface(tap, size, motion.z, normal, resting, h, strict);
+            bool same = SameSurface(tap, size, motion.z, normal, false, h, strict);
             inner[k] = h;
             whole = whole && same;
             if (same && w > 0.0f)
             {
                 previous += h * w;
                 pastWeight += w;
-                footprint = footprint || !strict;
-                [branch]
-                if (resting)
-                {
-                    previousSun += previousSunMean[uint2(tap)] * w;
-                }
             }
         }
-        sunWeight = pastWeight;
         if (whole && pastWeight > 1e-3f)
         {
             float4 wx = CatmullRomWeights(fraction.x);
@@ -280,7 +307,7 @@ void Main(uint2 pixel : SV_DispatchThreadID)
                     {
                         h = inner[(x - 1u) + 2u * (y - 1u)];
                     }
-                    else if (!SameSurface(int2(base) + int2(x, y) - 1, size, motion.z, normal, resting, h, strict))
+                    else if (!SameSurface(int2(base) + int2(x, y) - 1, size, motion.z, normal, false, h, strict))
                     {
                         whole = false;
                         break;
@@ -308,6 +335,9 @@ void Main(uint2 pixel : SV_DispatchThreadID)
     {
         previous /= pastWeight;
         frames = dot(motion.xy, motion.xy) > kStillMotion * kStillMotion ? min(previous.w, kMovingFrames) : previous.w;
+        // A sliver of surviving bilinear support near a disocclusion cannot
+        // carry a full history. This also limits inherited blocker distances.
+        frames *= pastWeight;
         if (footprint)
         {
             frames = min(frames, float(g.stillFrames)); // another surface's rays from before the camera stopped
@@ -315,8 +345,22 @@ void Main(uint2 pixel : SV_DispatchThreadID)
         visibility = previous.x;
         moment = previous.y;
         distance = previous.z;
-        sunMean = resting ? previousSun / sunWeight : motion.w;
-        if (stale && count > 0.0f)
+        sunMean = resting ? previousSun : motion.w;
+        // The receiver's velocity cannot track its moving caster. A coherent
+        // sweep can make the *old* variance large enough to defeat the usual
+        // clamp. Require the pixel's own ray and a statistically significant,
+        // same-direction shift in its neighbourhood before resetting it.
+        float change = ray.x - visibility;
+        bool sweep = movers && own && abs(change) > 0.25f && change * departure > 0.0f &&
+                     abs(mean - visibility) > 0.35f && abs(mean - ray.x) < 0.34f &&
+                     abs(departure) > 2.25f * sqrt(variance + 0.5f);
+        if (sweep)
+        {
+            frames = 0.0f;
+            distance = 0.0f;
+            sunMean = motion.w;
+        }
+        else if (stale && count > 0.0f)
         {
             // Clamped to this frame's range: what changed shows at once. The second moment keeps its variance. At rest
             // the range spans the history's own rays too (HybridClampDeviation), and the history starts again only
@@ -354,8 +398,9 @@ void Main(uint2 pixel : SV_DispatchThreadID)
     }
     else if (frames == 0.0f && count > 0.0f)
     {
-        // No ray of its own and no history: its neighbours' rays, as one frame's.
-        frames = 1.0f;
+        // A sparse fill smooths the first few frames. Give it half the weight of
+        // one traced sample and no vote in the stale-history test until observed.
+        frames = 0.5f;
         visibility = mean;
         moment = sumSquares / weights;
         sunMean = motion.w;
@@ -370,7 +415,7 @@ void Main(uint2 pixel : SV_DispatchThreadID)
     if (blockers > 0.0f)
     {
         float local = blocker / blockers;
-        distance = distance > 0.0f ? lerp(distance, local, max(1.0f / frames, 0.25f)) : local;
+        distance = distance > 0.0f ? lerp(distance, local, rcp(clamp(frames, 1.0f, 4.0f))) : local;
     }
     // Rounded to its half floats at random (HybridRoundToHalf; interleaved gradient noise moved every frame), so that
     // the history keeps its mean.

@@ -7,6 +7,7 @@
 #include "air/renderer/Dynamics.h"
 #include "air/renderer/ProfileReport.h"
 #include "air/renderer/SceneFiles.h"
+#include "air/renderer/ShaderLoader.h"
 #include "air/renderer/Transfer.h"
 
 #include <imgui.h>
@@ -33,6 +34,55 @@ constexpr u32 kResizeSettleFrames = 5;
 constexpr u32 kMaxShaderLogLines = 40;
 // Metres around a scene's camera whose geometry the default clouds open above.
 constexpr float kCloudsAround = 2000.0f;
+constexpr float kCloudClearance = 200.0f;
+
+// Leave the sun, wind, seed and high ice layer alone when changing the lower clouds.
+void ConfigureCloudLayer(renderer::Clouds& c, EditorApp::CloudLayer layer, float terrain)
+{
+    using Layer = EditorApp::CloudLayer;
+    using Profile = renderer::CloudProfile;
+    c.enabled = true;
+    switch (layer)
+    {
+    case Layer::Cumulus:
+        c.profile = Profile::Cumulus;
+        c.bottom = 1200.0f;
+        c.top = 5500.0f;
+        c.coverage = 0.29f;
+        c.towering = 0.25f;
+        c.scale = 1.0f;
+        c.extinction = 0.05f;
+        break;
+    case Layer::Maritime:
+        c.profile = Profile::Maritime;
+        c.bottom = 1090.0f;
+        c.top = 5900.0f;
+        c.coverage = 0.255f;
+        c.towering = 0.27f;
+        c.scale = 1.32f;
+        c.extinction = 0.020f;
+        break;
+    case Layer::Stratocumulus:
+        c.profile = Profile::Stratocumulus;
+        c.bottom = 840.0f;
+        c.top = 2690.0f;
+        c.coverage = 0.89f;
+        c.towering = 0.0f;
+        c.scale = 1.24f;
+        c.extinction = 0.022f;
+        break;
+    case Layer::Cirrus:
+        c.profile = Profile::Cumulus;
+        c.coverage = 0.0f;
+        c.cirrus = 0.62f;
+        c.cirrusDepth = 0.48f;
+        break;
+    }
+    const float lift = std::max(0.0f, terrain + kCloudClearance - c.bottom);
+    c.bottom += lift;
+    c.top += lift;
+    c.cirrusAltitude = std::max(c.cirrusAltitude, c.top + 100.0f);
+}
 
 std::string ParameterText(const renderer::ParameterSet::Entry& entry)
 {
@@ -80,7 +130,6 @@ EditorApp::EditorApp(rhi::Device& device, TaskSystem& tasks, EditorOptions optio
             }
         });
     Profiler::Get().SetEnabled(true);
-    Profiler::Get().SetThreadName("Main");
     if (!LoadScene(mOptions.scene))
     {
         LoadScene("cornell_box");
@@ -134,15 +183,14 @@ bool EditorApp::LoadScene(const std::string& name)
     {
         renderer::Clouds& clouds = desc->clouds;
         const float around = renderer::HighestPointNear(*desc, desc->camera.position, kCloudsAround);
-        const float lift = std::max(around + 200.0f - clouds.bottom, 0.0f);
+        const float lift = std::max(around + kCloudClearance - clouds.bottom, 0.0f);
         clouds.enabled = true;
         clouds.bottom += lift;
         clouds.top += lift;
         clouds.cirrusAltitude += lift;
     }
-    // The dynamics: the leaves dropped here (on this scene, loaded again), then balls to throw after them (the leaves
-    // must stay the last instances; their small textures are left out of neural compression); the wind and the walker
-    // as they were set.
+    // On reload, restore wind and walker settings and replay leaf drops while leaves are still
+    // the last instances. Append the throwable balls afterwards.
     const bool sameScene = mScene && name == mSceneName;
     std::vector<LeafDrop> drops = sameScene ? mLeafDrops : std::vector<LeafDrop>{};
     renderer::Dynamics& dynamics = desc->dynamics;
@@ -168,12 +216,6 @@ bool EditorApp::LoadScene(const std::string& name)
             }
         }
     }
-    mNeuralReport.clear();
-    mNeuralError.clear();
-    if (!renderer::ApplyNeuralTextures(*desc, mOptions.neuralTextures, &mNeuralReport, &mNeuralError))
-    {
-        AIR_LOG(Warning, "Editor", "neural textures: {} (the plain textures instead)", mNeuralError);
-    }
     renderer::AddBalls(*desc, gpu::kMaxBalls);
     mDevice.WaitIdle(); // the GPU may still read the old scene
     mScene.reset();
@@ -186,6 +228,10 @@ bool EditorApp::LoadScene(const std::string& name)
     mSceneFileTime = fileTime;
     mSceneFileCamera = mCamera;
     mSceneTop = renderer::HighestPointNear(mScene->Desc(), mScene->Desc().camera.position, kCloudsAround);
+    mInitialSky = mScene->Desc().sky;
+    mInitialClouds = mScene->Desc().clouds;
+    mWeather = WeatherPreset::Scene;
+    mCloudTimeLapse = 2.0f;
     mSkyEdit.reset();
     mCloudsEdit.reset();
     mVolumesEdit.reset();
@@ -254,15 +300,6 @@ void EditorApp::SetClusterLodError(float pixels, float shadowPixels)
     if (mScene)
     {
         mScene->SetClusterSettings(mOptions.clusters);
-    }
-}
-
-void EditorApp::SetNeuralTextureMode(renderer::NeuralTextureMode mode)
-{
-    if (mode != mOptions.neuralTextures.mode)
-    {
-        mOptions.neuralTextures.mode = mode;
-        LoadScene(mSceneName);
     }
 }
 
@@ -424,8 +461,8 @@ void EditorApp::SetDlssEnabled(bool enabled)
     {
         // RR denoises single jittered frames. Remember the accumulation settings to restore them:
         // without a denoiser those frames would shimmer.
-        mPreDlssAccumulate = GetParameter("pathtracer", "accumulate");
-        mPreDlssSpp = GetParameter("pathtracer", "spp");
+        mPreDlssAccumulate = mRunner ? GetParameter("pathtracer", "accumulate") : "false";
+        mPreDlssSpp = mRunner ? GetParameter("pathtracer", "spp") : "1";
         // RR replaces NRD and TAA (it denoises, anti-aliases and upscales the whole frame): they leave the
         // chain rather than stepping aside every frame, and come back where they were without it.
         mPreDlssDenoisers.clear();
@@ -453,8 +490,8 @@ void EditorApp::SetDlssEnabled(bool enabled)
         }
         mPreDlssDenoisers.clear();
     }
-    const auto& desc = mRunner->GetDesc();
-    CreateRunner(desc.width, desc.height);
+    CreateRunner(mRunner ? mRunner->GetDesc().width : mOptions.width,
+                 mRunner ? mRunner->GetDesc().height : mOptions.height);
     if (enabled)
     {
         SetParameter("pathtracer.accumulate", "false");
@@ -760,11 +797,20 @@ void EditorApp::PollShaderReload()
         }
         return;
     }
+    mShaderFailed = false;
+    AIR_LOG(Info, "Shaders", "{} cache hits, {} compiled, {} restored in {:.0f} ms", result->cacheHits,
+            result->compiled, result->restored, result->milliseconds);
+    for (const auto& id : result->removed)
+    {
+        AIR_LOG(Info, "Shaders", "unregistered {}", id);
+    }
     if (result->shaders.empty())
     {
+        // Keep already-created device objects alive while an editor is moving or replacing source files.
+        mShaderStatus = result->removed.empty() ? "shaders up to date"
+                                                : std::format("{} shaders unregistered", result->removed.size());
         return;
     }
-    mShaderFailed = false;
     std::string names;
     for (const std::string& name : result->shaders)
     {
@@ -777,6 +823,11 @@ void EditorApp::PollShaderReload()
     {
         AIR_LOG(Warning, "Shaders",
                 "a *Shared.h header changed: rebuild the editor if a struct layout changed (C++ and HLSL must agree)");
+    }
+    if (std::any_of(result->shaders.begin(), result->shaders.end(),
+                    [](const auto& name) { return name.starts_with("renderer/"); }))
+    {
+        renderer::InvalidateSceneShaders();
     }
     const auto& desc = mRunner->GetDesc();
     CreateRunner(desc.width, desc.height); // every feature reloads its shaders; parameters are kept
@@ -1193,6 +1244,85 @@ void EditorApp::UpdateCamera(float deltaSeconds)
     mCamera = camera; // the path tracer restarts accumulation when the camera changes
 }
 
+void EditorApp::SetWeather(WeatherPreset preset)
+{
+    if (!mScene || preset == WeatherPreset::Custom)
+        return;
+    renderer::Sky sky = mInitialSky;
+    renderer::Clouds clouds = mInitialClouds;
+    if (preset != WeatherPreset::Scene)
+    {
+        // Keep the scene's light direction in azimuth and the camera's exposure.
+        sky.physical = true;
+        clouds.flow = 210.0f;
+        clouds.flowPeriod = 18.0f;
+        clouds.cirrusDepth = 0.40f;
+        switch (preset)
+        {
+        case WeatherPreset::Clear:
+            clouds.enabled = false;
+            sky.sunElevation = 42.0f;
+            sky.aerosolDepth = 0.015f;
+            break;
+        case WeatherPreset::Fair:
+            ConfigureCloudLayer(clouds, CloudLayer::Cumulus, mSceneTop);
+            sky.sunElevation = 45.0f;
+            sky.aerosolDepth = 0.035f;
+            clouds.windSpeed = 10.0f;
+            clouds.cirrus = 0.12f;
+            break;
+        case WeatherPreset::Coastal:
+            ConfigureCloudLayer(clouds, CloudLayer::Maritime, mSceneTop);
+            sky.sunElevation = 31.0f;
+            sky.aerosolDepth = 0.069f;
+            clouds.windSpeed = 13.0f;
+            clouds.cirrus = 0.34f;
+            break;
+        case WeatherPreset::Overcast:
+            ConfigureCloudLayer(clouds, CloudLayer::Stratocumulus, mSceneTop);
+            sky.sunElevation = 38.0f;
+            sky.aerosolDepth = 0.12f;
+            clouds.windSpeed = 16.0f;
+            clouds.cirrus = 0.27f;
+            break;
+        case WeatherPreset::Towers:
+            ConfigureCloudLayer(clouds, CloudLayer::Cumulus, mSceneTop);
+            sky.sunElevation = 24.0f;
+            sky.aerosolDepth = 0.065f;
+            clouds.towering = 0.85f;
+            clouds.coverage = 0.54f;
+            clouds.windSpeed = 18.0f;
+            clouds.cirrus = 0.21f;
+            break;
+        case WeatherPreset::Sunset:
+            ConfigureCloudLayer(clouds, CloudLayer::Cumulus, mSceneTop);
+            sky.sunElevation = 7.0f;
+            sky.aerosolDepth = 0.035f;
+            clouds.coverage = 0.22f;
+            clouds.windSpeed = 9.0f;
+            clouds.cirrus = 0.46f;
+            break;
+        default: break;
+        }
+    }
+    mScene->SetSky(sky);
+    mScene->SetClouds(clouds);
+    mSkyEdit.reset();
+    mCloudsEdit.reset();
+    mWeather = preset;
+}
+
+void EditorApp::SetCloudLayer(CloudLayer layer)
+{
+    if (!mScene)
+        return;
+    renderer::Clouds clouds = mScene->Desc().clouds;
+    ConfigureCloudLayer(clouds, layer, mSceneTop);
+    mScene->SetClouds(clouds);
+    mCloudsEdit.reset();
+    mWeather = WeatherPreset::Custom;
+}
+
 void EditorApp::BuildScenePanel()
 {
     if (!ImGui::Begin("Scene", &mShowScene))
@@ -1242,30 +1372,6 @@ void EditorApp::BuildScenePanel()
     {
         ImGui::TextDisabled("rebuilding the sky, clouds or volumes in the background...");
     }
-    if (!mScene->Desc().textureSets.empty())
-    {
-        constexpr const char* kModes[] = {"Off", "Decode on load", "Decode on sample"};
-        int mode = int(mOptions.neuralTextures.mode);
-        if (ImGui::Combo("Neural textures", &mode, kModes, 3))
-        {
-            SetNeuralTextureMode(renderer::NeuralTextureMode(mode));
-        }
-        ImGui::SetItemTooltip("Neural texture compression (LibNTC) of the material textures, at about %.1f bits\n"
-                              "per texel. Decoded once on load, or by the path tracer at every first\n"
-                              "surface (deeper vertices read a quarter-resolution copy). Compressing takes a\n"
-                              "few seconds a set the first time; the results are cached.",
-                              mOptions.neuralTextures.bitsPerPixel);
-        if (!mNeuralError.empty())
-        {
-            ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.3f, 1.0f), "%s", mNeuralError.c_str());
-        }
-        for (const renderer::NeuralTextureReport& set : mNeuralReport)
-        {
-            ImGui::BulletText("%s: %.2f bpp, PSNR %.1f dB, %s -> %s", set.name.c_str(), set.bitsPerPixel, set.psnr,
-                              renderer::FormatBytes(set.sourceBytes).c_str(),
-                              renderer::FormatBytes(set.compressedBytes).c_str());
-        }
-    }
 
     ImGui::SeparatorText("Camera");
     ImGui::DragFloat3("Position", &mCamera.position.x, 0.01f);
@@ -1293,6 +1399,34 @@ void EditorApp::BuildScenePanel()
         mCamera = mScene->Desc().camera;
         mCamera.position = FromDescription(mCamera.position);
     }
+
+    ImGui::SeparatorText("Weather");
+    constexpr const char* presets[] = {"Scene default", "Clear",           "Fair weather", "Coastal breeze",
+                                       "Overcast",      "Towering clouds", "Sunset",       "Custom"};
+    if (ImGui::BeginCombo("Weather preset", presets[int(mWeather)]))
+    {
+        for (int i = 0; i < int(WeatherPreset::Custom); ++i)
+        {
+            if (ImGui::Selectable(presets[i], i == int(mWeather)))
+                SetWeather(WeatherPreset(i));
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::SetItemTooltip("Changes sunlight, haze, cloud cover and wind. Scene default restores the original sky.");
+    const auto& c = mScene->Desc().clouds;
+    constexpr const char* layers[] = {"Cumulus", "Maritime cumulus", "Stratocumulus", "High cirrus only"};
+    const bool highOnly = c.coverage == 0.0f && c.cirrus > 0.0f;
+    const int layer = highOnly ? int(CloudLayer::Cirrus) : int(c.profile);
+    if (ImGui::BeginCombo("Cloud layer", c.enabled ? layers[layer] : "Off"))
+    {
+        for (int i = 0; i < int(std::size(layers)); ++i)
+        {
+            if (ImGui::Selectable(layers[i], c.enabled && i == layer))
+                SetCloudLayer(CloudLayer(i));
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::SetItemTooltip("Changes the cloud shape and height. Use Cirrus below to add high clouds over a layer.");
 
     ImGui::SeparatorText("Sky");
     renderer::Sky sky = mSkyEdit.value_or(mScene->Desc().sky);
@@ -1332,6 +1466,7 @@ void EditorApp::BuildScenePanel()
     {
         mScene->SetSky(sky);
         mSkyEdit.reset();
+        mWeather = WeatherPreset::Custom;
     }
     else if (edited)
     {
@@ -1372,10 +1507,17 @@ void EditorApp::BuildScenePanel()
         ImGui::SetItemTooltip("How far the clouds' fringe swirls and rises as it churns in place (0: it only\n"
                               "drifts with the wind).");
         slider("Flow period", &clouds.flowPeriod, 2.0f, 120.0f, "%.0f s", ImGuiSliderFlags_Logarithmic);
-        ImGui::SliderFloat("Time-lapse", &mCloudTimeLapse, 1.0f, 100.0f, "%.0fx", ImGuiSliderFlags_Logarithmic);
-        ImGui::SetItemTooltip("How fast the clouds' clock runs against the wall clock: the wind and the flow.");
-        ImGui::SetItemTooltip("The clouds drift with the wind in real time (pathtracer.cloudWindStep seconds a "
-                              "frame), their detail faster and rising, and lean with its shear.");
+        ImGui::SliderFloat("Time-lapse", &mCloudTimeLapse, 0.0f, 100.0f, "%.1fx",
+                           ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SetItemTooltip("Scales both wind drift and internal flow in real time. Zero pauses the clouds.");
+        if (ImGui::Button("Pause##clouds"))
+            mCloudTimeLapse = 0.0f;
+        for (int rate : {1, 2, 5, 10})
+        {
+            ImGui::SameLine();
+            if (ImGui::Button(std::format("{}x##clouds", rate).c_str()))
+                mCloudTimeLapse = float(rate);
+        }
         slider("Cirrus", &clouds.cirrus, 0.0f, 1.0f, "%.2f");
         ImGui::SetItemTooltip("Fraction of the sky under the high cirrus, a thin sheet of ice crystals above the "
                               "layer (0: none).");
@@ -1399,6 +1541,7 @@ void EditorApp::BuildScenePanel()
     {
         mScene->SetClouds(clouds);
         mCloudsEdit.reset();
+        mWeather = WeatherPreset::Custom;
     }
     else if (cloudsEdited)
     {
@@ -1994,29 +2137,43 @@ void EditorApp::BuildRenderPanel()
                                   "bounce or more, as NRD denoised it (pathtracer.debugView 9 shows it before).");
         }
     }
-    BuildShaderSection();
-
-    ImGui::SeparatorText("Features");
+    ImGui::SeparatorText("Render Settings");
     ImGui::SetNextItemWidth(-FLT_MIN);
-    ImGui::InputTextWithHint("##filter", "Filter parameters", mParameterFilter, sizeof(mParameterFilter));
+    ImGui::InputTextWithHint("##filter", "Find a category or setting", mParameterFilter, sizeof(mParameterFilter));
     const std::string_view filter = mParameterFilter;
+    bool matched = false;
     for (const std::string& name : mActiveFeatures)
     {
         renderer::RenderFeature* feature = mRunner->FindFeature(name);
-        if (!feature || !ImGui::CollapsingHeader(name.c_str(), ImGuiTreeNodeFlags_DefaultOpen))
+        if (!feature)
         {
             continue;
         }
         ImGui::PushID(name.c_str());
-        EditParameters(feature->Parameters(), filter,
-                       [&](std::string_view parameter) { return IsEditedElsewhere(name, parameter); });
-        const std::string status = feature->GetStatus().Dump(2);
-        if (status != "null" && filter.empty() && ImGui::TreeNode("Status"))
-        {
-            ImGui::TextDisabled("%s", status.c_str());
-            ImGui::TreePop();
-        }
+        matched |= EditParameters(name, feature->Parameters(), filter,
+                                  [&](std::string_view parameter) { return IsEditedElsewhere(name, parameter); });
         ImGui::PopID();
+    }
+    if (!matched && !filter.empty())
+        ImGui::TextDisabled("No matching settings");
+    if (filter.empty())
+    {
+        BuildShaderSection();
+        if (ImGui::CollapsingHeader("Feature Status"))
+        {
+            for (const auto& name : mActiveFeatures)
+            {
+                if (auto* feature = mRunner->FindFeature(name))
+                {
+                    const std::string status = feature->GetStatus().Dump(2);
+                    if (status != "null" && ImGui::TreeNode(name.c_str()))
+                    {
+                        ImGui::TextDisabled("%s", status.c_str());
+                        ImGui::TreePop();
+                    }
+                }
+            }
+        }
     }
     ImGui::End();
 }
@@ -2048,7 +2205,8 @@ void EditorApp::BuildShaderSection()
         return;
     }
     ImGui::Checkbox("Hot reload", &mShaderHotReload);
-    ImGui::SetItemTooltip("Watches %zu HLSL files of %zu shaders. Saving one recompiles the shaders that use it\n"
+    ImGui::SetItemTooltip("Watching %zu source files for %zu shaders. New entry points in registered folders are\n"
+                          "discovered automatically. Saving a file recompiles the shaders that use it\n"
                           "with the build's dxc command line and reloads them. A compile error keeps the\n"
                           "previous shaders running and is listed in the Log.",
                           mShaderReload->GetWatchedFileCount(), mShaderReload->GetShaderCount());

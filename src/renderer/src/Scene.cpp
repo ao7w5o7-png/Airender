@@ -3,12 +3,14 @@
 #include "air/core/Assert.h"
 #include "air/core/Log.h"
 #include "air/core/Profiler.h"
-#include "air/renderer/NeuralTextures.h"
+#include "air/renderer/Glass.h"
 #include "air/renderer/OpacityMicromaps.h"
 #include "air/renderer/World.h"
+#include "air/renderer/shader/GlassShared.h"
 
 #include "ClusterScene.h"
 #include "DynamicScene.h"
+#include "FigureScene.h"
 #include "FluidScene.h"
 #include "OceanScene.h"
 #include "ParallelFor.h"
@@ -315,6 +317,11 @@ Scene::Scene(rhi::Device& device, SceneDesc desc, const ClusterSettings& cluster
 {
     const std::string problem = Validate(mDesc);
     AIR_CHECK(problem.empty(), "scene '{}': {}", mDesc.name, problem);
+    // A multi-level figure currently uses its finest CPU snapshot.
+    if (std::ranges::any_of(mDesc.figures, [](const Figure& f) { return f.levels.size() > 1; }))
+    {
+        PoseFigures(mDesc);
+    }
     if (mDesc.world) // its cells' instances take slots after the clustered instances (World.h)
     {
         const std::string worldProblem = ValidateWorld(*mDesc.world, mDesc);
@@ -372,6 +379,7 @@ Scene::~Scene()
     mFluids.reset();
     mWorld.reset(); // waits for the cells being made
     mDynamics.reset();
+    mFigures.reset();
     mOcean.reset(); // reads the terrain's pages
     mTerrain.reset();
     mClusters.reset(); // waits for its reads
@@ -380,7 +388,10 @@ Scene::~Scene()
     {
         mDevice.DestroyBuffer(mesh.vertices);
         mDevice.DestroyBuffer(mesh.indices);
-        mDevice.DestroyAccelStruct(mesh.blas);
+        if (mesh.blas.IsValid())
+        {
+            mDevice.DestroyAccelStruct(mesh.blas);
+        }
     }
     for (rhi::BufferHandle buffer : mMaterialRing)
     {
@@ -416,10 +427,6 @@ Scene::~Scene()
     for (rhi::TextureHandle texture : mTextures)
     {
         mDevice.DestroyTexture(texture);
-    }
-    for (rhi::BufferHandle buffer : mNeuralData)
-    {
-        mDevice.DestroyBuffer(buffer);
     }
     mDevice.DestroyBuffer(mGpu.textureSetTable);
     mDevice.DestroyBuffer(mInstances);
@@ -482,34 +489,17 @@ rhi::TextureHandle Scene::UploadTexture(rhi::TextureDesc desc, std::span<const s
 
 void Scene::UploadTextures()
 {
-    // The plain sets' levels of detail, each set's in a task of its own.
+    // Build each set's levels of detail in a task of its own.
     std::vector<MaterialTextureMips> mips(mDesc.textureSets.size());
     detail::ParallelFor(int(mips.size()),
-                        [&](int i)
-                        {
-                            const MaterialTextures& t = mDesc.textureSets[size_t(i)];
-                            if (!t.neural && !t.color.empty())
-                            {
-                                mips[size_t(i)] = BuildMaterialTextureMips(t);
-                            }
-                        });
-    std::vector<gpu::TextureSetData> table;
+                        [&](int i) { mips[size_t(i)] = BuildMaterialTextureMips(mDesc.textureSets[size_t(i)]); });
+    const gpu::TextureSetData empty{gpu::kInvalidIndex, gpu::kInvalidIndex, gpu::kInvalidIndex, gpu::kInvalidIndex,
+                                    gpu::kInvalidIndex};
+    std::vector<gpu::TextureSetData> table(std::max<size_t>(1, mips.size()), empty);
+    mTextures.reserve(3 * mips.size());
     for (size_t setIndex = 0; setIndex < mDesc.textureSets.size(); ++setIndex)
     {
         const MaterialTextures& t = mDesc.textureSets[setIndex];
-        auto make = [&](const std::vector<u32>& texels, u32 width, u32 height, rhi::Format format, const char* kind)
-        {
-            const rhi::TextureHandle texture = UploadTexture({.format = format,
-                                                              .width = width,
-                                                              .height = height,
-                                                              .usage = rhi::TextureUsage::ShaderResource,
-                                                              .debugName = std::format("{}.{}", t.name, kind)},
-                                                             texels.data());
-            AIR_CHECK(texture.IsValid(), "out of device memory uploading the textures '{}'", t.name);
-            mTextures.push_back(texture);
-            mGeometryBytes += texels.size() * sizeof(u32);
-            return mDevice.GetBindlessSRV(texture);
-        };
         // A texture with all its levels: level 0 and the levels after it, of the set's size halved each.
         auto bytes = [](const auto& v)
         { return std::span(reinterpret_cast<const u8*>(v.data()), v.size() * sizeof(v[0])); };
@@ -535,52 +525,12 @@ void Scene::UploadTextures()
             }
             return mDevice.GetBindlessSRV(texture);
         };
-        gpu::TextureSetData data{gpu::kInvalidIndex, gpu::kInvalidIndex, gpu::kInvalidIndex, gpu::kInvalidIndex,
-                                 gpu::kInvalidIndex};
-        if (t.neural)
-        {
-            const NeuralTextureGpuData& n = *t.neural;
-            std::vector<std::span<const u8>> subresources(n.latents.begin(), n.latents.end());
-            const rhi::TextureHandle latents = UploadTexture({.format = rhi::Format::RGBA8_UNORM,
-                                                              .width = n.latentWidth,
-                                                              .height = n.latentHeight,
-                                                              .depthOrArraySize = n.latentLayers,
-                                                              .mipLevels = n.latentMips,
-                                                              .usage = rhi::TextureUsage::ShaderResource,
-                                                              .debugName = t.name + ".Latents"},
-                                                             subresources);
-            AIR_CHECK(latents.IsValid(), "out of device memory uploading the latents of '{}'", t.name);
-            mTextures.push_back(latents);
-            mNeuralData.push_back(UploadBuffer({.usage = BufferUsage::ShaderResource, // stride 0: a raw view
-                                                .debugName = t.name + ".Neural"},
-                                               n.data.data(), n.data.size()));
-            for (const std::vector<u8>& latent : n.latents)
-            {
-                mGeometryBytes += latent.size();
-            }
-            mGeometryBytes += n.data.size();
-            data.latents = mDevice.GetBindlessSRV(latents);
-            data.neural = mDevice.GetBindlessSRV(mNeuralData.back());
-            mGpu.neuralTextures = true;
-            // The coarse copy, for the path vertices beyond the first surface.
-            data.color = make(n.coarseColor, n.coarseWidth, n.coarseHeight, rhi::Format::RGBA8_SRGB, "CoarseColor");
-            data.surface =
-                make(n.coarseSurface, n.coarseWidth, n.coarseHeight, rhi::Format::RGBA8_UNORM, "CoarseSurface");
-        }
-        else
-        {
-            const MaterialTextureMips& m = mips[setIndex];
-            data.color = makeMips(bytes(t.color), m.color, rhi::Format::RGBA8_SRGB, "Color");
-            data.surface = makeMips(bytes(t.surface), m.surface, rhi::Format::RGBA8_UNORM, "Surface");
-            data.spread =
-                makeMips(bytes(m.spread.front()), std::span(m.spread).subspan(1), rhi::Format::R8_UNORM, "Spread");
-        }
-        table.push_back(data);
-    }
-    if (table.empty())
-    {
-        table.push_back(
-            {gpu::kInvalidIndex, gpu::kInvalidIndex, gpu::kInvalidIndex, gpu::kInvalidIndex, gpu::kInvalidIndex});
+        const MaterialTextureMips& m = mips[setIndex];
+        gpu::TextureSetData& data = table[setIndex];
+        data.color = makeMips(bytes(t.color), m.color, rhi::Format::RGBA8_SRGB, "Color");
+        data.surface = makeMips(bytes(t.surface), m.surface, rhi::Format::RGBA8_UNORM, "Surface");
+        data.spread =
+            makeMips(bytes(m.spread.front()), std::span(m.spread).subspan(1), rhi::Format::R8_UNORM, "Spread");
     }
     mGpu.textureSetTable = UploadBuffer({.stride = sizeof(gpu::TextureSetData),
                                          .usage = BufferUsage::ShaderResource,
@@ -616,6 +566,13 @@ void Scene::Upload()
                                     sizeof(gpu::Vertex), geometryUsage, mesh.name + ".Vertices");
         gpu.indices = uploadBuffer(mesh.indices.data(), mesh.indices.size() * sizeof(u32), sizeof(u32), geometryUsage,
                                    mesh.name + ".Indices");
+        if (mesh.skin != kNoSkin)
+        {
+            // Only the posed copies can be instanced (ValidateAnimation).
+            mMeshes.push_back(gpu);
+            mTriangleCount += u32(mesh.indices.size() / 3);
+            continue;
+        }
         rhi::BlasDesc blas;
         blas.geometries.push_back({.vertexBuffer = gpu.vertices,
                                    .vertexCount = u32(mesh.vertices.size()),
@@ -634,6 +591,10 @@ void Scene::Upload()
         mMeshes.push_back(gpu);
     }
 
+    if (!mDesc.figures.empty())
+    {
+        mFigures = std::make_unique<FigureScene>(*this);
+    }
     std::vector<gpu::InstanceData> instances(mDesc.instances.size());
     std::vector<rhi::TlasInstance> tlasInstances(mDesc.instances.size());
     const Dynamics& dynamics = mDesc.dynamics;
@@ -841,7 +802,14 @@ void Scene::Upload()
     }
     for (const GpuMesh& mesh : mMeshes)
     {
-        cmd->BuildBlas(mesh.blas, scratch);
+        if (mesh.blas.IsValid())
+        {
+            cmd->BuildBlas(mesh.blas, scratch);
+        }
+    }
+    if (mFigures)
+    {
+        mFigures->BuildInitial(*cmd);
     }
     if (!mClusters && !tlasInstances.empty()) // else every frame builds it (ClusterScene; a terrain's first frame)
     {
@@ -857,6 +825,7 @@ void Scene::Upload()
     {
         mDynamics = std::make_unique<DynamicScene>(mDevice, mDesc, regular, instances, mInstances, mGpu.tlas,
                                                    mClusters.get(), &mGpu.motionVersion, mClusterSettings.tlasRefits);
+        mDynamics->SetFigures(mFigures.get());
         mGpu.framePasses = mDynamics.get(); // it runs the clustered meshes' passes after its own
         mGpu.movers = dynamics.leafCount > 0 || mDesc.moverCount > 0;
     }
@@ -950,7 +919,42 @@ void Scene::MakeRegularInstance(size_t i, gpu::InstanceData& data, rhi::TlasInst
         // Same visibility as thrown rigid bodies: present in traced shadows, absent from static collision rays.
         data.flags |= gpu::kInstanceMoving;
         tlas.mask = gpu::kInstanceMaskBall;
+        if (mFigures)
+        {
+            mFigures->Bind(u32(i), data, tlas);
+        }
     }
+    if (IsLayerPane(material) && tlas.mask != 0)
+    {
+        tlas.mask = gpu::kInstanceMaskPane;
+    }
+}
+
+void Scene::SetFigureTime(u32 figure, float seconds)
+{
+    if (mFigures)
+    {
+        mFigures->SetTime(figure, seconds);
+    }
+}
+
+bool Scene::SetFigurePose(u32 figure, std::span<const gpu::JointMatrix> model)
+{
+    return mFigures && mFigures->SetPose(figure, model);
+}
+
+void Scene::SetFigureRebuildPolicy(float distance, u32 triangles)
+{
+    if (mFigures && std::isfinite(distance) && distance >= 0)
+    {
+        mFigures->SetRebuildPolicy(distance, triangles);
+    }
+}
+
+const FigureStats& Scene::GetFigureStats() const
+{
+    static const FigureStats empty;
+    return mFigures ? mFigures->Stats() : empty;
 }
 
 bool Scene::SetMoverTransform(u32 instance, const float (&transform)[3][4])
@@ -963,6 +967,10 @@ bool Scene::SetMoverTransform(u32 instance, const float (&transform)[3][4])
     if (std::memcmp(current, transform, sizeof(current)) != 0)
     {
         std::memcpy(current, transform, sizeof(current));
+        if (mFigures)
+        {
+            mFigures->Move(instance);
+        }
         mDynamics->MarkMoversDirty();
     }
     return true;
@@ -1268,6 +1276,13 @@ void Scene::SetMaterial(u32 index, const Material& material)
     {
         changed.textures = mDesc.materials[index].textures;
         changed.uvScale = mDesc.materials[index].uvScale;
+    }
+    // Like an alpha test, the exclusive sheet mask is fixed when the TLAS is built.
+    // Editing tint or IOR in place is safe. Changing geometry class needs a new scene.
+    if (IsLayerPane(changed) != IsLayerPane(mDesc.materials[index]) ||
+        (IsThinGlass(changed) && changed.emissionNits > 0.0f))
+    {
+        return;
     }
     if (!(mDesc.materials[index] == changed))
     {

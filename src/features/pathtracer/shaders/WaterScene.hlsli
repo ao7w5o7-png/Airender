@@ -68,7 +68,6 @@ WaterHit LoadWaterHit(HitInfo hit, float3 direction, uint textureSets, float sea
     }
     else if (m.waterIor > 0.0f && m.foam > 0.0f && m.textureSet != kInvalidIndex && textureSets != kInvalidIndex)
     {
-        // (A neural set's colour texture is its coarse copy, as for the integrator's deeper vertices.)
         TextureSetData set = LoadTextureSet(textureSets, m.textureSet);
         float b1 = hit.barycentrics.x;
         float b2 = hit.barycentrics.y;

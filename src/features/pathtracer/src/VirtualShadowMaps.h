@@ -38,6 +38,7 @@
 #include "PathTracerShared.h"
 #include "VirtualShadowShared.h"
 
+#include <array>
 #include <filesystem>
 #include <vector>
 
@@ -85,6 +86,7 @@ public:
     VirtualShadowMaps& operator=(const VirtualShadowMaps&) = delete;
 
     void Initialize(const std::filesystem::path& shaderDir);
+    u32 PrewarmGraphics();
     // The shaders exist and the device has mesh shaders (the casters are drawn by them).
     bool IsAvailable() const;
 
@@ -110,6 +112,7 @@ public:
     void SetInactive();
 
 private:
+    auto GraphicsPipelines() { return std::array{&mClear, &mDraw, &mDrawCutout}; }
     void UpdateChunks(const renderer::SceneDesc& desc, u64 version);
     void ReadStats();
     void Release();

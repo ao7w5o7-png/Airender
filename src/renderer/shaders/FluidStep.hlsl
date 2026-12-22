@@ -2,7 +2,7 @@
 // Collocated cells (velocity, density, heat at their centres), the scheme of Stam's stable fluids as real-time
 // smoke usually runs it: semi-Lagrangian advection with trilinear lookups, buoyancy, drag towards the wind, sources and
 // bodies as forces, vorticity confinement (Fedkiw, Stam and Jensen 2001), and a projection onto a divergence-free
-// velocity by Jacobi iterations of the pressure's Poisson equation, warm-started from the last step's pressure.
+// velocity by red-black SOR on the pressure's Poisson equation, warm-started from the last step's pressure.
 // Boundaries: the box's floor and the cells under the ground (the terrain's, per column) are walls (no flow through
 // them, the pressure's normal derivative 0); its sides and top are open (the pressure 0 outside, the flow leaves
 // freely, the air that comes in is clean and moves with the wind).
@@ -88,26 +88,72 @@ float PressureAt(int3 c, float centre, FluidFrame f)
     {
         return 0.0f; // the open air
     }
-    Texture3D<float> pressure = ResourceDescriptorHeap[g.pressureIn];
+    Texture3D<float> pressure = ResourceDescriptorHeap[g.pressure];
     return pressure[c];
 }
 
-float SegmentDistance(float3 p, float3 a, float3 b)
+// The two feet stand for vertical legs. Balls sweep spheres. Use the portion of each path
+// traversed in this substep, including for a frame that needed several simulation steps.
+void Stir(FluidFrame f, float3 p, inout float3 v, out float displaced)
 {
-    float3 ab = b - a;
-    float t = saturate(dot(p - a, ab) / max(dot(ab, ab), 1e-8f));
-    return length(p - (a + ab * t));
+    displaced = 0.0f;
+    if (f.colliderCount == 0u)
+        return;
+    StructuredBuffer<Collider> colliders = ResourceDescriptorHeap[g.colliders];
+    for (uint i = 0; i < f.colliderCount; ++i)
+    {
+        Collider body = colliders[i];
+        if (body.radius <= 0.0f)
+            continue;
+        bool foot = i < kWalkerFeet;
+        float leg = foot ? kFluidLegLength : 0.0f;
+        float radius = foot ? max(kFluidLegRadius, body.radius) : body.radius;
+        float3 travel = f.dt * body.velocity;
+        float3 start = 0.5f * (body.a + body.b) - (g.secondsAgo + f.dt) * body.velocity;
+        float3 offset = p - start;
+        float reach = radius + 1.6f * f.cellSize;
+        float3 extent = float3(0.0f, leg, 0.0f);
+        [branch]
+        if (any(abs(offset - 0.5f * (travel + extent)) > reach + 0.5f * (abs(travel) + extent)))
+            continue;
+        float3 delta = FluidSweep(offset, travel, leg);
+        float d = length(delta);
+        float w = 1.0f - smoothstep(radius * 0.56f, reach, d);
+        // Carry the core with the body. The leading shoulder pushes outwards and
+        // the trailing shear rolls up in the vorticity pass. Resting feet only resist flow.
+        float3 n = delta / max(d, 0.35f * f.cellSize);
+        float speed = length(body.velocity);
+        float3 push = n * (1.6f * max(dot(n, body.velocity), 0.0f) * (1.0f - w));
+        float coupling = 1.0f - exp(-f.dt * (18.0f + 3.0f * speed / reach) * w * w);
+        v = lerp(v, body.velocity + push, coupling);
+        displaced = max(displaced, saturate(length(travel) / reach) * w * w);
+    }
 }
 
 [numthreads(kFluidGroup, kFluidGroup, kFluidGroup)]
 void Main(uint3 id : SV_DispatchThreadID)
 {
     FluidFrame f = LoadFrame();
+    if (g.mode == kFluidPressure)
+        id.x = 2u * id.x + ((id.y ^ id.z ^ g.colour) & 1u);
     if (id.x >= f.cellsX || id.y >= f.cellsY || id.z >= f.cellsZ)
     {
         return;
     }
     int3 c = int3(id);
+    if (g.mode == kFluidPressure)
+    {
+        // Each dispatch reads only the other colour. Out-of-bounds D3D texture loads
+        // return zero (open air), as do wall cells. The diagonal accounts for walls.
+        RWTexture3D<float> pressure = ResourceDescriptorHeap[g.pressure];
+        Texture3D<float2> divergence = ResourceDescriptorHeap[g.divergence];
+        float2 equation = divergence[id];
+        float sum = pressure[c + int3(1, 0, 0)] + pressure[c - int3(1, 0, 0)] +
+                    pressure[c + int3(0, 1, 0)] + pressure[c - int3(0, 1, 0)] +
+                    pressure[c + int3(0, 0, 1)] + pressure[c - int3(0, 0, 1)];
+        pressure[id] = FluidRelax(pressure[id], sum, equation.x, equation.y);
+        return;
+    }
     float3 cells = float3(f.cellsX, f.cellsY, f.cellsZ);
     float h = f.cellSize;
     bool solid = Solid(c, f);
@@ -116,7 +162,7 @@ void Main(uint3 id : SV_DispatchThreadID)
     {
         RWTexture3D<float4> velocity = ResourceDescriptorHeap[g.velocityOut];
         RWTexture3D<float2> scalars = ResourceDescriptorHeap[g.scalarOut];
-        RWTexture3D<float> pressure = ResourceDescriptorHeap[g.pressureOut];
+        RWTexture3D<float> pressure = ResourceDescriptorHeap[g.pressure];
         RWTexture3D<float> density = ResourceDescriptorHeap[g.densityOut];
         // The initial layer: over the ground in its column, a third of the box deep on average (at most 1.2 m: a
         // taller box leaves room for what rises, not a deeper layer), its top rolling over
@@ -149,6 +195,11 @@ void Main(uint3 id : SV_DispatchThreadID)
         {
             velocityOut[id] = float4(0.0f, 0.0f, 0.0f, 0.0f);
             scalarOut[id] = float2(0.0f, 0.0f);
+            if (g.densityOut != 0xffffffffu)
+            {
+                RWTexture3D<float> density = ResourceDescriptorHeap[g.densityOut];
+                density[id] = 0.0f;
+            }
             return;
         }
         Texture3D<float4> velocityIn = ResourceDescriptorHeap[g.velocityIn];
@@ -185,32 +236,13 @@ void Main(uint3 id : SV_DispatchThreadID)
                 vel = lerp(vel, src.velocity, saturate(8.0f * f.dt) * w);
             }
         }
-        if (f.colliderCount > 0u)
+        float displaced;
+        Stir(f, f.corner + x * h, vel, displaced);
+        s *= 1.0f - 0.68f * displaced;
+        if (g.densityOut != 0xffffffffu)
         {
-            // A body sweeps the fluid along: within its surface the flow takes its velocity, and a cell beyond. The
-            // walker's feet (colliders 0 and 1, a few centimetres, smaller than a cell) stand for its legs here: a
-            // capsule from the foot up to the hip that moves with it (the swinging leg pushes the fog, the planted one
-            // holds it).
-            StructuredBuffer<Collider> colliders = ResourceDescriptorHeap[g.colliders];
-            float3 p = f.corner + x * h;
-            for (uint b = 0u; b < f.colliderCount; ++b)
-            {
-                Collider body = colliders[b];
-                if (body.radius <= 0.0f)
-                {
-                    continue;
-                }
-                if (b < kWalkerFeet)
-                {
-                    float3 foot = 0.5f * (body.a + body.b);
-                    body.a = foot;
-                    body.b = foot + float3(0.0f, kFluidLegLength, 0.0f);
-                    body.radius = max(body.radius, kFluidLegRadius);
-                }
-                float d = SegmentDistance(p, body.a, body.b) - body.radius;
-                float w = saturate(1.0f - d / h);
-                vel = lerp(vel, body.velocity, w);
-            }
+            RWTexture3D<float> density = ResourceDescriptorHeap[g.densityOut];
+            density[id] = saturate(s.x);
         }
         velocityOut[id] = float4(vel, 0.0f);
         scalarOut[id] = max(s, float2(0.0f, 0.0f));
@@ -254,29 +286,16 @@ void Main(uint3 id : SV_DispatchThreadID)
     }
     if (g.mode == kFluidDivergence)
     {
-        RWTexture3D<float> divergence = ResourceDescriptorHeap[g.divergence];
+        RWTexture3D<float2> divergence = ResourceDescriptorHeap[g.divergence];
         float d = (VelocityAt(c + int3(1, 0, 0), f).x - VelocityAt(c - int3(1, 0, 0), f).x +
                    VelocityAt(c + int3(0, 1, 0), f).y - VelocityAt(c - int3(0, 1, 0), f).y +
                    VelocityAt(c + int3(0, 0, 1), f).z - VelocityAt(c - int3(0, 0, 1), f).z) /
                   (2.0f * h);
-        divergence[id] = solid ? 0.0f : d;
-        return;
-    }
-    if (g.mode == kFluidJacobi)
-    {
-        RWTexture3D<float> pressureOut = ResourceDescriptorHeap[g.pressureOut];
-        if (solid)
-        {
-            pressureOut[id] = 0.0f;
-            return;
-        }
-        Texture3D<float> pressure = ResourceDescriptorHeap[g.pressureIn];
-        Texture3D<float> divergence = ResourceDescriptorHeap[g.divergence];
-        float centre = pressure[id];
-        float sum = PressureAt(c + int3(1, 0, 0), centre, f) + PressureAt(c - int3(1, 0, 0), centre, f) +
-                    PressureAt(c + int3(0, 1, 0), centre, f) + PressureAt(c - int3(0, 1, 0), centre, f) +
-                    PressureAt(c + int3(0, 0, 1), centre, f) + PressureAt(c - int3(0, 0, 1), centre, f);
-        pressureOut[id] = (sum - h * h * divergence[id]) / 6.0f;
+        // A fluid cell's upper neighbour cannot be below the terrain in its column.
+        float diagonal = 6.0f - float(Solid(c + int3(1, 0, 0), f)) - float(Solid(c - int3(1, 0, 0), f)) -
+                         float(Solid(c - int3(0, 1, 0), f)) - float(Solid(c + int3(0, 0, 1), f)) -
+                         float(Solid(c - int3(0, 0, 1), f));
+        divergence[id] = solid ? float2(0.0f, 0.0f) : float2(h * h * d, rcp(diagonal));
         return;
     }
     if (g.mode == kFluidProject)
@@ -287,7 +306,7 @@ void Main(uint3 id : SV_DispatchThreadID)
             velocityOut[id] = float4(0.0f, 0.0f, 0.0f, 0.0f);
             return;
         }
-        Texture3D<float> pressure = ResourceDescriptorHeap[g.pressureIn];
+        Texture3D<float> pressure = ResourceDescriptorHeap[g.pressure];
         float centre = pressure[id];
         float3 gradient = float3(PressureAt(c + int3(1, 0, 0), centre, f) - PressureAt(c - int3(1, 0, 0), centre, f),
                                  PressureAt(c + int3(0, 1, 0), centre, f) - PressureAt(c - int3(0, 1, 0), centre, f),
@@ -295,11 +314,5 @@ void Main(uint3 id : SV_DispatchThreadID)
                           (2.0f * h);
         velocityOut[id] = float4(VelocityAt(c, f) - gradient, 0.0f);
         return;
-    }
-    if (g.mode == kFluidOutput)
-    {
-        Texture3D<float2> scalars = ResourceDescriptorHeap[g.scalarIn];
-        RWTexture3D<float> density = ResourceDescriptorHeap[g.densityOut];
-        density[id] = solid ? 0.0f : saturate(scalars[id].x);
     }
 }

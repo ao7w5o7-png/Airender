@@ -1,8 +1,8 @@
 // Registers the path tracer as a RenderFeature named "pathtracer".
 
 #include "air/features/pathtracer/PathTracer.h"
-#include "air/renderer/RenderFeature.h"
 #include "air/renderer/CoastalState.h"
+#include "air/renderer/RenderFeature.h"
 #include "air/renderer/ShaderLoader.h"
 
 #include "CoastShared.h"
@@ -46,7 +46,7 @@ json::Value DescribeVirtualShadows(const VirtualShadowStats& s)
     return v;
 }
 
-// The play renderer inserts this before exposure and tone mapping. It runs after any
+// Insert this post feature before exposure and tone mapping. It runs after any
 // temporal reconstruction, including the frame runner's fallback spatial upscale.
 class MirrorSeaFeature final : public renderer::RenderFeature
 {
@@ -116,8 +116,8 @@ public:
         const auto luminance = [](const auto& rgb) { return .2126f * rgb.x + .7152f * rgb.y + .0722f * rgb.z; };
         const float exposure = float(context.blackboard.GetValue(renderer::slots::kExposure));
         constants.ambient = exposure * luminance(sky.meanRadiance);
-        constants.direct = exposure * luminance(sky.sunRadiance) *
-                           (2.f * (1.f - sky.sunCosRadius)) * std::max(0.f, sky.sunDirection.y);
+        constants.direct = exposure * luminance(sky.sunRadiance) * (2.f * (1.f - sky.sunCosRadius)) *
+                           std::max(0.f, sky.sunDirection.y);
         constants.eyeTime = {float(eye.x), float(eye.y), float(eye.z), coast.time};
         constants.forward = {f.x, f.y, f.z, std::tan(.5f * camera.verticalFov)};
         constants.right = {r.x, r.y, r.z, float(context.blackboard.GetValue(renderer::slots::kJitterX))};
@@ -461,6 +461,9 @@ public:
                         "and the first goes across, against the noise of choosing one by its Fresnel reflectance (0 "
                         "off, 1 when not accumulating, 2 always)",
                         0, kReSTIRAlways);
+        mParameters.Add(
+            "glassView", &mSettings.glassView,
+            "Hybrid windows: 0 lit, 1 transmittance, 2 guide (red pane, green through), 3 depth behind in m", 0, 3);
         mParameters.Add("waterShadows", &mSettings.waterShadows,
                         "Water: points under water see the light above it in straight lines through the surface "
                         "(smooth, no caustics); off: only by the paths sampled through it (unbiased, noisy)");

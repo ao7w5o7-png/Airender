@@ -77,6 +77,7 @@ public:
     void AddFramePasses(FrameContext& context, const std::filesystem::path& shaderRoot) override;
     // The scene's terrain, whose passes run here after the steps (they trace the TLAS of the frame before, made of its
     // clusters as they were).
+    void SetFigures(class FigureScene* figures) { mFigures = figures; }
     void SetTerrain(TerrainScene* terrain) { mTerrain = terrain; }
     // The scene's sea, whose passes run here after the terrain's; the bodies float on the surface it made in the last
     // frame.
@@ -90,6 +91,7 @@ private:
 
     rhi::Device& mDevice;
     ClusterScene* mClusters = nullptr;
+    class FigureScene* mFigures = nullptr;
     TerrainScene* mTerrain = nullptr;
     OceanScene* mOcean = nullptr;
     u64* mMotionVersion = nullptr;

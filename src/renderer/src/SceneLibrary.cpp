@@ -3,10 +3,11 @@
 #include "air/renderer/Scene.h"
 
 #include "air/renderer/ClusterGeometry.h"
-#include "air/renderer/NeuralTextures.h"
+#include "air/renderer/Glass.h"
 #include "air/renderer/Terrain.h"
 #include "air/renderer/World.h"
 
+#include "GlassScenes.h"
 #include "SceneBuilders.h"
 
 #include <algorithm>
@@ -94,6 +95,11 @@ gpu::MaterialData Material::ToGpu() const
         out.waterAnisotropy = waterAnisotropy;
         out.foam = foam;
         out.foamColor = foamColor;
+    }
+    else if (IsThinGlass(*this))
+    {
+        out.waterIor = waterIor;
+        out.waterAbsorption.x = waterAbsorption.x;
     }
     return out;
 }
@@ -359,6 +365,11 @@ constexpr BuiltinScene kBuiltinScenes[] = {
     {"cornell_box", MakeCornellBox, false},
     // The others (Scene.h): the test scenes (true) and the showcases of the large worlds and the sea (false: listed).
     {"furnace", MakeFurnaceScene, true},
+    {"glass", [] { return detail::glass::Showroom(false); }, true},
+    {"glass_opaque", [] { return detail::glass::Showroom(true); }, true},
+    {"glass_street", [] { return detail::glass::Street(false); }, true},
+    {"glass_street_opaque", [] { return detail::glass::Street(true); }, true},
+    {"glass_solid", detail::glass::Solids, true},
     {"veach_mis", detail::MakeVeachMis, true},
     {"many_lights", detail::MakeManyLights, true},
     {"sunset", detail::MakeSunset, true},
@@ -785,6 +796,12 @@ std::string Validate(const SceneDesc& desc)
         {
             return std::format("material '{}': an alpha cutoff (in [0, 1]) needs textures", m.name);
         }
+        if (IsThinGlass(m) && (!(std::isfinite(m.waterIor) && -m.waterIor >= 1.0f) ||
+                               !(m.waterAbsorption.x > 0.0f && m.waterAbsorption.x <= 1.0f) || m.emissionNits > 0.0f))
+        {
+            return std::format("material '{}': thin glass needs an index >= 1, transmission in (0, 1] and no emission",
+                               m.name);
+        }
         if (m.water &&
             (!(m.waterIor >= 1.0f && m.waterIor <= 2.0f) ||
              !(std::min({m.waterAbsorption.x, m.waterAbsorption.y, m.waterAbsorption.z}) >= 0.0f) ||
@@ -805,14 +822,6 @@ std::string Validate(const SceneDesc& desc)
         if (texels == 0 || t.color.size() != texels || t.surface.size() != texels)
         {
             return std::format("textures '{}' need {}x{} colour and surface texels", t.name, t.width, t.height);
-        }
-        if (t.neural &&
-            (t.neural->latents.size() != size_t(t.neural->latentLayers) * t.neural->latentMips ||
-             t.neural->data.size() < gpu::kNeuralTextureConstantBytes ||
-             t.neural->coarseColor.size() != size_t(t.neural->coarseWidth) * t.neural->coarseHeight ||
-             t.neural->coarseSurface.size() != t.neural->coarseColor.size() || t.neural->coarseColor.empty()))
-        {
-            return std::format("textures '{}': incomplete neural data", t.name);
         }
     }
     for (const Instance& instance : desc.instances)
@@ -873,6 +882,10 @@ std::string Validate(const SceneDesc& desc)
         }
     }
     if (const std::string problem = ValidateDynamics(desc); !problem.empty())
+    {
+        return problem;
+    }
+    if (const std::string problem = ValidateAnimation(desc); !problem.empty())
     {
         return problem;
     }

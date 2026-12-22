@@ -21,9 +21,7 @@ AIR_CONST uint kReSTIRMaxLight = 0xFFFFFFu; // light indices have 24 bits in a r
 // The first surface a pixel's camera ray hit, as PathTracer.Trace found it (its first sample). The
 // ReSTIR passes rebuild the surface's geometry from it with the integrator's LoadSurface and take its
 // shading normal and material as stored, after the textures: they shade what the path tracer shades
-// without reading the textures again (a neural texture set decoded on sample would cost them a
-// decode for every pass and neighbour). Normal, roughness and distance also serve the choice of
-// neighbours.
+// without reading the textures again. Normal, roughness and distance also guide neighbour selection.
 struct PrimaryHit
 {
     uint instance; // kInvalidIndex: the camera ray left the scene

@@ -50,6 +50,8 @@ LAYERS = {
     "rdg": {"core", "rhi", "rdg"},
     "renderer": {"core", "rhi", "rdg", "renderer"},
     "feature": {"core", "rhi", "rdg", "renderer"},
+    "physics": {"core", "physics"},
+    "audio": {"core", "audio"},
 }
 
 RESULTS: list[dict] = []
@@ -329,6 +331,36 @@ def compile_shaders(preset: str, name_filter: str | None) -> bool:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     scratch = build_dir(preset) / "shader-check"
     scratch.mkdir(parents=True, exist_ok=True)
+    if manifest.get("cacheTool"):
+        if "registry" in manifest:
+            # Discover using the configured rules, then detach the scratch list from the live
+            # registry. A validation run must never publish or retire the editor's outputs.
+            sys.path.insert(0, str(ROOT / "tools"))
+            try:
+                from shader_registry import Registration
+                entries = Registration(manifest, scratch.resolve()).discover()
+            except (ValueError, OSError, KeyError) as error:
+                return record("shaders", False, str(error))
+            finally:
+                sys.path.pop(0)
+            manifest = {"compiler": manifest["compiler"], "python": manifest["python"],
+                        "cacheTool": manifest["cacheTool"], "shaders": entries}
+        selected = []
+        for shader in manifest["shaders"]:
+            name = f"{shader['name']}/{Path(shader['output']).name}"
+            if not name_filter or name_filter in name:
+                selected.append({**shader, "output": str(scratch / name)})
+        if not selected:
+            return record("shaders", False, "no matching shader")
+        # The scratch directory shares the content store but never publishes game outputs.
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=scratch,
+                                         suffix=".json", delete=False) as stream:
+            json.dump({**manifest, "shaders": selected}, stream)
+        try:
+            return run_step("shaders", [manifest["python"], "-I", manifest["cacheTool"],
+                                        "--manifest", stream.name])
+        finally:
+            Path(stream.name).unlink(missing_ok=True)
     compiled = failed = 0
     for shader in manifest["shaders"]:
         name = f"{shader['name']}/{Path(shader['output']).name}"
@@ -350,6 +382,18 @@ SCENE_ASSETS = {
     "picapica": [("zip", "https://github.com/SEED-EA/pica-pica-assets/archive/b433c2edc0c3120b6d61a9c64daa2d24ebc677a9.zip",
                   "def7bd10a185d5695be0a7c58315e5f78c00883feb8e5b7f2e0099e85cee1722")],
     "sponza": [("gltf", f"{KHRONOS_ASSETS}/Models/Sponza/glTF/Sponza.gltf", "Sponza")],
+    # CLI skinning fixture only. Cesium Man by Cesium (2017), CC BY 4.0, excluding the logo.
+    # Preserve the licence's relative links, attribution and separate trademark notice.
+    "skinned": [
+        ("khronos", "Models/CesiumMan/glTF-Binary/CesiumMan.glb",
+         "b7001eaeea8254bd44773bcd247e78696d94169388fbb2a1800fc69434e777d9"),
+        ("khronos", "Models/CesiumMan/LICENSE.md",
+         "709e02749c7c904c480d98f883cae63046f589031b5f22249544b13c159eedf6"),
+        ("khronos", "Models/CesiumMan/metadata.json",
+         "635ca496eafa7b82639b3b90f65e35beb9d0ac0d8721e6425a9471f08a9cc603"),
+        ("khronos", "LICENSES/LicenseRef-LegalMark-Cesium.txt",
+         "7bafc8dbff0b9d04297bced53a47809e3ab6721cb35b4a2d780533476b28ebd4"),
+    ],
     # The geometry export of NVIDIA's RTX Kit Zorah sample (MIT, its LICENSE inside; §8.22): a 7.8 GB
     # archive, 10 GB unpacked, and the cache of its clusters another 61 GB.
     "zorah": [("7z", "https://developer.download.nvidia.com/ProGraphics/nvpro-samples/zorah_main_public.v2.gltf.7z",
@@ -367,8 +411,8 @@ SCENE_ASSETS = {
 # What a scene built in Blender uses from outside its folder: a change to it builds the scene again too.
 BLENDER_SHARED = {"leaves": ["tools/blender/lilies/lilyphoto.py"],
                   "vegetation": ["tools/blender/lilies/lilyphoto.py", "tools/blender/leaves/leafphoto.py"]}
-# Fetched only when named: too large to come with the others, or needing Blender.
-ONLY_WHEN_NAMED = {"zorah", "lilies", "leaves", "vegetation"}
+# Fetched only when named: large, needing Blender or used only for a specific test.
+ONLY_WHEN_NAMED = {"zorah", "lilies", "leaves", "vegetation", "skinned"}
 # What a scene uses of another, fetched with it where it can be: without Blender, zorah makes its lily pads and its
 # leaves itself.
 COMPANIONS = {"zorah": ["lilies", "leaves"]}
@@ -494,7 +538,8 @@ def fetch_scene(name: str, root: Path) -> bool:
     target = root / name
     marker = target / ".complete"
     stamp = scene_stamp(name)
-    if marker.exists() and marker.read_text(encoding="utf-8").strip() == stamp:
+    verify_files = any(kind == "khronos" for kind, _, _ in SCENE_ASSETS[name])
+    if not verify_files and marker.exists() and marker.read_text(encoding="utf-8").strip() == stamp:
         record(f"fetch {name}", True, "already there")
     elif fetch_files(name, root, target):
         marker.write_text(stamp, encoding="utf-8")
@@ -511,7 +556,13 @@ def fetch_files(name: str, root: Path, target: Path) -> bool:
     import zipfile
 
     for kind, url, extra in SCENE_ASSETS[name]:
-        if kind == "zip":  # a repository archive at a commit: unpacked without its top directory
+        if kind == "khronos":  # a file relative to the pinned glTF-Sample-Assets root
+            dest = target / url
+            if dest.exists() and sha256_of(dest) != extra:
+                return record(f"fetch {name}", False, f"SHA-256 mismatch in cached {dest}")
+            if not download(f"{KHRONOS_ASSETS}/{url}", dest, extra):
+                return False
+        elif kind == "zip":  # a repository archive at a commit: unpacked without its top directory
             archive = root / f"{name}.zip"
             if not download(url, archive, extra):
                 return False
@@ -572,7 +623,7 @@ def fetch_scenes(names: list[str]) -> bool:
     root = Path(os.environ.get("AIR_SCENE_ASSETS", ROOT / ".deps" / "scenes"))
     if not names:
         names = [n for n in SCENE_ASSETS if n not in ONLY_WHEN_NAMED]
-        log(f"fetching {', '.join(names)}; {', '.join(sorted(ONLY_WHEN_NAMED))} only when named (large, or built in Blender)")
+        log(f"fetching {', '.join(names)}; {', '.join(sorted(ONLY_WHEN_NAMED))} only when named")
     ok = True
     for name in names:
         ok = fetch_scene(name, root) and ok

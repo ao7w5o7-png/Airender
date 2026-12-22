@@ -169,9 +169,18 @@ struct ParticleConstants
 
 // Byte-addressed arena: dispatch xyz, active count, tile heads, active tile IDs,
 // projected particles and their private links (one per overlapped tile).
-AIR_INLINE uint ParticleHeads() { return 16u; }
-AIR_INLINE uint ParticleActive(uint tiles) { return ParticleHeads() + tiles * 4u; }
-AIR_INLINE uint ParticleSplats(uint tiles) { return ParticleActive(tiles) + tiles * 4u; }
+AIR_INLINE uint ParticleHeads()
+{
+    return 16u;
+}
+AIR_INLINE uint ParticleActive(uint tiles)
+{
+    return ParticleHeads() + tiles * 4u;
+}
+AIR_INLINE uint ParticleSplats(uint tiles)
+{
+    return ParticleActive(tiles) + tiles * 4u;
+}
 AIR_INLINE uint ParticleNodes(uint tiles, uint capacity)
 {
     return ParticleSplats(tiles) + capacity * uint(sizeof(ParticleSplat));

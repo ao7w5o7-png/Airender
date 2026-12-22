@@ -85,7 +85,7 @@ struct CloudData
     float sliceHeight;
     float sliceLinear;
     float sliceGrowth;
-    uint cumulus; // cumulus and maritime towers use local sky and ground visibility in the march
+    uint cumulus;        // cumulus and maritime towers use local sky and ground visibility in the march
     float atlasInvDepth; // reciprocal depth in texels, zero for a dense base
 };
 

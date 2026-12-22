@@ -150,7 +150,7 @@ Params MakeParams(const SceneTables& tables, const ReferenceSettings& settings, 
     params.fogSunLayer = 0;
     params.fogDrift = float3(0.0f, 0.0f, 0.0f);
     params.textureSets = 0;
-    params.textureSeed = 0; // the CPU renders neural sets from their decoded texels
+    params.coatFrameSeed = 0;
     // Without a network (no coated materials) a neural coat is the approximation.
     params.coatModel = tables.neuralCoat.empty() && settings.coatModel == u32(CoatModel::Neural)
                            ? u32(CoatModel::Approximate)
@@ -163,6 +163,10 @@ Params MakeParams(const SceneTables& tables, const ReferenceSettings& settings, 
     params.flags = flags | (settings.furnace ? kFlagFurnace : 0u) | (settings.nextEventEstimation ? 0u : kFlagNoNee) |
                    (settings.waterShadows ? 0u : kFlagWaterBlocked) | (settings.hybridDirect ? kFlagHybridDirect : 0u) |
                    (settings.airShadows ? kFlagAirShadows : 0u) | (settings.waterSunOnce ? kFlagWaterSunOnce : 0u);
+    if (std::ranges::any_of(tables.materials, [](const auto& m) { return m.waterIor < 0.0f; }))
+    {
+        params.flags |= kFlagThinGlass;
+    }
     params.lightTreeBounces = settings.lightTreeBounces;
     params.nrcSpread = 0.0f; // the CPU renderers have no radiance cache
     params.nrcSlot = 0;

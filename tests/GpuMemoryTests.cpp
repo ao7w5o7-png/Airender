@@ -115,6 +115,22 @@ TEST(Tlsf_AlignedNonOverlappingAndCoalesces)
     EXPECT(all.has_value() && all->offset == 0);
 }
 
+TEST(Tlsf_EmptyHeapBetweenSizeClasses)
+{
+    // A budget-limited heap can end between two 128 KiB size classes.
+    constexpr u64 bytes = 17 * 64 * kKiB;
+    TlsfAllocator tlsf(bytes);
+    for (u64 alignment : {TlsfAllocator::kMinBlockSize, 64 * kKiB})
+    {
+        EXPECT(!tlsf.Allocate(bytes + 1, alignment));
+        auto a = tlsf.Allocate(bytes, alignment);
+        EXPECT(a && a->offset == 0 && a->size == bytes);
+        if (a)
+            tlsf.Free(a->node);
+        EXPECT(tlsf.IsEmpty() && tlsf.Validate());
+    }
+}
+
 TEST(Tlsf_FailsCleanlyWhenFull)
 {
     TlsfAllocator tlsf(64 * 1024);

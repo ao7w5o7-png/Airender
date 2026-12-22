@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <limits>
 
 namespace air::renderer
 {
@@ -862,6 +863,12 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
     AIR_PROFILE_SCOPE("Terrain.AddPasses");
     const auto start = std::chrono::steady_clock::now();
     LoadPipelines(shaderRoot);
+    const bool remake = mPipelines.vertices.Refresh(mDevice);
+    const bool rebake = mPipelines.bake.Refresh(mDevice);
+    if (rebake)
+    {
+        mVtWindows.assign(mVtWindows.size(), {gpu::kTerrainNoWindow, gpu::kTerrainNoWindow});
+    }
     const rhi::PipelineHandle verticesPipeline = mPipelines.vertices.Get(mDevice);
     const rhi::PipelineHandle bakePipeline = mPipelines.bake.Get(mDevice);
     rdg::RenderGraph& graph = context.graph;
@@ -964,6 +971,26 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
         }
         return std::min(n.level + 1, field.Levels());
     };
+    if (remake)
+    {
+        // Carry the request across a frame whose cut cannot fit the page pool.
+        mRemadeBoxes.push_back({0, 0, std::numeric_limits<i64>::max(), std::numeric_limits<i64>::max()});
+    }
+    // A node over a changed part of the deformation map: its fine units' box against the regions'.
+    const auto overRemade = [&](const TerrainNode& n)
+    {
+        const i64 x0 = field.NodeFineX(n);
+        const i64 z0 = field.NodeFineZ(n);
+        const i64 span = i64(gpu::kTerrainGrid) * field.NodeStep(n.level);
+        for (const std::array<i64, 4>& b : mRemadeBoxes)
+        {
+            if (x0 <= b[2] && x0 + span >= b[0] && z0 <= b[3] && z0 + span >= b[1])
+            {
+                return true;
+            }
+        }
+        return false;
+    };
     const auto classify = [&]
     {
         mEntering.clear();
@@ -977,6 +1004,10 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
                 restitched += surface.SlotOf(n) != kNone ? 1u : 0u;
                 mEntering.push_back(n);
                 mEnteringCover.push_back(coverLevel(n));
+                fits = fits && EnsurePage(NodePage(n.level, n.x, n.z), true);
+            }
+            else if (!mRemadeBoxes.empty() && overRemade(n))
+            {
                 fits = fits && EnsurePage(NodePage(n.level, n.x, n.z), true);
             }
         }
@@ -993,21 +1024,6 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
     u32 left = 0;
     u32 remade = 0;
     mJobs.clear();
-    // A node over a changed part of the deformation map: its fine units' box against the regions'.
-    const auto overRemade = [&](const TerrainNode& n)
-    {
-        const i64 x0 = field.NodeFineX(n);
-        const i64 z0 = field.NodeFineZ(n);
-        const i64 span = i64(gpu::kTerrainGrid) * field.NodeStep(n.level);
-        for (const std::array<i64, 4>& b : mRemadeBoxes)
-        {
-            if (x0 <= b[2] && x0 + span >= b[0] && z0 <= b[3] && z0 + span >= b[1])
-            {
-                return true;
-            }
-        }
-        return false;
-    };
     if (!complete)
     {
         // Not enough slots or pages for the cut: the last one holds (and the scale coarsens).
@@ -1059,7 +1075,7 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
     }
     const bool changed = complete && (first || !mJobs.empty() || surface.InstantiateCount() > 0 || left > 0);
     mRemadeCarry = !complete && !mRemadeBoxes.empty();
-    PlanBake(context, first);
+    PlanBake(context, first || rebake);
 
     // --- The passes ---
     const auto import = [&](rhi::BufferHandle b, Access access) { return graph.ImportBuffer(b, access, access); };

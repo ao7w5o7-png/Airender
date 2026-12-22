@@ -267,7 +267,8 @@ public:
         c.flags = (mAuto ? gpu::kFlagAuto : 0u) | (mLocal ? gpu::kFlagLocal : 0u) | (reset ? gpu::kFlagReset : 0u);
         c.view = mLocal ? mView : gpu::kViewImage;
         c.cameraExposure = float(cameraExposure);
-        c.compensation = mCompensation;
+        // A scene may identify a high or low key subject for automatic metering.
+        c.compensation = mCompensation + float(blackboard.GetValue("scene.meterBias"));
         c.minEv100 = std::min(mMinEv100, mMaxEv100);
         c.maxEv100 = std::max(mMinEv100, mMaxEv100);
         c.meterLow = std::min(mMeterLow, 0.98f);

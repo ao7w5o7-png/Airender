@@ -321,13 +321,15 @@ u64 HashStates(std::span<const u8> states, u32 level)
     return h;
 }
 
-// Whether a material's cutout can be baked: plain RGBA8 textures (the alpha test reads a neural set's coarse copy).
+// A bake needs the full alpha channel used by the cutout test.
 bool Bakeable(const SceneDesc& desc, const Material& m)
 {
-    return m.IsCutout() && m.textures < desc.textureSets.size() && !desc.textureSets[m.textures].neural &&
-           desc.textureSets[m.textures].width > 0 && desc.textureSets[m.textures].height > 0 &&
-           desc.textureSets[m.textures].color.size() ==
-               size_t(desc.textureSets[m.textures].width) * desc.textureSets[m.textures].height;
+    if (!m.IsCutout() || m.textures >= desc.textureSets.size())
+    {
+        return false;
+    }
+    const MaterialTextures& set = desc.textureSets[m.textures];
+    return set.width > 0 && set.height > 0 && set.color.size() == size_t(set.width) * set.height;
 }
 
 u32 CutoutIndex(std::vector<Cutout>& cutouts, const Material& m)

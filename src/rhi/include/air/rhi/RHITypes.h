@@ -291,6 +291,15 @@ struct BlasDesc
     std::string debugName;
 };
 
+// One independent BLAS operation. A refit preserves topology and updates the existing tree in place.
+inline constexpr u64 kBlasScratchAlignment = 256;
+struct BlasBuild
+{
+    AccelStructHandle blas;
+    u64 scratchOffset = 0;
+    bool refit = false; // requires BlasDesc::allowUpdate and a previous build of this BLAS
+};
+
 struct TlasInstance
 {
     float transform[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}; // row-major 3x4
@@ -522,6 +531,7 @@ struct ShaderBlob
 {
     std::vector<u8> bytecode;
     std::string entryPoint;
+    std::string assetKey; // feature/Stem.stage.dxil, empty for a shader without a replayable asset
 };
 
 struct ComputePipelineDesc

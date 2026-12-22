@@ -25,6 +25,7 @@
 #include <format>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <span>
 #include <string>
@@ -1567,6 +1568,75 @@ TEST(NullDevice_PartitionedTlasTakesOnlyPartitionedBuilds)
     device->DestroyBuffer(input);
     device->DestroyAccelStruct(regular);
     device->DestroyAccelStruct(partitioned);
+}
+
+TEST(NullDevice_BlasBatchesValidateRefitsInputsAndScratch)
+{
+    auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
+    device->SetCommandCapture(true);
+    const auto input = rhi::BufferUsage::ShaderResource | rhi::BufferUsage::AccelStructBuildInput;
+    const auto vertices = device->CreateBuffer({.size = 36, .usage = input, .debugName = "Skinned"});
+    const auto indices = device->CreateBuffer({.size = 12, .usage = input, .debugName = "Indices"});
+    const rhi::RayTracingGeometryTriangles g = {
+        .vertexBuffer = vertices, .vertexCount = 3, .indexBuffer = indices, .indexCount = 3};
+    const auto a = device->CreateBlas({.geometries = {g}, .allowUpdate = true, .debugName = "A"});
+    const auto b = device->CreateBlas({.geometries = {g}, .allowUpdate = true, .debugName = "B"});
+    const auto fixed = device->CreateBlas({.geometries = {g}, .debugName = "Fixed"});
+    const u64 bytes = device->GetAccelStructScratchSize(a);
+    EXPECT(device->GetAccelStructSize(a) == 0);
+    EXPECT(bytes > 0 && bytes % rhi::kBlasScratchAlignment == 0);
+    const auto scratch =
+        device->CreateBuffer({.size = 2 * bytes, .usage = rhi::BufferUsage::UnorderedAccess, .debugName = "Scratch"});
+    auto cmd = device->CreateCommandList(rhi::QueueType::Compute);
+    const auto submit = [&]
+    {
+        cmd->End();
+        rhi::CommandList* lists[] = {cmd.get()};
+        device->Submit(rhi::QueueType::Compute, lists);
+        return device->TakeCapturedCommands();
+    };
+    const auto batch = [&](std::initializer_list<rhi::BlasBuild> builds)
+    {
+        cmd->Begin();
+        cmd->BuildBlasBatch(builds, scratch);
+        return submit();
+    };
+    EXPECT(!ContainsLine(batch({}), "BuildBlasBatch"));
+    const auto missing = batch({{fixed}});
+    EXPECT(ContainsLine(missing, "needs buf 'Skinned'") && ContainsLine(missing, "needs buf 'Indices'") &&
+           ContainsLine(missing, "needs buf 'Scratch'"));
+    cmd->Begin();
+    const rhi::Barrier barriers[] = {rhi::Barrier::Buf(vertices, rhi::Access::None, rhi::Access::SRVCompute),
+                                     rhi::Barrier::Buf(indices, rhi::Access::None, rhi::Access::SRVCompute),
+                                     rhi::Barrier::Buf(scratch, rhi::Access::None, rhi::Access::UAVCompute)};
+    cmd->Barriers(barriers);
+    cmd->BuildBlas(a, scratch);
+    EXPECT(!ContainsLine(submit(), "VALIDATION"));
+
+    // Recording a build without submitting it leaves B unbuilt.
+    auto pending = device->CreateCommandList(rhi::QueueType::Compute);
+    pending->Begin();
+    pending->BuildBlas(b, scratch);
+    pending->End();
+    EXPECT(ContainsLine(batch({{b, 0, true}}), "never built anew"));
+    const auto mixed = batch({{a, 0, true}, {b, bytes}});
+    EXPECT(ContainsLine(mixed, "BuildBlasBatch count 2 refits 1") && !ContainsLine(mixed, "VALIDATION"));
+    const auto refits = batch({{a, 0, true}, {b, bytes, true}});
+    EXPECT(ContainsLine(refits, "BuildBlasBatch count 2 refits 2") && !ContainsLine(refits, "VALIDATION"));
+    EXPECT(!ContainsLine(batch({{fixed}, {b, bytes}}), "VALIDATION"));
+    EXPECT(ContainsLine(batch({{fixed, 0, true}}), "BlasDesc::allowUpdate"));
+    EXPECT(ContainsLine(batch({{a}, {a, bytes}}), "duplicate BLAS"));
+    EXPECT(ContainsLine(batch({{a}, {b, 0}}), "invalid scratch range"));
+    EXPECT(ContainsLine(batch({{a, 1}}), "invalid scratch range"));
+    EXPECT(ContainsLine(batch({{a, 2 * bytes}}), "invalid scratch range"));
+    EXPECT(ContainsLine(batch({{a, ~u64(0) - (rhi::kBlasScratchAlignment - 1)}}), "invalid scratch range"));
+    device->WaitIdle();
+    device->DestroyAccelStruct(fixed);
+    device->DestroyAccelStruct(b);
+    device->DestroyAccelStruct(a);
+    device->DestroyBuffer(scratch);
+    device->DestroyBuffer(vertices);
+    device->DestroyBuffer(indices);
 }
 
 // A refit (BuildTlasFromBuffer's `refit`) changes the tree of the TLAS's last build anew: the Null device reports one

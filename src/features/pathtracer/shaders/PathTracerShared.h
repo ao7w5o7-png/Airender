@@ -171,6 +171,8 @@ AIR_CONST uint kFlagAirShadows = 134217728u; // 1 << 27
 // Negative diffuse albedo alpha selects ocean pixels. Rough sea stores -1 - foam coverage
 // for its one-sample spatial resolve. Mirror sea uses -3 for the isolated current-frame layer.
 AIR_CONST uint kFlagSeaResolve = 268435456u; // 1 << 28
+// Accumulated paths and their direct lighting can cross thin glass.
+AIR_CONST uint kFlagThinGlass = 536870912u; // 1 << 29
 // Clear water, for kFlagWaterRefract: its light scatters little within this distance (metres): the scattering
 // coefficient's largest channel times it under 1 (pools, mountain lakes; not the sea, coastal or murky waters).
 AIR_CONST float kWaterRefractFreePath = 25.0f;
@@ -289,7 +291,7 @@ struct FrameData
     uint fogSunLayer;
     uint waterMirror; // First split reflection uses the wave normal directly.
     float3 fogDrift;
-    uint motionDepth; // motion guide carries view-depth deltas (slots::kMotionDepth)
+    uint motionDepth;  // motion guide carries view-depth deltas (slots::kMotionDepth)
     RasterData raster; // with kFlagRaster
     GrassData grass;   // the rasterized first surface's grass (GrassShared.h)
 };

@@ -163,6 +163,13 @@ const Value::Array& Value::AsArray() const
     return a ? *a : kEmpty;
 }
 
+const Value::Object& Value::AsObject() const
+{
+    static const Object kEmpty;
+    const Object* o = std::get_if<Object>(&mData);
+    return o ? *o : kEmpty;
+}
+
 const Value* Value::Find(const std::string& key) const
 {
     const Object* o = std::get_if<Object>(&mData);

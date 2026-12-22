@@ -168,6 +168,32 @@ renderer::SceneDesc Meadow()
 
 } // namespace
 
+TEST(Hybrid_GlassOnlyOverTheLitFrameHeadless)
+{
+    Headless h({"pathtracer", "taa", "tonemap"});
+    UseScene(h, BuiltinScene("glass"));
+    EXPECT(h.runner->SetParameter("pathtracer.hybrid", "1"));
+    renderer::FrameResult frame = h.Frame();
+    EXPECT(Valid(frame));
+    EXPECT(HasPass(frame.graphText, "PathTracer.GlassLayer"));
+    EXPECT(PassBefore(frame.graphText, "PathTracer.HybridCompose", "PathTracer.GlassLayer"));
+    EXPECT(PassBefore(frame.graphText, "PathTracer.GlassLayer", "PathTracer.Resolve"));
+
+    EXPECT(h.runner->SetParameter("pathtracer.guides", "0"));
+    frame = h.Frame();
+    EXPECT(Valid(frame));
+    EXPECT(!HasPass(frame.graphText, "PathTracer.GlassLayer"));
+    EXPECT(h.runner->SetParameter("pathtracer.guides", "1"));
+    frame = h.Frame();
+    EXPECT(Valid(frame));
+    EXPECT(HasPass(frame.graphText, "PathTracer.GlassLayer"));
+
+    UseScene(h, BuiltinScene("glass_opaque"));
+    frame = h.Frame();
+    EXPECT(Valid(frame));
+    EXPECT(!HasPass(frame.graphText, "PathTracer.GlassLayer"));
+}
+
 TEST(Hybrid_SunLightOverThePathsFrameHeadless)
 {
     Headless h({"pathtracer", "taa", "tonemap"});

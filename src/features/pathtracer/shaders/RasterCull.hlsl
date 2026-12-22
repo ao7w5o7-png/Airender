@@ -12,6 +12,7 @@
 // cascades' and the meshlets' lists their cutouts from their end (kRasterCounts).
 
 #include "air/renderer/shader/SceneShared.h"
+#include "air/renderer/shader/SkinningShared.h"
 #include "air/renderer/shader/TerrainAccess.hlsli"
 #include "RasterShared.h"
 
@@ -191,6 +192,16 @@ void Main(uint3 groupId : SV_GroupID, uint thread : SV_GroupIndex)
         {
             if ((instance.flags & kInstanceHidden) != 0u)
             {
+                return;
+            }
+            // A posed limb can extend beyond its bind-pose meshlet sphere. Draw it once in the camera's
+            // first pass without frustum or depth-pyramid rejection until we have pose-dependent bounds.
+            if ((instance.flags & kInstanceSkinned) != 0u)
+            {
+                if (g.mode != kRasterCullLate && g.firstView == 0u && g.viewCount != 0u)
+                {
+                    Append(counts, kRasterMeshletList, g.meshletFirst, g.meshletCapacity, entry, cutout);
+                }
                 return;
             }
             StructuredBuffer<RasterMeshlet> meshlets = ResourceDescriptorHeap[g.meshlets];

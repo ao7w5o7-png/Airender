@@ -5,6 +5,7 @@
 #include "TestHelpers.h"
 
 #include "air/renderer/Dynamics.h"
+#include "air/renderer/Glass.h"
 #include "air/renderer/SceneFiles.h"
 
 #include <array>
@@ -13,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <string>
 
 using namespace air;
@@ -645,4 +647,178 @@ TEST(SceneFiles_LeafTemplates)
     const renderer::LeafKinds again = renderer::LoadLeafTemplates(desc, dir.string());
     EXPECT(again.meshes == kinds.meshes && again.materials == kinds.materials);
     EXPECT(desc.meshes.size() == meshes && desc.materials.size() == materials);
+}
+
+TEST(SceneFiles_ImportsThinGlassAndKeepsVolumesDistinct)
+{
+    if (!renderer::ModelFilesAvailable())
+    {
+        return;
+    }
+    const auto file = TempDir("glass") / "pane.gltf";
+    const float positions[9] = {0, 0, 0, 1, 0, 0, 0, 1, 0};
+    std::vector<u8> buffer(sizeof(positions));
+    std::memcpy(buffer.data(), positions, sizeof(positions));
+    for (bool solid : {false, true})
+    {
+        std::ofstream(file) << R"({
+  "asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+  "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]}],
+  "materials": [{"name": "Pane", "pbrMetallicRoughness": {"baseColorFactor": [0.5, 0.9, 1, 1]},
+    "extensions": {"KHR_materials_transmission": {"transmissionFactor": 0.8},
+                   "KHR_materials_ior": {"ior": 1.45},
+                   "KHR_materials_volume": {"thicknessFactor": )"
+                            << (solid ? 0.04 : 0.0) << R"(}}}],
+  "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+  "bufferViews": [{"buffer": 0, "byteLength": 36}],
+  "buffers": [{"byteLength": 36, "uri": "data:application/octet-stream;base64,)"
+                            << Base64(buffer) << R"("}]})";
+        renderer::SceneDesc scene;
+        std::string error;
+        const auto model = renderer::ImportModel(scene, file, {}, &error);
+        EXPECT(model.has_value());
+        if (!model || scene.materials.empty())
+        {
+            std::fprintf(stderr, "  %s\n", error.c_str());
+            return;
+        }
+        const renderer::Material& m = scene.materials.back();
+        EXPECT(renderer::IsThinGlass(m) == !solid);
+        const auto gpu = m.ToGpu();
+        EXPECT(gpu.waterIor == (solid ? 0.0f : -1.45f));
+        EXPECT(gpu.waterAbsorption.x == (solid ? 0.0f : 0.8f));
+        EXPECT(gpu.baseColor.x == 0.5f);
+    }
+}
+
+TEST(SceneFiles_ThinGlassFixturesKeepGeometryAndThirtyUnobstructedWindows)
+{
+    for (bool street : {false, true})
+    {
+        const auto live = airtest::BuiltinScene(street ? "glass_street" : "glass");
+        const auto control = airtest::BuiltinScene(street ? "glass_street_opaque" : "glass_opaque");
+        EXPECT(renderer::Validate(live).empty() && renderer::Validate(control).empty());
+        EXPECT(live.camera == control.camera && live.sky.physical);
+        EXPECT(live.textureSets.size() >= 2 && live.meshes.size() == control.meshes.size());
+        EXPECT(live.firstMover == control.firstMover && live.moverCount == control.moverCount);
+        EXPECT(live.instances.size() == control.instances.size() && live.materials.size() == control.materials.size());
+        if (live.instances.size() != control.instances.size() || live.materials.size() != control.materials.size())
+            return;
+        const float halfFov = std::tan(live.camera.verticalFov * 0.5f);
+        u32 panes = 0, windows = 0, vehicle = 0;
+        for (size_t i = 0; i < live.instances.size(); ++i)
+        {
+            const auto& a = live.instances[i];
+            const auto& b = control.instances[i];
+            EXPECT(a.mesh == b.mesh && a.material == b.material &&
+                   std::memcmp(a.transform, b.transform, sizeof(a.transform)) == 0);
+            const auto& material = live.materials[a.material];
+            EXPECT(!renderer::IsThinGlass(control.materials[b.material]));
+            if (!renderer::IsThinGlass(material))
+                continue;
+            ++panes;
+            EXPECT(!material.IsCutout() && material.ToGpu().waterAbsorption.x == 1.0f);
+            if (!street)
+                continue;
+            if (a.name != "Window")
+            {
+                ++vehicle;
+                continue;
+            }
+            // The entire opening, including the lower edge, must project inside the
+            // 16:9 camera above the roof of the near vehicle and clear of its silhouette.
+            bool inside = true;
+            for (const auto& vertex : live.meshes[a.mesh].vertices)
+            {
+                const auto world = renderer::TransformPoint(a.transform, vertex.position);
+                const auto delta = world - live.camera.position;
+                const float height = hlsl::dot(delta, live.camera.Forward()) * halfFov;
+                inside &= world.y > 1.53f && std::abs(hlsl::dot(delta, live.camera.Up())) < height &&
+                          std::abs(hlsl::dot(delta, live.camera.Right())) < height * 16.0f / 9.0f;
+            }
+            windows += inside ? 1u : 0u;
+        }
+        if (street)
+            EXPECT(windows >= 30 && vehicle >= 6);
+        else
+            EXPECT(panes == 3 && live.moverCount == 1 && !renderer::BuildLightTriangles(live).empty());
+    }
+}
+
+TEST(SceneFiles_ThinGlassEditsPreserveTheAccelerationMask)
+{
+    auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
+    {
+        renderer::Scene scene(*device, airtest::BuiltinScene("glass"));
+        const u32 pane = scene.Desc().instances[scene.Desc().firstMover].material;
+        const renderer::Material original = scene.Desc().materials[pane];
+        EXPECT(renderer::IsLayerPane(original));
+        scene.SetMaterial(pane, renderer::Material{});
+        EXPECT(scene.Desc().materials[pane] == original);
+        renderer::Material tint = original;
+        tint.baseColor = {0.12f, 0.67f, 0.48f};
+        scene.SetMaterial(pane, tint);
+        EXPECT(scene.Desc().materials[pane] == tint);
+        for (u32 i = 0; i < scene.Desc().materials.size(); ++i)
+        {
+            const auto old = scene.Desc().materials[i];
+            if (!renderer::IsLayerPane(old))
+            {
+                scene.SetMaterial(i, tint);
+                EXPECT(scene.Desc().materials[i] == old);
+            }
+        }
+    }
+    device->WaitIdle();
+}
+
+TEST(SceneFiles_ThinGlassSlidingPaneMovesWithoutAHistoryReset)
+{
+    airtest::Headless h({"pathtracer"});
+    h.scene = std::make_unique<renderer::Scene>(*h.device, airtest::BuiltinScene("glass"));
+    h.camera = h.scene->Desc().camera;
+    EXPECT(h.Frame().validationErrors.empty());
+    const u32 index = h.scene->Desc().firstMover;
+    auto pane = h.scene->Desc().instances[index];
+    EXPECT(renderer::IsThinGlass(h.scene->Desc().materials[pane.material]));
+    const auto version = h.scene->Get().version;
+    const auto motion = h.scene->Get().motionVersion;
+    pane.transform[0][3] -= 0.25f;
+    pane.transform[2][3] += 0.08f;
+    EXPECT(h.scene->SetMoverTransform(index, pane.transform));
+    const auto result = h.Frame();
+    EXPECT(result.validationErrors.empty() && !airtest::TlasBuilds(result.commands).empty());
+    EXPECT(h.scene->Get().motionVersion > motion && h.scene->Get().version == version);
+}
+
+TEST(SceneFiles_GlassBottleHasAClosedConsistentlyWoundBoundary)
+{
+    const auto scene = airtest::BuiltinScene("glass_solid");
+    EXPECT(renderer::Validate(scene).empty());
+    u32 media = 0, bottles = 0;
+    for (const auto& instance : scene.instances)
+    {
+        const auto& material = scene.materials[instance.material];
+        if (!material.water)
+            continue;
+        ++media;
+        EXPECT(material.waterIor > 1.4f && material.waterAbsorption.x > material.waterAbsorption.y);
+        EXPECT(material.waterScattering == float3(0));
+        if (instance.name != "Bottle")
+            continue;
+        ++bottles;
+        const auto& mesh = scene.meshes[instance.mesh];
+        std::map<std::pair<u32, u32>, int> edges;
+        for (size_t i = 0; i < mesh.indices.size(); i += 3)
+        {
+            for (u32 j = 0; j < 3; ++j)
+                ++edges[{mesh.indices[i + j], mesh.indices[i + (j + 1) % 3]}];
+        }
+        // Every directed edge is unique, and its opposite connects the adjacent triangle.
+        bool closed = !edges.empty();
+        for (const auto& [edge, count] : edges)
+            closed &= count == 1 && edges.contains({edge.second, edge.first});
+        EXPECT(closed);
+    }
+    EXPECT(media == 2 && bottles == 1);
 }

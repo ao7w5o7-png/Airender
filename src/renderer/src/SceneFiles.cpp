@@ -3,6 +3,8 @@
 
 #include "air/renderer/SceneFiles.h"
 
+#include "air/renderer/Glass.h"
+
 #include "GltfMaterials.h"
 #include "ParallelFor.h"
 #include "SceneBuilders.h"
@@ -18,6 +20,7 @@
 #include <memory>
 #include <numbers>
 #include <span>
+#include <tuple>
 
 #if AIR_WITH_MODEL_FILES
 #include "cgltf.h"
@@ -669,10 +672,244 @@ std::vector<PendingMaterial> GltfMaterials(const cgltf_data& data, const std::fi
                 }
             }
             ApplyMaterialExtras(p.material, AirenderExtras(m.extras));
+            // A nonzero thickness describes a volume. Do not turn a closed body into a stack of panes.
+            if (m.has_transmission && (!m.has_volume || m.volume.thickness_factor == 0.0f) &&
+                !m.transmission.transmission_texture.texture)
+            {
+                SetThinGlass(p.material, m.has_ior ? m.ior.ior : 1.5f, m.transmission.transmission_factor);
+            }
         }
         pending.push_back(std::move(p));
     }
     return pending;
+}
+
+// Stage a glTF skin and its tracks before appending anything to the destination scene. Include armature
+// nodes above the joints, which may themselves carry scale, orientation or root motion.
+struct GltfRig
+{
+    Skeleton skeleton;
+    Skin skin;
+    std::vector<Clip> clips;
+    u32 sceneSkin = kNoSkin;
+};
+
+gpu::JointMatrix GltfMatrix(const float* m)
+{
+    return {{m[0], m[4], m[8], m[12]}, {m[1], m[5], m[9], m[13]}, {m[2], m[6], m[10], m[14]}};
+}
+
+bool ReadRig(const cgltf_data& data, const cgltf_skin& source, GltfRig& rig)
+{
+    if (!source.joints_count || source.joints_count > gpu::kMaxSkinJoints)
+    {
+        return false;
+    }
+    Skeleton& sk = rig.skeleton;
+    sk.name = source.name ? source.name : "Rig";
+    std::vector<u32> indices(data.nodes_count, kNoJoint);
+    const auto index = [&](const cgltf_node* node) -> u32& { return indices[size_t(node - data.nodes)]; };
+    std::vector<const cgltf_node*> ancestors;
+    for (size_t i = 0; i < source.joints_count; ++i)
+    {
+        for (const cgltf_node* n = source.joints[i]; n && index(n) == kNoJoint; n = n->parent)
+        {
+            ancestors.push_back(n);
+        }
+        while (!ancestors.empty())
+        {
+            const cgltf_node* n = ancestors.back();
+            ancestors.pop_back();
+            const u32 j = sk.JointCount();
+            index(n) = j;
+            sk.jointNames.emplace_back(n->name ? n->name : std::format("Joint{}", j));
+            sk.parents.push_back(n->parent ? index(n->parent) : kNoJoint);
+            if (n->has_matrix)
+            {
+                sk.rest.push_back(ToPose(GltfMatrix(n->matrix)));
+            }
+            else
+            {
+                const auto* t = n->translation;
+                const auto* q = n->rotation;
+                const auto* s = n->scale;
+                sk.rest.push_back({{t[0], t[1], t[2]}, Normalize({q[0], q[1], q[2], q[3]}), {s[0], s[1], s[2]}});
+            }
+        }
+        rig.skin.joints.push_back(index(source.joints[i]));
+    }
+    for (const char* name : {"Hips", "hips", "Pelvis", "pelvis"})
+    {
+        sk.hips = sk.FindJoint(name);
+        if (sk.hips != kNoJoint)
+        {
+            break;
+        }
+    }
+    rig.skin.inverseBind.assign(source.joints_count, IdentityMatrix());
+    if (const auto* bind = source.inverse_bind_matrices)
+    {
+        std::vector<float> matrices(source.joints_count * 16);
+        if (bind->type != cgltf_type_mat4 || bind->count != source.joints_count ||
+            cgltf_accessor_unpack_floats(bind, matrices.data(), matrices.size()) != matrices.size())
+        {
+            return false;
+        }
+        for (size_t i = 0; i < source.joints_count; ++i)
+        {
+            rig.skin.inverseBind[i] = GltfMatrix(matrices.data() + i * 16);
+        }
+    }
+    for (size_t i = 0; i < data.animations_count; ++i)
+    {
+        const auto& sourceClip = data.animations[i];
+        Clip clip;
+        clip.name = sourceClip.name ? sourceClip.name : std::format("Clip{}", i);
+        std::map<const cgltf_accessor*, u32> timeArrays;
+        for (size_t c = 0; c < sourceClip.channels_count; ++c)
+        {
+            const auto& channel = sourceClip.channels[c];
+            if (!channel.target_node || index(channel.target_node) == kNoJoint ||
+                channel.target_path == cgltf_animation_path_type_weights)
+            {
+                continue; // This skin's skeletal transforms only. Morph targets are separate.
+            }
+            ClipTrack track;
+            track.joint = index(channel.target_node);
+            switch (channel.target_path)
+            {
+            case cgltf_animation_path_type_translation: track.property = ClipProperty::Translation; break;
+            case cgltf_animation_path_type_rotation: track.property = ClipProperty::Rotation; break;
+            case cgltf_animation_path_type_scale: track.property = ClipProperty::Scale; break;
+            default: return false;
+            }
+            const auto& sampler = *channel.sampler;
+            if (sampler.interpolation == cgltf_interpolation_type_cubic_spline)
+            {
+                track.interpolation = ClipInterpolation::Cubic;
+            }
+            else if (sampler.interpolation == cgltf_interpolation_type_step)
+            {
+                track.interpolation = ClipInterpolation::Step;
+            }
+            const auto* input = sampler.input;
+            const auto* output = sampler.output;
+            const bool rotation = track.property == ClipProperty::Rotation;
+            const size_t samples = track.interpolation == ClipInterpolation::Cubic ? 3 : 1;
+            if (input->type != cgltf_type_scalar || !input->count || output->count != input->count * samples ||
+                output->type != (rotation ? cgltf_type_vec4 : cgltf_type_vec3))
+            {
+                return false;
+            }
+            const auto [it, fresh] = timeArrays.emplace(input, u32(clip.timeArrays.size()));
+            track.timeArray = it->second;
+            if (fresh)
+            {
+                const size_t first = clip.times.size();
+                clip.timeArrays.push_back({u32(first), u32(input->count)});
+                clip.times.resize(first + input->count);
+                if (cgltf_accessor_unpack_floats(input, clip.times.data() + first, input->count) != input->count)
+                {
+                    return false;
+                }
+                for (size_t k = first; k < clip.times.size(); ++k)
+                {
+                    if (!std::isfinite(clip.times[k]) || clip.times[k] < 0 ||
+                        (k > first && clip.times[k] <= clip.times[k - 1]))
+                    {
+                        return false;
+                    }
+                }
+                clip.duration = std::max(clip.duration, clip.times.back());
+            }
+            const size_t count = output->count * (rotation ? 4 : 3);
+            track.firstValue = u32(clip.values.size());
+            clip.values.resize(clip.values.size() + count);
+            if (cgltf_accessor_unpack_floats(output, clip.values.data() + track.firstValue, count) != count)
+            {
+                return false;
+            }
+            clip.tracks.push_back(track);
+        }
+        if (!clip.tracks.empty())
+        {
+            rig.clips.push_back(std::move(clip));
+        }
+    }
+    return true;
+}
+
+// Keep the strongest four influences across all attribute sets. Rounding cumulative sums gives an exact
+// total of 65535. Equal weights retain the order in which the file listed them.
+bool ReadInfluences(const cgltf_primitive& prim, size_t paletteSize, Mesh& mesh)
+{
+    struct Influence
+    {
+        float weight = 0;
+        u32 joint = 0;
+    };
+    std::vector<std::array<Influence, 4>> best(mesh.vertices.size());
+    std::vector<float> joints(best.size() * 4);
+    std::vector<float> weights(joints.size());
+    for (int set = 0;; ++set)
+    {
+        const auto* j = cgltf_find_accessor(&prim, cgltf_attribute_type_joints, set);
+        const auto* w = cgltf_find_accessor(&prim, cgltf_attribute_type_weights, set);
+        if (!j && !w)
+        {
+            break;
+        }
+        if (!j || !w || j->type != cgltf_type_vec4 || w->type != cgltf_type_vec4 || j->count != best.size() ||
+            w->count != best.size() || cgltf_accessor_unpack_floats(j, joints.data(), joints.size()) != joints.size() ||
+            cgltf_accessor_unpack_floats(w, weights.data(), weights.size()) != weights.size())
+        {
+            return false;
+        }
+        for (size_t i = 0; i < joints.size(); ++i)
+        {
+            if (!(joints[i] >= 0 && joints[i] < float(paletteSize) && std::floor(joints[i]) == joints[i]) ||
+                !std::isfinite(weights[i]) || weights[i] < 0)
+            {
+                return false;
+            }
+            Influence item{weights[i], u32(joints[i])};
+            for (auto& slot : best[i / 4])
+            {
+                if (item.weight > slot.weight)
+                {
+                    std::swap(item, slot);
+                }
+            }
+        }
+    }
+    mesh.influences.reserve(best.size());
+    for (const auto& vertex : best)
+    {
+        double sum = 0;
+        for (const auto& slot : vertex)
+        {
+            sum += slot.weight;
+        }
+        if (!(sum > 0))
+        {
+            return false;
+        }
+        u32 joint[4] = {};
+        u32 weight[4] = {};
+        double cumulative = 0;
+        u32 previous = 0;
+        for (u32 k = 0; k < 4; ++k)
+        {
+            cumulative += vertex[k].weight;
+            const u32 rounded = u32(cumulative / sum * double(gpu::kSkinWeightOne) + 0.5);
+            weight[k] = rounded - previous;
+            joint[k] = weight[k] ? vertex[k].joint : 0;
+            previous = rounded;
+        }
+        mesh.influences.push_back({joint[0] | (joint[1] << 16), joint[2] | (joint[3] << 16),
+                                   weight[0] | (weight[1] << 16), weight[2] | (weight[3] << 16)});
+    }
+    return true;
 }
 
 std::optional<ImportedModel> ImportGltf(SceneDesc& scene, const std::filesystem::path& file,
@@ -714,11 +951,13 @@ std::optional<ImportedModel> ImportGltf(SceneDesc& scene, const std::filesystem:
     skipped.push_back(false);
     bool defaultUsed = false;
 
-    std::map<std::pair<size_t, size_t>, std::pair<u32, size_t>> primitives; // mesh, primitive -> mesh, material
+    std::map<std::tuple<size_t, size_t, u32>, std::pair<u32, size_t>> primitives;
+    std::map<u32, GltfRig> rigs;
+    std::string skinError;
     std::vector<Mesh> meshes;
-    auto meshOf = [&](size_t mi, size_t pi) -> std::optional<std::pair<u32, size_t>>
+    auto meshOf = [&](size_t mi, size_t pi, u32 skin) -> std::optional<std::pair<u32, size_t>>
     {
-        const auto key = std::make_pair(mi, pi);
+        const auto key = std::make_tuple(mi, pi, skin);
         if (auto it = primitives.find(key); it != primitives.end())
         {
             return it->second;
@@ -795,6 +1034,17 @@ std::optional<ImportedModel> ImportGltf(SceneDesc& scene, const std::filesystem:
         }
         out.leafCards = prim.material && prim.material->alpha_mode == cgltf_alpha_mode_mask &&
                         detail::GltfLeafCards(*data, data->meshes[mi]);
+        if (skin != kNoSkin)
+        {
+            const auto [it, fresh] = rigs.try_emplace(skin);
+            if ((fresh && !ReadRig(*data, data->skins[skin], it->second)) ||
+                !ReadInfluences(prim, it->second.skin.joints.size(), out))
+            {
+                skinError = std::format("{}: invalid skin, tracks or vertex influences on '{}'", path, out.name);
+                return std::nullopt;
+            }
+            out.skin = skin;
+        }
         const std::pair<u32, size_t> made(u32(meshes.size()), material);
         meshes.push_back(std::move(out));
         primitives.emplace(key, made);
@@ -841,15 +1091,33 @@ std::optional<ImportedModel> ImportGltf(SceneDesc& scene, const std::filesystem:
             continue;
         }
         std::array<float, 16> world{};
-        cgltf_node_transform_world(node, world.data());
+        const u32 skin = node->skin ? u32(node->skin - data->skins) : kNoSkin;
+        if (node->skin)
+        {
+            // glTF skins already place vertices in the scene's frame through joint * inverseBind.
+            world[0] = world[5] = world[10] = world[15] = 1;
+        }
+        else
+        {
+            cgltf_node_transform_world(node, world.data());
+        }
         const size_t mi = size_t(node->mesh - data->meshes);
         for (size_t pi = 0; pi < node->mesh->primitives_count; ++pi)
         {
-            if (const std::optional<std::pair<u32, size_t>> made = meshOf(mi, pi))
+            if (const std::optional<std::pair<u32, size_t>> made = meshOf(mi, pi, skin))
             {
                 placements.emplace_back(*made, world);
             }
         }
+    }
+    if (!skinError.empty() ||
+        (!rigs.empty() && scene.moverCount && u64(scene.firstMover) + scene.moverCount != scene.instances.size()))
+    {
+        if (error)
+        {
+            *error = skinError.empty() ? path + ": append figures next to the existing mover range" : skinError;
+        }
+        return std::nullopt;
     }
     if (placements.empty())
     {
@@ -870,8 +1138,43 @@ std::optional<ImportedModel> ImportGltf(SceneDesc& scene, const std::filesystem:
         return std::nullopt;
     }
     const u32 meshBase = u32(scene.meshes.size());
+    if (!rigs.empty())
+    {
+        // Rigid instances keep their order after the contiguous run of skinned movers.
+        std::stable_sort(placements.begin(), placements.end(), [&](const auto& a, const auto& b)
+                         { return meshes[a.first.first].skin < meshes[b.first.first].skin; });
+        if (!scene.moverCount)
+        {
+            scene.firstMover = u32(scene.instances.size());
+        }
+        for (auto& [sourceSkin, rig] : rigs)
+        {
+            Figure figure;
+            figure.name = rig.skeleton.name;
+            figure.skeleton = u32(scene.skeletons.size());
+            figure.clip = rig.clips.empty() ? kNoClip : u32(scene.clips.size());
+            const u32 count = u32(std::count_if(placements.begin(), placements.end(), [&](const auto& p)
+                                                { return meshes[p.first.first].skin == sourceSkin; }));
+            figure.levels.push_back({scene.firstMover + scene.moverCount, count});
+            scene.moverCount += count;
+            rig.sceneSkin = u32(scene.skins.size());
+            rig.skin.skeleton = figure.skeleton;
+            for (Clip& clip : rig.clips)
+            {
+                clip.skeleton = figure.skeleton;
+                scene.clips.push_back(std::move(clip));
+            }
+            scene.skeletons.push_back(std::move(rig.skeleton));
+            scene.skins.push_back(std::move(rig.skin));
+            scene.figures.push_back(std::move(figure));
+        }
+    }
     for (Mesh& mesh : meshes)
     {
+        if (mesh.skin != kNoSkin)
+        {
+            mesh.skin = rigs.at(mesh.skin).sceneSkin;
+        }
         scene.meshes.push_back(std::move(mesh));
     }
     ImportedModel model;

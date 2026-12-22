@@ -4,7 +4,7 @@
 // (over the whole disc; HybridSunRays traces what is in its way), where the sun's shadow rays start and the visibility
 // filters' guides; in a frame of its own (kHybridOwnFrame) also what the kernel's first vertex writes and the frame's
 // samples without the sun's light. Compiled as HybridSurfaces.hlsl, HybridSurfacesNeural.hlsl (AIR_PT_NEURAL: coats,
-// subsurface scattering, neural textures, as the trace's neural kernels) and HybridSurfacesVolume.hlsl
+// subsurface scattering) and HybridSurfacesVolume.hlsl
 // (AIR_PT_VOLUME_SHADOWS: the sun through the real-time volumes' moment shadow maps).
 
 #include "air/renderer/shader/SceneShared.h"
@@ -15,6 +15,7 @@
 [[vk::push_constant]] ConstantBuffer<HybridSurfaceConstants> g : register(b0);
 
 #include "SceneAccess.hlsli"
+#include "SkinnedMotion.hlsli"
 
 static uint2 gPixel; // RasterHit's texel
 
@@ -28,7 +29,7 @@ HitInfo TraceClosest(float3 origin, float3 direction, uint bounce)
     ray.TMin = 0.0f;
     ray.TMax = 1e30f;
     AIR_RAYQUERY(RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES) query;
-    query.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, ray);
+    query.TraceRayInline(scene, RAY_FLAG_NONE, gSceneMask, ray);
     while (query.Proceed())
     {
         if (CandidateIsSolid(query.CandidateType(), query.CandidateInstanceID(),
@@ -55,6 +56,7 @@ HitInfo TraceClosest(float3 origin, float3 direction, uint bounce)
 #define AIR_PT_GRASS 1 // the visibility buffer may hold grass blades (GrassShared.h)
 #include "Integrator.hlsli"
 #include "IntegratorFrame.hlsli"
+#include "GlassRays.hlsli"
 
 // What the real-time clouds' layer (kFlagCloudMaps) lays over a camera ray's first hit, as the kernel's AddCloudLayer
 // does: rgb the light it adds, a what it lets through.
@@ -217,7 +219,8 @@ float3 HybridLightSample(Surface s, float3 wo, IntegratorParams params, AIR_INOU
     {
         return float3(0.0f, 0.0f, 0.0f);
     }
-    float scale = LightTransmittance(params, light, rayOrigin, wi, dist, seed) / lightPdf;
+    float3 scale = PaneFilter(params.flags, rayOrigin, wi, dist) *
+                   (LightTransmittance(params, light, rayOrigin, wi, dist, seed) / lightPdf);
     diffuse = e.fCosDiffuse * light.radiance * scale;
     return e.fCos * light.radiance * scale;
 }
@@ -311,6 +314,10 @@ void SurfacePass(uint2 pixel)
         if (!water && HybridSunLight(lit, wo, params, seed, sun, origin))
         {
             sun *= air.transmittance * front.a;
+            if ((f.flags & kFlagGlassLayer) != 0u)
+            {
+                sun *= TracePanes(origin, params.sky.sunDirection, 1e30f, f.flags).transmission;
+            }
             rayOrigin = float4(origin, 1.0f);
         }
         viewDepth = hit.t * dot(direction, f.camera.forward.xyz);
@@ -327,7 +334,7 @@ void SurfacePass(uint2 pixel)
             if ((moved.flags & kInstanceMoving) != 0u)
             {
                 moving = true;
-                previousPosition = InstancePreviousPosition(moved, s.position);
+                previousPosition = MovingHitPreviousPosition(moved, hit.primitive, hit.barycentrics, s.position);
             }
             else if ((moved.flags & kInstanceOcean) != 0u)
             {

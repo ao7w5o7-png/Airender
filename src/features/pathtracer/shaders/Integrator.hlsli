@@ -17,10 +17,6 @@
 //   MaterialData  LoadMaterial(uint material)
 //   TextureSetData LoadTextureSet(uint table, uint set)  a material's textures (IntegratorParams::textureSets)
 //   float4        MaterialTextureSample(uint texture, float2 uv)  one of them, bilinear, repeating
-// and, compiled with AIR_PT_NTC (the GPU's AIR_PT_NEURAL kernels, where LibNTC's shaders were found):
-//   void          NeuralTextureSample(TextureSetData t, float2 uv, float2 u, out float4 color, out float4 surface)
-//                                                     a neural set's (TextureSetData::latents) texels, the
-//                                                     texel stochastic filtering picks with u
 //   LightTriangle LoadLight(uint light)
 //   LightTreeNode LoadLightNode(uint node)
 //   float         BsdfLutLoad(uint index)
@@ -138,10 +134,6 @@
 #ifndef AIR_PT_PROBE
 #define AIR_PT_PROBE 0
 #endif
-// Neural texture sets decoded on sample (SceneAccess.hlsli, AIR_PT_NEURAL kernels).
-#ifndef AIR_PT_NTC
-#define AIR_PT_NTC 0
-#endif
 // Subsurface scattering (Subsurface.hlsli, the AIR_PT_NEURAL kernels): without it a material with a
 // subsurface radius is the plain dielectric its light leaves as if where it entered.
 #ifndef AIR_PT_SUBSURFACE
@@ -170,7 +162,7 @@ struct IntegratorParams
     uint fogSunLayer;
     float3 fogDrift;
     uint textureSets; // the materials' textures: bindless StructuredBuffer<TextureSetData> on the GPU
-    uint textureSeed; // the frame's: neural texture sets filter stochastically
+    uint coatFrameSeed; // shared by every evaluation of a coat's random walk within this frame
     uint coatModel;   // kCoat*: how coated materials evaluate their coat's inner part
     uint subsurfaceModel; // kSubsurface*: how the light beneath subsurface materials finds where it leaves
     uint lightCount;
@@ -245,6 +237,9 @@ struct Surface
     // A water surface's index of refraction (MaterialData::waterIor; the interface's roughness is material.roughness),
     // 0 elsewhere. Its pixel is the water kernel's: the hybrid frame leaves its light to it (HybridSurfaces.hlsli).
     float waterIor;
+#if AIR_PT_THIN_GLASS
+    float paneShare;
+#endif
     // The sea's facet weight (OceanFacetWeight, docs/architecture.md §8.36): the share in which the ray sees the facet
     // it met, by which a path multiplies its throughput there (0: none, the path ends); 1 elsewhere.
     float seaWeight;
@@ -576,10 +571,7 @@ float LightTreePmf(uint light, float3 p, float3 n)
 
 // --- Surfaces ------------------------------------------------------------------------------------
 
-// What LoadSurface reads of a material's textures. A neural texture set (TextureSetData::latents) is
-// decoded on sample only for the detail of the surfaces the camera sees; deeper vertices read its
-// coarse copy (a quarter of its resolution, NeuralTextures.h), as their wide footprints would choose a
-// coarse level anyway. Other sets read the same textures either way.
+// What LoadSurface reads of a material's textures.
 AIR_CONST uint kSurfaceGeometry = 0u; // none: the material's constants and the interpolated normal
 AIR_CONST uint kSurfaceDetail = 1u;
 AIR_CONST uint kSurfaceCoarse = 2u;
@@ -674,7 +666,7 @@ Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, u
     // frame loads the hit again.
     s.material.coatSeed = Pcg(hit.instance * 0x9e3779b9u ^ Pcg(hit.primitive ^ Pcg(asuint(hit.barycentrics.x) ^
                                                                                 Pcg(asuint(hit.barycentrics.y) +
-                                                                                    params.textureSeed))));
+                                                                                    params.coatFrameSeed))));
     float mirrorFootprint = 0.0f;
     float seaFoam = 0.0f;       // the sea's foam at the hit: its coverage
     float3 seaFoamAlbedo = float3(1.0f, 1.0f, 1.0f); // including light returned by submerged bubbles
@@ -784,21 +776,8 @@ Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, u
         float g12 = dot(e1, e2);
         float g22 = dot(e2, e2);
         float gram = g11 * g22 - g12 * g12;
-        // (A neural set has no spread texture: it filters stochastically, NeuralTextureSample.)
         bool footprint = textures == kSurfaceDetail && params.pixelSpread > 0.0f && set.spread != kInvalidIndex &&
                          abs(det) > 1e-12f && gram > 1e-20f;
-#if AIR_PT_NTC
-        if (textures == kSurfaceDetail && set.latents != kInvalidIndex)
-        {
-            // Stochastic filtering's choice by the hit and the frame: the same wherever the frame loads
-            // the hit again (ReSTIR's passes), different every frame.
-            uint h = Pcg(asuint(hit.barycentrics.x) ^ Pcg(asuint(hit.barycentrics.y) ^
-                                                          Pcg(hit.primitive ^ Pcg(hit.instance + params.textureSeed))));
-            float2 u = float2(float(h & 0xFFFFu), float(h >> 16)) / 65536.0f;
-            NeuralTextureSample(set, uv, u, color, surface);
-        }
-        else
-#endif
         if (footprint)
         {
             // The pixel's footprint (a ray cone, Akenine-Moller et al. 2021): a disc as wide as the cone at the
@@ -922,6 +901,9 @@ Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, u
         s.emission = float3(0.0f, 0.0f, 0.0f);
     }
     s.waterIor = m.waterIor;
+#if AIR_PT_THIN_GLASS
+    s.paneShare = m.waterAbsorption.x;
+#endif
 #if AIR_PT_WATER
     s.water = m.waterIor > 0.0f ? materialIndex : kInvalidIndex;
     s.waterFront = frontFace;
@@ -1691,6 +1673,10 @@ bool WaterRefracts(WaterMedium water)
 }
 #endif
 
+#if AIR_PT_THIN_GLASS
+#include "ThinGlass.hlsli"
+#endif
+
 // --- Path ----------------------------------------------------------------------------------------
 
 #if AIR_PT_WATER
@@ -1895,8 +1881,24 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
     }
 #endif
 
+#if AIR_PT_THIN_GLASS
+    bool panes = (params.flags & kFlagThinGlass) != 0u;
+    uint advance = 1u;
+    uint sheets = 0u;
+    float paneDistance = 0.0f;
+    bool paneReflection = false;
+    for (uint bounce = firstBounce; bounce <= params.maxBounces + events; bounce += advance)
+    {
+        if (advance != 0u)
+        {
+            paneDistance = 0.0f;
+            paneReflection = false;
+        }
+        advance = 1u;
+#else
     for (uint bounce = firstBounce; bounce <= params.maxBounces + events; ++bounce)
     {
+#endif
 #if AIR_PT_WATER
         bool mirrorRay = params.waterMirror && start.bounce == 1u && bounce == 1u && start.bsdfPdf == 0.0f;
         // In water, past the segments whose hits the guides describe (below), the free flight is drawn first and the
@@ -2276,6 +2278,10 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
             else
             {
                 float sunWeight = bounce > 0u ? PowerHeuristic(previousBsdfPdf, sunPdf) : 1.0f;
+#if AIR_PT_THIN_GLASS
+                // A reflected path is not sampled by straight connections to the sun.
+                sunWeight = paneReflection ? 1.0f : sunWeight;
+#endif
 #if AIR_PT_WATER
                 sunWeight = mirrorRay ? 1.0f : sunWeight;
                 sun *= waterKeep;
@@ -2315,6 +2321,48 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
             break;
         }
         Surface s = LoadSurface(hit, direction, params, bounce == 0u ? kSurfaceDetail : kSurfaceCoarse);
+#if AIR_PT_THIN_GLASS
+        if (panes && s.waterIor < 0.0f)
+        {
+            // With partial coverage the remaining share shades as the original opaque surface.
+            bool glass = s.paneShare >= 1.0f;
+            if (!glass)
+            {
+                glass = Rand(seed) < s.paneShare;
+            }
+            if (glass)
+            {
+                if (++sheets > 16u)
+                {
+                    break; // bound paths trapped between parallel panes
+                }
+                PaneOptics pane = ThinPane(s, direction);
+                float r = Luminance(pane.reflection);
+                float t = Luminance(pane.transmission);
+                if (r + t <= 0.0f)
+                {
+                    break;
+                }
+                float p = r / (r + t);
+                if (p >= 1.0f || Rand(seed) < p)
+                {
+                    throughput *= pane.reflection / p;
+                    direction = reflect(direction, s.geometricNormal);
+                    origin = OffsetRayOrigin(s.position, s.geometricNormal);
+                    paneReflection = true;
+                }
+                else
+                {
+                    throughput *= pane.transmission / (1.0f - p);
+                    origin = OffsetRayOrigin(s.position, -s.geometricNormal);
+                }
+                paneDistance += hit.t;
+                advance = 0u; // the pane leaves the surface bounce budget intact
+                continue;
+            }
+        }
+        hit.t += paneDistance;
+#endif
         if (bounce > 0u)
         {
             Regularize(s.material, pathRoughness);
@@ -2911,7 +2959,21 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
             {
                 BsdfEval e = EvaluateSurfaceBsdf(s.material, woLocal, ngLocal, ToLocal(frame, wi));
                 float lightPdf = LightPdf(pmf, light.area, dist, cosLight);
+#if AIR_PT_THIN_GLASS
+                bool visible = any(e.fCos) && lightPdf > 0.0f;
+                if (visible && panes)
+                {
+                    light.radiance *= PaneShadow(rayOrigin, wi, dist * (1.0f - 1e-4f), params);
+                    visible = any(light.radiance);
+                }
+                else if (visible)
+                {
+                    visible = TraceVisible(rayOrigin, wi, dist * (1.0f - 1e-4f));
+                }
+                if (visible)
+#else
                 if (any(e.fCos) && lightPdf > 0.0f && TraceVisible(rayOrigin, wi, dist * (1.0f - 1e-4f)))
+#endif
                 {
                     float weight =
                         PowerHeuristic(lightPdf, e.pdf) * LightTransmittance(params, light, rayOrigin, wi, dist, seed);
@@ -2973,13 +3035,30 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
                 {
                     e = EvaluateSurfaceBsdf(s.material, woLocal, ngLocal, ToLocal(frame, wi));
                 }
+#if AIR_PT_THIN_GLASS
+                float3 paneTint = float3(1.0f, 1.0f, 1.0f);
+                float visible = 0.0f;
+                if (any(e.fCos) && panes)
+                {
+                    paneTint = PaneShadow(sunOrigin, wi, 1e30f, params);
+                    visible = any(paneTint) ? 1.0f : 0.0f;
+                }
+                else if (any(e.fCos))
+                {
+                    visible = SunVisibility(sunOrigin, wi, through ? -ng : ng, bounce);
+                }
+#else
                 float visible = any(e.fCos) ? SunVisibility(sunOrigin, wi, through ? -ng : ng, bounce) : 0.0f;
+#endif
                 if (visible > 0.0f)
                 {
                     // One estimate after the other: the operands of * are unsequenced in C++.
                     float transmittance = visible * CloudSunTransmittance(params, sunOrigin, wi, seed);
                     transmittance *= SunTransmittance(params, sunOrigin, wi, seed);
                     float3 sunRadiance = params.sky.sunRadiance * transmittance;
+#if AIR_PT_THIN_GLASS
+                    sunRadiance *= paneTint;
+#endif
                     float weight = PowerHeuristic(sunPdf, e.pdf);
                     float3 contribution = throughput * e.fCos * sunRadiance * (weight / sunPdf);
                     if (gi && bounce == 1u)

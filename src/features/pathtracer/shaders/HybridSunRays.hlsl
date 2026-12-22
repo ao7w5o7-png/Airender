@@ -48,7 +48,7 @@ float Occluder(float3 origin, float3 direction)
     ray.TMin = 0.0f;
     ray.TMax = 1e30f;
     AIR_RAYQUERY(RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES) query;
-    query.TraceRayInline(scene, RAY_FLAG_NONE, 0xFFu, ray);
+    query.TraceRayInline(scene, RAY_FLAG_NONE, gSceneMask, ray);
     while (query.Proceed())
     {
         if (CandidateIsSolid(query.CandidateType(), query.CandidateInstanceID(),
@@ -124,6 +124,7 @@ void Main(uint2 id : SV_DispatchThreadID)
     StructuredBuffer<FrameData> frames = ResourceDescriptorHeap[g.frameData];
     FrameData f = frames[g.frameSlot];
     gTextureSets = f.textureSets;
+    gSceneMask = SceneRayMask(f.flags);
     uint2 size = uint2(f.width, f.height);
     uint2 outSize = g.rate == 2u ? (size + 1u) / 2u : size;
     if (id.x >= outSize.x || id.y >= outSize.y)

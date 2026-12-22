@@ -65,6 +65,7 @@ void Main(uint2 pixel : SV_DispatchThreadID)
         return;
     }
     float3 arriving = light.radiance * (LightTransmittance(params, light, r.origin, wi, dist, seed) / lightPdf);
+    arriving *= PaneFilter(params.flags, r.origin, wi, dist);
     float3 diffuseAlbedo;
     float3 specularAlbedo;
     GuideAlbedos(r.bsdf.material, r.bsdf.wo.z, diffuseAlbedo, specularAlbedo);

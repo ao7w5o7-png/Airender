@@ -1,24 +1,17 @@
 #pragma once
 
-// Shader hot reload. Watches the HLSL sources (and the headers they include) listed in
-// <shader root>/manifest.json, which CMake writes at configure time (cmake/AirShaders.cmake), and
-// recompiles the shaders whose files changed with exactly the build's compiler and arguments.
+// The development manifest describes the configured source directories as well as current
+// outputs. Watch for new files, removal and renames without requiring another CMake run.
 //
-// Compilation runs as a Background task of TaskSystem::Global() that compiles the changed shaders in
-// parallel (one compiler process per background worker) into temporary files; the outputs are
-// replaced only when every changed shader compiled, so a typo never leaves a half-updated set and the
-// previous shaders keep running. The caller recreates its pipelines when a compile succeeded (the
-// editor recreates its FrameRunner, which reloads every feature's shaders).
-//
-//   ShaderHotReload reload(shaderRoot);
-//   per frame: if (auto result = reload.Poll(); result && result->success) RecreatePipelines();
+// Background validation and compilation share the build cache. Only changed outputs require
+// pipeline recreation. Older manifests without the cache tool use the original direct DXC path.
+// With no development manifest (e.g. an installed shader pack), no background work is started.
 //
 // Headers named *Shared.h are also compiled into C++: a struct layout change needs a rebuild of the
 // application, which the result reports (sharedHeaderChanged).
 //
-// Threading: one thread (the frame thread) calls Poll(). The compile task reads only what is immutable
-// after construction and writes its result, which Poll() takes once the task completed: the task's
-// completion is the hand-over, no lock.
+// Poll runs on the frame thread. At most one background task owns the file observations or
+// compile result at a time. Completion hands that state back to Poll without a lock.
 
 #include "air/core/TaskSystem.h"
 
@@ -26,6 +19,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace air::renderer
@@ -34,7 +28,11 @@ namespace air::renderer
 struct ShaderCompileResult
 {
     bool success = false;
-    std::vector<std::string> shaders; // "<feature>/<output file>" of each shader compiled
+    size_t cacheHits = 0;
+    size_t compiled = 0;
+    size_t restored = 0;
+    std::vector<std::string> shaders; // "<feature>/<output file>" of each changed output
+    std::vector<std::string> removed; // no longer part of the active inventory
     std::string log;                  // compiler output (errors and warnings), empty when clean
     double milliseconds = 0.0;
     bool sharedHeaderChanged = false; // a *Shared.h changed: rebuild C++ if a struct layout changed
@@ -52,8 +50,8 @@ public:
     // False when there is no manifest (e.g. no dxc at configure time) or its compiler is missing.
     bool IsAvailable() const { return mUnavailableReason.empty(); }
     const std::string& GetUnavailableReason() const { return mUnavailableReason; }
-    size_t GetShaderCount() const { return mShaders.size(); }
-    size_t GetWatchedFileCount() const { return mFiles.size(); }
+    size_t GetShaderCount() const { return mCatalog.shaders.size(); }
+    size_t GetWatchedFileCount() const { return mCatalog.files.size(); }
 
     // Call every frame. Checks file times at most every `kCheckInterval`, starts compiling what
     // changed once the files have been quiet for `kSettleTime` (editors save in several steps), and
@@ -74,20 +72,50 @@ private:
         std::filesystem::path source;
         std::filesystem::path output;
         std::vector<std::string> arguments;
-        std::vector<size_t> files; // indices into mFiles
+        std::filesystem::file_time_type outputTime{};
+        std::filesystem::file_time_type observedTime{};
+        std::vector<size_t> files; // indices into mCatalog.files
     };
     struct WatchedFile
     {
         std::filesystem::path path;
         std::filesystem::file_time_type time;
+        size_t fingerprint = 0;
         bool shared = false; // *Shared.h: compiled into C++ as well
     };
 
-    void StartCompile();
-    void Compile(std::vector<size_t> shaders, bool sharedChanged);
+    struct Catalog
+    {
+        std::filesystem::path python;
+        std::filesystem::path cacheTool;
+        std::filesystem::file_time_type stamp{};
+        std::vector<std::filesystem::path> roots;
+        std::vector<Shader> shaders;
+        std::vector<WatchedFile> files;
+    };
 
-    std::vector<Shader> mShaders;
-    std::vector<WatchedFile> mFiles;
+    std::string ReadCatalog(Catalog& catalog) const;
+    void RefreshCatalog(ShaderCompileResult& result);
+    void StartCompile();
+    void Scan(bool audit);
+    void Compile(std::vector<size_t> shaders, bool sharedChanged, bool force);
+    void CompileCached(const std::vector<size_t>& shaders, bool force, ShaderCompileResult& result);
+
+    std::filesystem::path mManifest;
+    Catalog mCatalog;
+    std::optional<Catalog> mNextCatalog;
+    std::vector<std::pair<std::filesystem::path, std::filesystem::file_time_type>> mSourcePaths;
+    std::filesystem::file_time_type mObservedStamp{};
+    bool mLayoutChanged = false;
+    bool mDiscover = false;
+    std::vector<std::filesystem::path> mExtraFiles;
+    std::vector<size_t> mChanges;
+    bool mSharedChange = false;
+    bool mForce = false;
+    bool mRetryBatch = false;
+    TaskHandle mScan;
+    std::chrono::steady_clock::time_point mLastAudit{};
+
     std::string mUnavailableReason;
 
     std::chrono::steady_clock::time_point mLastCheck{};

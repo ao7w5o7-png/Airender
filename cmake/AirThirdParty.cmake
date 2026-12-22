@@ -12,7 +12,6 @@
 #   Dear ImGui (docking)        1.93.0          AIR_IMGUI_DIR          editor
 #   NVIDIA DLSS SDK             310.9.1         AIR_DLSS_SDK_DIR       dlss feature (Ray Reconstruction)
 #   NVIDIA NRD (+ ShaderMake, MathLib) 4.18.0   AIR_NRD_DIR            nrd feature (denoisers), built from source
-#   NVIDIA RTXNTC (LibNTC)      0.10.0 beta                            neural texture compression (loaded at run time)
 #   Microsoft WebView2 SDK      1.0.4314.35     AIR_WEBVIEW2_SDK_DIR   editor's HTML profiler panel (Windows)
 #   WinPixEventRuntime (pix3.h) 1.0.240308001   AIR_PIX_RUNTIME_DIR    D3D12 backend: PIX events, captures
 #   Microsoft DirectStorage     1.4.0           AIR_DIRECTSTORAGE_DIR  D3D12 backend: files read into buffers, GDeflate
@@ -21,6 +20,7 @@
 #   ufbx, cgltf, stb_image      0.23.1, 1.15                           scenes made from model files (FBX, OBJ, glTF)
 #   mimalloc                    3.5.3                                  the engine's general allocator (AIR_MIMALLOC)
 #   meshoptimizer               1.3                                    clustered geometry (cluster LOD), glTF meshopt decoding
+#   Jolt Physics                5.7.0           AIR_JOLT_DIR           air_physics: the rigid-body world, built from source
 #
 # Targets / functions defined here:
 #   air_agility_sdk               INTERFACE: Agility SDK headers (must win over the Windows SDK ones)
@@ -35,6 +35,7 @@
 #   air_target_dlss_runtime(t)    copies the DLSS DLLs next to executable t
 #   air_mimalloc                  STATIC: mimalloc (AIR_MIMALLOC), linked by air_core
 #   air_meshoptimizer             STATIC: meshoptimizer and its cluster LOD builder (AIR_WITH_MESHOPTIMIZER=1)
+#   Jolt                          STATIC: Jolt Physics as configured below (only air_physics links it)
 
 set(AIR_DEPS_DIR "${PROJECT_SOURCE_DIR}/.deps" CACHE PATH "Download cache for third-party SDKs")
 
@@ -53,9 +54,6 @@ set(AIR_DLSS_TAG v310.9.1)
 set(AIR_NRD_TAG v4.18.0)
 set(AIR_SHADERMAKE_COMMIT 3f01623a76b092ac127d2debd79a672f55d77665) # NRD v4.18.0's
 set(AIR_MATHLIB_TAG v11)                                             # NRD v4.18.0's
-set(AIR_NTC_TAG v0.10.0-beta)
-set(AIR_NTC_RELEASE v0.10.0b)
-set(AIR_NTC_LIBRARY_COMMIT 35ec039503ef5e151c661beccc82390948dd5218) # RTXNTC v0.10.0-beta's
 set(AIR_UFBX_TAG v0.23.1)
 set(AIR_CGLTF_TAG v1.15)
 set(AIR_STB_COMMIT a7d4c2175630e1ea5b6f8dd00ab96fed0b97b96d)
@@ -67,6 +65,7 @@ set(AIR_DIRECTSTORAGE_VERSION 1.4.0)
 set(AIR_DIRECTSTORAGE_SHA256 0838e7f71b14acfbd1ac7ecc5e943f6c95e4f4e679e8a67f8ff6e7c102414321)
 set(AIR_MIMALLOC_TAG v3.5.3)
 set(AIR_MESHOPTIMIZER_TAG v1.3)
+set(AIR_JOLT_TAG v5.7.0)
 
 # Downloads url to dest unless it already exists. Sets <outVar> to TRUE on success.
 function(air_download url dest outVar)
@@ -438,41 +437,6 @@ if(AIR_WITH_NRD)
 endif()
 
 # ---------------------------------------------------------------------------
-# NVIDIA RTX Neural Texture Compression (LibNTC): the prebuilt library of the SDK release (its
-# compression runs on CUDA through the driver: no CUDA toolkit needed), and its headers and inference
-# shaders from RTXNTC-Library at the commit that release pins. The library is loaded at run time
-# (renderer/NeuralTextures.cpp), so nothing links against it.
-# ---------------------------------------------------------------------------
-if(AIR_WITH_NTC)
-    set(ntcDir "${AIR_DEPS_DIR}/rtxntc-${AIR_NTC_TAG}")
-    if(NOT EXISTS "${ntcDir}/.complete")
-        air_download("https://github.com/NVIDIA-RTX/RTXNTC/releases/download/${AIR_NTC_TAG}/RTXNTC_windows_x64_${AIR_NTC_RELEASE}.zip"
-                     "${ntcDir}.zip" ok)
-        if(ok)
-            file(ARCHIVE_EXTRACT INPUT "${ntcDir}.zip" DESTINATION "${ntcDir}"
-                 PATTERNS "bin/windows-x64/libntc.dll" "LICENSE.txt")
-            file(REMOVE "${ntcDir}.zip") # 180 MB of samples and assets besides the library
-            file(TOUCH "${ntcDir}/.complete")
-        endif()
-    endif()
-    air_fetch_github_files(NVIDIA-RTX/RTXNTC-Library ${AIR_NTC_LIBRARY_COMMIT} ntc-library ntcLibraryDir
-        include/libntc/ntc.h include/libntc/wrappers.h include/libntc/shaders/InferenceConstants.h
-        include/libntc/shaders/Inference.hlsli include/libntc/shaders/InferenceCoopVec.hlsli
-        include/libntc/shaders/ColorSpaces.hlsli)
-    if(EXISTS "${ntcDir}/bin/windows-x64/libntc.dll" AND ntcLibraryDir)
-        add_library(air_ntc INTERFACE)
-        target_include_directories(air_ntc SYSTEM INTERFACE "${ntcLibraryDir}/include")
-        target_compile_definitions(air_ntc INTERFACE AIR_WITH_NTC=1)
-        set(AIR_NTC_DLL "${ntcDir}/bin/windows-x64/libntc.dll" CACHE INTERNAL "")
-        set(AIR_NTC_SHADER_INCLUDE "${ntcLibraryDir}/include" CACHE INTERNAL "") # libntc/shaders/*.hlsli
-        message(STATUS "Airender: LibNTC ${AIR_NTC_TAG}")
-    else()
-        message(WARNING "Airender: LibNTC not available, building without neural texture compression")
-        set(AIR_WITH_NTC OFF CACHE BOOL "" FORCE)
-    endif()
-endif()
-
-# ---------------------------------------------------------------------------
 # Model files (renderer/SceneFiles.cpp: the scenes made from downloaded assets, docs/architecture.md
 # §8.18): ufbx reads FBX and OBJ, cgltf glTF, stb_image the PNG, JPEG and TGA textures. Single-file
 # libraries compiled into one static library without our warnings.
@@ -574,13 +538,85 @@ if(AIR_MIMALLOC)
     endif()
 endif()
 
-function(air_target_ntc_runtime target)
-    if(TARGET air_ntc)
-        add_custom_command(TARGET ${target} POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${AIR_NTC_DLL}" "$<TARGET_FILE_DIR:${target}>/"
-            VERBATIM)
+# ---------------------------------------------------------------------------
+# Jolt Physics (Jorrit Rouwe, MIT): the rigid-body world behind air_physics (src/physics), which alone sees its
+# headers. Built from source by its own target definition (Jolt/Jolt.cmake) under the engine's compiler flags;
+# its Build/CMakeLists.txt is not used: it also chooses a runtime library, link-time code generation, RTTI and
+# exceptions off, and a newer instruction set. The configuration, on purpose:
+#   * Single precision. Positions are floats: at the far corner of a world 8 km across (4096 m from its centre,
+#     8192 m from a corner taken as zero) neighbouring values lie 0.5 mm (1 mm) apart.
+#   * Cross-platform determinism (JPH_CROSS_PLATFORM_DETERMINISTIC): no fused multiply-adds, its own
+#     trigonometry, so the same inputs give the same bits with every compiler and instruction set.
+#   * The instruction set the engine assumes: the baseline of x86-64 (SSE2), since no target of ours raises it.
+#     AIR_PHYSICS_SIMD raises it for an experiment (sse4.2, avx2); determinism keeps the results the same.
+#   * No debug renderer, no profiler, no object stream (its reflection-based serialization; binary shape
+#     states stay), no GPU compute back ends, floating-point exceptions left alone. Asserts in Debug only.
+#   * The engine's runtime library, RTTI and exceptions: classes of ours derive from its interfaces.
+#   * Its warnings are off, and its headers are system headers for air_physics.
+# The solver uses the owner thread and optionally the engine's TaskSystem. No library thread pool is created.
+# ---------------------------------------------------------------------------
+set(AIR_JOLT_DIR "" CACHE PATH "Local Jolt Physics source (github.com/jrouwe/JoltPhysics)")
+set(AIR_PHYSICS_SIMD "sse2" CACHE STRING "Instruction set of the physics library: sse2 (the engine's baseline), sse4.2 or avx2")
+set_property(CACHE AIR_PHYSICS_SIMD PROPERTY STRINGS sse2 sse4.2 avx2)
+# A function: Jolt.cmake sets CMAKE_CXX_STANDARD and reads plain variables, which must not leak into our targets.
+function(air_add_jolt joltDir)
+    set(PHYSICS_REPO_ROOT "${joltDir}")
+    set(DOUBLE_PRECISION OFF)
+    set(CROSS_PLATFORM_DETERMINISTIC ON)
+    set(JPH_BUILD_SHARED_LIBS OFF)
+    set(USE_ASSERTS OFF) # Debug has them through JPH_DEBUG
+    set(FLOATING_POINT_EXCEPTIONS_ENABLED OFF)
+    set(DISABLE_CUSTOM_ALLOCATOR OFF) # it allocates through the engine's allocator
+    set(OBJECT_LAYER_BITS 16)
+    set(ENABLE_OBJECT_STREAM OFF)
+    foreach(off DEBUG_RENDERER_IN_DEBUG_AND_RELEASE DEBUG_RENDERER_IN_DISTRIBUTION PROFILER_IN_DEBUG_AND_RELEASE
+                PROFILER_IN_DISTRIBUTION JPH_USE_EXTERNAL_PROFILE TRACK_BROADPHASE_STATS TRACK_NARROWPHASE_STATS
+                JPH_TRACK_SIMULATION_STATS JPH_USE_DX12 JPH_USE_VK JPH_USE_MTL JPH_USE_CPU_COMPUTE USE_WASM_SIMD
+                JPH_USE_WASM64 CROSS_COMPILE_ARM USE_AVX512 USE_FMADD)
+        set(${off} OFF)
+    endforeach()
+    set(sse4 OFF)
+    set(avx2 OFF)
+    if(AIR_PHYSICS_SIMD STREQUAL "sse4.2")
+        set(sse4 ON)
+    elseif(AIR_PHYSICS_SIMD STREQUAL "avx2")
+        set(sse4 ON)
+        set(avx2 ON)
+    elseif(NOT AIR_PHYSICS_SIMD STREQUAL "sse2")
+        message(FATAL_ERROR "Airender: AIR_PHYSICS_SIMD is sse2, sse4.2 or avx2, not '${AIR_PHYSICS_SIMD}'")
+    endif()
+    set(USE_SSE4_1 ${sse4})
+    set(USE_SSE4_2 ${sse4})
+    foreach(feature USE_AVX USE_AVX2 USE_LZCNT USE_TZCNT USE_F16C)
+        set(${feature} ${avx2})
+    endforeach()
+    include("${joltDir}/Jolt/Jolt.cmake")
+    # Consumers take its headers as system headers: none of our warnings in them.
+    set_target_properties(Jolt PROPERTIES INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${joltDir}"
+                                          POSITION_INDEPENDENT_CODE ON FOLDER "ThirdParty")
+    if(MSVC)
+        target_compile_options(Jolt PRIVATE /W0 /MP /fp:precise /Zc:__cplusplus)
+    else()
+        target_compile_options(Jolt PRIVATE -w -ffp-contract=off)
+        if(AIR_ENABLE_ASAN)
+            target_compile_options(Jolt PRIVATE -fsanitize=address -fno-omit-frame-pointer)
+        endif()
+        if(AIR_ENABLE_TSAN)
+            target_compile_options(Jolt PRIVATE -fsanitize=thread)
+        endif()
     endif()
 endfunction()
+set(joltDir "${AIR_JOLT_DIR}")
+if(NOT joltDir)
+    air_fetch_github_archive("https://github.com/jrouwe/JoltPhysics/archive/refs/tags/${AIR_JOLT_TAG}.zip"
+                             jolt-${AIR_JOLT_TAG} joltDir)
+endif()
+if(joltDir AND EXISTS "${joltDir}/Jolt/Jolt.cmake")
+    air_add_jolt("${joltDir}")
+    message(STATUS "Airender: Jolt Physics ${AIR_JOLT_TAG} (${AIR_PHYSICS_SIMD})")
+else()
+    message(FATAL_ERROR "Airender: could not download Jolt Physics; set AIR_JOLT_DIR")
+endif()
 
 function(air_target_dlss_runtime target)
     if(TARGET air_dlss)

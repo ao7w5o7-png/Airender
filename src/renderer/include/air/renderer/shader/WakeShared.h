@@ -23,16 +23,16 @@ struct WakeConstants
     uint outputField;
     uint reset;
     uint floats;
-    float2 scroll;  // new centre minus old centre in whole cells
-    float2 source;  // hull centre relative to the grid centre in metres
+    float2 scroll; // new centre minus old centre in whole cells
+    float2 source; // hull centre relative to the grid centre in metres
     float2 bow;
     float2 drift;
     float cell;
     float hull;
     float speed;
-    float advance;  // signed along the bow
+    float advance; // signed along the bow
     float dt;
-    float courant;  // wave speed * dt / cell
+    float courant; // wave speed * dt / cell
     float drag;
     float drain;
     float phase;

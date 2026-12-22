@@ -14,7 +14,7 @@ using namespace air::hlsl;
 // The stationary Bayer sequence visits one pixel per 4 x 4 block each frame.
 AIR_CONST uint kCloudStride = 4;
 AIR_CONST uint kCloudFineStride = 2;
-AIR_CONST uint kCloudGridPeriod = 4096; // cells, a power of two
+AIR_CONST uint kCloudGridPeriod = 4096;    // cells, a power of two
 AIR_CONST float kCloudHistoryLimit = 5.0f; // pixels of parallax, excluding rotation
 AIR_CONST uint kCloudShadowMapSize = 512;  // texels over the clouds' tile, each axis
 AIR_CONST uint kCloudSkyMapSize = 128;     // texels over the upper hemisphere, each axis
@@ -52,7 +52,7 @@ struct CloudMarchConstants
     float stride;     // pixel spacing shared by the moving march and its reconstruction
     uint cellX;       // origin of the moving grid before wrapping into one block
     uint cellY;
-    float panFrames;  // consecutive low-parallax frames on the moving grid, capped at ten
+    float panFrames; // consecutive low-parallax frames on the moving grid, capped at ten
 };
 
 AIR_INLINE float CloudRamp(float lo, float hi, float x)

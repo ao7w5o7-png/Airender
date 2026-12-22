@@ -2,8 +2,9 @@
 // PathTracer.hlsl (DXR 1.1, SM 6.6, every RTX GPU), PathTracerSer.hlsl (AIR_PT_SER: DXR 1.2 shader
 // execution reordering, SM 6.9), PathTracerGi.hlsl (AIR_PT_RESTIR_GI: records ReSTIR GI's
 // candidates), PathTracerNeural.hlsl and PathTracerGiNeural.hlsl (AIR_PT_NEURAL: the first and the GI
-// kernel with neural texture decoding and the clear coats' network), PathTracerNrc.hlsl and PathTracerNrcPortable.hlsl (AIR_PT_NRC: paths end in the
-// neural radiance cache, evaluated with Shader Model 6.10 linear algebra or in float32),
+// kernel with clear coats and subsurface scattering), PathTracerNrc.hlsl and PathTracerNrcPortable.hlsl
+// (AIR_PT_NRC: paths end in the neural radiance cache, evaluated with Shader Model 6.10 linear algebra
+// or in float32),
 // PathTracerVolume.hlsl (AIR_PT_VOLUME: tracks the scene's volumes) and PathTracerVolumeShadows.hlsl
 // (AIR_PT_VOLUME_SHADOWS: lights through the volumes the ray march renders), PathTracerWater.hlsl and
 // PathTracerGiWater.hlsl (AIR_PT_WATER: the first and the GI kernel with water's interface and medium, for scenes
@@ -58,6 +59,7 @@ struct [raypayload] Payload
 
 #define AIR_PT_SUN_VISIBILITY 1 // ours reads the shadow maps of a rasterized first surface
 #include "SceneAccess.hlsli"
+#include "SkinnedMotion.hlsli"
 #include "GrassBlade.hlsli"
 
 // The rasterized first surface (kFlagRaster), set by TracePixel: the camera ray's hit comes from the
@@ -1058,7 +1060,7 @@ void TracePixel(uint2 pixel)
             if ((moved.flags & kInstanceMoving) != 0u)
             {
                 moving = true;
-                previousPosition = InstancePreviousPosition(moved, first.position);
+                previousPosition = MovingHitPreviousPosition(moved, first.primitive, first.barycentrics, first.position);
             }
             else if ((moved.flags & kInstanceOcean) != 0u)
             {

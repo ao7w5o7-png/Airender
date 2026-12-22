@@ -26,7 +26,7 @@ HitInfo TraceClosest(float3 origin, float3 direction, uint bounce)
     ray.TMin = 0.0f;
     ray.TMax = 1e30f;
     AIR_RAYQUERY(RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES) query;
-    query.TraceRayInline(scene, AIR_PT_RAY_FLAGS, 0xFF, ray);
+    query.TraceRayInline(scene, AIR_PT_RAY_FLAGS, gSceneMask, ray);
     while (query.Proceed())
     {
         if (CandidateIsSolid(query.CandidateType(), query.CandidateInstanceID(),

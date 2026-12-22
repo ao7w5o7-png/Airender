@@ -3,6 +3,7 @@ add_library(air_rhi
     src/CrashContext.cpp
     src/FileReads.cpp
     src/GpuMemoryAllocator.cpp
+    src/PipelineRecipes.cpp
     src/null/NullDevice.cpp
 )
 target_include_directories(air_rhi PUBLIC include)
@@ -17,11 +18,12 @@ if(AIR_RHI_D3D12)
         src/d3d12/D3D12CrashDumps.cpp
         src/d3d12/D3D12FileReads.cpp
         src/d3d12/D3D12OpacityMicromaps.cpp
+        src/d3d12/D3D12PipelineCache.cpp
         src/d3d12/D3D12RayTracing.cpp
         src/d3d12/D3D12Swapchain.cpp
     )
     target_compile_definitions(air_rhi PUBLIC AIR_RHI_D3D12=1 PRIVATE NOMINMAX)
-    target_link_libraries(air_rhi PRIVATE air_agility_sdk d3d12 dxgi dxguid gdi32) # gdi32: D3DKMTQueryStatistics
+    target_link_libraries(air_rhi PRIVATE air_agility_sdk d3d12 dxgi dxguid gdi32 bcrypt)
     if(TARGET air_pix)
         target_link_libraries(air_rhi PRIVATE air_pix)
     endif()

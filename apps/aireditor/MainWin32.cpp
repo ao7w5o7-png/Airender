@@ -2,10 +2,12 @@
 //
 //   aireditor [--scene NAME] [--shaders DIR] [--features a,b,...] [--no-vsync] [--no-dlss]
 //             [--dlss-mode auto|dlaa|quality|balanced|performance|ultra] [--gpu-validation] [--no-validation]
-//             [--focus WINDOW] [--neural-textures off|load|sample] [--pix] [--crash-dumps off|on|full]
+//             [--focus WINDOW] [--pix] [--crash-dumps off|on|full]
 //             [--lod-error PIXELS[,SHADOW_PIXELS[,OFFSCREEN_SCALE[,MOTION]]]]   (clustered meshes, as aircli's)
 //             [--camera EX,EY,EZ,TX,TY,TZ[,FOV]]   (eye, target, degrees: the view the scene opens with)
 //             [--no-clouds]   (no default cloud layer over scenes under the physical sky)
+//             [--prewarm-pipelines game|all|collected|compute|graphics|raytracing|nrd|feature/filename.dxil]
+//             [--recipes FILE] [--no-pso-capture]
 //
 // --pix loads PIX's GPU capturer before the device is created, so PIX (Attach) can capture the running
 // editor, and File > Capture GPU frame (PIX) writes the next frame's capture to out/captures; without
@@ -25,22 +27,24 @@
 // viewport image live in the RHI's bindless descriptor heap, so ImGui and the renderer share one
 // shader-visible heap.
 
+#include "Dx12Ui.h"
 #include "EditorApp.h"
+#include "PipelineWarmup.h"
 #if AIR_WITH_WEBVIEW2
 #include "WebViewHost.h"
 #endif
 
 #include "air/core/CrashHandler.h"
 #include "air/core/Log.h"
+#include "air/core/Profiler.h"
+#include "air/rhi/PipelineRecipes.h"
 #include "air/rhi/RHIDevice.h"
 
 #include <imgui.h>
-#include <imgui_impl_dx12.h>
 #include <imgui_impl_win32.h>
 
 #include <windows.h>
 
-#include <d3d12.h>
 #include <objbase.h>
 #include <shellapi.h>
 
@@ -48,9 +52,9 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <optional>
 #include <string>
 #include <system_error>
-#include <unordered_map>
 #include <vector>
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -60,14 +64,83 @@ namespace
 
 using namespace air;
 
+std::filesystem::path DefaultRecipeFile()
+{
+    const auto folder = [](const wchar_t* name)
+    {
+        const DWORD length = GetEnvironmentVariableW(name, nullptr, 0);
+        if (!length)
+        {
+            return std::filesystem::path{};
+        }
+        std::wstring buffer(length, L'\0');
+        const DWORD count = GetEnvironmentVariableW(name, buffer.data(), length);
+        return count && count < length ? std::filesystem::path(buffer.c_str()) : std::filesystem::path{};
+    };
+    auto directory = folder(L"AIR_PSO_CACHE_DIR");
+    if (directory.empty())
+    {
+        directory = folder(L"LOCALAPPDATA");
+        if (directory.empty())
+        {
+            return {};
+        }
+        directory /= L"Airender/PSO";
+    }
+    return directory / L"observed.airrecipes";
+}
+
 struct WindowState
 {
     u32 width = 1600;
     u32 height = 900;
     bool resized = false;
     bool minimized = false;
+    bool loading = false;
 };
 WindowState gWindow;
+
+void PaintLoading(HWND hwnd)
+{
+    PAINTSTRUCT paint{};
+    HDC dc = BeginPaint(hwnd, &paint);
+    RECT area{};
+    GetClientRect(hwnd, &area);
+    SetDCBrushColor(dc, RGB(10, 25, 33));
+    FillRect(dc, &area, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    SetBkMode(dc, TRANSPARENT);
+    const int cy = area.bottom / 2;
+    const auto line = [&](int y, int height, int weight, COLORREF color, const wchar_t* text)
+    {
+        HFONT font = CreateFontW(-height, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                 CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        auto old = SelectObject(dc, font);
+        SetTextColor(dc, color);
+        RECT rect{0, cy + y - height, area.right, cy + y + height};
+        DrawTextW(dc, text, -1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(dc, old);
+        DeleteObject(font);
+    };
+    line(-32, 40, FW_SEMIBOLD, RGB(247, 247, 239), L"Airender Editor");
+    line(28, 18, FW_NORMAL, RGB(176, 202, 205), L"Loading scene and preparing shaders...");
+    line(78, 15, FW_NORMAL, RGB(139, 169, 178), L"First launch may take a few minutes");
+    EndPaint(hwnd, &paint);
+}
+
+bool PumpMessages()
+{
+    MSG msg{};
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
+    {
+        if (msg.message == WM_QUIT)
+        {
+            return false;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return true;
+}
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
@@ -77,6 +150,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     }
     switch (msg)
     {
+    case WM_PAINT:
+        if (gWindow.loading)
+        {
+            PaintLoading(hwnd);
+            return 0;
+        }
+        break;
     case WM_SIZE:
         gWindow.minimized = wParam == SIZE_MINIMIZED;
         if (!gWindow.minimized)
@@ -117,29 +197,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-// ImGui's SRV descriptors are slots of the bindless heap.
-rhi::Device* gDevice = nullptr;
-std::unordered_map<u64, rhi::BindlessIndex> gImGuiSlots;
-
-void AllocateImGuiSrv(ImGui_ImplDX12_InitInfo*, D3D12_CPU_DESCRIPTOR_HANDLE* cpu, D3D12_GPU_DESCRIPTOR_HANDLE* gpu)
-{
-    const rhi::BindlessIndex slot = gDevice->AllocateBindlessSlot();
-    const rhi::DescriptorHandles handles = gDevice->GetBindlessDescriptor(slot);
-    cpu->ptr = SIZE_T(handles.cpu);
-    gpu->ptr = handles.gpu;
-    gImGuiSlots[handles.gpu] = slot;
-}
-
-void FreeImGuiSrv(ImGui_ImplDX12_InitInfo*, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_GPU_DESCRIPTOR_HANDLE gpu)
-{
-    const auto it = gImGuiSlots.find(gpu.ptr);
-    if (it != gImGuiSlots.end())
-    {
-        gDevice->FreeBindlessSlot(it->second); // released once the GPU is done with it
-        gImGuiSlots.erase(it);
-    }
-}
-
 std::string Narrow(const wchar_t* text)
 {
     const int size = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
@@ -171,6 +228,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     rhi::DeviceDesc deviceDesc{.backend = rhi::Backend::D3D12, .crashDumpDirectory = "out/crashes"};
     std::string commandLine = "aireditor";
     bool dlss = true;
+    std::string warmup;
+    std::filesystem::path recipes = DefaultRecipeFile();
+    bool captureRecipes = true;
+    bool explicitRecipes = false;
+    u32 warmupPart = 1, warmupParts = 1;
+    bool explicitShaderRoot = false;
     std::vector<float> camera; // --camera: eye, target[, vertical field of view in degrees]
 #ifdef NDEBUG
     deviceDesc.enableValidation = false;
@@ -191,7 +254,48 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
             }
             else if (arg == "--shaders" && i + 1 < argc)
             {
+                explicitShaderRoot = true;
                 options.shaderRoot = Narrow(argv[++i]);
+            }
+            else if (arg == "--recipes")
+            {
+                if (i + 1 == argc || !argv[i + 1][0] || std::wstring_view(argv[i + 1]).starts_with(L"--"))
+                {
+                    AIR_LOG(Error, "Warmup", "--recipes needs a file path");
+                    LocalFree(argv);
+                    CoUninitialize();
+                    return 1;
+                }
+                recipes = argv[++i];
+                explicitRecipes = true;
+            }
+            else if (arg == "--no-pso-capture")
+            {
+                captureRecipes = false;
+            }
+            else if (arg == "--prewarm-pipelines")
+            {
+                warmup = i + 1 < argc && !std::wstring_view(argv[i + 1]).starts_with(L"--") ? Narrow(argv[++i]) : "all";
+            }
+            else if (arg == "--warmup-batch")
+            {
+                const auto number = [&]() -> u32
+                {
+                    const auto text = i + 1 < argc ? Narrow(argv[++i]) : std::string{};
+                    u32 value = 0;
+                    const auto* end = text.data() + text.size();
+                    const auto result = std::from_chars(text.data(), end, value);
+                    return result.ec == std::errc{} && result.ptr == end ? value : 0;
+                };
+                warmupPart = number();
+                warmupParts = number();
+                if (!warmupPart || warmupPart > warmupParts || warmupParts > 64)
+                {
+                    AIR_LOG(Error, "Warmup", "--warmup-batch needs a part and total (1 <= part <= total <= 64)");
+                    LocalFree(argv);
+                    CoUninitialize();
+                    return 1;
+                }
             }
             else if (arg == "--features" && i + 1 < argc)
             {
@@ -302,13 +406,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
                     begin = end + 1;
                 }
             }
-            else if (arg == "--neural-textures" && i + 1 < argc)
-            {
-                const std::string mode = Narrow(argv[++i]);
-                options.neuralTextures.mode = mode == "load"     ? renderer::NeuralTextureMode::OnLoad
-                                              : mode == "sample" ? renderer::NeuralTextureMode::OnSample
-                                                                 : renderer::NeuralTextureMode::Off;
-            }
             else if (arg == "--set" && i + 1 < argc)
             {
                 const std::string assignment = Narrow(argv[++i]);
@@ -328,9 +425,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     wchar_t exePath[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, exePath, MAX_PATH);
     const std::filesystem::path besideExe = std::filesystem::path(exePath).parent_path() / "shaders";
-    if (std::filesystem::exists(besideExe))
+    if (!explicitShaderRoot && std::filesystem::exists(besideExe))
     {
         options.shaderRoot = besideExe;
+    }
+
+    if (!warmup.empty())
+    {
+        auto device = rhi::CreateDevice(deviceDesc);
+        const bool success = device && editor::PrewarmPipelines(*device, options.shaderRoot, warmup, warmupPart,
+                                                                warmupParts, recipes, explicitRecipes);
+        device.reset();
+        CoUninitialize();
+        return success ? 0 : 1;
     }
 
     ImGui_ImplWin32_EnableDpiAwareness();
@@ -366,7 +473,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         MessageBoxW(hwnd, L"Could not create a D3D12 device with DXR 1.1 and shader model 6.6.", L"Airender", MB_OK);
         return 1;
     }
-    gDevice = device.get();
+    // Offline preparation never records itself. Interactive sessions capture actual states,
+    // including cache hits, so recording can start at any time without clearing the driver cache.
+    std::optional<rhi::PipelineRecipes> recorder;
+    if (captureRecipes && !recipes.empty())
+    {
+        recorder.emplace(recipes);
+        AIR_LOG(Info, "Pipelines", "collecting pipeline recipes in {}", recipes.string());
+    }
     device->SetCrashContext("commandLine", commandLine);
     // PIX's capturer (--pix, or PIX launched the editor) captures frames into files on request.
     if (device->CanCaptureGpuFrames())
@@ -385,6 +499,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     {
         return 1;
     }
+    gWindow.loading = true;
     ShowWindow(hwnd, showCommand);
     UpdateWindow(hwnd);
 
@@ -394,123 +509,114 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_DockingEnable;
     io.ConfigDpiScaleFonts = true;
     ApplyStyle(dpiScale);
-    ImGui_ImplWin32_Init(hwnd);
-    ImGui_ImplDX12_InitInfo init;
-    init.Device = static_cast<ID3D12Device*>(device->GetNativeObject(rhi::NativeObject::Device));
-    init.CommandQueue = static_cast<ID3D12CommandQueue*>(device->GetNativeObject(rhi::NativeObject::GraphicsQueue));
-    init.NumFramesInFlight = int(device->GetFramesInFlight());
-    init.RTVFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
-    init.DSVFormat = DXGI_FORMAT_UNKNOWN;
-    init.SrvDescriptorHeap =
-        static_cast<ID3D12DescriptorHeap*>(device->GetNativeObject(rhi::NativeObject::ResourceDescriptorHeap));
-    init.SrvDescriptorAllocFn = AllocateImGuiSrv;
-    init.SrvDescriptorFreeFn = FreeImGuiSrv;
-    ImGui_ImplDX12_Init(&init);
-
     TaskSystem& tasks = TaskSystem::Global(); // the one scheduler the renderer's own work runs on too
+    TaskHandle checkpoint;
+    auto nextCheckpoint = std::chrono::steady_clock::now();
+    int exitCode = 0;
     {
-        editor::EditorApp app(*device, tasks, options);
-        if (camera.size() >= 6)
-        {
-            renderer::Camera& view = app.MutableCamera();
-            const hlsl::float3 eye(camera[0], camera[1], camera[2]);
-            const hlsl::float3 d = hlsl::normalize(hlsl::float3(camera[3], camera[4], camera[5]) - eye);
-            view.position = eye;
-            view.yaw = std::atan2(-d.x, -d.z); // yaw 0, pitch 0 looks down -z
-            view.pitch = std::asin(std::clamp(d.y, -1.0f, 1.0f));
-            if (camera.size() >= 7)
-            {
-                view.verticalFov = camera[6] * 3.14159265f / 180.0f;
-            }
-        }
-        if (dlss)
-        {
-            app.SetDlssEnabled(true);
-            const auto& active = app.GetActiveFeatures();
-            if (std::find(active.begin(), active.end(), "dlss") == active.end())
-            {
-                AIR_LOG(Warning, "Editor", "DLSS Ray Reconstruction is unavailable: denoising with NRD and TAA");
-                app.SetDlssEnabled(false);
-            }
-        }
-        auto last = std::chrono::steady_clock::now();
+        editor::Dx12Ui ui(*device, rhi::Format::BGRA8_UNORM);
+        std::unique_ptr<editor::EditorApp> session;
         bool running = true;
-        while (running && !app.WantsQuit())
+        // Scene construction bakes the initial sky and cloud volumes. Keep the
+        // window responsive while the worker owns the device.
+        Profiler::Get().SetThreadName("Main");
+        const auto load = tasks.Launch("Editor.Load",
+                                       [&] { session = std::make_unique<editor::EditorApp>(*device, tasks, options); });
+        while (!load.IsCompleted() && (running = PumpMessages()))
         {
-            MSG msg;
-            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
+            MsgWaitForMultipleObjectsEx(0, nullptr, 40, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        }
+        load.Wait(); // the device and session must outlive the in-flight work even if the window closed
+        gWindow.loading = false;
+        if (session && running)
+        {
+            // Start collecting keyboard input only when the first frame is ready.
+            ImGui_ImplWin32_Init(hwnd);
+            auto& app = *session;
+            if (camera.size() >= 6)
             {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-                running &= msg.message != WM_QUIT;
-            }
-            if (!running)
-            {
-                break;
-            }
-            if (gWindow.minimized)
-            {
-                Sleep(16);
-                continue;
-            }
-            if (swapchain->GetDesc().vsync != app.GetVsync())
-            {
-                swapchain->SetVsync(app.GetVsync());
-            }
-            if (gWindow.resized)
-            {
-                gWindow.resized = false;
-                swapchain->Resize(gWindow.width, gWindow.height);
-            }
-            const auto now = std::chrono::steady_clock::now();
-            const float dt = std::chrono::duration<float>(now - last).count();
-            last = now;
-
-            ImGui_ImplDX12_NewFrame();
-            ImGui_ImplWin32_NewFrame();
-            ImGui::NewFrame();
-            app.BuildUi(dt);
-            ImGui::Render();
-
-            const rhi::TextureHandle backBuffer = swapchain->GetCurrentTexture();
-            app.RenderFrame(
-                [&](renderer::FrameContext& context)
+                renderer::Camera& view = app.MutableCamera();
+                const hlsl::float3 eye(camera[0], camera[1], camera[2]);
+                const hlsl::float3 d = hlsl::normalize(hlsl::float3(camera[3], camera[4], camera[5]) - eye);
+                view.position = eye;
+                view.yaw = std::atan2(-d.x, -d.z); // yaw 0, pitch 0 looks down -z
+                view.pitch = std::asin(std::clamp(d.y, -1.0f, 1.0f));
+                if (camera.size() >= 7)
                 {
-                    // Back buffers rest in Present between frames.
-                    const rdg::TextureRef target =
-                        context.graph.ImportTexture(backBuffer, rhi::Access::Present, rhi::Access::Present);
-                    const rdg::TextureRef image = context.output;
-                    context.graph.AddPass(
-                        "Editor.UI", rdg::PassFlags::Raster | rdg::PassFlags::NeverCull,
-                        [&](rdg::PassBuilder& b)
-                        {
-                            b.Read(image, rhi::Access::SRVGraphics);
-                            b.Write(target, rhi::Access::RenderTarget);
-                        },
-                        [=](rdg::PassContext& ctx)
-                        {
-                            const float clear[4] = {0.08f, 0.08f, 0.09f, 1.0f};
-                            ctx.cmd.BeginRenderPass(ctx.Get(target), clear);
-                            auto* list = static_cast<ID3D12GraphicsCommandList*>(ctx.cmd.GetNativeHandle());
-                            ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), list);
-                            ctx.cmd.EndRenderPass();
-                        });
-                });
-            if (!swapchain->Present())
-            {
-                AIR_LOG(Fatal, "Editor", "present failed (device removed?), see the log above");
-                break;
+                    view.verticalFov = camera[6] * 3.14159265f / 180.0f;
+                }
             }
+            if (dlss)
+            {
+                app.SetDlssEnabled(true);
+                const auto& active = app.GetActiveFeatures();
+                if (std::find(active.begin(), active.end(), "dlss") == active.end())
+                {
+                    AIR_LOG(Warning, "Editor", "DLSS Ray Reconstruction is unavailable: denoising with NRD and TAA");
+                    app.SetDlssEnabled(false);
+                }
+            }
+            auto last = std::chrono::steady_clock::now();
+            while (!app.WantsQuit() && PumpMessages())
+            {
+                if (gWindow.minimized)
+                {
+                    Sleep(16);
+                    continue;
+                }
+                if (swapchain->GetDesc().vsync != app.GetVsync())
+                {
+                    swapchain->SetVsync(app.GetVsync());
+                }
+                if (gWindow.resized)
+                {
+                    gWindow.resized = false;
+                    swapchain->Resize(gWindow.width, gWindow.height);
+                }
+                const auto now = std::chrono::steady_clock::now();
+                const float dt = std::chrono::duration<float>(now - last).count();
+                last = now;
+
+                ui.NewFrame();
+                ImGui_ImplWin32_NewFrame();
+                ImGui::NewFrame();
+                app.BuildUi(dt);
+                const auto nowForRecipes = std::chrono::steady_clock::now();
+                if (recorder && nowForRecipes >= nextCheckpoint)
+                {
+                    nextCheckpoint = nowForRecipes + std::chrono::seconds(10);
+                    if ((!checkpoint.IsValid() || checkpoint.IsCompleted()) && recorder->HasPending())
+                    {
+                        checkpoint = tasks.Launch(
+                            "Pipelines.Save", [&recorder] { recorder->Save(); }, {}, TaskPriority::Background);
+                    }
+                }
+                ImGui::Render();
+
+                const rhi::TextureHandle backBuffer = swapchain->GetCurrentTexture();
+                app.RenderFrame([&](renderer::FrameContext& context)
+                                { ui.Draw(context, backBuffer, rhi::Access::Present, rhi::Access::Present); });
+                if (!swapchain->Present())
+                {
+                    AIR_LOG(Fatal, "Editor", "present failed (device removed?), see the log above");
+                    exitCode = 1;
+                    break;
+                }
+            }
+            ImGui_ImplWin32_Shutdown();
         }
         device->WaitIdle();
     }
-    ImGui_ImplDX12_Shutdown();
-    ImGui_ImplWin32_Shutdown();
+    checkpoint.Wait();
+    recorder.reset();
     ImGui::DestroyContext();
     swapchain.reset();
     device->WaitIdle();
-    DestroyWindow(hwnd);
+    if (IsWindow(hwnd))
+    {
+        DestroyWindow(hwnd);
+    }
     UnregisterClassW(windowClass.lpszClassName, instance);
     CoUninitialize();
-    return 0;
+    return exitCode;
 }

@@ -426,7 +426,8 @@ TEST(Clouds_MarineBanksAndBrokenDecksFollowTheSeed)
         settings.towering = layer.towering;
         settings.windHeading = layer.heading;
         const auto volume = renderer::BuildCloudVolume(settings);
-        std::printf("  layer %.0f m, coverage %.4f (requested %.4f)\n", layer.depth, volume.coverage, settings.coverage);
+        std::printf("  layer %.0f m, coverage %.4f (requested %.4f)\n", layer.depth, volume.coverage,
+                    settings.coverage);
         EXPECT(std::abs(volume.coverage - settings.coverage) < (deck ? 0.02f : 0.07f));
         const auto& c = volume.data;
         EXPECT(c.cumulus == (deck ? 0u : 1u));

@@ -7,6 +7,7 @@
 #include "air/core/Process.h"
 #include "air/renderer/ShaderHotReload.h"
 
+#include <format>
 #include <fstream>
 #include <iterator>
 #include <thread>
@@ -109,14 +110,19 @@ TEST(ShaderHotReload_UnavailableWithoutManifest)
     EXPECT(!reload.Poll());
 }
 
-TEST(ShaderHotReload_RecompilesChangesAndKeepsOutputsOnError)
+static void CheckHotReload(bool cached)
 {
     const fs::path compiler = BuildCompiler();
     if (compiler.empty())
     {
         return; // this build compiles no shaders (no dxc): nothing to reload with
     }
-    const fs::path root = fs::temp_directory_path() / "air_hot_reload_test";
+    const auto build = json::Parse(ReadText(fs::path(AIR_BUILD_SHADER_DIR) / "manifest.json"));
+    if (cached && (!build || !build->Find("cacheTool") || !build->Find("python")))
+    {
+        return;
+    }
+    const fs::path root = fs::temp_directory_path() / (cached ? "air hot cache test" : "air_hot_reload_test");
     fs::remove_all(root);
     fs::create_directories(root / "src");
     const fs::path source = root / "src" / "Fill.hlsl";
@@ -140,16 +146,37 @@ TEST(ShaderHotReload_RecompilesChangesAndKeepsOutputsOnError)
     entry["watch"].Push(header.generic_string());
     json::Value manifest;
     manifest["compiler"] = compiler.generic_string();
+    if (cached)
+    {
+        manifest["cacheTool"] = *build->Find("cacheTool");
+        manifest["python"] = *build->Find("python");
+    }
     manifest["shaders"].Push(std::move(entry));
     fs::create_directories(root / "shaders");
     std::ofstream(root / "shaders" / "manifest.json") << manifest.Dump();
 
     renderer::ShaderHotReload reload(root / "shaders");
     EXPECT(reload.IsAvailable() && reload.GetShaderCount() == 1 && reload.GetWatchedFileCount() == 2);
-    EXPECT(!reload.Poll()); // nothing changed yet
+    EXPECT(!reload.Poll());
+    if (cached)
+    {
+        const auto cold = WaitForCompile(reload);
+        EXPECT(cold && cold->success && cold->compiled == 1 && cold->shaders.size() == 1);
+        const auto original = fs::last_write_time(output);
+        // A touch validates the content but must not recompile, replace outputs or reset pipelines.
+        fs::last_write_time(header, fs::last_write_time(header) + std::chrono::seconds(1));
+        const auto warm = WaitForCompile(reload);
+        EXPECT(warm && warm->success && warm->cacheHits == 1 && warm->compiled == 0 && warm->shaders.empty());
+        EXPECT(fs::last_write_time(output) == original);
+    }
+    const auto timestamp = fs::last_write_time(header);
 
     // Editing an included header recompiles the shader that includes it.
     WriteSource(header, "static const float4 kFill = float4(0.5, 0.5, 0.5, 1);\n");
+    if (cached)
+    {
+        fs::last_write_time(header, timestamp); // preserved times must not hide a genuine edit
+    }
     std::optional<renderer::ShaderCompileResult> result = WaitForCompile(reload);
     EXPECT(result && result->success && result->shaders.size() == 1 && result->shaders[0] == "test/Fill.cs.dxil");
     EXPECT(result && result->sharedHeaderChanged); // *Shared.h is also compiled into C++ by convention
@@ -169,6 +196,121 @@ TEST(ShaderHotReload_RecompilesChangesAndKeepsOutputsOnError)
     EXPECT(result && result->success);
     reload.RecompileAll();
     result = WaitForCompile(reload);
-    EXPECT(result && result->success && !result->sharedHeaderChanged);
+    EXPECT(result && result->success && !result->sharedHeaderChanged && result->compiled == 1);
+    if (cached)
+    {
+        WriteSource(header, "static const float4 kFill = float4(1, 1, 1, 1);\n");
+        result = WaitForCompile(reload);
+        EXPECT(result && result->success && result->cacheHits == 1 && result->restored == 1);
+        EXPECT(result && result->shaders.size() == 1 && ReadText(output) != good);
+        const auto extra = root / "src" / "Extra.hlsli";
+        WriteSource(extra, "static const float4 kFill = float4(0.2, 1, 1, 1);\n");
+        WriteSource(header, "#include \"Extra.hlsli\"\n");
+        result = WaitForCompile(reload);
+        EXPECT(result && result->success && reload.GetWatchedFileCount() == 3);
+        WriteSource(extra, "static const float4 kFill = float4(0.4, 1, 1, 1);\n");
+        result = WaitForCompile(reload);
+        EXPECT(result && result->success && result->compiled == 1 && result->shaders.size() == 1);
+        WriteSource(header, "#include \"Late.hlsli\"\n");
+        result = WaitForCompile(reload);
+        EXPECT(result && !result->success);
+        WriteSource(root / "src" / "Late.hlsli", "static const float4 kFill = float4(0.8, 1, 1, 1);\n");
+        result = WaitForCompile(reload);
+        EXPECT(result && result->success && result->shaders.size() == 1);
+    }
     fs::remove_all(root);
+}
+
+TEST(ShaderHotReload_RecompilesChangesAndKeepsOutputsOnError)
+{
+    CheckHotReload(false);
+}
+
+TEST(ShaderHotReload_CacheInvalidationAndRollback)
+{
+    CheckHotReload(true);
+}
+
+TEST(ShaderHotReload_DiscoversNewEntriesAndRetiresOutputs)
+{
+    const auto build = json::Parse(ReadText(fs::path(AIR_BUILD_SHADER_DIR) / "manifest.json"));
+    if (!build || !build->Find("registry") || BuildCompiler().empty())
+    {
+        return;
+    }
+    const auto sandbox = fs::temp_directory_path() /
+                         std::format("air discovery {}", std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto root = sandbox / "shaders";
+    const auto sources = sandbox / "src";
+    fs::create_directories(root);
+    fs::create_directories(sources);
+    json::Value group;
+    group["name"] = "test";
+    group["directory"] = sources.generic_string();
+    group["includeDirs"].Push(sources.generic_string());
+    json::Value manifest;
+    for (const auto* field : {"compiler", "python", "cacheTool"})
+    {
+        manifest[field] = *build->Find(field);
+    }
+    manifest["registry"].Push(group);
+    manifest["shaders"] = json::Value::MakeArray();
+    const auto manifestPath = root / "manifest.json";
+    WriteSource(manifestPath, manifest.Dump());
+    {
+        renderer::ShaderHotReload reload(root);
+        EXPECT(reload.IsAvailable() && !reload.GetShaderCount());
+        auto result = WaitForCompile(reload);
+        EXPECT(result && result->success && result->shaders.empty());
+
+        // Editors can create a file before its first complete save. Fixing the file itself
+        // must recover registration even though no successful entry existed to watch.
+        const auto source = sources / "First.HLSL";
+        WriteSource(source, "// incomplete\n");
+        // Repair between worker completion and the frame that consumes the error. A
+        // watcher attached only after reading that error would miss the second save.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!reload.IsCompiling() && std::chrono::steady_clock::now() < deadline)
+        {
+            reload.Poll();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        EXPECT(reload.IsCompiling());
+        while (reload.IsCompiling() && std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        const std::string code = "[numthreads(1,1,1)] void Main() {}\n";
+        WriteSource(source, code);
+        result = WaitForCompile(reload);
+        EXPECT(result && !result->success && !reload.GetShaderCount());
+        result = WaitForCompile(reload);
+        const auto output = root / "test" / "First.cs.dxil";
+        EXPECT(result && result->success && result->compiled == 1 && reload.GetShaderCount() == 1);
+        EXPECT(fs::exists(output));
+
+        // A target change must replace the old identity even with the same source filename.
+        WriteSource(source, "// air-shader-target: ps_6_6\nfloat4 Main() : SV_Target { return 1; }\n");
+        result = WaitForCompile(reload);
+        EXPECT(result && result->success && result->removed.size() == 1 && result->shaders.size() == 1);
+        EXPECT(!fs::exists(output) && fs::exists(root / "test" / "First.ps.dxil"));
+
+        // Another build can register the file before the editor sees the directory change.
+        const auto nested = sources / "effects" / "Second.hlsl";
+        fs::create_directory(nested.parent_path());
+        WriteSource(nested, code);
+        const auto external = RunProcess(fs::path(manifest["python"].AsString()),
+                                         {"-I", manifest["cacheTool"].AsString(), "--manifest", manifestPath.string()});
+        EXPECT(external.exitCode == 0);
+        result = WaitForCompile(reload);
+        EXPECT(result && result->success && result->compiled == 0 && reload.GetShaderCount() == 2);
+        EXPECT(result && result->shaders.size() == 1 && result->shaders[0] == "test/Second.cs.dxil");
+        fs::remove(source);
+        fs::remove(nested);
+        result = WaitForCompile(reload);
+        EXPECT(result && result->success && result->removed.size() == 2 && result->shaders.empty());
+        EXPECT(reload.IsAvailable() && !reload.GetShaderCount());
+        EXPECT(!fs::exists(root / "test" / "First.ps.dxil") && !fs::exists(root / "test" / "Second.cs.dxil"));
+    }
+    fs::remove_all(sandbox);
 }

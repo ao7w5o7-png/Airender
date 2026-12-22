@@ -45,7 +45,8 @@ To open a strand into a fan, set `sheetTaper` to the fractional loss of width ac
 - Each emitter uses one 128-thread group. Submit 1–128 particles per emitter, at most 256 emitters per batch. `Add` returns false when a source is invalid, expired or over budget. Use distinct seeds when splitting a larger effect.
 - The GPU evaluates deterministic trajectories from age, bins visible splats, and builds indirect dispatch arguments. Only occupied 16 × 16 tiles run the composite. Empty batches add no passes. A full batch uses about 11.7 MiB of transient storage at 1080p. Cost depends on projected area and overlap.
 - Overlapping particles share an optical-depth-weighted radiance. Depth fades intersections with opaque surfaces. The simulation has no collision history or feedback to the fluid. This suits fine spray and drifting mist. Keep geometry for features that need to cast shadows.
+- For capacity planning, 24 active sources with three emitters each use 72 of the 256 emitter slots. Each emitter submits one 176-byte descriptor and describes up to 128 particles. The GPU computes individual births, motion, visibility and shading.
 
 ## Verification
 
-Run `air_tests GpuParticles_` for the shared integrator, capacity and render-graph checks. Build `air_particlecheck` on D3D12 and run `air_particlecheck build/shaders` for a pixel comparison of 32,768 particles, depth occlusion, a maximum-radius splat and an empty indirect dispatch. The dedicated test reads back the image. The game has no particle readback.
+Run `air_tests GpuParticles_` for the shared integrator, capacity and render-graph checks. Build `air_particlecheck` on D3D12 and run `air_particlecheck build/shaders` for a pixel comparison of 32,768 particles, depth occlusion, a maximum-radius splat and an empty indirect dispatch. The dedicated test reads back the image. A real-time frame has no particle readback.

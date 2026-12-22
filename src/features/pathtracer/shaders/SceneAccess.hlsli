@@ -8,6 +8,7 @@
 #define AIR_PT_SCENE_ACCESS_HLSLI
 
 #include "air/renderer/shader/ClusterAccess.hlsli"
+#include "air/renderer/shader/GlassShared.h"
 #include "air/renderer/shader/FogShared.h"
 #include "air/renderer/shader/OceanSample.hlsli"
 #include "air/renderer/shader/CoastWaves.h"
@@ -272,11 +273,11 @@ float MaterialNormalSpread(uint texture, float2 uv, float2 dx, float2 dy)
     return t.SampleGrad(gLinearWrap, uv, float2(axis, 0.0f), float2(0.0f, axis));
 }
 
-// The kernels with the neural parts (AIR_PT_NEURAL: PathTracerNeural.hlsl, PathTracerGiNeural.hlsl,
-// ReSTIR*Neural.hlsl) evaluate the clear coats (Bsdf.hlsli AIR_BSDF_COATS: their network, random walk
-// or approximation), carry light beneath subsurface materials (Subsurface.hlsli) and decode neural
-// texture sets on sample; the others see coated materials as their bases, subsurface materials as
-// plain dielectrics, and read the sets' coarse copies.
+// The trace, hybrid surface and ReSTIR variants with AIR_PT_NEURAL evaluate
+// clear coats (Bsdf.hlsli, AIR_BSDF_COATS) and subsurface scattering
+// (Subsurface.hlsli, AIR_PT_SUBSURFACE). The plain variants use the base
+// material under a coat and a dielectric for a subsurface material.
+// All variants sample the same material textures.
 #ifndef AIR_PT_NEURAL
 #define AIR_PT_NEURAL 0
 #endif
@@ -297,35 +298,6 @@ float4 NeuralCoatWeights4(uint index)
     ConstantBuffer<NeuralCoatWeightTable> table = ResourceDescriptorHeap[gNeuralCoat];
     return table.w[index / 4u];
 }
-
-// Neural texture sets decoded on sample (TextureSetData::latents, NeuralTextures.h) with LibNTC's int8
-// inference, where configuring found its shaders (AIR_WITH_NTC).
-#if AIR_PT_NEURAL && __has_include("libntc/shaders/Inference.hlsli")
-#define AIR_PT_NTC 1
-#include "libntc/shaders/Inference.hlsli"
-
-// A neural set's colour (linear) and surface at uv: the texel that stochastic texture filtering picks
-// with u (uniform in [0, 1)^2), whose expectation is the bilinear filter's result (Pharr et al. 2024),
-// decoded by the set's MLP.
-void NeuralTextureSample(TextureSetData t, float2 uv, float2 u, out float4 color, out float4 surface)
-{
-    ByteAddressBuffer data = ResourceDescriptorHeap[NonUniformResourceIndex(t.neural)];
-    Texture2DArray<float4> latents = ResourceDescriptorHeap[NonUniformResourceIndex(t.latents)];
-    NtcTextureSetConstants c = data.Load<NtcTextureSetConstants>(0);
-    int2 size = int2(c.imageWidth, c.imageHeight);
-    int2 texel = int2(floor(uv * float2(size) - 0.5f + u));
-    texel = ((texel % size) + size) % size;
-    float outputs[NTC_MLP_OUTPUT_CHANNELS];
-    [unroll]
-    for (int i = 0; i < NTC_MLP_OUTPUT_CHANNELS; ++i)
-    {
-        outputs[i] = 0.0f;
-    }
-    NtcSampleTextureSet(c, latents, gLinearWrap, data, kNeuralTextureConstantBytes, texel, 0, true, outputs);
-    color = saturate(float4(outputs[0], outputs[1], outputs[2], 1.0f));
-    surface = saturate(float4(outputs[3], outputs[4], outputs[5], outputs[6]));
-}
-#endif
 
 LightTriangle LoadLight(uint light)
 {
@@ -423,6 +395,13 @@ LightTreeNode LoadLightNode(uint node)
 
 // The materials' textures (FrameData::textureSets) for the alpha test of cutouts, set by the kernel.
 static uint gTextureSets;
+// Only the hybrid frame with an active pane layer omits these hits. The reference
+// and ordinary path kernels still trace the whole scene.
+static uint gSceneMask = 0xFFu;
+uint SceneRayMask(uint frameFlags)
+{
+    return (frameFlags & kFlagGlassLayer) != 0u ? 0xFFu & ~kInstanceMaskPane : 0xFFu;
+}
 
 #include "Cutout.hlsli"
 
@@ -471,7 +450,7 @@ bool TraceVisibleMasked(float3 origin, float3 direction, float tMax, uint mask)
 
 bool TraceVisible(float3 origin, float3 direction, float tMax)
 {
-    return TraceVisibleMasked(origin, direction, tMax, 0xFFu);
+    return TraceVisibleMasked(origin, direction, tMax, gSceneMask);
 }
 
 // The closest hit among the instances of `mask` before tMax (the water surfaces alone, kInstanceMaskWater: the water

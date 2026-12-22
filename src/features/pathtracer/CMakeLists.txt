@@ -39,7 +39,4 @@ air_add_feature(NAME pathtracer
         tests/VolumeMarchTests.cpp
         tests/WaterRenderTests.cpp
         tests/WaterTests.cpp
-    # LibNTC's inference shaders, for neural texture sets decoded on sample (SceneAccess.hlsli).
-    SHADER_INCLUDE_DIRS
-        ${AIR_NTC_SHADER_INCLUDE}
 )

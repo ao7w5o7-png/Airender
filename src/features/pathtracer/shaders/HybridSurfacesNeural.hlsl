@@ -1,5 +1,4 @@
-// The hybrid frame's first surfaces with the neural parts (AIR_PT_NEURAL: neural texture sets decoded on sample, the
-// clear coats' random walk and network, subsurface scattering), for the scenes the trace's neural kernels shade.
+// First surfaces for hybrid scenes with clear coats or subsurface scattering.
 
 #define AIR_PT_NEURAL 1
 #include "HybridSurfaces.hlsli"

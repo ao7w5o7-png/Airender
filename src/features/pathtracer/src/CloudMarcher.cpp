@@ -58,10 +58,10 @@ CloudMarcher::~CloudMarcher()
         Destroy(mDevice, mLayers[i]);
         Destroy(mDevice, mDepths[i]);
     }
-    for (renderer::LazyComputePipeline* pipeline : {&mShadowPipeline, &mLightPipeline, &mSkyPipeline, &mMarchPipeline,
-                                                    &mDenseMarchPipeline, &mNeuralMarchPipeline,
-                                                    &mNeuralDenseMarchPipeline, &mSegmentMarchPipeline,
-                                                    &mSegmentDenseMarchPipeline, &mReconstructPipeline})
+    for (renderer::LazyComputePipeline* pipeline :
+         {&mShadowPipeline, &mLightPipeline, &mSkyPipeline, &mMarchPipeline, &mDenseMarchPipeline,
+          &mNeuralMarchPipeline, &mNeuralDenseMarchPipeline, &mSegmentMarchPipeline, &mSegmentDenseMarchPipeline,
+          &mReconstructPipeline})
     {
         pipeline->Destroy(mDevice);
     }
@@ -140,12 +140,12 @@ void CloudMarcher::BeginFrame(const renderer::GpuScene& scene, u32 width, u32 he
     // Animated weather changes the optical depth without changing the scene
     // version. The first clear frame must not inherit the warm-up cloud shadow.
     // Compare against the last bake, not the last tick, so a slow blend accumulates.
-    const bool densityChanged = c.extinction != mShadowExtinction &&
+    const bool densityChanged =
+        c.extinction != mShadowExtinction &&
         (c.extinction == 0.f || c.extinction == scene.clouds.extinction ||
          std::abs(c.extinction - mShadowExtinction) > std::max(.00002f, .08f * mShadowExtinction));
-    mRenderShadow = scene.version != mShadowVersion || densityChanged ||
-                    std::abs(c.bottom - mShadowBottom) > 12.f || moved > 16.0f * 16.0f ||
-                    (c.flowAmount > 0.0f && churned > 1.0f / 32.0f);
+    mRenderShadow = scene.version != mShadowVersion || densityChanged || std::abs(c.bottom - mShadowBottom) > 12.f ||
+                    moved > 16.0f * 16.0f || (c.flowAmount > 0.0f && churned > 1.0f / 32.0f);
     mShadowVersion = scene.version;
     if (mRenderShadow)
     {
@@ -244,9 +244,9 @@ void CloudMarcher::BeginFrame(const renderer::GpuScene& scene, u32 width, u32 he
     delta.x = wrap(delta.x, c.tileSize);
     delta.z = wrap(delta.z, c.tileSize);
     const float distanceLimit = std::clamp(gap * 0.002f, 1.0f, 4.0f);
-    const bool cirrusChanged = c.cirrusDepth != mSkyCirrusDepth &&
-        (c.cirrusDepth == 0.f || c.cirrusDepth == scene.clouds.cirrusDepth ||
-         std::abs(c.cirrusDepth - mSkyCirrusDepth) > .02f);
+    const bool cirrusChanged =
+        c.cirrusDepth != mSkyCirrusDepth && (c.cirrusDepth == 0.f || c.cirrusDepth == scene.clouds.cirrusDepth ||
+                                             std::abs(c.cirrusDepth - mSkyCirrusDepth) > .02f);
     mRenderSky = !mHistory || !historyValid || mRenderShadow || cirrusChanged || !c.cumulus ||
                  hlsl::length(delta) >= distanceLimit ||
                  (c.cirrusDepth > 0.0f && hlsl::length(cirrus - mSkyCirrus) >= 6.0f);
@@ -272,9 +272,9 @@ void CloudMarcher::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& 
     base.skyTable = skyTable;
     base.layerWidth = mLayerWidth;
     base.layerHeight = mLayerHeight;
-    const float stride = mMovingFrames ? std::clamp(settings.motionStride, float(gpu::kCloudFineStride),
-                                                    float(gpu::kCloudStride))
-                                       : float(gpu::kCloudStride);
+    const float stride = mMovingFrames
+                             ? std::clamp(settings.motionStride, float(gpu::kCloudFineStride), float(gpu::kCloudStride))
+                             : float(gpu::kCloudStride);
     base.stride = stride;
     base.viewMotion = mViewMotion;
     base.offset = mMovingFrames ? air::gpu::kInvalidIndex : kOffsets[frameIndex % std::size(kOffsets)];

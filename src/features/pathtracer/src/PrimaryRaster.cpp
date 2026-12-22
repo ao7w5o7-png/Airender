@@ -1,4 +1,5 @@
 #include "PrimaryRaster.h"
+#include "air/renderer/Glass.h"
 
 #include "air/core/Assert.h"
 #include "air/renderer/ClusterGeometry.h"
@@ -224,10 +225,11 @@ PrimaryRaster::~PrimaryRaster()
     mCull.Destroy(mDevice);
     mArgs.Destroy(mDevice);
     mHzbBuild.Destroy(mDevice);
-    for (renderer::LazyGraphicsPipeline* p :
-         {&mVisibilityInstances, &mVisibilityClusters, &mShadowInstances, &mShadowInstancesCutout, &mShadowClusters,
-          &mVisibilityClustersCutout, &mVisibilityHalves, &mVisibilityHalvesCutout, &mShadowClustersCutout,
-          &mVisibilityMeshlets, &mVisibilityMeshletsCutout})
+    for (auto* p : VertexPipelines())
+    {
+        p->Destroy(mDevice);
+    }
+    for (auto* p : MeshPipelines())
     {
         p->Destroy(mDevice);
     }
@@ -271,6 +273,27 @@ void PrimaryRaster::Initialize(const std::filesystem::path& shaderDir)
     mVirtualShadows->Initialize(shaderDir);
 }
 
+u32 PrimaryRaster::PrewarmGraphics()
+{
+    const auto prepare = [this](renderer::LazyGraphicsPipeline* p) { return p->Get(mDevice).IsValid(); };
+    const auto vertex = VertexPipelines();
+    if (!std::ranges::all_of(vertex, prepare))
+    {
+        return 0;
+    }
+    if (!mDevice.GetCapabilities().meshShaders)
+    {
+        return u32(vertex.size());
+    }
+    const auto mesh = MeshPipelines();
+    if (!std::ranges::all_of(mesh, prepare))
+    {
+        return 0;
+    }
+    const u32 shadows = mVirtualShadows->PrewarmGraphics();
+    return shadows ? u32(vertex.size() + mesh.size()) + shadows : 0;
+}
+
 bool PrimaryRaster::IsAvailable(const renderer::GpuScene& scene) const
 {
     const bool clusters = scene.clustered || (scene.desc && (scene.desc->terrain || scene.desc->sea.enabled));
@@ -295,12 +318,14 @@ bool PrimaryRaster::ClustersAvailable() const
            mVisibilityHalves.IsAvailable() && mVisibilityHalvesCutout.IsAvailable();
 }
 
-void PrimaryRaster::UpdateInstances(const renderer::SceneDesc& desc, u64 version)
+void PrimaryRaster::UpdateInstances(const renderer::SceneDesc& desc, u64 version, bool omitPanes)
 {
-    if (version == mInstancesVersion && &desc == mInstancesDesc && mInstances.size() == desc.instances.size())
+    if (omitPanes == mOmitPanes && version == mInstancesVersion && &desc == mInstancesDesc &&
+        mInstances.size() == desc.instances.size())
     {
         return;
     }
+    mOmitPanes = omitPanes;
     mInstancesVersion = version;
     mInstancesDesc = &desc;
     ++mInstancesBuilt;
@@ -335,10 +360,12 @@ void PrimaryRaster::UpdateInstances(const renderer::SceneDesc& desc, u64 version
         }
         info.indexCount = u32(desc.meshes[instance.mesh].indices.size() / 3 * 3);
         const renderer::Material& material = desc.materials[instance.material];
+        if (omitPanes && renderer::IsLayerPane(material))
+        {
+            info.indexCount = 0;
+        }
         info.cutout = material.alphaCutoff > 0.0f && material.textures != renderer::kNoTextures;
-        const renderer::Dynamics& d = desc.dynamics;
-        info.dynamic =
-            (i >= d.firstLeaf && i - d.firstLeaf < d.leafCount) || (i >= d.firstBall && i - d.firstBall < d.ballCount);
+        info.dynamic = desc.IsDynamic(i);
     }
     mClusterCutouts = false;
     for (size_t i = 0; desc.clusterGeometry && i < desc.clusterInstances.size(); ++i)
@@ -467,11 +494,11 @@ void PrimaryRaster::UpdateMeshlets(const renderer::SceneDesc& desc)
 PrimaryRaster::Output PrimaryRaster::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& scene,
                                                const renderer::Blackboard& blackboard, const gpu::CameraData& camera,
                                                float2 jitter, u32 width, u32 height, const air::gpu::SkyData& sky,
-                                               const RasterSettings& settings, gpu::RasterData& raster)
+                                               const RasterSettings& settings, gpu::RasterData& raster, bool omitPanes)
 {
     namespace slots = renderer::slots;
     AIR_CHECK(scene.desc, "PrimaryRaster: the scene has no description");
-    UpdateInstances(*scene.desc, scene.version);
+    UpdateInstances(*scene.desc, scene.version, omitPanes);
     mDescriptionToGpu = scene.DescriptionToGpu();
     Output out;
 

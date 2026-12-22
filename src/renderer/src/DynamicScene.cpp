@@ -1,4 +1,5 @@
 #include "DynamicScene.h"
+#include "FigureScene.h"
 
 #include "ClusterScene.h"
 #include "OceanScene.h"
@@ -343,6 +344,10 @@ void DynamicScene::UploadMovers(FrameContext& context, rdg::BufferRef descs, rdg
         gpu::InstanceData& last = mMoverData[i];
         gpu::InstanceData next = MakeInstanceData(pose, last.vertexBuffer, last.indexBuffer);
         next.flags = last.flags;
+        if (next.flags & gpu::kInstanceSkinned)
+        {
+            next.normalToWorld0.w = mFigures->PreviousIndex(scene.firstMover + u32(i));
+        }
         // The previous camera has already been rebased to this origin. Apply the same change to the previous pose.
         if (mMoversDirty)
         {
@@ -653,6 +658,10 @@ void DynamicScene::AddFramePasses(FrameContext& context, const std::filesystem::
     // The render origin moved: every body moves by it first, whether or not the bodies step this frame (they were made,
     // and some may have moved, in the coordinates before; the CPU left their instances to this pass).
     const bool shift = mSimulated && (mShift.x != 0.0f || mShift.y != 0.0f || mShift.z != 0.0f);
+    if (mFigures && mFigures->Prepare(context, shaderRoot))
+    {
+        mMoversDirty = true;
+    }
     const bool uploadMovers =
         !mMoverData.empty() && (mMoversDirty || mMoversMovedLast || mMoverOrigin != context.scene.origin);
     if (run || shift || uploadMovers)
@@ -808,6 +817,10 @@ void DynamicScene::AddFramePasses(FrameContext& context, const std::filesystem::
         r.movedFrom = mMovedFrom;
     }
 
+    if (mFigures)
+    {
+        mFigures->AddPasses(context, token);
+    }
     if (moving || mMoversDirty)
     {
         ++*mMotionVersion;

@@ -480,7 +480,13 @@ void VoxelScene::UpdateSceneData(const renderer::GpuScene& scene)
     key = Hash(key, &desc, sizeof(desc));
     for (const renderer::Instance& instance : desc->instances)
     {
+        // Keep the instance order in the key (voxel ranges index the scene), but a figure moving must
+        // not invalidate the static geometry. The depth source still sees the figure in its current pose.
         key = Hash(key, &instance.mesh, sizeof(instance.mesh));
+        if (desc->meshes[instance.mesh].skin != renderer::kNoSkin)
+        {
+            continue;
+        }
         key = Hash(key, &instance.material, sizeof(instance.material));
         key = Hash(key, instance.transform, sizeof(instance.transform));
     }
@@ -510,6 +516,11 @@ void VoxelScene::UpdateSceneData(const renderer::GpuScene& scene)
     {
         const renderer::Instance& instance = desc->instances[i];
         const renderer::Mesh& mesh = desc->meshes[instance.mesh];
+        if (mesh.skin != renderer::kNoSkin)
+        {
+            mInstanceBoxes[i] = {}; // Zero triangles exclude this instance without shifting subsequent indices.
+            continue;
+        }
         InstanceBox box{{1e30f, 1e30f, 1e30f}, {-1e30f, -1e30f, -1e30f}, u32(mesh.indices.size() / 3)};
         for (const air::gpu::Vertex& v : mesh.vertices)
         {

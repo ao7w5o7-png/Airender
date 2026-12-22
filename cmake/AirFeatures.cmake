@@ -26,9 +26,9 @@ function(air_add_feature)
     )
     target_link_libraries(${target} PUBLIC air_renderer ${ARG_LIBRARIES})
     air_target_defaults(${target})
-    file(GLOB shaders CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.hlsl)
-    air_compile_shaders(TARGET ${target} NAME ${ARG_NAME} SOURCES ${shaders}
-                        INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/shaders ${ARG_SHADER_INCLUDE_DIRS})
+    air_compile_shaders(TARGET ${target} NAME ${ARG_NAME}
+                        DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/shaders
+                        INCLUDE_DIRS ${ARG_SHADER_INCLUDE_DIRS})
     set_property(GLOBAL APPEND PROPERTY AIR_FEATURE_NAMES ${ARG_NAME})
     foreach(test IN LISTS ARG_TESTS)
         set_property(GLOBAL APPEND PROPERTY AIR_FEATURE_TESTS ${CMAKE_CURRENT_SOURCE_DIR}/${test})

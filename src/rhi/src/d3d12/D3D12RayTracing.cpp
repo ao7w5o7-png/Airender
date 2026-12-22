@@ -1,9 +1,11 @@
 // Direct3D 12 pipelines: compute PSOs, DXR acceleration structures, state objects and shader tables.
 
 #include "D3D12Backend.h"
+#include "D3D12PipelineCache.h"
 
 #include "air/core/Assert.h"
 #include "air/core/Log.h"
+#include "air/rhi/PipelineRecipes.h"
 
 #include <algorithm>
 #include <atomic>
@@ -11,6 +13,7 @@
 #include <cstring>
 #include <format>
 #include <memory>
+#include <unordered_set>
 #include <vector>
 
 namespace air::rhi::d3d12
@@ -99,7 +102,9 @@ AccelStructHandle D3D12Device::CreateBlas(const BlasDesc& desc)
     inputs.pGeometryDescs = as.geometries.data();
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO prebuild = {};
     mDevice->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &prebuild);
-    as.scratchSize = AlignUp(prebuild.ScratchDataSizeInBytes, 256);
+    as.scratchSize = AlignUp(
+        std::max(prebuild.ScratchDataSizeInBytes, desc.allowUpdate ? prebuild.UpdateScratchDataSizeInBytes : 0ull),
+        kBlasScratchAlignment);
 
     if (!CreateAccelStructStorage(as, prebuild.ResultDataMaxSizeInBytes, desc.debugName))
     {
@@ -203,6 +208,13 @@ void D3D12Device::DestroyAccelStruct(AccelStructHandle handle)
         });
 }
 
+u64 D3D12Device::GetAccelStructSize(AccelStructHandle handle)
+{
+    D3D12AccelStruct* as = mAccelStructs.Get(handle);
+    AIR_CHECK(as, "GetAccelStructSize: invalid handle");
+    return as->allocation.size;
+}
+
 u64 D3D12Device::GetAccelStructScratchSize(AccelStructHandle handle)
 {
     D3D12AccelStruct* as = mAccelStructs.Get(handle);
@@ -225,29 +237,45 @@ BindlessIndex D3D12Device::GetBindlessSRV(AccelStructHandle handle)
                     });
 }
 
+void D3D12CommandList::RecordBlas(D3D12AccelStruct& as, D3D12_GPU_VIRTUAL_ADDRESS scratch, bool refit)
+{
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build = {};
+    build.DestAccelerationStructureData = as.address;
+    build.ScratchAccelerationStructureData = scratch;
+    build.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+    build.Inputs.Flags = BuildFlags(as.blas.allowUpdate, as.blas.preferFastTrace);
+    if (refit)
+    {
+        AIR_CHECK(as.blas.allowUpdate && std::atomic_ref<u32>(as.blasBuilt).load(),
+                  "BLAS '{}': refit needs a prior build with allowUpdate", as.blas.debugName);
+        build.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+        build.SourceAccelerationStructureData = as.address;
+    }
+    else if (as.blas.allowUpdate)
+    {
+        std::atomic_ref<u32>(as.blasBuilt).store(1);
+    }
+    build.Inputs.NumDescs = UINT(as.geometries.size());
+    build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+    build.Inputs.pGeometryDescs = as.geometries.data();
+    std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> linked; // geometries with opacity micromaps point at `as`
+    if (!as.ommTriangles.empty())
+    {
+        linked = as.geometries;
+        D3D12Device::LinkOpacityMicromaps(as, linked);
+        build.Inputs.pGeometryDescs = linked.data();
+    }
+    mList->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+}
+
 void D3D12CommandList::BuildBlas(AccelStructHandle handle, BufferHandle scratchHandle)
 {
     D3D12AccelStruct* as = mDevice.AccelStruct(handle);
     D3D12Buffer* scratch = mDevice.Buffer(scratchHandle);
-    AIR_CHECK(as && !as->isTlas, "BuildBlas: invalid BLAS");
+    AIR_CHECK(as && !as->isTlas && !as->micromaps, "BuildBlas: invalid BLAS");
     AIR_CHECK(scratch && scratch->desc.size >= as->scratchSize, "BuildBlas '{}': scratch buffer too small",
               as->blas.debugName);
-    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build = {};
-    build.DestAccelerationStructureData = as->address;
-    build.ScratchAccelerationStructureData = scratch->address;
-    build.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
-    build.Inputs.Flags = BuildFlags(as->blas.allowUpdate, as->blas.preferFastTrace);
-    build.Inputs.NumDescs = UINT(as->geometries.size());
-    build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
-    build.Inputs.pGeometryDescs = as->geometries.data();
-    std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> linked; // geometries with opacity micromaps point at `as`
-    if (!as->ommTriangles.empty())
-    {
-        linked = as->geometries;
-        D3D12Device::LinkOpacityMicromaps(*as, linked);
-        build.Inputs.pGeometryDescs = linked.data();
-    }
-    mList->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+    RecordBlas(*as, scratch->address, false);
 
     // Builds are always followed by a UAV barrier: the result feeds TLAS builds / traces and the
     // scratch buffer is usually reused by the next build.
@@ -257,6 +285,43 @@ void D3D12CommandList::BuildBlas(AccelStructHandle handle, BufferHandle scratchH
     barriers[1].UAV.pResource = scratch->resource.Get();
     mList->ResourceBarrier(2, barriers);
     Capture("BuildBlas '{}'", as->blas.debugName);
+}
+
+void D3D12CommandList::BuildBlasBatch(std::span<const BlasBuild> builds, BufferHandle scratchHandle)
+{
+    if (builds.empty())
+    {
+        return;
+    }
+    AIR_CHECK(mQueue != QueueType::Copy, "BuildBlasBatch on the copy queue");
+    D3D12Buffer* scratch = mDevice.Buffer(scratchHandle);
+    AIR_CHECK(scratch && Any(scratch->desc.usage & BufferUsage::UnorderedAccess),
+              "BuildBlasBatch: expected UAV scratch memory");
+    // Previous traces read these trees through the old TLAS. Order them before the batch, then make all trees
+    // visible to the next TLAS build and release the scratch buffer for reuse. No barriers between independent trees.
+    D3D12_RESOURCE_BARRIER barrier = {};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    mList->ResourceBarrier(1, &barrier);
+#ifndef NDEBUG
+    std::unordered_set<const D3D12AccelStruct*> targets;
+#endif
+    u64 end = 0;
+    size_t refits = 0;
+    for (const BlasBuild& op : builds)
+    {
+        D3D12AccelStruct* as = mDevice.AccelStruct(op.blas);
+        AIR_CHECK(as && !as->isTlas && !as->micromaps && !as->destroyed, "BuildBlasBatch: invalid BLAS");
+        AIR_DCHECK(targets.insert(as).second, "BuildBlasBatch: duplicate BLAS '{}'", as->blas.debugName);
+        AIR_CHECK(op.scratchOffset >= end && (scratch->address + op.scratchOffset) % kBlasScratchAlignment == 0 &&
+                      op.scratchOffset <= scratch->desc.size &&
+                      as->scratchSize <= scratch->desc.size - op.scratchOffset,
+                  "BuildBlasBatch: invalid scratch range for '{}'", as->blas.debugName);
+        end = op.scratchOffset + as->scratchSize;
+        RecordBlas(*as, scratch->address + op.scratchOffset, op.refit);
+        refits += op.refit;
+    }
+    mList->ResourceBarrier(1, &barrier);
+    Capture("BuildBlasBatch count {} refits {} scratch '{}'", builds.size(), refits, scratch->desc.debugName);
 }
 
 void D3D12CommandList::BuildTlas(AccelStructHandle handle, std::span<const TlasInstance> instances,
@@ -744,14 +809,14 @@ PipelineHandle D3D12Device::CreateComputePipeline(const ComputePipelineDesc& des
     }
     D3D12Pipeline pipeline;
     pipeline.name = desc.debugName;
-    const HRESULT hr = mDevice->CreateComputePipelineState(&pso, IID_PPV_ARGS(&pipeline.pso));
+    const HRESULT hr = mPipelineCache->Compute(pso, desc.debugName, pipeline.pso);
     if (FAILED(hr))
     {
         AIR_LOG(Error, "D3D12", "compute pipeline '{}': CreateComputePipelineState failed: {}", desc.debugName,
                 HResultToString(hr));
         return {};
     }
-    pipeline.pso->SetName(Widen(desc.debugName).c_str());
+    PipelineRecipes::Record(desc);
     return mPipelines.Allocate(std::move(pipeline));
 }
 
@@ -765,15 +830,15 @@ class PipelineStream
 public:
     template <D3D12_PIPELINE_STATE_SUBOBJECT_TYPE Type, typename T> void Add(const T& value)
     {
-        struct alignas(void*) Subobject
-        {
-            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
-            T value;
-        };
-        const Subobject subobject{Type, value};
-        const size_t offset = (mBytes.size() + alignof(void*) - 1) / alignof(void*) * alignof(void*);
-        mBytes.resize(offset + sizeof(Subobject));
-        std::memcpy(mBytes.data() + offset, &subobject, sizeof(Subobject));
+        // Keep the value naturally aligned and zero the padding up to the next pointer boundary.
+        static_assert(alignof(T) <= alignof(void*));
+        constexpr auto tag = Type;
+        constexpr size_t valueOffset = AlignUp(sizeof(tag), alignof(T));
+        constexpr size_t size = AlignUp(valueOffset + sizeof(T), alignof(void*));
+        const size_t offset = mBytes.size();
+        mBytes.resize(offset + size);
+        std::memcpy(mBytes.data() + offset, &tag, sizeof(tag));
+        std::memcpy(mBytes.data() + offset + valueOffset, &value, sizeof(T));
     }
     D3D12_PIPELINE_STATE_STREAM_DESC Desc() { return {mBytes.size(), mBytes.data()}; }
 
@@ -833,8 +898,9 @@ PipelineHandle D3D12Device::CreateGraphicsPipeline(const GraphicsPipelineDesc& d
     else
     {
         stream.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS>(bytecode(desc.vertex));
-        stream.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY>(D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
     }
+    // All raster stages emit triangles. Supply the same explicit topology on creation and library reload.
+    stream.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY>(D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
     if (!desc.pixel.bytecode.empty())
     {
         stream.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS>(bytecode(desc.pixel));
@@ -878,14 +944,14 @@ PipelineHandle D3D12Device::CreateGraphicsPipeline(const GraphicsPipelineDesc& d
     pipeline.graphics = true;
     pipeline.name = desc.debugName;
     const D3D12_PIPELINE_STATE_STREAM_DESC streamDesc = stream.Desc();
-    const HRESULT hr = mDevice->CreatePipelineState(&streamDesc, IID_PPV_ARGS(&pipeline.pso));
+    const HRESULT hr = mPipelineCache->Graphics(desc, streamDesc, pipeline.pso);
     if (FAILED(hr))
     {
         AIR_LOG(Error, "D3D12", "graphics pipeline '{}': CreatePipelineState failed: {}", desc.debugName,
                 HResultToString(hr));
         return {};
     }
-    pipeline.pso->SetName(Widen(desc.debugName).c_str());
+    PipelineRecipes::Record(desc);
     return mPipelines.Allocate(std::move(pipeline));
 }
 
@@ -974,7 +1040,8 @@ PipelineHandle D3D12Device::CreateRayTracingPipeline(const RayTracingPipelineDes
     D3D12Pipeline pipeline;
     pipeline.rayTracing = true;
     pipeline.name = desc.debugName;
-    const HRESULT hr = mDevice->CreateStateObject(&stateDesc, IID_PPV_ARGS(&pipeline.stateObject));
+    const HRESULT hr =
+        mPipelineCache->Trace(desc, stateDesc, pipelineConfig1.Flags, stateConfig.Flags, pipeline.stateObject);
     if (FAILED(hr))
     {
         AIR_LOG(Error, "D3D12",
@@ -983,17 +1050,9 @@ PipelineHandle D3D12Device::CreateRayTracingPipeline(const RayTracingPipelineDes
                 desc.debugName, HResultToString(hr));
         return {};
     }
-    pipeline.stateObject->SetName(Widen(desc.debugName).c_str());
 
     ComPtr<ID3D12StateObjectProperties> properties;
     AIR_D3D12_CHECK(pipeline.stateObject.As(&properties));
-    auto identifier = [&](std::string_view name) -> const void*
-    {
-        const std::wstring wide = Widen(name);
-        const void* id = properties->GetShaderIdentifier(wide.c_str());
-        AIR_CHECK(id, "ray tracing pipeline '{}': no export named '{}'", desc.debugName, name);
-        return id;
-    };
 
     // Shader table: [raygen][miss...][hit groups...]; each table starts 64-byte aligned and each
     // record is one 32-byte identifier (no local root arguments: everything is bindless).
@@ -1008,21 +1067,39 @@ PipelineHandle D3D12Device::CreateRayTracingPipeline(const RayTracingPipelineDes
     u8* table = nullptr;
     const D3D12_RANGE noRead = {0, 0};
     AIR_D3D12_CHECK(pipeline.shaderTable->Map(0, &noRead, reinterpret_cast<void**>(&table)));
-    std::memcpy(table + rayGenOffset, identifier(desc.rayGen), kRecord);
-    for (size_t i = 0; i < desc.missShaders.size(); ++i)
+    // A recorded library can still exist after an export is renamed. Reject its stale recipe
+    // without publishing a partially populated shader table or aborting the rest of the warmup.
+    auto writeRecord = [&](u64 offset, std::string_view name)
     {
-        std::memcpy(table + missOffset + i * kRecord, identifier(desc.missShaders[i]), kRecord);
+        const void* id = properties->GetShaderIdentifier(Widen(name).c_str());
+        if (!id)
+        {
+            AIR_LOG(Error, "D3D12", "ray tracing pipeline '{}': no export named '{}'", desc.debugName, name);
+            return false;
+        }
+        std::memcpy(table + offset, id, kRecord);
+        return true;
+    };
+    bool valid = writeRecord(rayGenOffset, desc.rayGen);
+    for (size_t i = 0; valid && i < desc.missShaders.size(); ++i)
+    {
+        valid = writeRecord(missOffset + i * kRecord, desc.missShaders[i]);
     }
-    for (size_t i = 0; i < desc.hitGroups.size(); ++i)
+    for (size_t i = 0; valid && i < desc.hitGroups.size(); ++i)
     {
-        std::memcpy(table + hitOffset + i * kRecord, identifier(desc.hitGroups[i].name), kRecord);
+        valid = writeRecord(hitOffset + i * kRecord, desc.hitGroups[i].name);
     }
     pipeline.shaderTable->Unmap(0, nullptr);
+    if (!valid)
+    {
+        return {};
+    }
 
     const D3D12_GPU_VIRTUAL_ADDRESS base = pipeline.shaderTable->GetGPUVirtualAddress();
     pipeline.rayGen = {base + rayGenOffset, kRecord};
     pipeline.miss = {base + missOffset, kRecord * desc.missShaders.size(), kRecord};
     pipeline.hitGroups = {base + hitOffset, kRecord * desc.hitGroups.size(), kRecord};
+    PipelineRecipes::Record(desc);
     return mPipelines.Allocate(std::move(pipeline));
 }
 

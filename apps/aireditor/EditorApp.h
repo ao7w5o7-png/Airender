@@ -15,7 +15,6 @@
 #include "air/core/Image.h"
 #include "air/core/TaskSystem.h"
 #include "air/renderer/FrameRunner.h"
-#include "air/renderer/NeuralTextures.h"
 #include "air/renderer/Scene.h"
 #include "air/renderer/ShaderHotReload.h"
 
@@ -77,9 +76,6 @@ struct EditorOptions
     std::string focusWindow;           // a window brought to front at startup (selects its dock tab)
     // Feature parameters set at startup ("feature.parameter", value), as aircli's --set.
     std::vector<std::pair<std::string, std::string>> parameters;
-    // Neural texture compression of the scenes' texture sets (renderer/NeuralTextures.h), applied as a
-    // scene loads.
-    renderer::NeuralTextureOptions neuralTextures;
     // Rebuilds of the sky, the clouds and the volumes run as Background tasks while the previous ones
     // are drawn (renderer::Scene::SetAsyncRebuilds): moving their sliders does not stall the frame.
     bool asyncSceneRebuilds = true;
@@ -143,12 +139,27 @@ public:
     // Applies a resolution change now (the UI otherwise waits until the viewport stops resizing).
     void Resize(u32 width, u32 height);
     bool LoadScene(const std::string& name);
-    // Neural texture compression of the scene's texture sets: reloads the scene. Without LibNTC (or a
-    // CUDA device) it loads the plain textures and GetNeuralTextureError() says why.
-    void SetNeuralTextureMode(renderer::NeuralTextureMode mode);
-    renderer::NeuralTextureMode GetNeuralTextureMode() const { return mOptions.neuralTextures.mode; }
-    const std::vector<renderer::NeuralTextureReport>& GetNeuralTextureReport() const { return mNeuralReport; }
-    const std::string& GetNeuralTextureError() const { return mNeuralError; }
+    enum class WeatherPreset
+    {
+        Scene,
+        Clear,
+        Fair,
+        Coastal,
+        Overcast,
+        Towers,
+        Sunset,
+        Custom
+    };
+    enum class CloudLayer
+    {
+        Cumulus,
+        Maritime,
+        Stratocumulus,
+        Cirrus
+    };
+    void SetWeather(WeatherPreset preset);
+    void SetCloudLayer(CloudLayer layer);
+    float CloudTimeScale() const { return mCloudTimeLapse; }
     // Inserts or removes the dlss feature after pathtracer. Enabling switches the path tracer to
     // jittered single frames (accumulate=false, spp=1); disabling restores what was set before.
     void SetDlssEnabled(bool enabled);
@@ -225,7 +236,10 @@ private:
     void BuildHtmlProfiler();
     void FinishProfileReport();
     std::string SetParameter(const std::string& qualified, const std::string& value);
-    float mCloudTimeLapse = 1.0f;           // the clouds' clock against the wall clock
+    float mCloudTimeLapse = 2.0f; // the clouds' clock against the wall clock
+    WeatherPreset mWeather = WeatherPreset::Scene;
+    renderer::Sky mInitialSky;
+    renderer::Clouds mInitialClouds;
     std::string mDenoiseDirectBeforeGiView; // pathtracer.denoiseDirect while the GI view shows
 
     rhi::Device& mDevice;
@@ -239,8 +253,6 @@ private:
     std::filesystem::file_time_type mSceneFileTime{};
     float mSceneFileTimer = 0.0f;
     renderer::Camera mSceneFileCamera;
-    std::vector<renderer::NeuralTextureReport> mNeuralReport; // of the loaded scene
-    std::string mNeuralError;
     renderer::Camera mCamera;
     std::unique_ptr<renderer::FrameRunner> mRunner;
     std::vector<std::string> mActiveFeatures;

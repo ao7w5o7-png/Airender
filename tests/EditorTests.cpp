@@ -5,7 +5,9 @@
 #include "TestHelpers.h"
 
 #include "EditorApp.h"
+#include "Widgets.h"
 #include "air/renderer/SceneFiles.h"
+#include "air/renderer/World.h"
 
 #include <algorithm>
 #include <chrono>
@@ -13,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <imgui.h>
+#include <vector>
 
 using namespace air;
 using namespace airtest;
@@ -74,6 +77,21 @@ editor::EditorOptions SmallOptions()
 }
 
 } // namespace
+
+TEST(Editor_RenderCategories)
+{
+    using editor::RenderCategory;
+    EXPECT(RenderCategory("pathtracer", "", "spp") == "Path Tracing");
+    EXPECT(RenderCategory("pathtracer", "Sampling", "ser") == "Path Tracing");
+    EXPECT(RenderCategory("pathtracer", "Clouds", "cloudNeuralSegments") == "Clouds");
+    EXPECT(RenderCategory("pathtracer", "Fog", "fog") == "Fog");
+    EXPECT(RenderCategory("pathtracer", "Raster", "raster") == "Raster");
+    EXPECT(RenderCategory("pathtracer", "Raster", "virtualShadows") == "Shadows");
+    EXPECT(RenderCategory("pathtracer", "Raster", "grass") == "Grass");
+    EXPECT(RenderCategory("pathtracer", "Materials", "glassView") == "Materials");
+    EXPECT(RenderCategory("pathtracer", "Materials", "waterRefract") == "Water");
+    EXPECT(RenderCategory("other", "Raster", "grass") == "other");
+}
 
 TEST(Editor_RunsFramesHeadless)
 {
@@ -466,6 +484,49 @@ TEST(Editor_DenoiserChoice)
 
 // Scenes under the physical sky open with the default clouds over them (EditorOptions::defaultClouds), their base
 // above the scene around its camera; scenes without the sky keep none, and so does every scene with the option off.
+TEST(Editor_WeatherAndCloudLayers)
+{
+    using Weather = editor::EditorApp::WeatherPreset;
+    using Layer = editor::EditorApp::CloudLayer;
+    using Profile = renderer::CloudProfile;
+    auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
+    TaskSystem tasks(2);
+    HeadlessUi ui;
+    editor::EditorApp app(*device, tasks, SmallOptions());
+    EXPECT(app.LoadScene("cumulus_golden"));
+    const auto& scene = app.GetScene()->Desc();
+    const auto initialClouds = scene.clouds;
+    const auto initialSky = scene.sky;
+    EXPECT(app.CloudTimeScale() == 2.0f);
+    app.SetWeather(Weather::Clear);
+    EXPECT(!scene.clouds.enabled && scene.sky.physical);
+    app.SetWeather(Weather::Coastal);
+    EXPECT(scene.clouds.enabled && scene.clouds.profile == Profile::Maritime);
+    const auto coastalSky = scene.sky;
+    const float wind = scene.clouds.windSpeed;
+    app.SetCloudLayer(Layer::Stratocumulus);
+    EXPECT(scene.clouds.profile == Profile::Stratocumulus && scene.clouds.top > scene.clouds.bottom);
+    EXPECT(scene.clouds.windSpeed == wind && scene.sky == coastalSky);
+    app.SetCloudLayer(Layer::Cirrus);
+    EXPECT(scene.clouds.enabled && scene.clouds.coverage == 0.0f && scene.clouds.cirrus > 0.0f);
+    ui.Frame(app);
+    EXPECT(app.GetLastResult().validationErrors.empty());
+    app.SetCloudLayer(Layer::Maritime);
+    EXPECT(scene.clouds.coverage > 0.0f && scene.clouds.cirrus > 0.0f);
+    app.SetWeather(Weather::Overcast);
+    EXPECT(scene.clouds.profile == Profile::Stratocumulus && scene.clouds.coverage > 0.8f);
+    app.SetWeather(Weather::Towers);
+    EXPECT(scene.clouds.towering > 0.7f && scene.clouds.top < scene.clouds.cirrusAltitude);
+    app.SetWeather(Weather::Fair);
+    EXPECT(scene.clouds.profile == Profile::Cumulus);
+    app.SetWeather(Weather::Sunset);
+    EXPECT(scene.sky.sunElevation < initialSky.sunElevation);
+    app.SetWeather(Weather::Scene);
+    EXPECT(scene.clouds == initialClouds && scene.sky == initialSky);
+    ui.Frame(app);
+    EXPECT(app.GetLastResult().validationErrors.empty());
+}
+
 TEST(Editor_DefaultClouds)
 {
     auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
@@ -571,27 +632,29 @@ TEST(Editor_StartsWithoutTheHybridFrameWhereTheDeviceCannotRunIt)
     EXPECT(app.IsHybrid() && app.GetHybridFallback().empty());
 }
 
-// The neural texture choice reloads the scene: with LibNTC its sets are compressed and reported, without
-// it the plain textures load and the editor says why; frames run either way.
-TEST(Editor_NeuralTexturesReloadTheScene)
+TEST(Editor_TexturedSceneLoadsMaterialMaps)
 {
     auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
     TaskSystem tasks(2);
     HeadlessUi ui;
     editor::EditorOptions options = SmallOptions();
     options.scene = "textured";
-    options.neuralTextures.steps = 500;
-    options.neuralTextures.cache = std::filesystem::temp_directory_path() / "airender-ntc-editor-tests";
+    options.shaderRoot.clear(); // This Null-device test needs no live shader compiler.
     editor::EditorApp app(*device, tasks, options);
-    EXPECT(app.GetNeuralTextureMode() == renderer::NeuralTextureMode::Off && app.GetNeuralTextureReport().empty());
-    app.SetNeuralTextureMode(renderer::NeuralTextureMode::OnSample);
-    EXPECT(app.GetNeuralTextureMode() == renderer::NeuralTextureMode::OnSample);
-    EXPECT(app.GetNeuralTextureReport().size() == 3 || !app.GetNeuralTextureError().empty());
+    const auto& sets = app.GetScene()->Desc().textureSets;
+    // The editor adds its own textures for the balls it can throw into the scene.
+    for (const char* name : {"Tiles", "Bricks", "MetalPlates"})
+    {
+        const auto set = std::ranges::find(sets, name, &renderer::MaterialTextures::name);
+        EXPECT(set != sets.end());
+        if (set == sets.end())
+            continue;
+        const size_t texels = size_t(set->width) * set->height;
+        EXPECT(texels > 0 && set->color.size() == texels && set->surface.size() == texels);
+    }
     ui.Frame(app);
     ui.Frame(app);
     EXPECT(app.GetLastResult().validationErrors.empty());
-    std::error_code ignored;
-    std::filesystem::remove_all(options.neuralTextures.cache, ignored);
 }
 
 // One slow frame (pipelines compiling) must not commit the viewport size of that frame: the render

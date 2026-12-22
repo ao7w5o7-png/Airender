@@ -2,6 +2,7 @@
 // See D3D12Backend.h for the overall design.
 
 #include "D3D12Backend.h"
+#include "D3D12PipelineCache.h"
 
 #include "air/core/Assert.h"
 #include "air/core/Log.h"
@@ -346,6 +347,7 @@ D3D12Device::~D3D12Device()
     {
         WaitIdle();
     }
+    mPipelineCache.reset();
     ReleaseCrashDumps();
     if (mInfoQueue && mInfoQueueCookie)
     {
@@ -713,6 +715,7 @@ bool D3D12Device::CreateRootSignature()
     AIR_D3D12_CHECK(mDevice->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
                                                  IID_PPV_ARGS(&mRootSignature)));
     SetName(mRootSignature.Get(), "Bindless Root Signature");
+    mPipelineCache = std::make_unique<D3D12PipelineCache>(*mDevice.Get(), *mAdapter.Get(), *blob.Get());
     // Indirect dispatches change no root arguments: the signature needs no root signature.
     D3D12_INDIRECT_ARGUMENT_DESC dispatch = {};
     dispatch.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;

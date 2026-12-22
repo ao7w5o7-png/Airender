@@ -140,9 +140,9 @@ struct CloudMarchSettings
     // advance it by windStep (0 stills them); accumulation holds it.
     float time = 0.0f;
     float windStep = 1.0f / 60.0f;
-    bool neuralLight = true; // learned in-scattering at the default cumulus budget
+    bool neuralLight = true;     // learned in-scattering at the default cumulus budget
     bool neuralSegments = false; // integrate longer camera intervals with the learned light model
-    float motionStride = 2.5f; // pixels between moving cumulus rays, 4 keeps the stationary resolution
+    float motionStride = 2.5f;   // pixels between moving cumulus rays, 4 keeps the stationary resolution
 
     bool operator==(const CloudMarchSettings&) const = default;
 };
@@ -273,6 +273,7 @@ struct PathTracerSettings
     // false: every frame shows only its own samples (input for a real-time denoiser such as DLSS RR,
     // which needs the frame's jitter from the blackboard).
     bool accumulate = true;
+    u32 glassView = 0;  // hybrid pane diagnostics: RGB transmission, guide layer, depth behind
     bool guides = true; // write the denoiser guide textures (blackboard slots::kDiffuseAlbedo ...)
     // Set by the feature from what other features consume (not parameters): the first surface's light
     // split by lobe (slots::kDiffuseSignal ...), and, under real-time volumes, guides that describe the
@@ -417,6 +418,13 @@ class Grass;
 class HybridDirect;
 class FroxelFog;
 
+// All path tracing libraries share these entry points and limits. The caller sets library and debugName.
+rhi::RayTracingPipelineDesc TracePipelineDesc();
+
+// Prepare the supported raster pipelines from the pathtracer shader directory without rendering a frame.
+// Returns the pipeline count, or zero if any required shader or pipeline failed to load.
+u32 PrewarmGraphicsPipelines(rhi::Device& device, const std::filesystem::path& directory);
+
 class PathTracer
 {
 public:
@@ -460,8 +468,7 @@ public:
     // Whether the last traced frame's direct / indirect light came from ReSTIR DI / GI.
     bool UsesReSTIRDI() const { return mUsedReSTIRDI; }
     bool UsesReSTIRGI() const { return mUsedReSTIRGI; }
-    // Whether the last traced frame ran the kernels with the neural parts (AIR_PT_NEURAL: neural texture
-    // sets decoded on sample, coated materials' models).
+    // Whether the last traced frame used the kernels for coats and subsurface scattering.
     bool UsesNeuralKernels() const { return mUsedNeuralKernels; }
     // Whether the last traced frame ran the water kernels (AIR_PT_WATER: the scene has water materials).
     bool UsesWaterKernels() const { return mUsedWaterKernels; }
@@ -531,9 +538,7 @@ private:
     // The kernel under real-time volumes (AIR_PT_VOLUME_SHADOWS), created the first time they run.
     rhi::RayTracingPipelineDesc mTraceVolumeShadowsDesc;
     rhi::PipelineHandle mTracePipelineVolumeShadows;
-    // The kernels with the neural parts (AIR_PT_NEURAL: neural texture sets decoded on sample, the clear
-    // coats' models), PathTracerNeural.lib and PathTracerGiNeural.lib, created the first time a scene
-    // needs them.
+    // Create the trace variants for coats and subsurface scattering on first use.
     rhi::RayTracingPipelineDesc mTraceNeuralDesc;
     rhi::RayTracingPipelineDesc mTraceGiNeuralDesc;
     rhi::PipelineHandle mTracePipelineNeural;
@@ -548,6 +553,7 @@ private:
     rhi::RayTracingPipelineDesc mTraceGiWaterDesc;
     rhi::PipelineHandle mTracePipelineWater;
     rhi::PipelineHandle mTracePipelineGiWater;
+    renderer::LazyComputePipeline mGlassLayer;
     renderer::LazyComputePipeline mWaterCamera;
     // PathTracerSettings::waterBranchPass: the water kernels that leave their reflection paths to
     // PathTracer.WaterBranch (AIR_PT_WATER_DEFER: PathTracerWaterDefer.lib, PathTracerGiWaterDefer.lib), and that pass

@@ -50,7 +50,7 @@ struct OpacityMicromaps
 };
 
 // The micromaps of the scene's meshes whose instances all share one cutout (texture set, alpha cutoff and texture
-// scale) of plain textures (not neural ones: the alpha test reads their coarse copy).
+// scale).
 OpacityMicromaps BakeOpacityMicromaps(const SceneDesc& desc, const OpacityMicromapSettings& settings = {});
 
 // The micromaps of clustered meshes' cut out clusters (SceneDesc::clusterMicromaps, docs/architecture.md §8.31): per

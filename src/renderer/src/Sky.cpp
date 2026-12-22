@@ -607,30 +607,31 @@ SkyTable BuildSkyTable(const Sky& sky, float3 uniform)
     table.radiance.resize((groundTexels + layerTexels * gpu::kCameraSkyLayers) * 3);
     const auto fillSky = [&](u32 width, u32 height, size_t offset)
     {
-        ParallelFor(int(height), [&](int y)
-        {
-            const double v = (y + 0.5) / height;
-            const double w = 2.0 * v - 1.0;
-            const double elevation = (w < 0.0 ? -1.0 : 1.0) * 0.5 * kPi * w * w;
-            for (u32 x = 0; x < width; ++x)
-            {
-                const double u = (x + 0.5) / width;
-                const double phi = kPi * u * u;
-                const double dx = std::cos(elevation) * std::sin(phi);
-                const double dy = std::sin(elevation);
-                const double dz = std::cos(elevation) * std::cos(phi);
-                Spectrum radiance = SkySpectrum(tables, dx, dy, dz, 0.0, sunY, sunZ);
-                for (int b = 0; b < kBins; ++b)
-                {
-                    radiance[b] *= atmosphere.solar[b];
-                }
-                const float3 rgb = ToRgb(atmosphere, radiance);
-                const size_t texel = (offset + size_t(y) * width + x) * 3;
-                table.radiance[texel] = rgb.x;
-                table.radiance[texel + 1] = rgb.y;
-                table.radiance[texel + 2] = rgb.z;
-            }
-        });
+        ParallelFor(int(height),
+                    [&](int y)
+                    {
+                        const double v = (y + 0.5) / height;
+                        const double w = 2.0 * v - 1.0;
+                        const double elevation = (w < 0.0 ? -1.0 : 1.0) * 0.5 * kPi * w * w;
+                        for (u32 x = 0; x < width; ++x)
+                        {
+                            const double u = (x + 0.5) / width;
+                            const double phi = kPi * u * u;
+                            const double dx = std::cos(elevation) * std::sin(phi);
+                            const double dy = std::sin(elevation);
+                            const double dz = std::cos(elevation) * std::cos(phi);
+                            Spectrum radiance = SkySpectrum(tables, dx, dy, dz, 0.0, sunY, sunZ);
+                            for (int b = 0; b < kBins; ++b)
+                            {
+                                radiance[b] *= atmosphere.solar[b];
+                            }
+                            const float3 rgb = ToRgb(atmosphere, radiance);
+                            const size_t texel = (offset + size_t(y) * width + x) * 3;
+                            table.radiance[texel] = rgb.x;
+                            table.radiance[texel + 1] = rgb.y;
+                            table.radiance[texel + 2] = rgb.z;
+                        }
+                    });
     };
     fillSky(kSkyWidth, kSkyHeight, 0);
     // The transmittance and multiple-scattering tables already span the
@@ -638,8 +639,8 @@ SkyTable BuildSkyTable(const Sky& sky, float3 uniform)
     const double sceneRadius = atmosphere.viewRadius;
     for (u32 layer = 1; layer <= gpu::kCameraSkyLayers; ++layer)
     {
-        atmosphere.viewRadius = std::min(sceneRadius + double(gpu::kCameraSkyStep) * layer * layer,
-                                         atmosphere.top - 1.0);
+        atmosphere.viewRadius =
+            std::min(sceneRadius + double(gpu::kCameraSkyStep) * layer * layer, atmosphere.top - 1.0);
         fillSky(gpu::kCameraSkyWidth, gpu::kCameraSkyHeight, groundTexels + (layer - 1) * layerTexels);
     }
     atmosphere.viewRadius = sceneRadius;

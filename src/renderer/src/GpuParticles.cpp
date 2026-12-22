@@ -13,8 +13,8 @@ bool ParticleBatch::Add(const gpu::ParticleEmitter& e)
 {
     const auto finite = [](hlsl::float3 v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
     if (mEmitters.size() >= gpu::kParticleEmitters || !e.count || e.count > gpu::kParticleLanes ||
-        !finite(e.sheetShear) || !(e.sheetTaper >= 0 && e.sheetTaper <= 1) ||
-        e.strandSize > e.count || !(e.taper >= 0 && e.taper <= 1 && e.breakupRate >= 0 && e.initialWidth >= 0) ||
+        !finite(e.sheetShear) || !(e.sheetTaper >= 0 && e.sheetTaper <= 1) || e.strandSize > e.count ||
+        !(e.taper >= 0 && e.taper <= 1 && e.breakupRate >= 0 && e.initialWidth >= 0) ||
         !std::isfinite(e.breakupRate + e.initialWidth) ||
         !(e.age >= 0 && e.age < e.lifetime && e.duration >= 0 && e.duration < e.lifetime) ||
         !(e.density > 0 && e.radiusMin >= 0 && e.radiusMax >= e.radiusMin && e.growth >= 0) ||

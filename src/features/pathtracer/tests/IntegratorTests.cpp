@@ -4,6 +4,7 @@
 #include "TestHelpers.h"
 
 #include "air/features/pathtracer/ReferenceRenderer.h"
+#include "air/renderer/Glass.h"
 
 #include <algorithm>
 #include <cmath>
@@ -578,4 +579,126 @@ TEST(Integrator_VolumeNeeAndPhaseSamplingAgree)
         EXPECT(withNee > 0.0);
         EXPECT(Near(withNee, samplingOnly, 0.04, (std::string(kViews[view]) + ", NEE vs sampling").c_str()));
     }
+}
+
+namespace
+{
+
+void PaneQuad(renderer::SceneDesc& scene, renderer::Material material, float z, bool front = true)
+{
+    const float3 a(-50, -50, z), b(50, -50, z), c(50, 50, z), d(-50, 50, z);
+    renderer::Instance instance;
+    instance.name = material.name;
+    instance.mesh = u32(scene.meshes.size());
+    instance.material = u32(scene.materials.size());
+    scene.meshes.push_back(front ? renderer::MakeQuad(material.name, a, b, c, d, {0, 0, 1})
+                                 : renderer::MakeQuad(material.name, d, c, b, a, {0, 0, -1}));
+    scene.materials.push_back(material);
+    scene.instances.push_back(instance);
+}
+
+// The wall behind the camera emits red and the one behind the pane emits blue, both unit radiance.
+renderer::SceneDesc PaneScene(bool front)
+{
+    renderer::SceneDesc scene;
+    scene.name = "Pane";
+    scene.camera.position = {-5, 0, 1}; // keep the tiny view away from the shared diagonal
+    scene.camera.verticalFov = 0.001f;
+    renderer::Material glass{.name = "Glass", .baseColor = {1, 1, 1}, .roughness = 0.0f};
+    renderer::SetThinGlass(glass);
+    PaneQuad(scene, glass, 0, front);
+    PaneQuad(scene, {.name = "Red", .emissionColor = {1, 0, 0}, .emissionNits = 0.2126f}, 2, false);
+    PaneQuad(scene, {.name = "Blue", .emissionColor = {0, 0, 1}, .emissionNits = 0.0722f}, -2);
+    return scene;
+}
+
+} // namespace
+
+TEST(Integrator_ThinGlassReflectsBothFacesAndConservesEnergy)
+{
+    TaskSystem tasks(2);
+    const pt::ReferenceSettings settings = Settings(tasks, 96, 0);
+    for (bool front : {false, true})
+    {
+        renderer::SceneDesc scene = PaneScene(front);
+        auto sample = [&]()
+        {
+            const Image image = pt::RenderReference(scene, scene.camera, settings);
+            float3 mean(0.0f);
+            for (u32 y = 0; y < image.height; ++y)
+            {
+                for (u32 x = 0; x < image.width; ++x)
+                {
+                    const float* p = image.At(x, y);
+                    mean += float3(p[0], p[1], p[2]);
+                }
+            }
+            return mean / float(image.width * image.height);
+        };
+        const float3 normal = sample();
+        EXPECT(Near(normal.x, 1.0 / 13.0, 0.05, "two-surface reflection"));
+        EXPECT(Near(normal.z, 12.0 / 13.0, 0.01, "two-surface transmission"));
+        EXPECT(std::abs(normal.x + normal.z - 1.0f) < 1e-5f && normal.y == 0.0f);
+        scene.camera.yaw = 1.3f;
+        const float3 grazing = sample();
+        EXPECT(grazing.x > 0.35f && grazing.z < 0.65f);
+        EXPECT(std::abs(grazing.x + grazing.z - 1.0f) < 1e-5f);
+        scene.camera.yaw = 0.0f;
+        scene.materials[0].baseColor = {1.0f, 1.0f, 0.3f};
+        const float3 tint = sample();
+        EXPECT(Near(tint.z, 0.96 * 0.96 * 0.3 / (1.0 - 0.04 * 0.04 * 0.09), 0.015, "tinted transmission"));
+        renderer::SetThinGlass(scene.materials[0], 1.0f);
+        const float3 matched = sample();
+        EXPECT(matched.x == 0.0f && std::abs(matched.z - 0.3f) < 1e-5f);
+    }
+}
+
+TEST(Integrator_ThinGlassFurnaceAndMaterialValidation)
+{
+    TaskSystem tasks(2);
+    renderer::SceneDesc scene = PaneScene(true);
+    scene.instances.resize(1);
+    scene.meshes.resize(1);
+    scene.materials.resize(1);
+    pt::ReferenceSettings settings = Settings(tasks, 16, 0);
+    settings.furnace = true;
+    settings.applyExposure = true;
+    EXPECT(Near(MeanLuminance(pt::RenderReference(scene, scene.camera, settings)), 0.18, 0.0001, "glass furnace"));
+    const renderer::Material valid = scene.materials[0];
+    EXPECT(!renderer::SetThinGlass(scene.materials[0], 0.9f));
+    EXPECT(!renderer::SetThinGlass(scene.materials[0], 1.5f, 1.1f));
+    EXPECT(!renderer::SetThinGlass(scene.materials[0], -1.0f));
+    EXPECT(scene.materials[0] == valid);
+    scene.materials[0].waterIor = -0.9f;
+    EXPECT(!renderer::Validate(scene).empty());
+    scene.materials[0] = valid;
+    scene.materials[0].waterAbsorption.x = 1.1f;
+    EXPECT(!renderer::Validate(scene).empty());
+}
+
+TEST(Integrator_ThinGlassShadowsAgreeWithBsdfAndRespectBlockers)
+{
+    TaskSystem tasks(2);
+    renderer::SceneDesc scene;
+    scene.name = "Pane shadow";
+    scene.camera.position = {0, 0, 0};
+    scene.camera.verticalFov = 0.3f;
+    PaneQuad(scene, {.name = "Receiver", .baseColor = {0.7f, 0.7f, 0.7f}, .roughness = 1.0f}, -1);
+    PaneQuad(scene, {.name = "Light", .emissionNits = 5.0f}, 2, false);
+    scene.meshes.back() = renderer::MakeQuad("Light", {-2, 2, 2}, {2, 2, 2}, {2, -2, 2}, {-2, -2, 2}, {0, 0, -1});
+    pt::ReferenceSettings settings = Settings(tasks, 128, 1);
+    auto mean = [&]() { return MeanLuminance(pt::RenderReference(scene, scene.camera, settings)); };
+    const double reference = mean();
+    EXPECT(reference > 0.1);
+    renderer::Material glass{.name = "Glass", .baseColor = {0.3f, 0.6f, 0.9f}, .roughness = 0.0f};
+    renderer::SetThinGlass(glass, 1.0f);
+    PaneQuad(scene, glass, 0.5f);
+    PaneQuad(scene, glass, 1.0f);
+    const double filtered = mean();
+    EXPECT(Near(filtered, reference * (0.2126 * 0.09 + 0.7152 * 0.36 + 0.0722 * 0.81), 0.015, "pane NEE"));
+    settings.nextEventEstimation = false;
+    EXPECT(Near(mean(), filtered, 0.035, "pane MIS"));
+    settings.nextEventEstimation = true;
+    PaneQuad(scene, {.name = "Blocker"}, 1.5f);
+    EXPECT(mean() == 0.0);
 }

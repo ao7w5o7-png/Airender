@@ -20,6 +20,7 @@
 #include "air/renderer/RenderFeature.h"
 #include "air/renderer/ShaderLoader.h"
 #include "air/renderer/shader/SceneShared.h"
+#include "air/rhi/D3D12Interop.h"
 
 #include "NrdShared.h"
 
@@ -577,14 +578,12 @@ private:
             D3D12_COMPUTE_PIPELINE_STATE_DESC state{};
             state.pRootSignature = out.rootSignature.Get();
             state.CS = {pipeline.computeShaderDXIL.bytecode, size_t(pipeline.computeShaderDXIL.size)};
-            if (FAILED(mD3d->CreateComputePipelineState(&state, IID_PPV_ARGS(&out.state))))
+            if (FAILED(rhi::d3d12::CreateNativeComputePipeline(*mDevice, state, *blob.Get(), pipeline.shaderIdentifier,
+                                                               out.state)))
             {
                 AIR_LOG(Error, "NRD", "pipeline {} ({}) failed to compile", p, pipeline.shaderIdentifier);
                 return false;
             }
-            std::wstring name(pipeline.shaderIdentifier,
-                              pipeline.shaderIdentifier + std::strlen(pipeline.shaderIdentifier));
-            out.state->SetName(name.c_str());
             mPipelines.push_back(std::move(out));
         }
 

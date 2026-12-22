@@ -176,7 +176,7 @@ VirtualShadowMaps::~VirtualShadowMaps()
     {
         p->Destroy(mDevice);
     }
-    for (renderer::LazyGraphicsPipeline* p : {&mClear, &mDraw, &mDrawCutout})
+    for (auto* p : GraphicsPipelines())
     {
         p->Destroy(mDevice);
     }
@@ -233,6 +233,13 @@ void VirtualShadowMaps::Initialize(const std::filesystem::path& shaderDir)
     mClear.Load(mDevice, shaderDir, tiles, "VirtualShadowClear.ms", "");
 }
 
+u32 VirtualShadowMaps::PrewarmGraphics()
+{
+    const auto pipelines = GraphicsPipelines();
+    const auto prepare = [this](renderer::LazyGraphicsPipeline* p) { return p->Get(mDevice).IsValid(); };
+    return std::ranges::all_of(pipelines, prepare) ? u32(pipelines.size()) : 0;
+}
+
 bool VirtualShadowMaps::IsAvailable() const
 {
     return mDevice.GetCapabilities().meshShaders && mPages.IsAvailable() && mMark.IsAvailable() &&
@@ -251,17 +258,14 @@ void VirtualShadowMaps::UpdateChunks(const renderer::SceneDesc& desc, u64 versio
     mChunksVersion = version;
     mChunksUploaded = false;
     mChunks.clear();
-    const renderer::Dynamics& d = desc.dynamics;
     for (u32 i = 0; i < u32(desc.instances.size()); ++i)
     {
         // What the dynamics move casts no pages (PrimaryRaster traces the sun's rays against it): pages under
         // blowing leaves would be rendered again every frame.
-        const bool dynamic =
-            (i >= d.firstLeaf && i - d.firstLeaf < d.leafCount) || (i >= d.firstBall && i - d.firstBall < d.ballCount);
         const renderer::Instance& instance = desc.instances[i];
         const renderer::Mesh& mesh = desc.meshes[instance.mesh];
         const u32 triangles = u32(mesh.indices.size() / 3);
-        if (dynamic || triangles == 0)
+        if (desc.IsDynamic(i) || triangles == 0)
         {
             continue;
         }

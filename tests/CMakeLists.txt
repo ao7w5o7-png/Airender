@@ -17,7 +17,9 @@ add_executable(air_tests
     DiagnosticsTests.cpp
     ProfileReportTests.cpp
     ShaderHotReloadTests.cpp
+    PipelineRecipesTests.cpp
     SceneTests.cpp
+    AnimationTests.cpp
     SceneFilesTests.cpp
     ClusterTests.cpp
     WorldTests.cpp
@@ -26,10 +28,10 @@ add_executable(air_tests
     ClusterLeafCardTests.cpp
     RasterTests.cpp
     MaterialTexturesTests.cpp
-    NeuralTexturesTests.cpp
     SkyTests.cpp
     CloudTests.cpp
     DynamicsTests.cpp
+    MoverTests.cpp
     VegetationTests.cpp
     OpacityMicromapTests.cpp
     VolumeTests.cpp
@@ -38,7 +40,6 @@ add_executable(air_tests
     VolumeBricksTests.cpp
     MlpTests.cpp
     TerrainTests.cpp
-    MoverTests.cpp
     OceanTests.cpp
     CoastStrandTests.cpp
     CoastWhitecapTests.cpp
@@ -52,7 +53,6 @@ target_link_libraries(air_tests PRIVATE air_builtin_features)
 air_target_defaults(air_tests)
 air_use_engine_allocator(air_tests)
 air_target_d3d12_runtime(air_tests)
-air_target_ntc_runtime(air_tests)
 add_test(NAME air_tests COMMAND air_tests)
 
 if(AIR_RHI_D3D12)
@@ -88,3 +88,23 @@ if(TARGET air_editor_ui)
     target_sources(air_tests PRIVATE EditorTests.cpp)
     target_link_libraries(air_tests PRIVATE air_editor_ui)
 endif()
+
+# The physics library's tests in an executable of their own: it links air_physics and air_core only, so the
+# dynamics iterate without building the renderer. Run all: air_physics_tests; matching: air_physics_tests <substring>.
+file(GLOB air_physics_test_sources CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/physics/*.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/physics/*.h)
+add_executable(air_physics_tests TestMain.cpp ${air_physics_test_sources})
+target_include_directories(air_physics_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(air_physics_tests PRIVATE air_physics)
+air_target_defaults(air_physics_tests)
+air_use_engine_allocator(air_physics_tests)
+add_test(NAME air_physics_tests COMMAND air_physics_tests)
+
+file(GLOB air_audio_test_sources CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/audio/Audio*.cpp
+                                                 ${CMAKE_CURRENT_SOURCE_DIR}/audio/Mixer*.cpp)
+add_executable(air_audio_tests TestMain.cpp ${air_audio_test_sources})
+target_include_directories(air_audio_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(air_audio_tests PRIVATE air_audio)
+air_target_defaults(air_audio_tests)
+air_use_engine_allocator(air_audio_tests)
+add_test(NAME air_audio_tests COMMAND air_audio_tests)

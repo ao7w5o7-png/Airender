@@ -6,6 +6,7 @@
 #include "TestHelpers.h"
 
 #include "air/renderer/Fog.h"
+#include "air/renderer/shader/FluidShared.h"
 #include "air/renderer/shader/FogShared.h"
 #include "air/renderer/shader/HlslCompat.h"
 
@@ -230,6 +231,50 @@ TEST(Fog_TrackingMatchesTheTransmittance)
     }
 }
 
+TEST(Fog_SweptBodiesAndPressure)
+{
+    // A ball passing four cells in a tick must touch the middle pair too.
+    const float3 travel{1, 0, 0};
+    EXPECT(length(gpu::FluidSweep({0.5f, 0.1f, 0}, travel, 0)) < 0.101f);
+    EXPECT(length(gpu::FluidSweep({1.3f, 0, 0}, travel, 0)) > 0.29f);
+    EXPECT(length(gpu::FluidSweep({0.6f, 0.7f, 0}, travel, gpu::kFluidLegLength)) < 1e-6f);
+    EXPECT(length(gpu::FluidSweep({0, 0.9f, 0}, {0, 0.2f, 0}, gpu::kFluidLegLength)) < 1e-6f);
+    EXPECT(length(gpu::FluidSweep({0, 0.5f, 0}, {}, gpu::kFluidLegLength)) < 1e-6f);
+    // A constant pressure is a fixed point against a wall. A solid cell remains zero.
+    EXPECT(gpu::FluidRelax(2, 10, 0, 0.2f) == 2);
+    EXPECT(gpu::FluidRelax(0, 10, 0, 0) == 0);
+}
+
+TEST(Fog_PressureRelaxesADipoleAgainstTheFloor)
+{
+    // A horizontal shove in the first layer. One layer of zero pressure pads the open
+    // boundaries, and the missing floor neighbour comes out of the diagonal.
+    constexpr int n = 11;
+    constexpr int layer = n * n;
+    constexpr int a = 5 * layer + n + 5;
+    std::vector<float> pressure(n * layer);
+    float residual = 0.0f;
+    for (int pass = 0; pass <= 12; ++pass)
+        for (int z = 1; z < n - 1; ++z)
+            for (int y = 1; y < n - 1; ++y)
+                for (int x = 1; x < n - 1; ++x)
+                {
+                    const int i = z * layer + y * n + x;
+                    const float rhs = i == a ? 1.f : i == a + 1 ? -1.f : 0.f;
+                    const float sum = pressure[i - 1] + pressure[i + 1] + pressure[i - n] + pressure[i + n] +
+                                      pressure[i - layer] + pressure[i + layer];
+                    const float diagonal = y == 1 ? 5.f : 6.f;
+                    if (pass == 12)
+                    {
+                        const float error = sum - diagonal * pressure[i] - rhs;
+                        residual += error * error;
+                    }
+                    else if (((x ^ y ^ z ^ pass) & 1) == 0)
+                        pressure[i] = gpu::FluidRelax(pressure[i], sum, rhs, 1.f / diagonal);
+                }
+    EXPECT(residual < 0.002f); // initially 2
+}
+
 // The fog in real time (froxels, its fluid stepping) and accumulating (tracked by the volume kernel) records its passes
 // without validation errors, the froxels' history going on from frame to frame and through a move of the camera.
 TEST(Fog_FroxelsAndFluidsHeadless)
@@ -262,11 +307,22 @@ TEST(Fog_FroxelsAndFluidsHeadless)
     frame = h.Frame();
     EXPECT(Valid(frame));
     for (const char* pass : {"Fluid.Advect", "Fluid.Curl", "Fluid.Confine", "Fluid.Divergence", "Fluid.Pressure",
-                             "Fluid.Project", "Fluid.Output", "PathTracer.FogInject"})
+                             "Fluid.Project", "Fluid.Ready", "PathTracer.FogInject"})
     {
         EXPECT(HasPass(frame.graphText, pass));
     }
     EXPECT(h.scene->GetFluidStats().fluids == 1 && h.scene->GetFluidStats().steps == 1);
+    EXPECT(!HasPass(frame.graphText, "Fluid.Output"));
+    auto quiet = h.scene->Desc().fog;
+    quiet.fluids[0].vorticity = 0.0f;
+    h.scene->SetFog(quiet);
+    h.scene->SetTimeStep(0.08f);
+    frame = h.Frame();
+    EXPECT(Valid(frame) && h.scene->GetFluidStats().steps == 3);
+    EXPECT(!HasPass(frame.graphText, "Fluid.Curl") && !HasPass(frame.graphText, "Fluid.Confine"));
+    quiet.fluids[0].vorticity = 2.0f;
+    h.scene->SetFog(quiet);
+    h.scene->SetTimeStep(1.0f / 60.0f);
     h.camera.position.x += 0.5f;
     EXPECT(Valid(h.Frame()));
 

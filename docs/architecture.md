@@ -142,7 +142,8 @@ These are how the engine avoids locks; follow them in new code.
 | Render graph recording | Each chunk of passes (one command list) records as a High task, resolving its own barriers; the frame thread submits batch after batch in declaration order as soon as a batch's chunks are done, recording itself whatever no worker took yet (retraction). The GPU starts on the first batches while later ones still record (§5). |
 | Scene rebuilds (editor) | `Scene::SetAsyncRebuilds`: the sky table, the clouds and the volumes are built as Background tasks from a copy of their description (volumes in parallel with each other); the frame thread keeps drawing the old ones and swaps the new ones in when they finished, uploading them through its own `UploadQueue`. |
 | CPU precomputation | Sky tables, cloud bakes, volume bricks, texture decoding of file scenes, CPU reference rendering, network training: `ParallelFor` on the current scheduler (no thread is created per call). |
-| Shader hot reload | One Background task compiles every changed shader in parallel (a compiler process per background worker); the result is handed over by the task's completion. |
+| Shader hot reload | Background file scans and cache validations run one at a time. Task completion hands results to the frame thread. An atomic revision notifies persistent scene pipelines. |
+| D3D12 pipeline cache | A device mutex guards lookup and eviction. A mutex per entry serializes creation of the same state. An exclusive file lease protects merging and replacement at shutdown. |
 | RHI lookups while recording | Handle lookups, descriptor views and slots, command allocators and deferred deletes are lock-free (§2.6). |
 
 ### 2.5 Measuring
@@ -193,6 +194,7 @@ The locks that remain are off the hot paths, each next to what it guards ("guard
 | `HandlePool` structure lock | Destruction and diagnostics iteration (see above); lookups never take it |
 | Deferred deletes and frame retirement | D3D12: the consumer side, once per frame (`DeferDelete` itself pushes lock-free); the Null device keeps one lock |
 | GPU timestamps, captured commands, residency, device-lost state | Profiling and debugging paths, once per command list or frame |
+| Pipeline recipe capture (`gCaptureMutex`) | One active recorder per process. Serializes seen and pending state only during successful pipeline creation, transfer to the writer and recorder handoff. Background merge and atomic publication use a separate per-file process lock. |
 | Null backend validation (`mSubmitMutex`) | The test device validates resource states in submission order, which is serial by nature |
 | `Log` | Lines from several threads must not interleave (I/O dominates) |
 | `UploadQueue` | Its staging ring is reserved and written under one lock; its only owner is a `Scene` (one thread) |
@@ -326,15 +328,13 @@ its own vector by a matrix in memory, and the hardware gathers a wave's.
 
 Every shader is HLSL compiled by DXC. Slang (a shading language with automatic differentiation,
 modules and generics, the language of NVIDIA's neural shading samples) was assessed for the neural
-work (§8.11, §8.16, §8.17) and is not needed:
+work (§8.11, §8.17) and is not needed:
 
 - **What neural rendering needs from the language**: matrix x vector products on the matrix units
   (DXC's `dx/linalg.h`, §3.4), and gradients for training. The networks are small and of one shape
   (`MlpShared.h`), so their backward pass is written by hand once (`MlpGradients.hlsli`) and checked
   against the CPU twin (`aircli mlp-check`); automatic differentiation would save that one file.
-- **Third-party code**: LibNTC's shader headers compile with DXC (`Inference.hlsli`; its
-  cooperative-vector variant includes `dx/linalg.h` unless compiled as Slang); its only Slang shader
-  is compiled into `libntc.dll`. NRD and DLSS ship HLSL or binaries.
+- **Third-party code**: NRD and DLSS ship HLSL or binaries.
 - **What Slang would cost**: a second compiler beside DXC (which the preview linear algebra needs
   anyway) in the build, hot reload and `air.py shaders`; and the CPU twins compile the integrator's
   `.hlsli` as C++ (`HlslCompat.h`), which Slang's generics and interfaces would not.
@@ -999,7 +999,7 @@ Files: `src/features/pathtracer/` (shaders in `shaders/`, tests in `tests/`). Re
   | `cumulus` | a 4 km meadow, a farmstead and trees under fair-weather cumulus | volumetric clouds (§8.10): their light, shadows, cost |
   | `smoke` | smoke rising from a brazier in a walled yard, the low sun behind it | volumes (§8.12): scattering, NEE in a medium, its shadow |
   | `braziers` | three overlapping plumes over braziers at dusk, a lantern among them | several volumes and light groups near them (§8.13) |
-  | `textured` | a courtyard corner of tiles, bricks and riveted metal plates in the afternoon sun | material textures and normal maps (§8.15), neural texture compression (§8.16) |
+  | `textured` | a courtyard corner of tiles, bricks and riveted metal plates in the afternoon sun | material textures and normal maps (§8.15) |
   | `coated` | the courtyard with clear coats: red car paint, blue lacquer, amber-lacquered tiles, coated plates | clear coats and their network (§8.17) |
   | `subsurface` | marble, jade, skin and wax balls and a thin jade slab against a low sun behind them | subsurface scattering: light carried beneath surfaces, through thin parts and from lit backs (§8.20) |
   | `terrain`, `terrain_ridge`, `terrain_vista` | an 8 x 8 km procedural world, a mountain range eroded by rivers with plains and a wide valley around it, in the afternoon sun: seen from a slope across the valley, from a ridge east of it and from high above the plains | terrain from heightfields (§8.30): clusters made at run time, height pages streamed, the virtual texture |
@@ -1310,9 +1310,8 @@ with GI: receivers, neighbours, push constants), `ReSTIRDIInitial/Temporal/Spati
   sample), and writes the first sample's hit (`PrimaryHit`: instance, primitive, barycentrics,
   distance, the shading normal and the material after its textures in float16). The passes rebuild
   the surface's geometry from it with the integrator's own `LoadSurface` and take its normal and
-  material as stored, so they shade exactly what the path tracer did without reading textures again
-  (a neural texture set decoded on sample, §8.16, would cost a decode per pass and neighbour), and add
-  the result (times the samples per pixel) to the accumulation before `PathTracer.Resolve`. The
+  material as stored, so they shade exactly what the path tracer did without reading textures again.
+  They add the result (times the samples per pixel) to the accumulation before `PathTracer.Resolve`. The
   environment is still reached only by BSDF sampling, and deeper vertices keep NEE.
 - **Samples**: a point on an emissive triangle (light index, barycentrics), the same point in every
   pixel's domain, so shifts are the identity with Jacobian 1. The target function p̂ is the luminance
@@ -1531,9 +1530,12 @@ and the editor's Scene panel edits it.
   directions as seen from the scene (`u = sqrt(azimuth from the sun / pi)`, elevation through a
   signed square root: texels gather near the sun's azimuth and the horizon) plus the sun's
   radiance after the atmosphere (`gpu::SkyData`, `shader/SkyShared.h`). The CPU builds it when the
-  sky changes (0.75 s in debug builds, on all cores) and `Scene` uploads it into its ring; the GPU
-  kernels and the CPU reference read it through the same `SkyLookup.hlsli`, so their skies are
-  identical.
+  sky changes and `Scene` uploads it into its ring. The GPU kernels and CPU reference
+  share `SkyLookup.hlsli`. Eight 64 x 80 RGB float tables (480 KiB total) follow
+  the base table at heights of 125, 500, 1125, 2000, 3125, 4500, 6125 and 8000 m.
+  They reuse the spectral model and sample the full range of elevations at each
+  height. Camera rays interpolate adjacent layers at their true view direction.
+  Heights above 8000 m use the last layer.
 - **The sun is a disc light**: every path vertex samples a direction uniformly within the disc
   (next event estimation, one shadow ray), weighted by the power heuristic against BSDF samples
   that reach the disc, exactly like the emissive triangles. The sky itself is only reached by BSDF
@@ -1677,22 +1679,32 @@ same size all over the sky.) The furnace and scenes lit otherwise keep their ski
     Their footprint is 1.8 times as wide (1.7 - 3.4 km across), their heap of 5 - 7 turrets at most 1.1 km high, and
     on it rise a column, its tallest turret (0.7 - 0.85 of the footprint's radius), 1.7 - 3 times the footprint's
     radius and 2.2 - 4.8 km over the base (as high as the layer lets it), and 1 - 2 lower, narrower ones beside it
-    (0.4 - 0.7 of its height). A column is 3 - 4 thermals side by side: one on its axis, 0.62 of
-    its radius, up to its top; the others 0.45 - 0.55 of it, 0.42 - 0.52 of it out, up 0.72 - 0.98 of the way. Each
-    thermal is a stack of spheres about its radius apart (off its axis by up to 0.15 of it, 10% wider towards the
-    top) under a head 1.05 - 1.25 times as wide. Their bubbles bear 4 - 6 smaller ones of 0.3 - 0.42 their radius
+    (0.46 - 0.83 of its height before shaping). A column has 5 - 7 thermals (6 - 8 at sea). One reaches the top
+    and a companion reaches 78 - 97% of the rise. The remaining plumes reach 14 - 81%,
+    the shorter ones spreading farther out. Each thermal is a stack of spheres about its
+    radius apart. Their bubbles bear 4 - 6 smaller ones of 0.32 - 0.46 their radius
     (up to 12000 parts a congestus). Against 40 photographs of congestus: a single stack on every large cloud made
     fingers and sausages, too many and too thin; a narrow column under a wide head made a mushroom; the heaps' full
     bubbles on bubbles on the columns made froth; columns of 0.6 - 0.75 of a footprint 1.5 times as wide, 2 - 3.5
     times its radius tall, stood as pillars beside the photographs' broad heads. The photographs' towers are few,
     about as tall as wide to twice as tall, broad (thermals side by side) and rounded into domes, and their flanks
     are smoother than their heads.
-  - the detail, 128^3 texels of cellular noise repeating every 1.024 km (25 to the tile), which
-    erodes the base's fringe at render time (strength 0.6); the eroded density is then sharpened (times 10, clamped to
-    1): crisp, ragged outlines over the bubbles, even interiors (25 m base texels cannot hold an outline; at 0.4 and
-    times 5 the bubbles' outlines came out soft as cotton, sharper than 10 the base's 8 bits stepped). The earlier
-    generator (a 12.8 km tile, one size of cell, the detail at 0.75 and times 10) made a sky of same-sized
-    cauliflowers.
+  - In tall banks, a curved cleft follows the join between two updrafts. It can let light
+    through a narrow shoulder. `ShapeClouds` lifts the condensation level with local humidity.
+    In both cumulus profiles smaller eddies erode the cleft and pull strands off the boundary.
+    The dense cores resist this erosion. Baking it before computing majorants keeps the gaps
+    consistent in the camera view, shadows and path tracing. The separate stratocumulus
+    profile uses a broken deck driven by a moisture field.
+  - Before clipping a cumulus part to its distance field, `BakeCloudRim` bends a cellular
+    pattern with three periodic value-noise fields. A finer octave follows those bends.
+    The shared 128³ R8 tile occupies 2 MiB during the CPU bake. The displacement fades
+    towards the core and the condensation level and is capped by each part's radius.
+    Shallow maritime streets limit outward growth to preserve the gaps between rows.
+    The renderer still uploads just the original base and detail textures.
+  - The moving fringe uses a 128³ cellular texture shared across profiles for a given seed.
+    Cumulus fits 37 periods across the tile, maritime cumulus 43 and stratocumulus 39.
+    Their erosion strengths are 0.45, 0.37 and 0.38, and their density multipliers after
+    erosion are 6.5, 4.6 and 3.2 respectively. Density is clamped to one.
   - majorants, one per 8 x 4 x 8 base texels (200 x 100 x 200 m) plus the texels around them that
     trilinear filtering reaches. They bound the density everywhere because the erosion only lowers it and the
     sharpening is monotonic.
@@ -2364,8 +2376,8 @@ the mesh's texture coordinates times `Material::uvScale`.
   pixel shows. On `harbor` (1280 x 720, DLSS Ray Reconstruction from 0.667, still camera, 96 frames): the
   mean frame-to-frame change of the water's reflection fell from 0.41 to 0.11 levels of 255, of the open
   water from 0.35 to 0.06, of the town from 0.36 to 0.17. Accumulating, and in the CPU reference, the
-  textures stay at level 0 (the samples filter them, unbiased); neural sets filter stochastically
-  (§8.16). Filtered against level 0 (both accumulated, `textureFilter=2` / `0`), `textured`'s mean moves by
+  textures stay at level 0 for unbiased filtering by the samples.
+  Filtered against level 0 (both accumulated, `textureFilter=2` / `0`), `textured`'s mean moves by
   +1.0%. Textures take a third more memory (`MaterialTextures_MipsAverageAndMeasureTheNormalsSpread`).
 - **Cutouts** (`Material::alphaCutoff`, `Cutout.hlsli`): where the colour texture's alpha is below
   the cutoff the surface is a hole (leaves, chains, decals). The instances of cutout materials are
@@ -2374,8 +2386,7 @@ the mesh's texture coordinates times `Material::uvScale`.
   variant makes its hit object from such a query) see candidates only on cutouts and commit those that
   `AlphaCutsOut` keeps. The CPU reference's BVH runs the same function on a cutout's triangles. Scenes
   without cutouts measured the same trace time as before. The cutoff is fixed once the scene is
-  uploaded (`SetMaterial` keeps it); neural texture compression leaves the cutouts' sets alone (the
-  codec drops the colour's alpha); the volumes' moment shadow maps take every triangle as opaque.
+  uploaded (`SetMaterial` keeps it). The volumes' moment shadow maps take every triangle as opaque.
 - **Procedural sets** (`MaterialTextures.cpp`): a height field per material whose slopes give the
   normal map, with colour, roughness and metallic from the same pattern, from integer hashes and
   value noise that repeat with the texture. `MakeBrickTextures` (red bricks in mortar),
@@ -2386,60 +2397,6 @@ the mesh's texture coordinates times `Material::uvScale`.
   `textured` in a white furnace (16 bounces) is within 1.2% of the environment (3.2% dark before the
   mirror of §8.2) and gains nothing. GPU against the CPU reference on `textured`: +0.05%.
   `Integrator_CutoutsLetLightThrough` (a half-transparent panel before an emitting wall).
-
-### 8.16 Neural texture compression
-
-A scene's texture sets may go through neural texture compression (Vaidyanathan et al., *Random-Access
-Neural Compression of Material Textures*, SIGGRAPH 2023) with NVIDIA's LibNTC (RTXNTC 0.10 beta):
-a set's seven channels (colour, the normal's x and y, roughness, metallic) become a few grids of
-4-bit latents and a small MLP (48 -> 64 -> 48 -> 32 -> 16, int8 weights) that decodes a texel from
-them and its position. `cmake/AirThirdParty.cmake` downloads the SDK's prebuilt `libntc.dll` (Windows
-x64) and the library's headers and shaders at the commit that release pins (`AIR_WITH_NTC`, never
-committed); `renderer/NeuralTextures.h` loads the DLL at run time from next to the executable. CUDA
-compresses and decodes through the driver (no toolkit); without the DLL or an NVIDIA GPU the codec
-says why and scenes keep their textures.
-
-- **Modes** (`NeuralTextureOptions`, `aircli --neural-textures off|load|sample[,BPP[,STEPS]]
-  [--ntc-cache DIR]`, the editor's Scene panel and `aireditor --neural-textures`):
-  - **Decode on load**: compressed, then decoded once on CUDA into ordinary textures: the memory on
-    disk / in transit shrinks, the renderer is unchanged.
-  - **Decode on sample**: the GPU keeps only the latents (an RGBA8 2D array: LibNTC's BGRA4 texels
-    widened, which filter the same since x / 15 is exact in 8 bits) and the MLP's constants and
-    weights (`TextureSetData::latents`, `neural`), and the path tracer decodes a texel at every
-    camera-visible hit with LibNTC's own shader code (`libntc/shaders/Inference.hlsli`, int8 dot
-    products). The filter is stochastic (Pharr et al., *Filtering After Shading With Stochastic
-    Texture Filtering*, 2024): the hit picks one texel with a hash of the hit and the frame, the
-    bilinear weights as its probabilities, so one decode replaces four. Deeper vertices, whose
-    footprints are wide, read the set's coarse copy (a quarter of its resolution, box filtered in
-    linear light, `kNeuralTextureCoarseFactor`; what ray cones would choose at most of them), and
-    ReSTIR reads the first surface's material from `PrimaryHit` (§8.7), so a pixel decodes once a
-    frame. The decoder lives in the kernel variants with the neural parts (`PathTracerNeural.hlsl`,
-    `PathTracerGiNeural.hlsl`, `AIR_PT_NEURAL`; also the clear coats' models, §8.17), used while the
-    scene has such sets: compiled into the other kernels its registers cost them 7-10%. The volume and
-    radiance cache kernels read the coarse copy everywhere.
-  - Either way the scene's texels become the decoded ones (with the int8 weights, as the shader
-    decodes), so the CPU reference renders what the GPU does.
-- **Compression** (`NeuralTextureCodec`): `PickLatentShape` for the rate (4 bits per texel asks for
-  3.75), 20000 training steps (about 4 s a set on an RTX 5070 whatever its size; LibNTC's default
-  100000 adds a few dB), the colour learnt in sRGB. Results are cached by content and settings
-  (`<temp>/airender-ntc`). Every channel must belong to a texture of the set's metadata
-  (`AddTexture`, `SetChannels`), else LibNTC learns NaN.
-- **Measured** (`textured`'s three 512 x 512 sets): 2 MiB of RGBA8 each to 113-140 KiB (14-18x), PSNR
-  54-56 dB at 20000 steps (58-63 at 100000; photographed materials reach about 30 dB at 4 bpp). Images
-  accumulated over 2048 frames: decode on load +0.04% against the source textures; decode on sample (the
-  stochastic filter at the first surface, the coarse copy beyond) -0.12% against decode on load, as
-  much as decoding four texels bilinearly at every vertex (the shader's int8 decode against CUDA's);
-  the stochastic filter at every vertex gave -0.28%, shading single texels where bilinear shades their
-  average (normal maps and roughness are not linear in the image). Cost at 1920 x 1080 in real time:
-  `PathTracer.Trace` 3.9 ms with ordinary textures, 7.9 ms decoding on sample (the whole frame 8.4 ->
-  12.4 ms); decoding at every vertex and in every ReSTIR pass took 81 ms. LibNTC's cooperative-vector
-  path (FP8 weights on the matrix units) needs its weights converted on the device by LibNTC with our
-  D3D12 device, not done yet.
-- **Validation**: `aircli ntc-check` decodes every texel of `textured`'s sets with the shader
-  (`NtcCheck.hlsl`, the code the path tracer runs) and compares with CUDA's decode: under 1 / 255 RMS
-  per channel, means within 3e-4. `NeuralTextures_*` (the coarse copy, a scene's latents and its
-  kernels on the Null device, and with LibNTC a codec round trip and the cache), and
-  `Editor_NeuralTexturesReloadTheScene`; on the GPU the debug layer reports no errors.
 
 ### 8.17 Neural shading: clear coats
 
@@ -2484,7 +2441,7 @@ part is evaluated (`Bsdf.hlsli`):
   (`Device::GetBindlessCBV`): every thread reads the same weights.
 - **Kernels**: coats are compiled only into the kernels with the neural parts (`AIR_PT_NEURAL`:
   `PathTracerNeural.hlsl`, `PathTracerGiNeural.hlsl` and `ReSTIR*Neural.hlsl`, used while the scene
-  has coated materials or neural textures); elsewhere a coated material is its base. Compiled into
+  has coated or subsurface materials). Elsewhere a coated material is its base. Compiled into
   every kernel, even unused, the coat cost `cornell_box` 8.0 -> 24.3 ms a frame (the walk's loop inlined
   into ReSTIR's resampling loops: 47x in `ReSTIRDI.Initial`), its approximation alone 8%. The volume and
   radiance cache kernels render coated materials without their coats.
@@ -2591,18 +2548,24 @@ clouds of §8.10 are not walked through by every path: a `cumulus` frame at 1920
 clouds' passes 0.76 ms). `src/CloudMarcher.h` follows Schneider's real-time clouds (SIGGRAPH
 2015-2023): the density is ray marched rather than tracked, empty
 space is skipped whole (the majorant cells of `CloudLookup.hlsli`, which bound the density the way
-a signed distance field bounds voxels), a frame marches a sixteenth of the render's pixels
-and reprojects the rest. Its passes run before `PathTracer.Trace`, into three maps the path tracer
+a signed distance field bounds voxels). The stationary view march runs at a quarter of the render width
+and height. All profiles sample every 2.5 pixels on both axes during camera motion by default.
+`pathtracer.cloudMotionStride` accepts fractional spacing from 2 to 4. A value
+of 3 restores the earlier moving resolution. A value of 4 keeps the quarter
+resolution throughout. A whole-cell scroll carries the depth jitter sequence
+with the projected grid to avoid reassigning the pattern to each ray. Its passes run before
+`PathTracer.Trace`, into three maps the path tracer
 reads with `kFlagCloudMaps` (`CloudMaps.hlsli`):
 
 | Pass | Map | Read by |
 |---|---|---|
+| `Clouds.Light` | Two RGBA8 volumes over one tile of cumulus. Each group writes a 4 x 4 x 4 block of the fine volume and its average in the coarse one. | `Clouds.Sky` and `Clouds.March` |
 | `Clouds.Shadow` | R32F, 512 x 512 over one tile of the clouds (they repeat): the optical depth along the sun from each point of their base up through the layer (steps of at most 25 m), indexed where the drifting base lies; rendered when the scene changes and whenever the wind has moved the detail 16 m over the base | every sun NEE (`CloudSunTransmittance`): below the clouds the transmittance of the point where the sun's ray crosses their base, instead of ratio tracking; within the layer (mountains reaching into it, the air in front of them) 14 fixed samples towards the sun, steps growing by 1.6 from 25 m (`CloudLayerSunDepth`); the marches: how much cloud lies along the sun's line through a step |
 | `Clouds.Sky` | RGBA32F, 128 x 128 over the upper hemisphere (the octahedron's upper half): what the clouds add to and leave of the sky towards each direction, seen from the camera (48 steps, fixed offsets) | rays that leave the scene after a bounce (`EscapeRadiance`): the clouds are kilometres away, so one viewpoint serves the scene |
-| `Clouds.March` | one pixel of every 4 x 4 block of the layer, a different one each frame in a Bayer order (96 steps; the ray, its steps and its samples towards the sun jittered) | `Clouds.Reconstruct` |
-| `Clouds.Reconstruct` | RGBA32F + R32F at the render's size: the marched pixels blended into their history (0.5), the others reprojected along the depth of the clouds' light (and back along the wind's step), read through a Catmull-Rom filter and clamped to the march's 3 x 3 neighbourhood as far as parallax moves it (from a quarter of a pixel, fully from one) | the camera's rays (`AddCloudLayer`): the clouds' light added and what they let through scaling the sample and the denoiser's signals, where the ray found nothing before their front |
+| `Clouds.March` | One ray per 4 x 4 block when stationary. The default budget is 96 lighting samples. Empty probes advance the ray without spending this budget in all cloud profiles. | `Clouds.Reconstruct` |
+| `Clouds.Reconstruct` | RGBA32F + R32F at render size. Reproject the layer at the cloud depth, compensating for wind, with a Catmull-Rom filter. Motion and changes in depth increase the contribution of the current frame. | Camera rays (`AddCloudLayer`) and motion vectors for the denoiser |
 
-- **Light at a step**: the sun's single scattering with the clouds' phase function (§8.10, delta-M
+- **Stratocumulus lighting** uses the sun's single scattering with the clouds' phase function (§8.10, delta-M
   scaled) and an optical depth towards the sun from 8 samples whose steps grow by 1.6 from 20 m (to
   1.4 km), each at a place jittered along its step every frame: at fixed places the far, long steps
   stamped the outlines of the clouds they reached into the light as bands; the
@@ -2615,10 +2578,141 @@ reads with `kFlagCloudMaps` (`CloudMaps.hlsli`):
   whose optical depths towards the sun are tens); the sky's light from 8 directions above and below,
   `0.3 (up (0.3 + 0.7 h) + down (1 - 0.7 h))` at a height h over the heaps' depth (2 km, or the layer's if
   thinner: the columns of congestus are lit as the heaps' tops, and fair-weather clouds keep their light under a
-  taller layer). Each step integrates its light with its own
-  extinction (Hillaire 2016). The air in front dims the clouds' light and adds its own where they hide
-  the sky, as a path's walk sees it.
-- **Matched** to the path traced clouds (`cloudMarch=0`, accumulated, 512 frames) on `cumulus` at 640 x
+  taller layer). Each step integrates its light with its own extinction (Hillaire 2016) and evaluates
+  aerial perspective at its own distance. A thin fringe and a distant bank therefore see different air columns.
+  With up to eight sun samples, intervals of at least two slice heights use mean erosion. The view
+  step grows gradually between 3.6 and 17.5 km and behind accumulated opacity. To reproduce the
+  editor's deck, use `--clouds-stratocumulus --clouds 0.89,840,2690,12,15,0,1.24,0.022` with `aircli render`.
+- **Cumulus lighting** uses the path tracer's base with three extra octaves of erosion in the real-time march.
+  The two light volumes measure 192 x 192 x 48 and 48 x 48 x 12 (x, z, altitude), together
+  6.86 MiB before alignment. Both wrap horizontally and clamp at the lowest and highest
+  texel centres. A change of base texture or sun direction triggers a bake. The volumes
+  follow the base as the wind blows, independent of the view and the moving fine erosion.
+  - `CloudLight.hlsl` bakes the optical depth towards the sun as `1 / (1 + 0.24 tau)`,
+    sky visibility, reflected energy weighted by occupied fraction, and visibility below
+    and to the side. It uses mean erosion and up to 72 steps spaced 72 to 205 m apart
+    at unit scale. A distant bank can shadow a closer one even across a clear gap.
+  - **Learned in-scattering**. With `pathtracer.cloudNeuralLight=1` (default) and
+    `cloudLightSamples=8`, the cumulus and maritime camera march predicts
+    three incident-light weights for sun, upper sky and ground bounce at
+    positive density. A sparse squared-ReLU network uses the base density
+    before and after erosion, cached light and one filtered probe at 20.5/64
+    of the local sun path to predict local mass and diffuse return.
+    The fitted solar projection uses four decay rates (1, 0.5, 0.18 and 0.045).
+    It evaluates the two slower rates of each pair with one float2 exponential
+    and recovers the faster rates by squaring. The ray supplies its angular terms.
+    Two fitted bilinear projections use height
+    and visibility for the upper and lower sky terms. The shader keeps the
+    cached shadow, phase functions, extinction and aerial perspective.
+    Fully distant samples skip the local network and probes. Without a sun
+    only the two ambient terms are needed. All operations use ordinary HLSL.
+    `CloudMarchNeural` and `CloudMarchNeuralDense` specialize the camera kernels
+    for this profile and budget. The general kernels can also evaluate the model.
+    Outside a full-density local optical thickness of 3 to 6.5, at other light
+    budgets or with the switch off, it uses the explicit queries below.
+  - **Experimental camera intervals**. Set `pathtracer.cloudNeuralSegments=1`
+    to try longer camera steps with the learned light model. The default is off.
+    Two extra shader variants cover dense and brick-backed cumulus. They reuse
+    each endpoint in the next interval. Nearby rays use a finer quadratic grid,
+    growing to a 50% spacing increase in the distance. An empty majorant cell closes a
+    nonempty interval at zero density before the skip. The point model runs
+    once at the first moment of a linear density profile. A squared-ReLU
+    8–4–2 network corrects trapezoidal optical depth and the light source
+    independently. The latter correction applies only to the cloud contribution.
+    Each interval still composes front to back with Beer transmittance. The
+    corrections include thin fringes and fade out for long intervals. Two clear endpoints
+    can miss a wisp between them. Check moving edges before choosing this mode.
+    The speedup comes mainly from fewer density and lighting evaluations.
+  - **Interval training**. With the point weights installed, run
+    `py -3 tools/clouds/capture_light.py --camera` then
+    `py -3 tools/clouds/train_camera.py`. Each camera samples a 96 by 64 grid of
+    directions twice, half a step apart. The production traversal records up to
+    32 lit intervals per ray using the wider spacing and scene lighting.
+    Eight midpoint samples supply each target. The loss composes attenuation
+    and light along each prefix and penalizes phase differences for complete
+    pairs. Training oversamples wisps and silhouettes. One camera per profile
+    is held out for validation. Compare `out/cloud-training/rays/CloudSegmentWeights.hlsli`
+    with the shipped weights. The older random-interval baseline remains
+    available with `--segments` and `train_segment.py`.
+    `py -3 tools/clouds/check_overlap.py --segments` checks the lighting budget
+    against the same camera path with a higher step limit.
+  - **Training**. From the repository root with Release `aircli` and the DXIL
+    shaders built, run `py -3 tools/clouds/capture_light.py`, then
+    `py -3 tools/clouds/train_light.py` (NumPy). An isolated copy of the shaders
+    exports samples of the eight-interval local sun integral and the four diffuse
+    taps. This is distillation of the real-time light model. Training reserves
+    part of each batch for maritime clouds and emphasizes translucent fringes.
+    The 12–4–3–2 network keeps the 22 largest first-layer weights in normalized
+    coordinates halfway through the initial fit, then the seven largest weights
+    of the second layer at three quarters. The generated shader omits all
+    masked weights. This leaves 22 + 7 + 6 multiply-adds in the local network,
+    excluding biases, activation functions and the three lighting projections.
+    The trainer fits the three projections, then fine-tunes the local network
+    on solar radiance with the mask fixed. A separate scene for each profile
+    tests the ambient response, near and distant light, frontal illumination,
+    the silver lining and the transition to the cache.
+    Compare `out/cloud-training/CloudLocalLight.hlsli` with the file
+    under `src/features/pathtracer/shaders` before updating the shipped weights.
+    For a maritime capture, `aircli render` accepts `--clouds-maritime` and an
+    optional scale and extinction after towering in `--clouds`.
+  - The explicit path in `CloudMarch.hlsli` samples quadratic intervals over the first 250 m towards the sun
+    at unit scale, then reads the remaining optical depth at that endpoint. With at least
+    five intervals the first reuses the view density. The default budget of eight uses
+    five intervals away from the sun, increasing to eight near the forward peak to
+    preserve bright rims. In the five-interval case the four remaining intervals are
+    integrated in pairs, weighting each query by the combined length of its pair.
+    The sun path reaches the same cache location at every budget.
+    The remaining samples blend moving detail into mean erosion over 18.75 m, saving
+    repeated flow evaluations. With nine to twelve intervals the march evaluates moving detail directly
+    out to 37.5 m. The view and light steps use independent offsets.
+    The shadow map omits the three finest octaves and stops at optical depth 12 for cumulus.
+    Three exponential terms
+    approximate successive scatterings. The coarse volume supplies reflected light at
+    two radii. The upper and lower visibility modulate the sky fill. At budgets
+    up to eight, the cached sky visibility suffices and the last sample absorbs
+    the remaining weight once transmission falls below 1.8%. Larger budgets
+    also check local visibility 75 and 250 m above the sample. Accumulated
+    paths with `cloudMarch=0` still sample the droplet phase function directly.
+  - **Skipping empty cells**. At scene bake time `BuildGpuCloudVolume` computes a
+    Chebyshev distance to occupied cells separately for each altitude row of the
+    cumulus and maritime grids. Its eight-neighbour flood wraps in x and z.
+    An empty cell at distance `d` stores `-(d - 1)` in the existing
+    majorant slot. The real-time DDA can advance through that clear square up to
+    the next altitude boundary or the end of the ray. The dense camera kernel
+    reserves jumps for radii above five cells to limit divergence around silhouettes.
+    Other paths read empty entries as zero. The CPU reference keeps the original grid.
+  - **GPU base storage**. The renderer uses the device's memory pressure at bake
+    time to choose a dense R8 texture below 70% of the video memory budget
+    (or with an unknown budget), and a sparse brick atlas at or above 70%.
+    Set `AIR_CLOUD_STORAGE=dense` or `AIR_CLOUD_STORAGE=sparse` before
+    launch to compare them. Both support the same empty-space jumps. The atlas
+    stores 8 x 8 x 8 interpolation cells in 9 x 9 x 9 texels, including the far
+    faces, edges and corner even across the horizontal tile seam. A page index of
+    zero means the entire footprint was empty. The table follows the majorants
+    in the same buffer. The packing step falls back to dense storage if the atlas
+    and table together would be larger or the atlas exceeds the 3D depth limit.
+    The CPU still creates a dense volume while baking. Sparse storage saves GPU
+    memory at the cost of a dependent page lookup for each base sample.
+  - **Empty space and solid cores**. The view march skips cells with zero majorant (§8.10).
+    Within a mixed cell the baked base bounds the density before flow. Zero stays empty,
+    and a core that stays saturated under maximum erosion needs no detail samples.
+    Elsewhere the march samples the more heavily weighted flow phase first. If its weight
+    is `w` and its value is `d`, the blended detail lies in `[w*d, w*d + 1-w]`. When both
+    ends yield zero or both yield one, the other phase and its detail reads are
+    unnecessary. Only positive densities count towards the lighting budget
+    in both the camera and sky marches. An eroded foreground cell can need many
+    probes before the ray reaches a distant bank. The finite layer interval and
+    positive step lengths bound this work. Both sides of each altitude boundary
+    use the same integer face index to prevent a second crossing on shallow rays.
+    Run `py -3 tools/clouds/check_overlap.py` with the Release CLI and DXIL built
+    to compare the default 96-sample march against 512 samples at a fixed wind
+    time where the foreground previously hid the bank behind it. Add `--stratocumulus`
+    for the deck or `--segments` for the learned cumulus march.
+  - Indirect rays see a world-space hemisphere. For cumulus it uses mean erosion and cached
+    sun visibility. Rotation alone needs no new map. It refreshes on lighting or shadow changes,
+    a reset, a change in sky sampling settings or sufficient travel relative to either layer
+    (1 to 4 m for cumulus, 6 m for cirrus). The camera view is still marched every frame.
+- **Original calibration** against the path traced clouds (`cloudMarch=0`, accumulated, 512 frames) on `cumulus` at 640 x
   360, the march accumulated with `cloudMarch=2`, over the clouds' pixels of three views: the scene's
   camera, one looking up towards the sun (`--camera 0,2,0,0,2200,-4000,75`) and the same with the sun
   behind it (`--sun 38,-30`). The clouds' mean +3.5%, +1.3%, -1.0%; their darkest quarter of pixels
@@ -2735,7 +2829,11 @@ reads with `kFlagCloudMaps` (`CloudMaps.hlsli`):
   still bound the density and the paths' walks see the same clouds. The shadow map is rendered again
   every 32nd of the period. Against the march accumulated at the same clock the real-time layer's
   error is 0.00090 at 1/60 s a frame (0.00085 without the flow). The editor drives the clouds' clock
-  with its frames' wall time (`cloudWindStep` each frame) times a time-lapse factor. The clouds'
+  with its frames' wall time (`cloudWindStep` each frame) times a time-lapse factor. The scene editor
+  starts at 2x. Under Scene > Clouds, Time-lapse controls both drift and flow,
+  and zero pauses them. Scene > Weather applies sky and cloud presets. Cloud layer changes just
+  the lower profile or selects cirrus alone. Scene default restores the initial sky and clouds.
+  The clouds'
   passes at 1920 x 1080: 1.17 ms (sky map 0.42, march 0.52, reconstruction 0.23).
 - **Wind** (`CloudData::windX` / `Z`, from `Clouds::windSpeed` and `windHeading`, 12 m/s by
   default): real-time frames advance the clouds' clock, `pathtracer.cloudTime` (seconds), by
@@ -2752,10 +2850,9 @@ reads with `kFlagCloudMaps` (`CloudMaps.hlsli`):
   that (without the cirrus); its gradients match the reference's. Blending fresh pixels at 0.25 instead of 0.5 lost to it
   in all three (0.00097, 0.00100, 0.00152), and the history read bilinearly lost a little sharpness
   in a strong wind.
-- A yawing camera (0.5 degrees a frame) shows no trails. What a moving camera brings in at the edges
-  has no history to follow back: `Clouds.Reconstruct` marches those pixels at once (upsampled from
-  the sparse march they showed as streaks along the edge for 16 frames); yawing a degree a frame it
-  takes 0.31 ms instead of 0.10.
+- When a cloud sample projects outside the previous view, `Clouds.Reconstruct` uses the current
+  filtered march directly. The pass reads the current rays and optional history and needs no
+  additional sun or density samples at the screen edges.
 - Not done: the clouds in the real-time volumes' shadow maps (with `volumeMarch` the paths walk
   through the clouds); the sky map's parallax for points far from the camera; the march ignores the geometry
   reaching into the layer (mountains): a cloud around a peak lies in front of it or behind it whole, by its light's
@@ -5602,7 +5699,12 @@ defaults leave it off: tests, golden snapshots and the reference comparisons rel
   8 edge rays take it, puts the two shifts on a line through the unit square: one ray then samples a spiral over the
   disc whose mean direction lies an eighth of the disc's radius off its centre, and a rim segment of the disc was
   sampled from never to 1.7 times its share by its side; penumbrae came out shifted and lopsided.
-- **Over frames**: last frame's visibility is read where the pixel's point was, through Catmull-Rom's 4 x 4 taps where
+- **Over frames**. At rest the history is read at the same texel. A settled open
+  receiver with a matching ray can update just its count and light. On a moving receiver the surviving
+  bilinear coverage limits the inherited weight at disocclusions. Each nearby ray
+  tests its own motion vector. Coherent changes on the ground under moving casters
+  can reset an obsolete history.
+  During motion last frame's visibility is read through Catmull-Rom's 4 x 4 taps where
   all of them hold the same surface (the point's depth in that view, the normal; clamped to the 2 x 2 around it), else
   through those of the bilinear 2 x 2 that do, and takes this frame's rays with weight 1 / n, up to
   `hybridShadowHistory` (32) frames, 8 while the surface moves across the screen (more than 0.1 pixel a frame). A
@@ -6400,7 +6502,11 @@ slots, CLAS, BLAS, draw list and TLAS shared with the terrain), `OceanScene.*` (
 - **Spectrum** (`OceanSpectrum`): fetch-limited JONSWAP (the peak frequency and Phillips' alpha from the wind and the
   fetch, gamma 3.3), times the directional spreading cos^2s((theta - heading) / 2) normalised over theta (Mitsuyasu's
   s, peaking at the spectrum's peak, Hasselmann's beyond), the TMA depth factor for a finite depth, and a swell: a
-  narrow JONSWAP of its own height, period, heading and spread. Dispersion with depth and capillarity,
+  narrow JONSWAP of its own height, period, heading and spread. Above 1.25 times the wind peak frequency, the
+  background distribution blends into two normalized oblique lobes at ±37 degrees. Their weight tapers in the
+  shortest waves. The angle and blend approximate the [observed directional split](https://agupubs.onlinelibrary.wiley.com/doi/full/10.1029/2009JC005495).
+  This redistribution is baked into the mode amplitudes and preserves the integrated energy of each frequency
+  band and the separate swell (`Ocean_CrossingWindWavesConserveEachBand`). Dispersion with depth and capillarity,
   w^2 = (g k + sigma / rho k^3) tanh(k d), its frequencies rounded to multiples of 2 pi / 4096 s so that a phase is
   frac(n frac(t / 4096)) and time never loses precision (`TimeParts`; the sea repeats after 68 minutes).
   `Ocean_SpectrumFollowsItsFormulas` and `Ocean_SpreadingIntegratesToOneAboutItsHeading` check both against their
@@ -6418,8 +6524,9 @@ slots, CLAS, BLAS, draw list and TLAS shared with the terrain), `OceanScene.*` (
   each cascade's steepest share of the sea: Monahan's whitecap coverage at the wind's speed, split among the cascades
   by how much of their bands is longer than 1 m, as shorter waves break without air, so that the last, under 0.62 m,
   makes none; at `foamRate` per second for each of the cascade's spreads of the Jacobian below it, fading over
-  `foamLifetime`, 2 s: whitecaps then cover the share of the sea observed at 7 to 12 m/s within a factor of 1.4,
-  `Ocean_WhitecapsCoverTheShareTheWindBreaks`), `Ocean.Mips` (box mips
+  `foamLifetime`, 2 s). Thin residual foam drains faster on an expanding face. The threshold allows for the
+  area occupied by old foam as the wind picks up. `Ocean_WhitecapsCoverTheShareTheWindBreaks` checks the
+  simulated foam fields at 7, 9, 10.5 and 12 m/s against the empirical coverage curve. `Ocean.Mips` (box mips
   of every field). Textures: a slice a cascade, every mip: the displacement (two, this frame's and the last's: the
   motion), the derivatives, the shading (the slopes' moments, the foam). The CPU twin (`Ocean::Evaluate`, `StepFoam`)
   does the same arithmetic in the same order: `aircli ocean-check` compares every texel of every mip of every cascade,
@@ -6427,8 +6534,34 @@ slots, CLAS, BLAS, draw list and TLAS shared with the terrain), `OceanScene.*` (
   checks the FFT against a direct transform, `Ocean_FieldsAreTheSumOfTheirWaves` the fields against the sum of their
   waves).
   `Ocean::DisplacementAt`, `HeightAt` and `NormalAt` answer at any world point (doubles), for tests and placement.
-- **The surface** (`OceanSurface`, a `QuadtreeField`): a quadtree of 24 levels over nodes of 8 x 8 quads of 0.25 m,
-  33 500 km a side: the cut reaches every horizon and never meets its edge. The cut is the terrain's, generalised
+- **Hull interaction** is local to scenes with `firstMoverWake`. `Ocean.Wake` updates two pairs of
+  alternating 384 × 384 RGBA16F textures. The reference hull uses a 48 m square patch. Its centre follows
+  the hull in whole cells, leaving the previous water in place through turns and render-origin shifts.
+  A staggered wave step uses a filtered pressure gradient so long waves travel faster than short ones.
+  The two separable tent filters (radii three and seven cells) run in the same dispatch as the wave
+  step. A 16 × 16 group loads a 32 × 32 tile including the pressure and filter halos. The weighted
+  response stays between 0.095 and 1, preserving the long-wave Courant limit. This approximates
+  dispersion over the hull's wake scales. It is independent of the offshore spectrum. Each cell stores
+  two face velocities, scaled surface height and foam concentration. A second field stores parcel
+  displacement, entrained air and the previous frame's surface lift. Pitch, heel and side slip load the
+  immersed side. The propellers introduce separate jets, while the float profile introduces pressure
+  and foam at its waterlines. Converging convex crests spill foam. The flow carries turbulent
+  momentum locally and the wind moves the film as it drains. A sponge layer absorbs outgoing waves. `Ocean.WakeBake`
+  builds one periodic 512 × 512 RGBA8 tile of rolls and holes on first contact (5.5 MiB total with the
+  fields). The material stretches this film with the flow and shades the shorter-lived cloud of
+  bubbles through its openings. The mesh and its motion vectors include up to 1/3 m of local lift.
+  The caller supplies hull motion through `Scene::SetMoverTransform`; the wake pass does not drive buoyancy.
+  Airborne spray requires separate emitters submitted to [GPU particles](gpu-particles.md).
+  Pausing preserves the patch. A tow, change of emitter
+  or step longer than 125 ms clears it. Once the trail drains the pass sleeps.
+  Run `air_tests Ocean_Wake` for the shared wave step, decay, contact tracking and idle-pass checks,
+  including render-graph validation on the Null backend. These tests do not capture or time a moving hull.
+- **The surface** (`OceanSurface`, a `QuadtreeField`) uses a quadtree of 24 levels over nodes of 8 x 8 quads.
+  The default finest pitch is 6.25 cm and the root spans 8 389 km. The CPU selects the cut, stitches its edges
+  and submits vertex jobs. The GPU displaces the vertices and builds the cluster acceleration structures.
+  A nearby wake adds a projected error estimate capped at 4 cm, including when the wind spectrum is flat.
+  This contribution fades during the last second of the wake and between one and two patch widths from the
+  patch centre. The vertex and cluster pools keep their original capacities. The cut is the terrain's, generalised
   (`QuadtreeCut`, `TerrainCut` now an alias): the coarsest nodes whose error the camera cannot see (the RMS
   displacement of the waves too short for the node's spacing: monotone up the tree), restricted, stitched with the
   same 16 templates; its split nodes kept as a set beyond 13 levels, so that a cut costs what it holds. Levels past
@@ -7045,11 +7178,14 @@ A `renderer::Fluid` (`Fog::fluids`; `aircli render --fluid X,Y,Z,SX,SY,SZ[,RESOL
 simulation moves (`FluidScene`, `FluidStep.hlsl`): a collocated grid of `resolution` cells along its longest side
 (cubic cells), velocity, density and heat, stepped by stable fluids: semi-Lagrangian advection (trilinear), buoyancy
 (`buoyancy` per unit of heat, `weight` per unit of density downwards: cold fog sinks and pools), drag towards the
-scene's wind (`windDrag`), the sources' density, heat and push, the dynamics' bodies (`bodies`: the walker's feet and
-thrown balls, §8.28, from `kDynamicsColliders`, push the flow at their velocity; the walker's feet, a few centimetres
-and smaller than a cell, stand for its legs there: a capsule from the foot up 0.85 m, 0.12 m thick, that moves with it),
-vorticity confinement (`vorticity`),
-then a pressure projection (Jacobi, 24 iterations) that makes the flow free of divergence. The floor and the cells under
+scene's wind (`windDrag`), the sources' density, heat and push. With `bodies` enabled, the dynamics'
+colliders (§8.28) sweep out the part of the path belonging to each substep using their end velocities.
+Each foot drives a vertical capsule 0.85 m tall with a radius of at least 0.12 m. Moving bodies
+displace mist and entrain air, while resting bodies resist the flow. A positive `vorticity` enables
+curl and confinement. The pressure projection uses six red-black SOR sweeps with a warm start.
+Each dispatch updates one colour in place and reads the opposite colour. The divergence pass
+computes the wall-adjusted diagonal once. The last advection writes the fog density directly.
+The floor and the cells under
 the terrain (its heights, `Terrain::HeightAt`, sampled once per column) are walls; the sides and the top are open, the
 air coming in clean at the wind's velocity. `initialDensity` fills a layer over the ground at the start (a third of the
 box deep on average, at most 1.2 m, its top rolling over patches some 8 m across and its density varying over 3 m: a
@@ -7062,10 +7198,95 @@ restarts (a still fluid accumulates). The fluids' passes (`Fluid.*`) run before 
 from the next step. `fog_fluid`: a layer of ground fog in terrain_snow's valley at dawn, carried by a breeze, steam
 rising from a warm spring by the path (a source with heat: it rises, cools and bends over in the breeze), the camera
 looking across the path into the low sun; `--walker-path 94.34,29.83,2.06,101.38,29.83,5.86,1.4,10` walks through it.
-Cost (96 x 32 x 96 cells, 1600 x 900 at 0.667): a step some 0.36 ms on the GPU, most of it the 24 pressure
-iterations.
+Use `--profile` to measure the sum of the `Fluid.*` scopes separately from fog lighting.
 
 ---
+
+### 8.40 Animated figures
+
+A glTF import can append skeletons, clips, skins and figures to a scene. Each figure occupies one
+contiguous range of movers. Each part has a material and its own instance ID. Its mesh stores the rest
+vertices, a shared index buffer and four packed joint indices and weights per vertex. Only the deformed
+copies receive acceleration structures. The reference path uses `PoseFigures` on a copy to turn the
+selected instant into ordinary geometry. Multiple levels of detail still use this fixed CPU path.
+
+The game sets an absolute clip time with `Scene::SetFigureTime`, or passes the output of
+`ModelTransforms` to `Scene::SetFigurePose` after blending, constraints and IK. The matrices are
+copied and are in model space, before the inverse bind. Supply the figure's first mover transform in
+scene coordinates to carry all parts and attachments. Setting time again returns control to the clip.
+For authored root motion the clip displacement is measured from the spawn transform. A game moving the
+root through physics removes the exported travel from its pose. Keep hip sway. Only the last supplied
+pose before a frame enters the motion history.
+
+`FigureScene` seeds the first TLAS from the CPU twin, so simulation rays have a valid surface before
+the first frame graph. It evaluates changed rigs in independent task-system jobs. Each skin combines
+the model matrices with its inverse binds. Four-weight linear blending matches the glTF reference and
+handles nonuniform scale. Normals use the shared cofactor transform. The vertex layout carries position,
+normal and UV. Surface shading derives its tangent frame from triangle edges and UVs at the hit.
+
+1. After simulation rays have read the old TLAS, `Figures.Skin` reads the rest mesh, packed weights
+   and two palettes from frame upload memory. It writes the current vertices and previous local
+   positions. One thread owns one vertex. The first upload starts from the initial pose.
+2. `Figures.Blas` makes both buffers readable, refits or rebuilds the per-part BLAS in ascending
+   scratch ranges and publishes the TLAS token. The D3D12 batch uses one global UAV barrier at each
+   end. The refit decision uses the largest joint displacement since the last build. Nearby figures
+   get the rebuild budget first. Scene settings default to a quarter of the largest part's extent and
+   60,000 triangles per frame. The regular mover TLAS pass includes the new bounds.
+3. Both primary paths read the same vertex descriptor. Rest-pose meshlet bounds cannot cull an animated
+   limb. At a moving hit, the triangle ID and barycentric coordinates address the same point in the
+   previous positions. The previous rigid transform then puts the point in the rebased scene. A skinned
+   instance uses the spare fourth component of the first normal row for the numeric descriptor index.
+   The first still upload writes -1 so the rigid path takes over. The instance layout stays 160 bytes.
+4. Motion invalidates static accumulation via `motionVersion`. Stable instance IDs, `version` and
+   `geometryVersion` preserve temporal reuse. Probe GI omits these instances from its static voxel
+   input. Frame depth still sees them. `GetFigureStats` reports pose work, geometry counts and allocations.
+   Scenes with no figures create no figure buffers and record neither pass.
+
+### 8.41 Thin glass in the hybrid frame
+
+A single surface describes the whole sheet. The constant transmission extension from a glTF without
+positive volume thickness becomes a thin sheet. The temporary CPU and GPU tag uses a negative water
+index on a material outside water. The first absorption component holds fractional coverage. Call
+`SetThinGlass` to validate this combination. With single-interface Fresnel reflectance R and one-way
+linear RGB filter A, `PaneOptics.hlsli` sums the slab's internal round trips per channel,
+
+    T = (1-R)^2 A / (1-R^2 A^2)
+    F = R (1 + A T)
+
+The CPU reference and the accumulated plain kernels select one of the two directions and filter
+sampled light through successive sheets. They also handle partial coverage. The transmission direction
+stays straight. The normal of a single surface cannot describe the separation of the two interfaces.
+The material roughness is carried in the guides. The current lobe has no frosted spread.
+
+In a lit hybrid indirect frame with guides, a full non-cutout sheet in an ordinary mesh has its own
+instance mask. The primary raster skips it and the opaque path excludes this mask, so the real receiver
+owns the initial visibility, history, lighting and camera motion. The raster's instance and meshlet
+caches are invalidated together when entering or leaving this mode. A sheet can move or deform. Edits
+that switch a material into or out of the mask require rebuilding the scene. The dynamics query sees
+fixed panes and steps past movable ones. Clustered assets do not yet classify individual pane triangles.
+
+The sun term uses a filtered ray at disc centre alongside ordinary blocker visibility over the disc.
+Direct emitter samples, GI hits, continuations and cache lookups carry a filter on the segment from their
+receiver. Incident light in the shared cache stays at the hit. Applying the receiver filter before storing
+that light would darken it even when read from the same side of the glass. Reuse can shift a ray across a
+pane edge without recomputing its tint. The street uses the hybrid single-emitter pass to filter direct
+samples. Optional ReSTIR DI does not recompute coloured transmission for reused lights.
+
+`PathTracer.GlassLayer` runs after `HybridCompose`, before fog and reconstruction. The same jittered ray
+as the primary raster searches up to the opaque view depth. It multiplies the transmittances of up to
+four sheets, and adds one front reflection. A miss uses the environment. A hit estimates direct sunlight,
+emission and diffuse sky. It omits subsequent reflected paths, inter-sheet reflections, and rough spread.
+The pass reads and modifies only its own pixel. Albedos, lobe signals and the emission guide carry
+the transmission. Where reflection has greater optical weight, guides move to the front sheet, including
+its previous rigid or skinned position. This decision is independent of radiance noise.
+For diagnostics without display transforms use `pathtracer.glassView` 1 for T, 2 for the guide layer
+(green behind, red front), or 3 for the original view depth in metres. Areas outside the pane are zero.
+
+The thin-glass tests in [IntegratorTests.cpp](../src/features/pathtracer/tests/IntegratorTests.cpp)
+check energy conservation and transmission against the shared BSDF. The fixtures in
+[SceneFilesTests.cpp](../tests/SceneFilesTests.cpp) check geometry and moving panes, and
+`Hybrid_GlassOnlyOverTheLitFrameHeadless` checks the Null-backend pass chain. These checks
+do not provide a rendered motion sequence or GPU performance measurements.
 
 ## 9. Editor
 
@@ -7111,28 +7332,93 @@ the network kernels run in float32. `pixtool attach` refuses such a process (it 
 processes it launched); `pixtool open-capture X.wpix save-event-list events.csv` reads a capture.
 Use a Release editor (no debug layer by default) for captures.
 
-### 9.1 Shader hot reload
+### 9.1 Shader compilation, packaging and live editing
 
-Saving an `.hlsl`/`.hlsli` (or a header it includes) in a running editor recompiles the shaders
-that use it and shows the result within about 100 ms:
+CMake writes the configured renderer and feature shader roots, include paths and compiler
+profiles to `<build>/shaders/manifest.json`. With Python 3.9 or newer, the build, editor,
+validation and packaging share recursive discovery in `tools/shader_registry.py`. New files
+under `src/renderer/shaders` or `src/features/<configured feature>/shaders` need no list
+edit or reconfiguration. Configure again for a new feature, toolchain or build flags.
+The compiler-only fallback uses CMake discovery at build time and a fixed list at runtime.
 
-- CMake writes `<build>/shaders/manifest.json` at configure time: the dxc path and, per output,
-  the exact command line of the build and the files it depends on (`cmake/AirShaders.cmake`).
-- `renderer::ShaderHotReload` checks those files' times every 250 ms, waits until they have been
-  quiet for 150 ms (editors save in steps), and compiles the changed shaders on a worker thread
-  into temporary files. Outputs are replaced only if every one compiled; otherwise the previous
-  shaders keep running.
-- The editor then recreates its FrameRunner (parameters are kept), so every feature reloads its
-  pipelines. Compiler errors go to the Log one line each, and a red banner stays on the viewport
-  until a compile succeeds. Ctrl+R or Render > Recompile all forces a full recompile.
-- `*Shared.h` headers are compiled into C++ too: changing a struct layout still needs a rebuild,
-  which the log points out.
-- New shader files need a CMake reconfigure (the manifest lists the files that existed then).
+- Use one entry per `.hlsl` and put shared code in `.hlsli`. Names must be unique per
+  feature and stage, even in different subdirectories. The output key stays
+  `<feature>/<stem>.<stage>.dxil`. Compute, mesh and ray tracing library targets are
+  inferred from `[numthreads]`, `[outputtopology]` and `[shader]`. Specify an explicit
+  target such as `// air-shader-target: ps_6_6` for a pixel, vertex or amplification
+  stage, an entry hidden in an include, or another shader model. Non-library entries
+  use `Main`. Use separate source wrappers for explicit permutations. Compiler features
+  and configured backends determine which outputs are built.
+- A new file registers a loadable shader. Its pass still supplies resources and dispatch
+  or draw calls. Moving, renaming or removing a file revises the inventory on successful
+  compilation. Only owned outputs are retired. A failed batch leaves the old catalog and
+  bytecode in place. A removal by itself leaves already created GPU objects alive.
+- The build checks all outputs in the feature even when file times have been preserved.
+  The local store at `<build>/shader-cache/v1` tracks DXC and library contents, arguments,
+  source, backend, include search layout and the contents of actual preprocessor dependencies.
+  On an input miss, a second lookup checks the expanded HLSL before running the optimizer.
+  Reverting to an earlier input can restore bytecode directly. Up to eight input records
+  per recipe are retained. Checksums detect damaged objects. Each recipe has a process lock.
+  Publication rechecks inputs under a separate lock and replaces only changed files.
+- With shader hot reload enabled, a background startup check catches edits made while closed.
+  Background scans check times every 250 ms and content every two seconds. Saving a source
+  queues a cache check after 150 ms of quiet. The current output remains active on a compiler
+  error. A successful bytecode change recreates the frame runner with its current parameters.
+  Persistent scene kernels also check for changed bytecode, including terrain baking, ocean
+  depth and skinning. Changing a shared C++ structure still needs a host rebuild.
+  Ctrl+R and Render > Recompile all in the editor force DXC. A no-op build keeps the runner.
+- `python tools/air.py shaders [filter]` uses the shared store with a separate output tree
+  at `<build>/shader-check`. To update the runtime shader files, build the feature's
+  `air_feature_<name>_shaders` target or prepare all shaders as below.
 
-`python3 tools/air.py shaders [filter]` compiles every shader from the same manifest into
-`<build>/shader-check/`, a quick HLSL check that needs no C++ build and leaves a running editor's
-shaders alone. (It does not write `<build>/shaders`: after editing shaders outside the editor, build
-the feature's `air_feature_<name>_shaders` target.)
+To package shaders for an installed engine application, run
+`python tools/prepare_shaders.py --build build --output build/installed/shaders --jobs 4`.
+This validates all configured variants and writes `build/installed/shaders/shaders.airpack`.
+The sorted index maps each key to a compressed byte range. Identical outputs share one
+range. Every entry is decoded and compared before publication. Install only the resulting
+`shaders` folder next to the executable. A pack-only folder needs no source tree, development
+manifest, Python or DXC. Explicit `--shaders DIR` wins over the folder next to the executable.
+In a mixed directory a loose file overrides its packed entry. Use the development tree
+for live editing. The packer requires a separate clean destination.
+
+For local D3D12 preparation, add `--prewarm all` to that command after
+building the Release editor. The tool runs windowless processes, by default in eight batches
+for all or compute. `--batch 3 --batches 8` runs one partition of the same inventory.
+Each successful process saves its new entries on device shutdown. Select `--batches 1` for
+a single process. The standalone editor also accepts `--prewarm-pipelines` with a preset or
+one compute/library key, e.g. `pathtracer/PathTracerWaterDefer.lib.dxil`. Use
+`--warmup-batch 3 8` for one partition.
+
+- The all preset covers the configured compute shaders and graphics recipes,
+  startup ray tracing, deferred and reference water,
+  volume and neural-material variants. The individual presets are `compute`, `graphics`,
+  `raytracing` and `nrd`. The last prepares both denoisers using the feature itself, also
+  included in all when configured. Unsupported hardware features are reported separately.
+- D3D12 applications automatically record successful file-backed compute,
+  graphics (including mesh) and ray tracing layouts, even on cache hits. The recorder
+  merges pending entries every ten seconds and at clean exit into
+  `%LOCALAPPDATA%/Airender/PSO/observed.airrecipes`. Override with `AIR_PSO_CACHE_DIR`
+  or `--recipes FILE`, or use `--no-pso-capture`. Entries contain the asset keys, entry
+  points and render state. Debug labels and bytecode changes do not create new identities.
+  Embedded shaders without asset keys still use their feature-specific preparation.
+- `python tools/prepare_shaders.py --prewarm collected` replays the recorded layouts
+  against the newly verified shader pack. A specific `--recipes FILE` can also be supplied.
+  The editor accepts `--prewarm-pipelines collected` directly. Missing assets are skipped
+  and reported. Offline runs do not record themselves. The other presets incorporate
+  applicable recorded layouts into their built-in coverage. Counts are requests and can
+  overlap the built-in graphics passes. Use the device counters to distinguish memory
+  hits from disk hits. Unseen custom graphics layouts and ray tracing exports require
+  one successful creation in an application before replay.
+- Graphics and compute states use the driver pipeline library, including the denoiser's
+  custom compute root signatures. The file in
+  `%LOCALAPPDATA%/Airender/PSO` is adapter, driver, SDK and root-signature specific. This
+  data stays on the machine. Set `AIR_PSO_CACHE_DIR` to isolate a test, or
+  `AIR_PSO_CACHE=0` to bypass the engine cache. An incompatible or damaged library falls
+  back to normal creation. Inspect the `PSOCache` counters for actual disk reuse and writes.
+- Ray tracing state objects can be reused across runner rebuilds on the same device.
+  The pipeline library cannot serialize them. Across launches only the driver's own
+  shader cache can help. A new driver or changed library may still make creation expensive.
+  Runtime-only third-party states are populated on use.
 
 Shader debug information (`-DAIR_SHADER_DEBUG=pdb`, the default): every shader is compiled with `-Zi
 -Qstrip_debug -Fd <build>/shaders/pdb/`, its debug information and sources (with every header it

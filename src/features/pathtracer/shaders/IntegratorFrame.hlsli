@@ -20,7 +20,8 @@ IntegratorParams FrameIntegratorParams(FrameData f)
     params.fogDrift = f.fogDrift;
     params.textureSets = f.textureSets;
     gTextureSets = f.textureSets;
-    params.textureSeed = f.frameIndex;
+    gSceneMask = SceneRayMask(f.flags);
+    params.coatFrameSeed = f.frameIndex;
     params.coatModel = f.coatModel;
     params.subsurfaceModel = f.subsurfaceModel;
     gNeuralCoat = f.neuralCoat;

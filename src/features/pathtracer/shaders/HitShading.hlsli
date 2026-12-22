@@ -33,6 +33,7 @@
 #define AIR_PT_HIT_SHADING_HLSLI
 
 #include "WorldCache.hlsli"
+#include "GlassRays.hlsli"
 
 AIR_CONST uint kHitEmission = 1u; // add the hit's own emission
 AIR_CONST uint kHitDeep = 2u;     // continue from every hit, read the cache at the continuation's hit
@@ -133,6 +134,7 @@ HitLight HitDirectLight(IntegratorParams params, Surface s, Frame frame, float3 
             {
                 float3 arriving =
                     light.radiance * (LightTransmittance(params, light, rayOrigin, wi, dist, seed) / lightPdf);
+                arriving *= PaneFilter(params.flags, rayOrigin, wi, dist);
                 BsdfEval e = EvaluateSurfaceBsdf(s.material, woLocal, ngLocal, wiLocal);
                 float weight = PowerHeuristic(lightPdf, continued * wiLocal.z * kInvPi);
                 h.reflected += e.fCos * arriving * weight;
@@ -158,6 +160,7 @@ HitLight HitDirectLight(IntegratorParams params, Surface s, Frame frame, float3 
                 float transmittance = visible * CloudSunTransmittance(params, sunOrigin, wi, seed);
                 transmittance *= SunTransmittance(params, sunOrigin, wi, seed);
                 float3 arriving = params.sky.sunRadiance * (transmittance / sunPdf);
+                arriving *= PaneFilter(params.flags, sunOrigin, wi, 1e30f);
                 if (through)
                 {
                     float mu = abs(dot(wi, s.shadingNormal));
@@ -226,16 +229,17 @@ HitContinuation TraceContinuation(IntegratorParams params, IndirectFrame q, floa
     c.beyond = float3(0.0f, 0.0f, 0.0f);
     c.emitted = float3(0.0f, 0.0f, 0.0f);
     HitInfo hit = TraceClosest(origin, direction, 2u);
+    float3 pass = PaneFilter(params.flags, origin, direction, hit.hit ? hit.t : 1e30f);
     bool cloudMaps = (params.flags & kFlagCloudMaps) != 0u;
     if (!hit.hit || (params.clouds.enabled != 0u && origin.y > params.clouds.bottom && !cloudMaps))
     {
         Escape escape = EscapeRadiance(params, origin, direction, hit.hit ? hit.t : 1e30f, false, seed);
         if (!hit.hit || !escape.surface)
         {
-            c.beyond = escape.rest;
+            c.beyond = escape.rest * pass;
             if (HasSun(params.sky) && (params.flags & (kFlagNoNee | kFlagFurnace)) == 0u)
             {
-                c.emitted = escape.sun * PowerHeuristic(pdf, 1.0f / SunSolidAngle(params.sky));
+                c.emitted = pass * escape.sun * PowerHeuristic(pdf, 1.0f / SunSolidAngle(params.sky));
             }
             return c;
         }
@@ -251,9 +255,9 @@ HitContinuation TraceContinuation(IntegratorParams params, IndirectFrame q, floa
             float pmf = 1u < params.lightTreeBounces ? LightTreePmf(s.lightIndex, x2, n2) : light.probability;
             weight = PowerHeuristic(pdf, LightPdf(pmf, light.area, hit.t, dot(-direction, s.geometricNormal)));
         }
-        c.emitted = s.emission * weight;
+        c.emitted = pass * s.emission * weight;
     }
-    c.beyond = CachedReflection(q, s, direction, eye, seed);
+    c.beyond = pass * CachedReflection(q, s, direction, eye, seed);
     return c;
 }
 
@@ -268,13 +272,14 @@ HitShade ShadeHit(IntegratorParams params, IndirectFrame q, float3 eye, float ex
     r.distance = kMissReflectionDistance;
     r.continueSlot = kInvalidIndex;
     HitInfo hit = TraceClosest(origin, direction, 1u);
+    float3 pass = PaneFilter(params.flags, origin, direction, hit.hit ? hit.t : 1e30f);
     bool cloudMaps = (params.flags & kFlagCloudMaps) != 0u;
     if (!hit.hit || (params.clouds.enabled != 0u && origin.y > params.clouds.bottom && !cloudMaps))
     {
         Escape escape = EscapeRadiance(params, origin, direction, hit.hit ? hit.t : 1e30f, false, seed);
         if (!hit.hit || !escape.surface)
         {
-            r.radiance = escape.rest;
+            r.radiance = escape.rest * pass;
             return r;
         }
     }
@@ -372,6 +377,11 @@ HitShade ShadeHit(IntegratorParams params, IndirectFrame q, float3 eye, float ex
             CacheAddSample(q, slot, kCacheBeyond, float3(0.0f, 0.0f, 0.0f), exposure, seed); // below the surface: none
         }
     }
+    // Attenuate the segment to the receiver once. The world cache stores light *at*
+    // this hit and can be queried from either side of the pane.
+    r.radiance *= pass;
+    r.emission *= pass;
+    r.continueWeight *= pass;
     return r;
 }
 

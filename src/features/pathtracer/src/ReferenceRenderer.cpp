@@ -27,6 +27,7 @@ struct Kernel : SceneHooks
     }
 
 // NOLINTBEGIN(readability-identifier-naming)
+#define AIR_PT_THIN_GLASS 1
 #define AIR_PT_VOLUME 1 // the reference renders everything
 #define AIR_PT_PROBE 1  // and the probes of the real-time volumes (kFlagProbe)
 #define AIR_BSDF_COATS 1

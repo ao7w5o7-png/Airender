@@ -16,6 +16,7 @@
 #include <functional>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace air::rhi
@@ -123,6 +124,7 @@ struct NullAccelStruct
     bool partitioned = false; // a partitioned TLAS (`ptlas`; also isTlas, `tlas` holding its name and instances)
     bool destroyed = false;   // Destroy*() called, the release waits for the GPU (hidden from GetResourceList)
     BlasDesc blas;
+    bool blasBuilt = false; // set by submission, so an unsubmitted build cannot authorize a refit
     TlasDesc tlas;
     PartitionedTlasDesc ptlas;
     BindlessIndex srv = kInvalidBindless;
@@ -163,9 +165,10 @@ struct RecordedCommand
     std::string text;
     std::vector<Barrier> barriers;              // non-empty for barrier batches, validated at submit
     std::vector<StateRequirement> requirements; // validated at submit
-    // Checks that depend on what the commands submitted before did (the cluster templates built), run at submit in
+    // Checks that depend on what the commands submitted before did (the templates and BLAS built), run at submit in
     // the order the GPU would run them: the graph records its passes in parallel. Fills in the problems found.
     std::function<void(std::vector<std::string>& problems)> atSubmit;
+    const char* submitCheck = nullptr;
     enum class Event : u8
     {
         None,
@@ -221,6 +224,7 @@ public:
         Record(std::format("DispatchRays {}x{}x{}", w, h, d));
     }
     void BuildBlas(AccelStructHandle blas, BufferHandle scratch) override;
+    void BuildBlasBatch(std::span<const BlasBuild> builds, BufferHandle scratch) override;
     void BuildOpacityMicromapArray(AccelStructHandle array, BufferHandle scratch) override;
     void BuildTlas(AccelStructHandle tlas, std::span<const TlasInstance> instances, BufferHandle scratch) override;
     void BuildTlasFromBuffer(AccelStructHandle tlas, BufferHandle instances, u64 offset, u32 count,
@@ -741,6 +745,11 @@ public:
         }
         return mAccelStructs.Allocate(std::move(as));
     }
+    NullAccelStruct* GetBlas(AccelStructHandle handle)
+    {
+        NullAccelStruct* as = mAccelStructs.Get(handle);
+        return as && !as->isTlas && !as->micromaps && !as->destroyed ? as : nullptr;
+    }
     AccelStructHandle CreateOpacityMicromapArray(const OpacityMicromapArrayDesc& desc) override
     {
         AIR_CHECK(mCaps.opacityMicromaps, "CreateOpacityMicromapArray needs DeviceCaps::opacityMicromaps");
@@ -946,6 +955,11 @@ public:
         AIR_CHECK(mAccelStructs.Get(handle), "GetGpuAddress: invalid acceleration structure");
         return (u64(handle.index) + 1) << 32;
     }
+    u64 GetAccelStructSize(AccelStructHandle handle) override
+    {
+        AIR_CHECK(mAccelStructs.Get(handle), "GetAccelStructSize: invalid handle");
+        return 0;
+    }
     u64 GetAccelStructScratchSize(AccelStructHandle handle) override
     {
         NullAccelStruct* as = mAccelStructs.Get(handle);
@@ -965,9 +979,10 @@ public:
         u64 triangles = 0;
         for (const auto& g : as->blas.geometries)
         {
-            triangles += g.indexCount / 3;
+            triangles += (g.indexBuffer.IsValid() ? g.indexCount : g.vertexCount) / 3;
         }
-        return AlignUp(triangles * 64 + 256, 256);
+        // The simulated full build covers the update too.
+        return AlignUp(triangles * 64 + 256, kBlasScratchAlignment);
     }
 
     PipelineHandle CreateComputePipeline(const ComputePipelineDesc& desc) override
@@ -1058,7 +1073,7 @@ public:
                     command.atSubmit(problems);
                     for (const std::string& problem : problems)
                     {
-                        Report(queue, std::format("VALIDATION: ExecuteClusterOperations: {}", problem));
+                        Report(queue, std::format("VALIDATION: {}: {}", command.submitCheck, problem));
                     }
                 }
                 for (const StateRequirement& requirement : command.requirements)
@@ -1842,12 +1857,132 @@ void NullCommandList::BuildBlas(AccelStructHandle blas, BufferHandle scratch)
     }
     Record(std::format("BuildBlas {} scratch {}", mDevice.Describe(blas), mDevice.Describe(scratch)), {},
            std::move(reads));
+    if (NullAccelStruct* as = mDevice.GetBlas(blas); as && as->blas.allowUpdate && problems.empty())
+    {
+        mCommands.back().submitCheck = "BuildBlas";
+        mCommands.back().atSubmit = [&device = mDevice, blas](std::vector<std::string>&)
+        {
+            if (NullAccelStruct* target = device.GetBlas(blas))
+            {
+                target->blasBuilt = true;
+            }
+        };
+    }
     for (const std::string& problem : problems)
     {
         const std::string message = std::format("VALIDATION: BuildBlas: {}", problem);
         AIR_LOG(Error, "NullRHI", "{}", message);
         Record(message);
     }
+}
+void NullCommandList::BuildBlasBatch(std::span<const BlasBuild> builds, BufferHandle scratch)
+{
+    if (builds.empty())
+    {
+        return;
+    }
+    AIR_CHECK(mQueue != QueueType::Copy, "BuildBlasBatch on the copy queue");
+    std::vector<std::string> problems;
+    std::vector<StateRequirement> states;
+    const BufferDesc* desc = mDevice.GetBufferDesc(scratch);
+    if (!desc || !Any(desc->usage & BufferUsage::UnorderedAccess))
+    {
+        problems.push_back("scratch needs BufferUsage::UnorderedAccess");
+    }
+    else
+    {
+        states.push_back({.access = Access::UAVCompute, .buffer = scratch});
+    }
+    const auto input = [&](BufferHandle buffer, u64 offset, u64 bytes)
+    {
+        const BufferDesc* d = mDevice.GetBufferDesc(buffer);
+        if (!d || !Any(d->usage & BufferUsage::AccelStructBuildInput))
+        {
+            problems.push_back(std::format("{} needs BufferUsage::AccelStructBuildInput", mDevice.Describe(buffer)));
+        }
+        else if (offset > d->size || bytes > d->size - offset)
+        {
+            problems.push_back(std::format("input range exceeds {}", mDevice.Describe(buffer)));
+        }
+        else
+        {
+            states.push_back({.access = Access::SRVCompute, .buffer = buffer});
+        }
+    };
+    u64 end = 0;
+    size_t refits = 0;
+    std::unordered_set<const NullAccelStruct*> targets;
+    std::vector<BufferHandle> indices;
+    for (const BlasBuild& op : builds)
+    {
+        refits += op.refit;
+        const NullAccelStruct* as = mDevice.GetBlas(op.blas);
+        if (!as || !targets.insert(as).second)
+        {
+            problems.push_back(std::format("invalid or duplicate BLAS: {}", mDevice.Describe(op.blas)));
+            continue;
+        }
+        if (op.refit && !as->blas.allowUpdate)
+        {
+            problems.push_back(std::format("refit of {} needs BlasDesc::allowUpdate", mDevice.Describe(op.blas)));
+        }
+        const u64 bytes = mDevice.GetAccelStructScratchSize(op.blas);
+        if (op.scratchOffset % kBlasScratchAlignment || op.scratchOffset < end || !desc ||
+            op.scratchOffset > desc->size || bytes > desc->size - op.scratchOffset)
+        {
+            problems.push_back(
+                std::format("invalid scratch range for {} at offset {}", mDevice.Describe(op.blas), op.scratchOffset));
+        }
+        else
+        {
+            end = op.scratchOffset + bytes;
+        }
+        for (const RayTracingGeometryTriangles& g : as->blas.geometries)
+        {
+            const u64 vertices =
+                g.vertexCount ? u64(g.vertexCount - 1) * g.vertexStride + FormatBytesPerPixel(g.vertexFormat) : 0;
+            input(g.vertexBuffer, g.vertexOffset, vertices);
+            if (g.indexBuffer.IsValid())
+            {
+                input(g.indexBuffer, g.indexOffset, u64(g.indexCount) * 4);
+            }
+        }
+        mDevice.CheckMicromaps(op.blas, problems, &indices);
+    }
+    for (BufferHandle buffer : indices)
+    {
+        states.push_back({.access = Access::SRVCompute, .buffer = buffer});
+    }
+    Record(
+        std::format("BuildBlasBatch count {} refits {} scratch {}", builds.size(), refits, mDevice.Describe(scratch)),
+        {}, std::move(states));
+    for (const std::string& problem : problems)
+    {
+        const std::string message = std::format("VALIDATION: BuildBlasBatch: {}", problem);
+        AIR_LOG(Error, "NullRHI", "{}", message);
+        Record(message);
+    }
+    if (!problems.empty())
+    {
+        return;
+    }
+    mCommands.back().submitCheck = "BuildBlasBatch";
+    mCommands.back().atSubmit =
+        [&device = mDevice, ops = std::vector<BlasBuild>(builds.begin(), builds.end())](std::vector<std::string>& found)
+    {
+        for (const BlasBuild& op : ops)
+        {
+            NullAccelStruct* as = device.GetBlas(op.blas);
+            if (!as || (op.refit && !as->blasBuilt))
+            {
+                found.push_back(std::format("{} was destroyed or never built anew", device.Describe(op.blas)));
+            }
+            else if (!op.refit)
+            {
+                as->blasBuilt = true;
+            }
+        }
+    };
 }
 void NullCommandList::BuildOpacityMicromapArray(AccelStructHandle array, BufferHandle scratch)
 {
@@ -2306,6 +2441,7 @@ void NullCommandList::ExecuteClusterOperations(std::span<const ClusterOperation>
                            l.maxArgs, l.opacityMicromaps ? " micromaps" : ""),
                {}, std::move(requirements));
         mCommands.back().atSubmit = std::move(atSubmit);
+        mCommands.back().submitCheck = "ExecuteClusterOperations";
         for (const std::string& problem : problems)
         {
             const std::string message = std::format("VALIDATION: ExecuteClusterOperations: {}", problem);

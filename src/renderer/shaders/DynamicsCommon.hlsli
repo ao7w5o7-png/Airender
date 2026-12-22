@@ -8,6 +8,7 @@
 
 #include "air/renderer/shader/ClusterAccess.hlsli"
 #include "air/renderer/shader/DynamicsShared.h"
+#include "air/renderer/shader/GlassShared.h"
 #include "air/renderer/shader/OceanSample.hlsli"
 #include "air/renderer/shader/SceneShared.h"
 #include "air/renderer/shader/TerrainAccess.hlsli"
@@ -80,17 +81,18 @@ bool DynamicsTrace(float3 origin, float3 direction, float tMax, out float t, out
     t = tMax;
     normal = float3(0.0f, 1.0f, 0.0f);
     // The sea is a water surface (kInstanceMaskWater) as the ponds the bodies land on, but they float on its own
-    // surface (DynamicsWater): a ray goes on past its instance.
+    // surface (DynamicsWater): a ray goes on past its instance. Panes have a dedicated optical
+    // mask. Fixed panes still stop bodies. Moving panes are skipped like their vehicle.
     for (uint crossing = 0u; crossing <= kDynamicsSeaCrossings; ++crossing)
     {
-        query.TraceRayInline(scene, RAY_FLAG_NONE, kRayMaskStatic, ray);
+        query.TraceRayInline(scene, RAY_FLAG_NONE, kRayMaskStatic | kInstanceMaskPane, ray);
         query.Proceed();
         if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
         {
             return false;
         }
         uint instance = query.CommittedInstanceID();
-        if ((instances[instance].flags & kInstanceOcean) != 0u)
+        if ((instances[instance].flags & (kInstanceOcean | kInstanceMoving)) != 0u)
         {
             ray.TMin = query.CommittedRayT() * 1.0001f + 1e-4f;
             continue;
