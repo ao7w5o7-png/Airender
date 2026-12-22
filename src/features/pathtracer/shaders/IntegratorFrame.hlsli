@@ -31,6 +31,7 @@ IntegratorParams FrameIntegratorParams(FrameData f)
     params.lightTreeBounces = f.lightTreeBounces;
     params.cloudEvents = f.cloudEvents;
     params.volumeEvents = f.volumeEvents;
+    params.sunAlone = f.sunAlone != 0u;
     params.nrcSpread = 0.0f; // paths end in the radiance cache only where the kernel says so
     params.nrcSlot = 0u;
     params.nrcRecords = 0u;

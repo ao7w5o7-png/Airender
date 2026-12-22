@@ -5,6 +5,7 @@
 //   MirrorConstants: frameData / frameOffset (MirrorFrame), frame (the frame, a copy), output (written at mirrors).
 
 #include "MirrorShared.h"
+#include "air/renderer/shader/PlantInstances.hlsli"
 
 [[vk::push_constant]] ConstantBuffer<MirrorConstants> g : register(b0);
 SamplerState gLinearClamp : register(s0);
@@ -55,6 +56,10 @@ struct Surface
 InstanceData LoadInstance(uint instance)
 {
     StructuredBuffer<InstanceData> instances = ResourceDescriptorHeap[f.instances];
+    if ((instance & kInstancePlant) != 0u) // a forest's plant (ForestShared.h)
+    {
+        return PlantInstanceData(instances, instance);
+    }
     return instances[instance];
 }
 

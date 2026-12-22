@@ -23,10 +23,14 @@
 #include "air/renderer/Volume.h"
 #include "air/renderer/shader/CoastParameters.h"
 #include "air/renderer/shader/FogShared.h"
+#include "air/renderer/shader/ForestShared.h"
 #include "air/renderer/shader/SceneShared.h"
 #include "air/rhi/RHIDevice.h"
 
+#include <array>
 #include <filesystem>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -64,9 +68,11 @@ Camera AuxViewCamera(float3 position, u32 face);
 float ExposureScale(float ev100);
 
 inline constexpr u32 kNoTextures = ~0u;
+inline constexpr u32 kNoPlantCards = ~0u;
 
 class ClusterGeometry; // ClusterGeometry.h
 class Terrain;         // Terrain.h
+struct PlantCards;     // PlantCards.h
 
 struct Material
 {
@@ -119,6 +125,10 @@ struct Material
     // Thin leaves and blades: the share of the sun's light that passes through from behind, diffusely, in the base
     // colour (the sun's alone: the sky's through it is left out).
     float translucency = 0.0f;
+    // The share of a dielectric's specular reflection (Fresnel's, of F0 0.04) it keeps: 1, all of it; 0, none, a matte
+    // surface whose diffuse base takes the light the reflection would have taken (leaves whose waxy sheen a look leaves
+    // out). Metals keep theirs whole.
+    float specular = 1.0f;
     // Raster grass (pathtracer.grass, docs/architecture.md §8.31) grows on it at this share of its density; 0: none.
     float grass = 0.0f;
     // Ripples (docs/architecture.md §8.37, shader/Ripples.hlsli): the small waves the scene's wind raises on still
@@ -140,6 +150,11 @@ struct Material
     float waterAnisotropy = 0.0f;
     float foam = 0.0f;
     float3 foamColor = {0.9f, 0.9f, 0.9f};
+    // Plant cards (PlantCards.h, docs/architecture.md §8.42): the SceneDesc::plantCards entry whose records shade this
+    // material's card triangles, those of its meshes whose vertices carry gpu::kPlantCardMarker in v and their card
+    // triangle in u (kNoPlantCards: none). Their opacity micromaps cut them out (where the device has them), so it is
+    // fixed once uploaded, as alphaCutoff.
+    u32 plantCards = kNoPlantCards;
 
     gpu::MaterialData ToGpu() const;
     bool operator==(const Material&) const = default;
@@ -214,6 +229,161 @@ struct WorldPosition
     bool operator==(const WorldPosition&) const = default;
 };
 
+// A forest (docs/architecture.md §8.42): many plants of a few models, a model's levels of detail each drawn over a
+// range of distances, a level's parts meshes of the scene resting in the plant. Every frame the GPU chooses each
+// plant's level for the camera and keeps its parts' TLAS instances in a partitioned TLAS (ForestScene: InstanceID
+// kInstancePlant | the instance's slot, ForestShared.h), their InstanceData made from the forest's tables; a device
+// without one draws the levels chosen for the scene's camera (ChooseForestLevel). A plant turns about +y and scales by
+// a hash of where it stands (gpu::PlantSeed). Plants stand where they grow, and the render origin with them; the wind
+// (SceneDesc::dynamics.wind) moves the parts of the levels that move: a part moves with a bone of its model and every
+// bone above it that moves at its level (ForestPartPose; on the GPU only, where it keeps the TLAS).
+struct ForestPart
+{
+    u32 mesh = 0;
+    u32 material = 0;
+    float rest[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}; // where it rests in its plant, row-major
+    u32 bone = ~0u; // the bone of its model it moves with (ForestModel::firstBone + it), ~0u: it rests
+};
+
+struct ForestLevel
+{
+    u32 firstPart = 0; // Forest::parts
+    u32 partCount = 0;
+    float distance = 0.0f; // drawn from this far (metres, for a plant of scale 1) to the next level's distance
+    bool bounds = false;   // the plant's bounds cards (PlantLodLevel::bounds), the farthest
+    // The bones that move at it (its parts' and those above them): per bone of its model,
+    // Forest::boneParents[firstParent
+    // + bone] is the nearest bone above it that moves (its motion group's root above it), ~0u none; firstParent ~0u:
+    // every bone moves (the model itself).
+    u32 firstParent = ~0u;
+};
+
+// A bone of a forest's model (PlantBone, PlantBoneMotion), at rest in its plant.
+struct ForestBone
+{
+    u32 parent = ~0u;          // the bone of its model above it, ~0u: a root
+    float3 joint{};            // where it turns
+    float3 direction{0, 1, 0}; // towards its end, unit
+    float maxAngle = 0.0f;     // radians: how far the strongest wind turns it relative to its parent
+    float frequency = 0.0f;    // its sway's, Hz
+    u32 limb = ~0u;            // the bone of its model whose phases its sway takes (its limb's first), ~0u: its own
+};
+
+struct ForestModel
+{
+    std::string name;
+    u32 firstLevel = 0; // Forest::levels, the finest first: the model itself
+    u32 levelCount = 0;
+    // Its plants are drawn within this distance of the camera, over its last fifth fewer and fewer (gpu::PlantRadius).
+    float radius = std::numeric_limits<float>::infinity();
+    float height = 0.0f; // its bounds' (metres, scale 1): a plant's distance is its centre's, half of it above its foot
+    float reach = 0.0f;  // its bounds' farthest from its trunk's axis (metres, scale 1; 0: within its height)
+    u32 firstBone = 0;   // Forest::bones
+    u32 boneCount = 0;
+};
+
+struct ForestPlant
+{
+    float x = 0.0f; // the ground under its trunk, scene metres
+    float y = 0.0f;
+    float z = 0.0f;
+    u32 model = 0; // Forest::models
+};
+
+struct ForestInstance
+{
+    u32 plant = 0; // Forest::plants
+    u32 part = 0;  // Forest::parts
+};
+
+// Plants of small models, drawn near the camera alone, of which a forest has too many to keep them all (a square
+// kilometre of undergrowth is millions): made a cell of the ground at a time as the camera comes near, and forgotten as
+// it leaves (ForestScene; ForestNear.h). The cells are squares from the corner (x, z) on, `side` along each side.
+struct ForestLayer
+{
+    std::vector<u32> models; // what its plants are of (Forest::models, of finite radii: its cells reach as far)
+    float x = 0.0f;          // scene metres
+    float z = 0.0f;
+    float cellSize = 0.0f;
+    u32 side = 0;
+    std::vector<float> cellPlants; // per cell, row by row: about how many plants it holds (what there is room for)
+    // Appends the plants of cell (cellX, cellZ), always the same ones. Any thread, several at once.
+    std::function<void(u32 cellX, u32 cellZ, std::vector<ForestPlant>& plants)> place;
+};
+
+struct Forest
+{
+    std::vector<ForestModel> models;
+    std::vector<ForestLevel> levels;
+    std::vector<ForestPart> parts;
+    std::vector<ForestPlant> plants;
+    // The plants made as the camera moves; of `plants` the last `layerPlants` are theirs, those the scene's camera
+    // draws (what draws the forest for that camera alone needs no layers).
+    std::vector<ForestLayer> layers;
+    u32 layerPlants = 0;
+    std::vector<ForestBone> bones;
+    std::vector<u32> boneParents; // ForestLevel::firstParent (bones of the level's model)
+    // The model itself (its first level, every twig an instance) only within this distance (metres): beyond, the next
+    // level, whatever its own distance says.
+    float fullDetail = 15.0f;
+};
+
+// The level a plant draws for a camera at `eye` (the scene's coordinates): its model's last level whose distance
+// (times the plant's scale) its centre lies beyond, the next one past Forest::fullDetail, none (kForestNoLevel)
+// beyond its radius (gpu::PlantRadius of its model's). As an index of Forest::levels. The GPU chooses the same
+// (ForestSelect.hlsl).
+inline constexpr u32 kForestNoLevel = ~0u;
+// A level's parts at most: the instances of a plant at full detail share a TLAS partition, which holds as many.
+inline constexpr u32 kForestMaxLevelParts = 8192;
+u32 ChooseForestLevel(const Forest& forest, const ForestPlant& plant, float3 eye);
+// Every plant's parts at its level for a camera at `eye`, plant by plant.
+std::vector<ForestInstance> ChooseForestInstances(const Forest& forest, float3 eye);
+
+// A forest's instances on the GPU (ForestScene) in a frame, as read back a few frames later.
+struct ForestStats
+{
+    u32 plants = 0;
+    u32 capacity = 0;   // the TLAS instances (slots) its parts may take
+    u32 live = 0;       // slots holding a part
+    u32 fullDetail = 0; // plants at their first level (a partition each)
+    u32 requests = 0;   // plants whose level changed
+    u32 failed = 0;     // of those, the ones that found no room and keep their level (slots, operations, partitions)
+    u32 overflow = 0;   // plants that would have changed, beyond the requests a frame takes (they wait a frame)
+    u32 writes = 0;     // TLAS instances written
+    u32 posed = 0;      // instances the wind moves or moved the frame before (beyond the frame's room they rest)
+    u32 cells = 0;      // cells whose plants were chosen again (ForestScene.h)
+    u32 nearPlants = 0; // plants of the forest's layers about the camera (Forest::layers), drawn or about to be
+    // Of their chunks (ForestNear.h) those that came or went in the frame the CPU records, and the cells within their
+    // reach of the camera that found none.
+    u32 nearChunks = 0;
+    u32 nearWaiting = 0;
+    u64 frame = 0; // the frame they describe
+};
+
+// A plant's transform (row-major object-to-world, the scene's coordinates): its turn about +y and its scale, hashed
+// from where it stands (gpu::PlantSeed, PlantYaw, PlantScale), at its place.
+void ForestPlantTransform(const ForestPlant& plant, float out[3][4]);
+
+// How the wind has moved a part of a plant, in its plant (the pose its rest transform takes first; identity for a part
+// that rests, or whose plant is out of the view, gpu::PlantWindReaches): its bone's turn under every moving bone's
+// above it (gpu::PlantBonePose), for the wind of `wind` at its time or (previous) the time before. The GPU evaluates
+// the same (PlantInstances.hlsli, ForestScene).
+gpu::PlantPose ForestPartPose(const Forest& forest, const ForestPlant& plant, u32 part, const gpu::PlantWindFrame& wind,
+                              bool previous);
+// A part's gpu::PlantPartData::sphere: its model's bounds at scale 1 as a sphere about a point above the foot (in
+// centimetres, rounded out), its sway's reach included.
+u32 ForestPlantSphere(const ForestModel& model);
+// The planes of the view in which the wind moves a forest's plants (gpu::PlantWindFrame::view): the camera's (its
+// aspect: width over height) widened by `margin` radians on every side, so that plants begin to move before they come
+// into view, in the scene's coordinates (the camera's position plus `offset`, the render origin's).
+std::array<hlsl::float4, 4> MakePlantWindView(const Camera& camera, float aspect, float3 offset, float margin);
+// The wind of a frame as the plants feel it (gpu::PlantWindFrame): `wind` once `clock` has carried it `time` seconds,
+// in `view` (none: everywhere), the frame before as `previous` held it (its own fields become this one's previous ones;
+// none: as this frame).
+gpu::PlantWindFrame MakePlantWindFrame(const Wind& wind, const WindClock& clock, double time,
+                                       const gpu::PlantWindFrame* previous,
+                                       const std::array<hlsl::float4, 4>* view = nullptr);
+
 struct WorldDesc;  // World.h
 struct WorldStats; // World.h
 
@@ -232,6 +402,12 @@ struct SceneDesc
     // where the device has them): baked on the CPU from every level's clusters when the scene is uploaded, so meshes of
     // moderate size (the vegetation's forms).
     std::vector<ClusterMicromapMesh> clusterMicromaps;
+    // Plant cards (PlantCards.h, docs/architecture.md §8.42): their records and micromaps, Material::plantCards
+    // indexes these. Shared like the clustered geometry.
+    std::vector<std::shared_ptr<const PlantCards>> plantCards;
+    // A forest (docs/architecture.md §8.42): its plants' parts as TLAS instances after `instances` (not with clustered
+    // meshes, dynamics or a sea). Shared like the clustered geometry.
+    std::shared_ptr<const Forest> forest;
     Camera camera;
     float3 environment = {0.0f, 0.0f, 0.0f}; // uniform environment radiance, nits (sky.physical: unused)
     Sky sky;                                 // physical sky and sun; replaces `environment`
@@ -327,6 +503,9 @@ void SetTransform(Instance& instance, float3 translation, float yawRadians = 0.0
 //                  ocean_vista: from 120 m up
 //   coast          a beach of the procedural world as an island (TerrainCoast.h), the sea and the forest;
 //                  coast_cliff and coast_vista: from a cliff, from above the sea
+//   woods          a valley under 12 million plants of a published forest pack (ForestPack.h, docs/architecture.md
+//                  §8.42; on the procedural world where it is not fetched); woods_vista, woods_full, woods_bare,
+//                  woods_gallery, woods_lods and woods_lods_full, what they are for: docs/playbooks/forest.md
 SceneDesc MakeCornellBox();
 SceneDesc MakeFurnaceScene();
 // Procedural material textures, size x size texels, repeating (MaterialTextures.cpp): red bricks in
@@ -597,6 +776,7 @@ struct GpuScene
     bool mirrorMaterials = false;     // some material is a mirror (Material::mirror)
     bool subsurfaceMaterials = false; // some material scatters beneath its surface (Material::subsurfaceRadius)
     bool waterMaterials = false;      // some material is water (Material::water)
+    bool emissiveMaterials = false;   // some material emits (Material::emissionNits), in the light list or not
     // The description the scene was made from, kept current by its edits: for features that need the
     // materials on the CPU (the path tracer trains the neural coat for the coated ones).
     const SceneDesc* desc = nullptr;
@@ -797,6 +977,8 @@ public:
     void SetTimeStep(float seconds);
     bool Throw(float3 position, float3 velocity, float radius);
     DynamicsStats GetDynamicsStats() const;
+    // The forest's instances as the GPU last reported them (none without a forest managed on the GPU).
+    std::optional<ForestStats> GetForestStats() const;
     // Every leaf's state as the GPU holds it now (waits for the device; none without dynamics).
     std::vector<gpu::LeafState> ReadLeaves();
 
@@ -805,6 +987,13 @@ private:
     void Upload();
     // Instance i of the description as the GPU holds it, relative to the render origin.
     void MakeRegularInstance(size_t i, gpu::InstanceData& data, rhi::TlasInstance& tlas) const;
+    // A forest's part of a plant (SceneDesc::forest) as the TLAS holds it in `slot`, relative to the render origin.
+    void MakeForestInstance(const ForestInstance& in, u32 slot, rhi::TlasInstance& tlas) const;
+    // The forest's tables (ForestShared.h): its parts, and unless `onGpu` (a ForestScene keeps them) its plants and the
+    // slots of mForestInstances.
+    void MakeForestTables(bool onGpu);
+    // The header of the forest's tables, the scene's last InstanceData.
+    gpu::InstanceData ForestHeader() const;
     bool CanMoveOrigin() const;
     void MoveOrigin(const WorldPosition& origin);
     void UploadTextures();
@@ -829,7 +1018,15 @@ private:
     SceneDesc mDesc;
     GpuScene mGpu;
     std::vector<GpuMesh> mMeshes;
-    std::vector<rhi::TextureHandle> mTextures; // colour, surface and normal spread per set
+    std::vector<rhi::TextureHandle> mTextures;  // colour, surface and normal spread per set
+    std::vector<rhi::BufferHandle> mPlantCards; // per SceneDesc::plantCards entry: its table (PlantCardTableWords)
+    rhi::BufferHandle mForestPlants;            // the forest's tables (ForestShared.h)
+    rhi::BufferHandle mForestParts;
+    rhi::BufferHandle mForestBones;
+    rhi::BufferHandle mForestBoneParents;
+    rhi::BufferHandle mForestWind;  // gpu::PlantWindFrame: calm without a ForestScene, which writes it every frame
+    rhi::BufferHandle mForestSlots; // without a ForestScene: the slots of the instances chosen for the camera
+    std::vector<ForestInstance> mForestInstances; // ...those instances
     rhi::BufferHandle mInstances;
     // Host-visible rings, one slot per frame in flight + 1, so writing a slot never races the GPU.
     std::vector<rhi::BufferHandle> mMaterialRing;
@@ -947,8 +1144,9 @@ private:
     TerrainSettings mTerrainSettings;
     std::unique_ptr<class TerrainScene> mTerrain; // with a terrain
     OceanSettings mOceanSettings;
-    std::unique_ptr<class OceanScene> mOcean;  // with a sea
-    std::unique_ptr<class FluidScene> mFluids; // with fluids (Fog::fluids)
+    std::unique_ptr<class OceanScene> mOcean;   // with a sea
+    std::unique_ptr<class FluidScene> mFluids;  // with fluids (Fog::fluids)
+    std::unique_ptr<class ForestScene> mForest; // with a forest, where the device has a partitioned TLAS
 };
 
 } // namespace air::renderer

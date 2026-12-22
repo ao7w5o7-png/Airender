@@ -296,6 +296,10 @@ u32 PrimaryRaster::PrewarmGraphics()
 
 bool PrimaryRaster::IsAvailable(const renderer::GpuScene& scene) const
 {
+    if (scene.desc && scene.desc->forest)
+    {
+        return false; // a forest's plants are in the TLAS alone (docs/architecture.md §8.42): traced first surfaces
+    }
     const bool clusters = scene.clustered || (scene.desc && (scene.desc->terrain || scene.desc->sea.enabled));
     return MeshesAvailable() && (!clusters || ClustersAvailable());
 }
@@ -364,7 +368,8 @@ void PrimaryRaster::UpdateInstances(const renderer::SceneDesc& desc, u64 version
         {
             info.indexCount = 0;
         }
-        info.cutout = material.alphaCutoff > 0.0f && material.textures != renderer::kNoTextures;
+        // Cut out, or plant cards (their micromaps' holes, PlantCards.hlsli).
+        info.cutout = material.IsCutout() || material.plantCards != renderer::kNoPlantCards;
         info.dynamic = desc.IsDynamic(i);
     }
     mClusterCutouts = false;

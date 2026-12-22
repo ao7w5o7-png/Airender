@@ -38,6 +38,13 @@ TEST(Scene_BuiltinScenesValidateAndRender)
         renderer::RegisterBuiltinFeatures(registry);
         for (const std::string& name : renderer::BuiltinSceneNames())
         {
+            // The forest pack's scenes take minutes each where it is fetched (they plant its whole valley): here as
+            // without it, on the procedural world. docs/playbooks/forest.md renders the pack's.
+            std::optional<ScopedEnv> withoutPack;
+            if (name.starts_with("woods"))
+            {
+                withoutPack.emplace("AIR_SCENE_ASSETS", "no-scene-assets");
+            }
             std::optional<renderer::SceneDesc> desc = renderer::MakeBuiltinScene(name);
             EXPECT(desc && renderer::Validate(*desc).empty());
             if (!desc)

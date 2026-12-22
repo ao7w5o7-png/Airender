@@ -106,6 +106,7 @@
 #include "air/renderer/shader/SkyLookup.hlsli"
 #include "air/renderer/shader/TerrainShared.h"
 #include "air/renderer/shader/VolumeLookup.hlsli"
+#include "PlantCards.hlsli"
 
 // ReSTIR GI's candidate recording (kFlagReSTIRGI) is compiled only where it is used (PathTracerGi.hlsl):
 // its state halves the speed of the plain kernel through register pressure.
@@ -171,6 +172,7 @@ struct IntegratorParams
     uint lightTreeBounces; // vertices 0 .. lightTreeBounces - 1 choose lights with the light tree
     uint cloudEvents;      // scattering events a walk through the clouds may take
     uint volumeEvents;     // scattering events a path may take in the volume, besides its bounces
+    bool sunAlone;         // kFlagExternalGi: the first surface leaves the sun to its next event estimation (FrameData)
     float nrcSpread;       // kFlagNrc: NrcData::spread
     uint nrcSlot;          // kFlagNrcTrain: the path's first training record
     uint nrcRecords;       // training records per path
@@ -644,6 +646,24 @@ Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, u
     s.shadingNormal = dot(ns, s.geometricNormal) < 0.0f ? -ns : ns;
 
     MaterialData m = LoadMaterial(materialIndex);
+    // A plant card's triangle (PlantCards.hlsli, docs/architecture.md §8.42) shows the record of the fragment hit, from
+    // the side the ray comes from: the normal of what it stands for, its texture coordinates (a fragment's: no
+    // footprint, no normal map) and its material, one of the plant's, which follow the card material in their order.
+    bool card = false;
+    float2 cardUv = float2(0.0f, 0.0f);
+    if (m.plantCards != kInvalidIndex && v0.v == kPlantCardMarker)
+    {
+        PlantCardRecord record;
+        if (PlantCardLookup(m.plantCards, uint(floor(v0.u + 0.5f)), hit.barycentrics, frontFace, record))
+        {
+            card = true;
+            materialIndex += 1u + PlantCardRecordMaterial(record.normal);
+            m = LoadMaterial(materialIndex);
+            float3 n = PlantCardWorldNormal(record, p0, p1, p2);
+            s.shadingNormal = dot(n, s.geometricNormal) < 0.0f ? -n : n;
+            cardUv = PlantDecodeCardRecordUv(record.uv);
+        }
+    }
     if (textures == kSurfaceDetailDry)
     {
         textures = m.waterIor > 0.0f ? kSurfaceGeometry : kSurfaceDetail;
@@ -660,6 +680,7 @@ Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, u
     s.material.flakes = m.flakes;
     s.material.flakeRoughness = m.flakeRoughness;
     s.material.flakeColor = m.flakeColor;
+    s.material.specularCut = m.specularCut;
     // The first surface (the trace's, or ReSTIR's reading of it) of a mirror whose reflection is drawn elsewhere.
     s.material.mirror = (params.flags & kFlagMirrorElsewhere) != 0u && textures != kSurfaceCoarse ? m.mirror : 0u;
     // The coat's random walks (kCoatRandomWalk): new for every hit and frame, the same wherever the
@@ -761,8 +782,8 @@ Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, u
         float2 uv1 = float2(v1.u, v1.v) * m.uvScale;
         float2 uv2 = float2(v2.u, v2.v) * m.uvScale;
         TextureSetData set = LoadTextureSet(params.textureSets, m.textureSet);
-        float2 uv = uv0 * b0 + uv1 * b1 + uv2 * b2;
-        uv.x += frontFace ? 0.0f : m.undersideOffset; // a leaf's underside beside its upper side
+        float2 uv = card ? cardUv * m.uvScale : uv0 * b0 + uv1 * b1 + uv2 * b2;
+        uv.x += frontFace || card ? 0.0f : m.undersideOffset; // a leaf's underside beside its upper side
         float2 d1 = uv1 - uv0;
         float2 d2 = uv2 - uv0;
         float det = d1.x * d2.y - d1.y * d2.x;
@@ -1343,6 +1364,22 @@ float AirSkyVisibility(float3 p, float2 u)
 {
     float3 local = SampleCosineHemisphere(u);
     return TraceVisible(p, float3(local.x, local.z, local.y), 1e30f) ? 1.0f : 0.0f;
+}
+
+// FrameData::sunAlone: whether a BSDF sample from a surface of this material may leave the sun's disc to its next event
+// estimation: its lobes are no sharper than GGX at roughness kSunAloneRoughness (broader than the disc, so that the
+// BSDF barely changes across it and the disc's own samples take its light with little noise). Coats keep their sample
+// (a sharp interface over any base). The vertex then decides by the BSDF's pdf towards the disc's centre
+// (kSunAlonePdfShare, TracePathFrom): a decision of the vertex alone, not of a sample, keeps the MIS weights of every
+// direction summing to 1.
+AIR_CONST float kSunAloneRoughness = 0.1f;
+// The BSDF's largest share of the disc's pdf at which its sample is left out: the power heuristic would leave it at most
+// a 400th of the disc's light (at grazing angles a glossy lobe's pdf grows by 1 / cos: GGX at roughness 0.1 seen at
+// 84 degrees reaches half the disc's 1 / 6.8e-5 per steradian, and keeps its sample).
+AIR_CONST float kSunAlonePdfShare = 0.05f;
+bool SunAlone(BsdfMaterial m)
+{
+    return m.coat == 0u && (m.roughness >= kSunAloneRoughness || m.mirror != 0u || m.specularCut >= 1.0f);
 }
 
 // The air between `origin` and the surface its ray along `direction` hit `distance` away (AerialPerspective) with its
@@ -2815,7 +2852,7 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
         if (s.subsurface)
         {
             float muO = saturate(dot(s.shadingNormal, -direction));
-            float eso = LutBilinear(kLutEs, muO, max(s.material.roughness, kMinRoughness));
+            float eso = DielectricEs(s.material, muO, max(s.material.roughness, kMinRoughness));
             float enter = (1.0f - eso) * max(Luminance(s.subsurfaceColor), 0.0f);
             float q = clamp(enter / max(enter + eso, 1e-6f), 0.1f, 0.9f);
             if (Rand(seed) < q)
@@ -2869,6 +2906,25 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
         bool airNee = true;
 #if AIR_PT_WATER
         airNee = medium == kInvalidIndex;
+#endif
+        // FrameData::sunAlone: the sun's sample takes the whole disc and the path ends after it (the first vertex's BSDF
+        // sample would look for nothing else: an external GI takes the rest, and nothing emits).
+        bool sunAlone = params.sunAlone && externalGi && bounce == 0u && airNee && !beneath &&
+                        !gi && !useNee && SunAlone(s.material);
+#if AIR_PT_NRC
+        sunAlone = sunAlone && !nrc;
+#endif
+#if AIR_PT_SUBSURFACE
+        sunAlone = sunAlone && !s.subsurface;
+#endif
+        if (sunAlone && sunNee)
+        {
+            // Where the BSDF's sample would find the disc with a weight that counts, it keeps it.
+            float3 centre = ToLocal(frame, params.sky.sunDirection);
+            float pdf = centre.z > 0.0f ? EvaluateSurfaceBsdf(s.material, woLocal, ngLocal, centre).pdf : 0.0f;
+            sunAlone = pdf < kSunAlonePdfShare * sunPdf;
+        }
+#if AIR_PT_WATER
         if (!airNee)
         {
             // In water (WaterTransport.hlsli): shadow rays through the water and across its surface in straight
@@ -3059,7 +3115,7 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
 #if AIR_PT_THIN_GLASS
                     sunRadiance *= paneTint;
 #endif
-                    float weight = PowerHeuristic(sunPdf, e.pdf);
+                    float weight = sunAlone ? 1.0f : PowerHeuristic(sunPdf, e.pdf);
                     float3 contribution = throughput * e.fCos * sunRadiance * (weight / sunPdf);
                     if (gi && bounce == 1u)
                     {
@@ -3087,6 +3143,11 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
                     }
                 }
             }
+        }
+
+        if (sunAlone)
+        {
+            break;
         }
 
         // Continue the path by sampling the BSDF.

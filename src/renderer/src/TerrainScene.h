@@ -194,6 +194,8 @@ private:
     rhi::TextureHandle mVtNormal;
     rhi::TextureHandle mLayerColor;
     rhi::TextureHandle mLayerSurface;
+    rhi::TextureHandle mCover; // TerrainCover's maps with their mips (none without a cover)
+    rhi::TextureHandle mCoverColor;
     std::vector<std::array<i32, 2>> mVtWindows; // per level, its window's first texel (kTerrainNoWindow: none yet)
     std::vector<std::array<u32, 2>> mBakeTiles; // this frame's
     std::vector<std::array<u32, 2>> mBakeLevel; // PlanBake's, of one level
@@ -256,11 +258,19 @@ private:
     std::vector<u32> mUploads; // pages
     std::vector<TerrainNode> mEntering;
     std::vector<u32> mEnteringCover; // per entering node, the level of what it replaces (TerrainSlotWord's change)
+    std::vector<u32> mKeptSlots;     // per node of the cut, the slot it kept (classify), else kNone
     std::vector<gpu::TerrainVertexJob> mJobs;
     std::vector<u32> mRemade; // slots made again in place
     u32 mNewNodesAllowed = 0;
     u32 mNodesAllowed = 0;
     bool mNodesWanted = false;
+    // The view the last cut was selected for (its frame left 0), whether that selection was granted every split it
+    // asked for, and whether this frame's PlanDeformation changed what the cut's errors see: the same view over the
+    // same field then selects the same cut, which is kept (AddTerrainPasses; a still camera selects nothing).
+    gpu::ClusterTraversalConstants mCutView{};
+    bool mCutSettled = false;
+    bool mFieldTouched = true;
+    bool mCutMade = false; // the last cut selected was made (its nodes have their slots)
 
     gpu::TerrainHeader mHeader{};
     bool mHeaderDirty = true;

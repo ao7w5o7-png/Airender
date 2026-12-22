@@ -6,6 +6,7 @@
 #include "air/core/Assert.h"
 #include "air/core/Log.h"
 #include "air/renderer/ClusterGeometry.h"
+#include "air/renderer/PlantCards.h"
 #include "air/renderer/UploadQueue.h"
 
 #include "ParallelFor.h"
@@ -324,7 +325,7 @@ u64 HashStates(std::span<const u8> states, u32 level)
 // A bake needs the full alpha channel used by the cutout test.
 bool Bakeable(const SceneDesc& desc, const Material& m)
 {
-    if (!m.IsCutout() || m.textures >= desc.textureSets.size())
+    if (!m.IsCutout() || m.plantCards != kNoPlantCards || m.textures >= desc.textureSets.size())
     {
         return false;
     }
@@ -555,6 +556,94 @@ std::array<float2, 3> OpacityMicroTriangle(u32 index, u32 level)
     return {float2(u, v), float2(u + d, v), float2(u, v + d)};
 }
 
+namespace
+{
+
+// Every mesh a scene draws and the material it draws it with: its instances', then its forest's parts'.
+template <typename F> void ForEachMeshUse(const SceneDesc& desc, F&& use)
+{
+    for (const Instance& in : desc.instances)
+    {
+        use(in.mesh, in.material);
+    }
+    if (desc.forest)
+    {
+        for (const ForestPart& part : desc.forest->parts)
+        {
+            use(part.mesh, part.material);
+        }
+    }
+}
+
+// Plant cards' micromaps (PlantCards.h, docs/architecture.md §8.42): every card triangle of a table that a mesh links,
+// once, as the cards' bake made it (opaque or transparent); the mesh's card triangles (gpu::kPlantCardMarker) link
+// theirs, its other triangles are opaque (unknown in a cut out material: the any-hit shader tests their alpha). A
+// mesh's instances must all draw it with one table.
+void AddPlantCardMicromaps(const SceneDesc& desc, OpacityMicromaps& out)
+{
+    constexpr u32 kUnset = ~0u;
+    constexpr u32 kMixed = ~0u - 1;
+    std::vector<u32> meshCards(desc.meshes.size(), kUnset);
+    std::vector<bool> meshCutout(desc.meshes.size(), false);
+    ForEachMeshUse(desc,
+                   [&](u32 mesh, u32 materialIndex)
+                   {
+                       if (mesh >= desc.meshes.size() || materialIndex >= desc.materials.size())
+                       {
+                           return;
+                       }
+                       const Material& material = desc.materials[materialIndex];
+                       const u32 table = material.plantCards;
+                       u32& m = meshCards[mesh];
+                       m = table >= desc.plantCards.size() ? kMixed : (m == kUnset || m == table ? table : kMixed);
+                       meshCutout[mesh] = meshCutout[mesh] || material.IsCutout();
+                   });
+    std::vector<i32> base(desc.plantCards.size(), -1);
+    for (size_t m = 0; m < desc.meshes.size(); ++m)
+    {
+        const u32 table = meshCards[m];
+        if (table >= kMixed || !out.indices[m].empty())
+        {
+            continue;
+        }
+        const PlantCards& cards = *desc.plantCards[table];
+        if (base[table] < 0)
+        {
+            base[table] = i32(out.descs.size());
+            for (u32 t = 0; t < cards.Triangles(); ++t)
+            {
+                const u32 micro = 1u << (2u * cards.levels[t]);
+                out.descs.push_back(
+                    {u32(out.data.size()), u16(cards.levels[t]), u16(rhi::OpacityMicromapFormat::FourState)});
+                const size_t at = out.data.size();
+                out.data.resize(at + (micro + 3) / 4, 0);
+                for (u32 i = 0; i < micro; ++i)
+                {
+                    const u32 state =
+                        cards.Opaque(t, i) ? rhi::kOpacityMicromapOpaque : rhi::kOpacityMicromapTransparent;
+                    out.data[at + i / 4] |= u8(state << ((i & 3u) * 2u));
+                    ++out.microTriangles[state];
+                }
+            }
+        }
+        const Mesh& mesh = desc.meshes[m];
+        std::vector<i32>& indices = out.indices[m];
+        indices.resize(mesh.indices.size() / 3);
+        for (size_t tri = 0; tri < indices.size(); ++tri)
+        {
+            const gpu::Vertex& v = mesh.vertices[mesh.indices[tri * 3]];
+            const u32 card = v.v == gpu::kPlantCardMarker ? u32(v.u) : kUnset;
+            const i32 plain =
+                meshCutout[m] ? rhi::kOpacityMicromapFullyUnknownOpaque : rhi::kOpacityMicromapFullyOpaque;
+            indices[tri] = card < cards.Triangles() ? base[table] + i32(card) : plain;
+            out.opaqueTriangles += indices[tri] == rhi::kOpacityMicromapFullyOpaque ? 1u : 0u;
+        }
+        out.triangles += indices.size();
+    }
+}
+
+} // namespace
+
 OpacityMicromaps BakeOpacityMicromaps(const SceneDesc& desc, const OpacityMicromapSettings& settings)
 {
     OpacityMicromaps out;
@@ -565,32 +654,33 @@ OpacityMicromaps BakeOpacityMicromaps(const SceneDesc& desc, const OpacityMicrom
     constexpr u32 kUnset = ~0u;
     constexpr u32 kMixed = ~0u - 1;
     std::vector<u32> meshMaterial(desc.meshes.size(), kUnset);
-    for (const Instance& in : desc.instances)
-    {
-        if (in.mesh >= desc.meshes.size() || in.material >= desc.materials.size())
-        {
-            continue;
-        }
-        u32& m = meshMaterial[in.mesh];
-        const Material& material = desc.materials[in.material];
-        if (!Bakeable(desc, material))
-        {
-            m = kMixed;
-        }
-        else if (m == kUnset)
-        {
-            m = in.material;
-        }
-        else if (m != kMixed)
-        {
-            const Material& other = desc.materials[m];
-            if (other.textures != material.textures || other.alphaCutoff != material.alphaCutoff ||
-                other.uvScale != material.uvScale)
-            {
-                m = kMixed;
-            }
-        }
-    }
+    ForEachMeshUse(desc,
+                   [&](u32 mesh, u32 materialIndex)
+                   {
+                       if (mesh >= desc.meshes.size() || materialIndex >= desc.materials.size())
+                       {
+                           return;
+                       }
+                       u32& m = meshMaterial[mesh];
+                       const Material& material = desc.materials[materialIndex];
+                       if (!Bakeable(desc, material))
+                       {
+                           m = kMixed;
+                       }
+                       else if (m == kUnset)
+                       {
+                           m = materialIndex;
+                       }
+                       else if (m != kMixed)
+                       {
+                           const Material& other = desc.materials[m];
+                           if (other.textures != material.textures || other.alphaCutoff != material.alphaCutoff ||
+                               other.uvScale != material.uvScale)
+                           {
+                               m = kMixed;
+                           }
+                       }
+                   });
 
     // The micromaps to bake, one per distinct triangle of a cutout; the textures' alpha ranges.
     std::vector<Cutout> cutouts;
@@ -643,34 +733,40 @@ OpacityMicromaps BakeOpacityMicromaps(const SceneDesc& desc, const OpacityMicrom
             triangles[tri] = it->second;
         }
     }
-    if (jobs.empty())
+    if (!jobs.empty())
+    {
+        const std::vector<i32> jobIndex = BakeJobs(desc, settings, cutouts, jobs, out);
+        for (size_t m = 0; m < desc.meshes.size(); ++m)
+        {
+            if (triangleJobs[m].empty())
+            {
+                continue;
+            }
+            std::vector<i32>& indices = out.indices[m];
+            indices.reserve(triangleJobs[m].size());
+            for (u32 job : triangleJobs[m])
+            {
+                const i32 index = job == kSpecialUnknown ? rhi::kOpacityMicromapFullyUnknownOpaque : jobIndex[job];
+                indices.push_back(index);
+                out.opaqueTriangles += index == rhi::kOpacityMicromapFullyOpaque ? 1 : 0;
+                out.transparentTriangles += index == rhi::kOpacityMicromapFullyTransparent ? 1 : 0;
+            }
+            out.triangles += indices.size();
+        }
+        ForEachMeshUse(desc,
+                       [&](u32 mesh, u32 material)
+                       {
+                           if (mesh < desc.meshes.size() && material < desc.materials.size() &&
+                               !out.indices[mesh].empty())
+                           {
+                               out.materials[material] = true;
+                           }
+                       });
+    }
+    AddPlantCardMicromaps(desc, out);
+    if (out.triangles == 0)
     {
         return out;
-    }
-    const std::vector<i32> jobIndex = BakeJobs(desc, settings, cutouts, jobs, out);
-    for (size_t m = 0; m < desc.meshes.size(); ++m)
-    {
-        if (triangleJobs[m].empty())
-        {
-            continue;
-        }
-        std::vector<i32>& indices = out.indices[m];
-        indices.reserve(triangleJobs[m].size());
-        for (u32 job : triangleJobs[m])
-        {
-            const i32 index = job == kSpecialUnknown ? rhi::kOpacityMicromapFullyUnknownOpaque : jobIndex[job];
-            indices.push_back(index);
-            out.opaqueTriangles += index == rhi::kOpacityMicromapFullyOpaque ? 1 : 0;
-            out.transparentTriangles += index == rhi::kOpacityMicromapFullyTransparent ? 1 : 0;
-        }
-        out.triangles += indices.size();
-    }
-    for (const Instance& in : desc.instances)
-    {
-        if (in.mesh < desc.meshes.size() && in.material < desc.materials.size() && !out.indices[in.mesh].empty())
-        {
-            out.materials[in.material] = true;
-        }
     }
     FinishMicromaps(out);
     return out;

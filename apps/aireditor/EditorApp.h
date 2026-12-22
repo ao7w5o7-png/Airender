@@ -138,7 +138,10 @@ public:
     void FocusWindow(std::string name) { mFocusWindow = std::move(name); }
     // Applies a resolution change now (the UI otherwise waits until the viewport stops resizing).
     void Resize(u32 width, u32 height);
+    // A scene by name (renderer::MakeScene: a built-in scene or a model file's path), or one made elsewhere under a
+    // name (a test's); false, and the scene kept, where it cannot be loaded.
     bool LoadScene(const std::string& name);
+    bool LoadScene(const std::string& name, renderer::SceneDesc desc);
     enum class WeatherPreset
     {
         Scene,
@@ -194,7 +197,8 @@ public:
     std::string GetHybridFallback() const;
     // A feature parameter as text ("" if the feature or parameter is missing).
     std::string GetParameter(std::string_view feature, std::string_view name) const;
-    // The dynamics (docs/architecture.md §8.28): every scene loaded here gets balls to throw (hidden until thrown).
+    // The dynamics (docs/architecture.md §8.28): every scene loaded here gets balls to throw (hidden until thrown),
+    // except a forest, which takes no dynamics (§8.42): its plants sway in the wind alone.
     // ThrowBall() throws the next from the camera along its view (B in the viewport; false without one free);
     // DropLeaves() loads the scene again with `count` more dry leaves dropped onto what lies below a disc of `radius`
     // metres ahead of the camera, kept until another scene loads or ClearLeaves() takes them away. The simulation

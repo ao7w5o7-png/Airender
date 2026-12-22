@@ -70,6 +70,7 @@ coat::BsdfMaterial ToShader(const CoatMaterialSample& s, uint model, uint seed)
     m.flakeColor = float3(s.flakeColor[0], s.flakeColor[1], s.flakeColor[2]);
     m.subsurfaceExit = 0u;
     m.mirror = 0u;
+    m.specularCut = 0.0f;
     return m;
 }
 

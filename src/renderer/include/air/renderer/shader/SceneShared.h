@@ -70,6 +70,11 @@ struct MaterialData
     float3 foamColor;
     // The ripples' root mean square slope (renderer::Material::ripples, Ripples.hlsli); 0: none.
     float ripples;
+    // Plant cards (renderer::Material::plantCards, ForestShared.h): the ByteAddressBuffer of the records of its card
+    // triangles (kInvalidIndex: none).
+    uint plantCards;
+    // The share of the dielectric's specular reflection left out (1 - renderer::Material::specular; 0: kept whole).
+    float specularCut;
 };
 
 // A material's textures (renderer::MaterialTextures): bindless Texture2D<float4> indices on the GPU,
@@ -212,7 +217,7 @@ struct LightTreeNode
 
 #ifdef __cplusplus
 static_assert(sizeof(Vertex) == 32);
-static_assert(sizeof(MaterialData) == 164);
+static_assert(sizeof(MaterialData) == 172);
 static_assert(sizeof(TextureSetData) == 20);
 static_assert(sizeof(InstanceData) == 160);
 static_assert(sizeof(LightTriangle) == 80);

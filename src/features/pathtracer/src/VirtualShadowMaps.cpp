@@ -269,7 +269,8 @@ void VirtualShadowMaps::UpdateChunks(const renderer::SceneDesc& desc, u64 versio
         {
             continue;
         }
-        const bool cutout = desc.materials[instance.material].IsCutout();
+        const bool cutout = desc.materials[instance.material].IsCutout() ||
+                            desc.materials[instance.material].plantCards != renderer::kNoPlantCards;
         const float(&t)[3][4] = instance.transform;
         for (u32 first = 0; first < triangles; first += gpu::kVsmChunkTriangles)
         {

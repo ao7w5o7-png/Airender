@@ -218,13 +218,18 @@ void TemplateSurface::BeginFrame(u64 frame)
 
 bool TemplateSurface::Keep(const QuadtreeNode& node, u64 frame)
 {
+    return KeepSlot(node, frame) != kNone;
+}
+
+u32 TemplateSurface::KeepSlot(const QuadtreeNode& node, u64 frame)
+{
     const u32 slot = SlotOf(node);
     if (slot == kNone || gpu::TerrainSlotMask(mSlotWord[slot]) != node.mask)
     {
-        return false;
+        return kNone;
     }
     mSlotFrame[slot] = frame;
-    return true;
+    return slot;
 }
 
 u32 TemplateSurface::Leave(u64 frame)

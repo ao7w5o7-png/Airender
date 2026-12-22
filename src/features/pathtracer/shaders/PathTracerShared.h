@@ -263,7 +263,11 @@ struct FrameData
     // 1: the view depth guide carries the clouds' depth where they cover the sky, for a denoiser that reprojects its
     // history by the depth (DLSS Ray Reconstruction); 0: the sky's.
     uint cloudDepthGuide;
-    uint cloudPadding;
+    // 1: under kFlagExternalGi in a scene where nothing emits (pathtracer.sunAlone) the first surface's BSDF sample,
+    // which looks only for emitters and the sun's disc, is not traced where the surface's lobes are broader than the
+    // disc (they find it with a negligible MIS weight); the sun's next event estimation takes the whole disc there, and
+    // the path ends at its first vertex (Integrator.hlsli's SunAlone): a ray a pixel less, the same estimate.
+    uint sunAlone;
     uint subsurfaceModel; // kSubsurface*: how light beneath subsurface materials finds where it leaves
     // Real time: a sample's indirect light (paths of two bounces or more, ReSTIR GI's) is scaled down to this
     // exposed luminance at most (fireflies a denoiser without history cannot spread); 0: no limit.

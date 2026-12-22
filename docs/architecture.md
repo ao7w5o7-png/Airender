@@ -942,7 +942,8 @@ reference (see §8.3). For what happens over time in real time (temporal filters
 `--output-frames N` also writes the N - 1 frames before the last (`image.<frame>.pfm`), and
 `--camera-motion RIGHT,UP,FORWARD[,YAW[,PITCH[,FRAMES[,START]]]]` moves the camera every frame (metres
 along its own axes, degrees; for FRAMES frames, then it holds; after standing still for START frames, so
-that what the move changes is told apart from what still converges after the first frame). Flicker is the
+that what the move changes is told apart from what still converges after the first frame; repeated, one motion
+after another, each from where the one before left the camera). Flicker is the
 change between a static camera's frames; trails are the difference between a moving camera's frame and a
 static camera's at the same place (§8.13). `aircli flicker IMAGE.ppm` reads the frames `--output IMAGE.ppm
 --output-frames N` wrote (96 after the image has converged) and reports, per pixel of the displayed frame and
@@ -1033,7 +1034,12 @@ differ.
   Kulla-Conty multiple scattering restores the energy lost by single-scatter microfacets; the
   dielectric is a GGX coat (F0 = 0.04) over a Lambert base that receives exactly the energy the coat
   did not reflect. A white material reflects 100% at every roughness and angle (white furnace).
-  The albedo tables are built on the CPU at startup (`GetBsdfLut`) and uploaded once.
+  The albedo tables are built on the CPU at startup (`GetBsdfLut`) and uploaded once. A dielectric may keep
+  only part of its specular reflection (`Material::specular`, 1 by default; `MaterialData::specularCut`, its
+  complement, so that a material left zeroed keeps it all): its lobes scale by the share kept, and so do E_s and
+  its average in the layering, so the Lambert base takes what they no longer reflect and a white material still
+  reflects all (`Bsdf_SpecularShareKeepsTheEnergy`); at 0 it is Lambert's. The forest pack's leaves keep none
+  (its `leafSpecularity`, §8.42).
 - **Shading normals** (`EvaluateSurfaceBsdf`, `SampleSurfaceBsdf`): where the shading normal (the
   interpolated one, or a normal map's) leans away from the triangle's, part of the diffuse lobe points
   below the surface, where no light comes from. That part is mirrored in the surface's plane back
@@ -4882,7 +4888,7 @@ passes), `TerrainScenes.cpp`, `shaders/TerrainVertices.hlsl`, `TerrainBake.hlsl`
   The CPU queries, node bounds and errors, vertices, layer bake, deformation and depth map decode
   samples before computing slopes or interpolating. `Terrain_FineHeightBandPreservesRangeAndPages`
   checks the codes, page boundaries, mip agreement and a tilted plane.
-- **The cut** (`TerrainCut::Select`, on the frame thread, 0.2 - 0.6 ms for 3000 - 3700 nodes): the coarsest nodes whose
+- **The cut** (`TerrainCut::Select`, on the frame thread and its tasks: `woods`' 26 300 nodes in 0.75 ms): the coarsest nodes whose
   error the camera cannot see, the clustered meshes' test (`ClusterFineEnough`, `ClusterErrorAngles` with
   `ClusterSettings::lodPixels`, `--lod-error`) and their memory-driven scale (`NextClusterLodScale`; the report's
   `lodScale`), split only where their pages are resident and the frame's budget (`newNodesPerFrame`, counting only nodes
@@ -4898,6 +4904,23 @@ passes), `TerrainScenes.cpp`, `shaders/TerrainVertices.hlsl`, `TerrainBake.hlsl`
   per stitched side triangles). Every edge of the cut is then made of the same vertices on both sides, made from the
   same samples by the same arithmetic: the surface is closed without skirts, bit for bit
   (`Terrain_CutsAreRestrictedAndWatertight` checks every pair of neighbouring clusters of random cuts, across levels).
+- **Kept and parallel cuts**: the same view over the same field selects the same cut. Where the last selection got every
+  split it asked for (no node, page or slot wanting, no budget run out) and neither the view (`ClusterTraversalConstants`,
+  its frame number aside) nor the field changed since (no print pressed, no region remade), a still camera keeps that cut
+  with its slots and pages and selects nothing (`Terrain_StillCameraKeepsItsCut`; the report's `visited` is 0). A moving
+  camera selects again, its nodes' tests on tasks: the subtrees six levels under the root are each a task's (four taken
+  at a time), which tests its nodes as if `refine` split every node too coarse (`QuadtreeField::NodeLod`, a node's
+  sphere and error in one call, and `ClusterFineEnoughWorld`, the clusters' test without a transform); the frame thread
+  then asks `refine` for those nodes in the order one stack takes them (a node it refuses passes over its subtree, which
+  follows it) and restricts the cut (only the sides of a node that leave its grandparent's 4 x 4 nodes can need a
+  split), and tasks collect the cut in the same order (only the sides that leave its parent's 2 x 2 can be stitched):
+  the cut and `refine`'s calls are a single stack's, on any number of threads. The heightfield's node records are kept
+  in Morton order (`TerrainNodeIndex`: a node's four children in a row), a node the last made cut split asks no slot
+  for its children (none of them is new to the cut), and the nodes of a new cut find their slots on tasks
+  (`TemplateSurface::KeepSlot`). In `woods` the terrain's CPU work fell from 5.3 ms a frame to 0.05 ms for a still
+  camera and from 4.7 ms to 1.1 ms for one moving 0.05 m a frame (1.3 ms at 0.5 m). The walk's 33 000 tests had cost
+  46 ns a node on one thread (two virtual calls, three Morton indices and an identity transform's multiplications by
+  zero, which `/fp:precise` keeps), 18 ns now.
 - **Height pages** (`Terrain::FillPage`): 128 x 128 quads of a mip (every 2^m-th sample, copied, never filtered: a
   vertex two levels share reads the same value from either page) with a sample of apron on each side (131 rows of 132
   `uint16`, 34 KiB), streamed by need into a pool (`pagePoolBytes`, 256 MiB: 7710 pages, never more than the terrain
@@ -4946,6 +4969,19 @@ passes), `TerrainScenes.cpp`, `shaders/TerrainVertices.hlsl`, `TerrainBake.hlsl`
   stones' order does not matter, and the tile is made in parallel). Each stone has its tone, each face its own, a few
   fresh fractures, worn edges, dirt and shade where it meets what it lies on, lichen on some; the folds between stones
   are smoothed over 3 x 3 texels (their normals stepped along the texels).
+  Cover: a terrain may carry a map of what lies on its ground (`TerrainCover`, the `Terrain` constructor's last
+  argument; RGBA8 over a square of it, each texel's shares of grass, rock, sand and the snow's slot, mipmapped on upload,
+  read at the baked texel's size, mirrored beyond its sides). Its shares take the place of the rules for those four
+  layers: rock where the map says or past some 60 degrees, sand, grass and the fourth layer by their shares, soil and
+  scree by the rules on what they leave open; the noise still breaks their borders up and the layers' heights still
+  sharpen them. A covered terrain's layers are its own (`MakeTerrainLayer`: a layer from a material's photographs,
+  its mips made as the procedural layers' are), so the bake leaves their colours alone (no dry or lush grass, no rock
+  tones or beds; only the ground's faint tone over hundreds of metres) and its fourth layer gives under a foot as
+  soil, not snow. A cover may also carry the ground's colour (`TerrainCover::color`, sRGB, as large as its shares):
+  the baked colour is then scaled by that colour over the mean colour of the layers its shares put there (each
+  layer's 1 x 1 mip, weighted as the shares weigh the layers without the noise; the scale within 1/4 - 4), so that a
+  region takes the map's colour while a patch of soil stays browner than the grass around it. The forest pack's
+  terrain is covered so (§8.42, "Terrain stamps").
   Shading reads it once, at the level the hit's footprint asks for (the ray cone of `kSurfaceDetail`), blended with
   the next, falling back to the finest level whose window holds the point; deeper path vertices read level 7 or
   coarser (half a metre a texel, always resident). Without layers (`TerrainLook::plainOnly`, the validation scenes) the
@@ -5920,7 +5956,8 @@ defaults leave it off: tests, golden snapshots and the reference comparisons rel
 `pathtracer.hybridIndirect` (1: in real time, `accumulate=0`; 2: also when accumulating, to measure it): the first
 surface's indirect light from compute passes instead of the kernel's paths. The kernel computes the first surface's
 emission and direct light alone, as under an external GI (§8.21, `kFlagExternalGi`: the BSDF's ray from the first
-surface ends at its hit, where it only adds the emitters' and the sun's light under MIS), and stores every pixel's
+surface ends at its hit, where it only adds the emitters' and the sun's light under MIS; where nothing emits it is
+not traced at all from surfaces whose lobes are broader than the sun's disc, below), and stores every pixel's
 first surface (`PrimaryHit`, `kFlagPrimaryHits`); the passes (`TracedIndirect.h`) add the diffuse GI and the specular
 light and their lobes to the denoisers' signals. Real-time ReSTIR GI and the neural radiance cache stand aside under
 it. Paths spend the frame where it shows least: every pixel's bounces after the first, whose noise the reuse then
@@ -5933,6 +5970,22 @@ Without it (NRD, TAA alone, no denoiser) the GI's samples are resampled across f
 wherever every pixel traces, as with a still camera (Sample reuse below). The preset `pathtracer.hybrid` (§8.34) turns 1
 on with the hybrid's direct light: mode B below, the editor's default (its ReSTIR GI switch greyed out while it is on).
 
+- **The sun alone** (`pathtracer.sunAlone`, on): under an external GI the first surface's BSDF ray
+  looks only for the emitters and the sun's disc. In a scene where nothing emits (`GpuScene::emissiveMaterials`) it can
+  find only the disc; from a surface whose lobes are broader than the disc (GGX at roughness 0.1 or more, no coat) and
+  whose BSDF's pdf towards the disc's centre is under a twentieth of the disc's (1 / 6.8e-5 per steradian), the power
+  heuristic would leave what it finds there at most a 400th of the disc's light. There the sun's next event estimation
+  takes the whole disc (MIS weight 1: the same estimate) and the path ends at the first vertex. The decision is the
+  vertex's (its material, normal and view), never a sample's, so that every direction's weights still sum to 1; a
+  bound by the roughness alone was not enough: at grazing angles a glossy lobe's pdf grows by 1 / cos (GGX at roughness
+  0.1 seen at 84 degrees reaches half the disc's), and such a vertex keeps its ray. The ray, an incoherent closest hit
+  and its surface, cost `woods` 2.17 ms of its 6.8 ms trace (its frame 14.76 -> 12.65 ms, a still camera, calm air;
+  the sun's shadow ray costs 0.44 ms). Accumulated with `hybridIndirect=2` the image keeps its mean (ratio 1.00000), its
+  16 x 16 blocks differing by noise (median 0.06% at 1024 samples, 0.03% at 4096). In real time through DLSS it keeps
+  the mean of 32 frames (ratio 1.0007 without the sun's disc, whose pixels vary by 1.7% from frame to frame there; blocks'
+  median 0.05%) and the flicker of the displayed frames (`aircli flicker` after 1400 frames: 5.62% of the pixels against
+  5.64%). The report's `pathtracer` status says whether the last frame took it (`sunAlone`);
+  `HybridIndirect_SunAloneWithoutEmitters` checks when.
 - **Mode A and mode B**: with the hybrid's direct light on (`hybridDirect`, §8.34) the lit view and the views 26 - 28
   are a frame of the hybrid's own (mode B): no kernel traces the first surface. The hybrid's surface pass writes the
   guides, the emission and the sky and `PrimaryHit`, ReSTIR DI adds the emissive triangles' light (without it,
@@ -7200,8 +7253,6 @@ rising from a warm spring by the path (a source with heat: it rises, cools and b
 looking across the path into the low sun; `--walker-path 94.34,29.83,2.06,101.38,29.83,5.86,1.4,10` walks through it.
 Use `--profile` to measure the sum of the `Fluid.*` scopes separately from fog lighting.
 
----
-
 ### 8.40 Animated figures
 
 A glTF import can append skeletons, clips, skins and figures to a scene. Each figure occupies one
@@ -7287,6 +7338,346 @@ check energy conservation and transmission against the shared BSDF. The fixtures
 [SceneFilesTests.cpp](../tests/SceneFilesTests.cpp) check geometry and moving panes, and
 `Hybrid_GlassOnlyOverTheLitFrameHeadless` checks the Null-backend pass chain. These checks
 do not provide a rendered motion sequence or GPU performance measurements.
+
+### 8.42 Plants with bones: motion groups, cards and their micromaps
+
+The forest pack (`python3 tools/air.py fetch-scenes forest_pack`, into `.deps/scenes/forest_pack`, never committed:
+a content pack of 29 plant models of seven species, their textures, an 8 x 8 km terrain's maps and a configuration)
+holds plants as the pack's XML plant export: materials, twig templates (`Meshes`), branch objects whose vertices name
+their bone, twigs placed on bones by position, quaternion and scale, and the skeleton. `renderer::LoadPlantModel`
+(`PlantModel.h`) reads one (some 100 MB of XML in 1 - 4 s) into the renderer's frame (y up; the file's z up);
+`aircli plant FILE.xml` prints what it holds. `OpenForestPack` reads the configuration (camera, time of day, wind,
+the terrain's maps) and the plants' categories; `AddPlantMeshes` / `AddPlantInstances` (`ForestPack.h`) put a model in
+a scene at full detail, still: a mesh per twig template and per bone's branches of one material, an instance per twig
+and per bone. Test scenes: `woods` (the pack's terrain from its camera), `woods_gallery` (a model of each species).
+
+Bones (`PlantLod.h`): `AnalyzePlantBones` measures what each holds (the median distance of its branches' vertices from
+its axis as its radius; its reach over its twigs and descendants) and how it moves: its largest angle grows with its
+slenderness (a slender twig turns further than a trunk), its frequency with its stiffness. Motion groups: bones whose
+motion nobody sees at a distance move with their parent, rigidly. `MakePlantMergeSchedule` merges them one at a time,
+the merge whose frozen motion (its arc) is smallest first: a merged bone's points miss as far as the sum along the chain
+of each frozen bone's largest angle times the point's distance from that bone's joint. A level of detail takes every
+merge whose arc is below its motion error (`PlantLodErrors`: geometry at 1 pixel, motion at 4.5 pixels of 1440 rows at
+60 degrees: motion shows less than shape); `PlantMergeSchedule::GroupRoots` replays them.
+`Forest_PlantMergeArcsBoundTheFrozenMotion` poses random skeletons at their largest angles and checks that no point
+moves further than its arc.
+
+Levels (`MakePlantLods`): the model itself nearest; then up to five levels whose geometric error doubles from 4 cm,
+each a mesh per motion group and material at rest, drawn from where its error and its frozen motion are a pixel and
+4.5 pixels; and last three cards through the plant's vertical axis, 60 degrees apart, rigid, from where it is 32
+pixels tall (a card lying across the crown, as the three axes' layout has, shaded the upright ones below it in a
+band). In a level the twigs' templates are replaced by their cards (below; boxes of ten times the error), branches
+thicker than the error are simplified to it bone by bone (meshoptimizer, borders free and pieces smaller than the
+error pruned: the joints part by at most the error; locked borders kept a fifth more triangles, and one call over a
+group's bones, separate tubes, 1.6 times as many), thinner ones become cards too. A template's cards are made once a
+level and placed with every twig of it; levels share them where they come out the same.
+
+Cards (`PlantCards.h`): over a template's triangles (or a group's thin branches, or a whole plant) a tree of oriented
+boxes is split until a box is no larger than the level allows; a leaf box with few triangles keeps them, the others
+get a card across each axis through their centre (a flat box only the one across its thin axis). A card is two
+triangles whose opacity micromap (level 5 by default: 1024 micro-triangles) is opaque where the box's geometry covers
+the card seen along its normal (seven samples a micro-triangle, error diffusion along the curve so that needles finer
+than a micro-triangle keep their density), so that traversal takes the card where there are leaves and passes through
+elsewhere, without an any-hit shader. A triangle counts on a card by how much it faces it: with weight |n.a| over the
+sum of n.a^2 over its box's cards, at most 1 (a cell's coverage is one less the product of one less the weights over
+it). A ray through a box crosses one of its cards on average, so a leaf at full weight on all three counted about half
+as much again as itself: the first levels' canopies came out denser and 3 - 4% darker than the full tree's, their gaps
+filled; at these weights a leaf hides, averaged over directions, what it hides itself, and exactly so seen along the
+card it faces (`Forest_PlantCardsStopWhatTheLeavesStop` casts rays from 13 directions through both). A hit shows what
+the card stands for, not the card: each fragment of a card triangle (16 micro-triangles by default) that covers
+geometry holds two records (`gpu::PlantCardRecord`, 8 bytes: the shading normal in the card's frame, the material, the
+texture coordinates), what is nearest its front side and its back side under the fragment; a sparse mask says which
+fragments hold them. Every card triangle has levels of its own: the plant's bounds cards are seen from 32 pixels tall,
+where fragments of the twigs' level (8 across a card) were mosaics of 4 - 5 pixels with odd colours, so theirs are a
+pixel or so there (fragment level 5, micromap level 7). A plant's cards are one table (`SceneDesc::plantCards`,
+`PlantCardTableWords`, a ByteAddressBuffer: per card triangle its levels and where its mask, records and micromap lie;
+the masks as words, each with the count of fragments before it that hold records, so that a fragment's record is one
+count of bits away), named by its card material (`Material::plantCards`), which its materials follow: a record's
+material is the card material's index plus one plus the plant's. A card triangle's vertices carry
+`gpu::kPlantCardMarker` in v and the card triangle in u; `LoadSurface` (`PlantCards.hlsli`) looks up the fragment hit
+and shades the record from the side the ray came from: its normal (no normal map), its texture coordinates (no
+footprint), its material. Card triangles link their micromaps in the scene's array (`BakeOpacityMicromaps`, every
+card triangle of a table once, as baked: opaque or transparent, never unknown); where the device has none, or a pass
+rasterizes them (the visibility buffer's and the shadow maps' cutout pixel shaders, with `SV_Barycentrics` in the
+mesh's corner order), the table's copy of the micromaps decides (`Cutout.hlsli`), and so on the CPU (`aircli
+reference`, the same code through `PlantCardLoad`).
+
+A forest (`SceneDesc::forest`, `Forest` in `Scene.h`) holds many plants of a few models: per model its levels of
+detail (its full detail first, the others each from a distance, its bounds cards marked), the radius it is drawn
+within and its height, per level its parts (a mesh, a material and where it rests in the plant), per plant its place
+and model. A plant's level for a camera is `ChooseForestLevel`: its model's last level whose distance, times the
+plant's scale, its centre (half its model's height above its foot) lies beyond; its full detail only within
+`Forest::fullDetail` (15 m: beyond, the first level's error is under 2 pixels on 1440 rows) unless its next level is its
+bounds cards; none beyond its model's radius. Its parts at that level are TLAS instances in slots, InstanceID
+`gpu::kInstancePlant` (bit 23) or'd with the slot, and keep no InstanceData of their own: the scene's last InstanceData
+heads the forest's tables (`ForestShared.h`: plants of 16 bytes, parts of 128, slots of 8 naming a plant and a part),
+and `LoadInstance` makes a plant instance's from them (`PlantInstanceData`, `PlantInstances.hlsli`: a slot given back
+is hidden, as ReSTIR's samples may name it a few frames later; the grass's maps and the mirror feature read them the
+same way). Its transform is `PlantInstanceRows`: the part's under the plant's turn about +y and scale, both from a hash
+of where it stands (as the pack's viewer turns and scales its plants), the function the CPU and the GPU write the TLAS
+instances with. The parts' meshes get their micromaps as the instances' do (`BakeOpacityMicromaps` counts both). The
+render origin stays at the world's zero (the pack's terrain is 5 km across), and a forest takes no clustered meshes,
+dynamics, movers (figures are movers), sea or world beside it. The raster passes do not draw it: with a forest the first
+surfaces are traced (`PrimaryRaster::IsAvailable`).
+
+Where the device has a partitioned TLAS (DXR clusters) the GPU keeps the plants (`ForestScene`, internal to the
+renderer), every frame before the features, after a terrain's passes (which it runs: the terrain builds no TLAS of its
+own then). Its table holds the plants by cells of 32 m, a cell's consecutively, and each cell keeps where the camera was
+when its plants were last chosen and its slack: the least distance of any of them from one at which its level changes.
+`Forest.Cells`, a thread per cell, lists the cells the camera has since moved as far as their slack from (no plant of
+the others can have changed level); `Forest.Select`, a group per listed cell, chooses each plant's level (as
+`ChooseForestLevel`), asks for the plants whose level changed, those about as far away together (`PlantRequestClass`: up
+to 40, 120 and 360 m, beyond, and the plants to be drawn no more; at most 256k of each a frame, the others wait a frame)
+and keeps the camera and the slack (none while a plant of the cell asks: it is chosen again next frame). While the
+camera moves a cell also waits until it has moved 2% of the cell's distance (8 m at most), so that a partition's changes
+come together in fewer frames: a level changes that much nearer or further, and a still camera takes every cell whose
+slack it passed, so that the levels are again exactly the camera's. `Forest.Allocate`, one group of 1024 threads in
+batches with a prefix sum, grants the requests, the nearest plants' first, while slots, operations (256k a frame) and
+partitions last, the first that finds too few turning down itself and the rest (they ask again), takes their slots from
+the head of a free list and writes their new parts' instances, the batch's together (a plant at full detail has some
+1200); then, whatever the others found, it lets go of the plants to be drawn no more, which need no slot.
+`Forest.Collect`, a thread per slot, gives the slots of parts no longer at their plant's level back to the list's tail
+and disables their instances; `Forest.Finish` and `Forest.BuildTlas` apply the operations, which builds again only the
+partitions that changed and the top level. The free list hands out the slots given back longest ago: slots given back in
+a frame rest at least until the next, mostly much longer (ReSTIR's histories name surfaces by instance). Partitions: a
+plant at full detail (an ash's some 1200 twigs and branches) takes one of its own from a pool; the other levels go to
+their cell's in grids of 16, 64 and 128 m by the distance they are drawn from (under 150 m, under 800 m, beyond), so
+that near the camera, where a plant takes most instances, the cells are small (on `woods` 33, 163 and 307 instances a
+partition in use on average, 2000 at most); a partition holds 8192 instances, and a cell whose plants may ask for more,
+whatever their levels, is cut into strips, each a partition with room for its own. A slot given back lies disabled, at a
+point of its own far below the world, in a graveyard partition by its place in the free list (8192 a graveyard): a frame
+changes only the graveyards where slots join and leave the list. The regular instances and a terrain's (written again in
+the frames that build its BLAS again, in place) lie in the global partition. The CPU writes the first state, for the
+description's camera, and builds the TLAS from it once. How many slots and partitions there are follows from the forest
+alone (`ForestLayout.h`): the most instances the levels take for a camera anywhere over the plants, estimated within
+some percent from sums over discs about it, 2 s for `woods`' 12.4 million plants. Sized by where its camera starts, as
+at first, the forest lost plants where it is denser: they found no slot, or their cell's partition full, and stayed
+undrawn or at the level they had. The CPU reads the counts back a few frames late: the report's `forest` (slots and
+those live, plants at full detail, requests, failed, overflow, instances written, cells chosen again), and, once a frame
+with a still camera changed nothing, the passes stand aside until it moves. Without a partitioned TLAS the levels chosen
+for the description's camera are drawn, in a TLAS built once.
+
+What a build costs: on an RTX 5070 a build that changes any partition took some 0.4 ms whatever it changed (2 000 or
+17 000 instances written, 0.45 or 0.68 ms), little more with three times the live instances (0.38 ms with 0.64 million,
+0.45 with 2.1 million), the same with 400 000 partitions more, partitions a quarter or a sixteenth as large, graveyards
+an eighth as large or a third fewer slots; one that changes only the global partition 0.02 ms. Fewer partitions changed
+a frame is what helps, hence the moving camera's wait above (at 0.5 m a frame 0.98 ms every frame without it, 0.81 ms
+waiting 1%, 0.68 ms waiting 2%).
+
+Layers (`Forest::layers`, `ForestNear.h`): undergrowth and the things that lie on the ground are too many to keep
+(`woods`: 98 million plants of ground cover on its 25 km2, and 3 scattered things a square metre). A layer is a square
+of cells, about how many plants each holds, and a function that makes a cell's plants, the same whenever it is asked and
+on any thread. The cells within a layer's reach of the camera (the furthest any of its models is drawn) hold their
+plants; those a cell further out are made ahead, on tasks, and a cell is given up half a cell beyond that. A frame takes
+a task's plants eight frames after it began, so that what it shows does not depend on how fast the tasks ran, and waits
+for any cell within the reach: a plant is there before it is near enough to be drawn, however the camera moves. A cell's
+plants lie in chunks of up to 512 that stand close together, each a cell (as `Forest.Cells` has them) and a partition of
+its own in the GPU's tables; `Forest.Stream` writes the plants of the chunks that take others this frame. A chunk given
+up keeps its plants until they have lost their levels, as any others by requests, and takes others once the counts read
+back say that the GPU has none of its own at a level. There are half as many chunks again as the cells about a camera
+hold where they are fullest. The plants a forest is described with hold the layers' about the scene's camera as well
+(`Forest::layerPlants`), which is what is drawn without a partitioned TLAS.
+
+A plant is not drawn up to its model's radius but up to a share of it between 0.8 and 1, by a hash of where it stands
+(`PlantRadius`): 1 - t^2 of them are left over the last fifth. Where all of them ended at the same distance, the edge of
+a class ran over the ground ahead of a moving camera.
+
+Wind (`ForestShared.h`, "The wind"; the scene's `dynamics.wind`, `aircli --wind`). A forest's model has bones
+(`Forest::bones`: parent, joint, direction, largest angle, frequency and limb, `AnalyzePlantBones`'), and a part moves
+with a bone (`ForestPart::bone`, none: it rests) under every bone above it that moves at its level: at full detail
+every bone (a twig with the bone it grows on), at a level of motion groups its group's root under the roots of the
+groups above (`ForestLevel::firstParent`: per bone the root of its parent's group, `GroupRoots` at the level's arc),
+so that what a level freezes is what its motion error allows. The export cuts a trunk or a branch into bones of a
+metre or two: a bone that starts at its parent's end and points the way it does goes on with its parent's limb, and a
+limb bends as one. Its slenderness (its length over its first bone's thickness) gives the angle the strongest wind
+turns it by (0.1 radians at 30, growing with its power 1.5; a root a third; a twig, a bone without wood of its own,
+whose thickness is a guess, 0.03: its leaves flutter), which its bones share by their lengths; its stiffness gives its
+frequency (a trunk of 20 m some 0.4 Hz, a branch of 3 m 0.9 Hz, a twig 2.4 Hz), and its bones sway in its phases
+(`PlantBoneData::phase`). Bones that swayed alone, each in phases of its own and at a third of these angles (a pine's
+trunk in segments of 1.8 m at 2.5 Hz), shivered by a fraction of a pixel; as limbs, a pine 13 m away moves its crown's
+edges by 2 - 8 pixels at 960 x 540 in the pack's wind across the view (a third of its textured 24-pixel tiles 2 pixels
+or more, a quarter 5 or more, against a tenth at a third of the limbs' angles). More compliant twigs would split the
+first levels into four times the groups (their arcs exceed the levels' motion errors). A bone's turn about its joint
+relative to the bone above it is stateless: a function of the bone, the plant (phases hashed from where it stands, the
+gusts there) and the frame's wind (`gpu::PlantWindFrame`: direction, strength, the mean speed over 12 m/s,
+`MakeWindData`'s gusts drifting with the air, the time, the view). Drag bends it downwind with the square of the load
+(the strength times the gusts), and it sways about that at its own frequency along the wind and a little across it at
+1.37 times it, never beyond its largest angle (what the motion groups take as the most a bone moves). The bones'
+frequencies are whole cycles of 256 s and the time is kept below it (in double precision on the CPU), so that a float
+holds the phase and the time wraps without a jump. The function is evaluated where a part's TLAS instance is written
+(`Forest.Collect`, under this frame's wind and the frame before's in one walk of the bones: `PlantPartPoses`) and on
+the CPU (`ForestPartPose`, the tests' twin); Collect keeps what it computed for shading (`PlantPosedRows`, per posed
+slot: this frame's transform and the frame before's, which the frame keeps, for `previousToWorld`, an index of them
+per slot), and `PlantInstanceData` reads them for a posed slot (flagged `kInstanceMoving` for the motion vectors)
+instead of posing the part again, bone by bone, at every hit: frames in the wind 0.1 ms faster, and two runs of the
+same frames agree to 51 dB, not 28. As the reference keeps off-camera plants still (their motion shows little, in
+shadows, reflections and the light they pass on), the wind moves a plant only while its bounds' sphere
+(`PlantPartData::sphere`, its sway included) is in the camera's view widened by 0.2 radians on every side
+(`PlantWindReaches`; `MakePlantWindView`'s planes, this frame's and the frame before's, in the wind's frame), so that
+a plant starts before it comes into view. While the wind blows (or blew the frame before) `Forest.Collect` writes the
+live slots of a level that moves (`kForestLevelMoves`) of the plants in view where the wind has moved them, into the
+PTLAS's global partition (384k a frame, any beyond resting), and those of a plant that left the view back into their
+own partition, at rest. `Forest.Allocate` leaves the new instances of those levels to it, as an instance takes one
+write a build, and marks their slots (`kForestSlotPending`); a slot also keeps whether its instance lies where the
+wind moved it (`kForestSlotPosed`): worked out again from the view's planes in another pass or the next frame, a plant
+on a plane's edge could be written twice or never. Every write of a frame lies in one array under one operation entry
+(`Forest.Finish`): DXR takes at most one entry of a type a build. A build makes the top level again whatever changed
+(some 0.4 ms on an RTX 5070) and the partitions only whose instances changed: posed in their cells' partitions, the
+instances took the static ones there with them (on woods 0.63 ms a build against 0.47 ms in the global partition, and
+before the view decided, 90 056 posed instances, 1.4 ms). On woods (1920 x 1080 at 0.667 with DLSS, one sample, the
+indirect light traced) a still camera's frame takes 14.6 ms in the wind (95th percentile 15.1) against 13.3 ms in calm
+air: 34 296 posed instances, the build 0.53 ms, `Forest.Collect` 0.12 ms, and the rays that meet moving plants 0.6 ms,
+when their shading posed them bone by bone (before the posed rows above). A moving camera's takes 12.9 ms against 12.8
+ms, the partitions being built again anyway. The limbs' motion groups (2.32 M instances against 2.18 M at a third of
+the angles) cost the calm frame 0.26 ms. The passes run every frame, a still camera's too, and an accumulated image
+starts again (`GpuScene::motionVersion`, not `geometryVersion`: the reuse of earlier frames follows the plants through
+their motion vectors, and the hybrid's shadows keep a still camera's history). Which levels move is the scene's
+choice: the reference keeps large plants near the camera moving and distant or small ones still; `woods` moves the
+large class's levels drawn from within 150 m and the medium class's within 60 m (the plant itself and its first level
+or two), made a mesh per motion group and material, and the shrubs' and the ground cover's within 30 m and 15 m: their
+first levels start further away, so that only their full detail sways, every twig an instance written every frame (157
+000 instances posed against 34 000; a still camera's frame in the wind 0.68 ms longer, 15.8 ms against 15.1:
+`Forest.BuildTlas` 0.5 ms more, some 4.3 us per thousand instances written, `Forest.Collect` 0.15 ms; a moving
+camera's 0.1 ms, its partitions built again anyway). The others are rigid, a mesh per material, and still. Its wind is
+the pack's, 5 m/s, blowing 30 degrees from +x towards +z in gusts of 60 m; `--wind 0` stills it (references). The
+report's `forest.posed` counts the instances the wind moved in a frame.
+
+Placement (`ForestPlacement.h`) follows the pack's viewer. The terrain's maps class the ground: road and rock from the
+second mask (red, green), rock where it is steeper than 60 degrees, else the vegetation's level from the density maps
+(high where the large plants' is above zero, medium where the medium plants' is, low where the ground cover's is).
+Large plants grow on high vegetation, medium ones on high or medium, small ones and ground cover on any. A class has
+its density per hectare (the configuration's `maxPlantsPerHectare*`, the viewer's 500 / 1000 / 3000 / 20000 by
+default) times the area that holds it, spread over 30 m cells by its map over that area (the viewer weights by the map
+alone and loses the plants of cells that cannot hold them), each cell's count rounded at random (`floor(n + u)`), each
+plant at a uniform point of its cell that holds it (20 tries), on the lowest ground under its trunk, a model of its
+class picked uniformly. A cell's plants come from a random stream of its own, so a region asked for (a radius about
+the camera) has exactly the plants the whole terrain has there. Float and integer arithmetic alone (no contraction:
+`-ffp-contract=off`), so the hash in `Forest_PlacementIsTheSameEverywhere` holds everywhere.
+
+`woods` loads the pack's 29 models and makes their levels in parallel, places the small, medium and large plants on
+the whole terrain and makes a layer of the ground cover, and draws each within its class's radius of the camera
+(ground cover 128 m, small 428 m, medium 1070 m, large everywhere; thinned out over the last fifth, as many as within
+the reference's 120, 400 and 1000 m) at the level its distance takes (the levels' distances times its scale), its full
+detail only within 15 m (beyond it the first level's error is under 2 pixels on 1440 rows) unless its first level is
+its bounds cards. The levels the wind moves are a mesh per motion group and material (above), the others rigid, at
+rest, a mesh per material (`AddPlantLodMeshes(..., firstRigid)`: per group a shrub's first level was some 400
+instances). `woods_full` draws every plant within 60 m at full detail (compare the levels there), `woods_bare` is the
+valley without plants, `woods_vista` looks from a slope 30 m up across the valley to the southern ridge 3 km away
+(medium plants within 2.1 km). On an RTX 5070: the load takes some 50 s (the plants' models and their levels 15 s,
+beside them the scattered models 10 s, then the meshes of every level 12 s and the micromaps 2 s; the plants
+themselves 0.4 s); `woods` keeps 12.4 million plants (7 million small, 4.6 million medium, 0.8 million large) and
+makes those of the ground cover, 98 million, and the scattered things about the camera, 0.47 million at a time. The
+camera draws 2.4 million parts (37 421 parts of 17 million triangles in all), in 6.3 million slots and 139 736
+partitions (939 MiB of tables; 7.0 GiB of video memory). A frame at 1920 x 1080 (`--render-scale 0.667`, dlss,
+`spp=1`, `raster=0`, `hybridIndirect=1`) takes 13.0 ms with a still camera in calm air (the forest's passes stand
+aside); moving 0.05, 0.5 and 3 m a frame the forest's passes take 0.73, 1.00 and 2.38 ms (the build 0.46, 0.65 and
+1.77 ms, `Forest.Collect` 0.23 - 0.29 ms, the others 0.05 - 0.31 ms together; 160, 2000 and 16 000 plants change level
+a frame) and the frame 12.7, 12.3 and 14.8 ms. A flight that stops holds exactly the levels of a camera that started
+there (after 1.3 km 1 949 259 parts live in both). Before the cells, `Forest.Select` took 0.42 ms a frame over every
+plant (12.6 million threads); 500 - 2700 of the 24 649 cells and 4665 chunks are chosen again a frame moving 0.5 - 3
+m. With the levels chosen once on the CPU, in a TLAS built once, a frame took 21.2 ms with ReSTIR GI instead of
+`hybridIndirect`, 12.1 without either, 12.4 with `hybridIndirect=1`; `woods_vista` 10.1 with it.
+
+Terrain stamps: away from the camera the reference has no instances of its low vegetation; it is stamped into the
+terrain's shading and height. `woods` covers its terrain (`TerrainCover`, §8.30 "Cover"; `MakeForestPackTerrain` given
+the placement's maps) with a map of 2048 x 2048 texels (2.4 m each, the mean of the 4 x 4 texels of the 8192 x 8192
+maps it covers): the ground cover's density where the ground holds plants as the grass's share, the second mask's rock
+and road as the rock's and the sand's, the medium and large plants' density there as the share of the stands' floor
+(the snow's slot), and the pack's albedo map as its colour. Its layers are the pack's terrain materials (photographs of
+1024 x 1024 texels: the low vegetation in the grass's slot, the dirty ground in the soil's, the dry rock, the dry ground,
+a pebbly meadow, in the scree's, the high vegetation, a forest floor, in the snow's, the dry road in the sand's; tiles
+of 3 m, the rock's 6 m, the road's 4 m; their normal maps point y down the rows, as the procedural layers' do: measured
+against their height maps). The ground cover's instances stand within 128 m of the camera on the same ground as beyond
+them: the stamp is the same everywhere, independent of the camera, and the same in real time and accumulated (the
+virtual texture's level follows a hit's footprint, so a stamp cut out by level would have differed between them). The
+stamp's height is left out: under half a metre over a heightfield of a metre's spacing, smoothed over 2.4 m texels, it
+is a swell of under a pixel beyond a hundred metres. The rule's grey rock on every slope past 34 degrees is gone: rock
+lies where the mask puts it and past 60 degrees, and the map's colour brings the reference's lighter olive ground, its
+drier patches and grey outcrops. `woods_vista`'s frame took 11.24 ms against 11.22 ms (the bake reads the cover's two
+maps and the layers' 1 x 1 mips a texel; a still camera bakes nothing), `woods`' 14.18 ms calm and 15.63 ms in the
+wind against 14.23 ms and 15.76 ms, moving 13.89 ms against 14.04 ms (`Terrain.Bake` 0.098 ms against 0.079 ms).
+Its camera stands on one of the pack's roads, as the mask has it: a band of some 15 - 20 m, the road's material
+there.
+
+Sky and leaves: the valley takes the sky the pack's configuration describes. Its haze
+(`rendering.clouds.atmosphericHaze`, 0.4: the viewer blends a surface by that strength towards a Rayleigh haze of an
+optical depth of some 0.2 - 0.4 across the valley) is aerosols of half its value (`Sky::aerosolDepth` 0.2, a hazy summer
+day: an optical depth of 0.37 in green over 3 km at the valley's altitude; 0.4 greyed the far ridge more than the
+viewer's screenshot does), its cloud cover (`environment.cloudCover`, 0.78) cumulus between the layer's base and top
+(`rendering.clouds.height` 1800 m, `thickness` 500 m), without towers, drifting with the wind at twice its speed at the
+ground (§8.10). Its fog (`rendering.fog`, off in the configuration) is left out: at its density (0.0013 a metre, the
+layer 250 m deep) the valley was a brown veil under the morning sun. The configuration's `leafSpecularity` (0) and
+`leafSubsurfaceStrength` (0.66) are its leaves' `Material::specular` and `translucency` (`PlantLeafLook`, §8.2): the
+waxy sheen that flecked the shrubs white under the low sun is gone, its light in their diffuse base. `woods_vista`'s
+frame took 11.74 ms against 11.24 ms, `woods`' 14.97 ms calm, 16.49 ms in the wind and 14.74 ms moving against 14.18,
+15.63 and 13.89 ms: the clouds cost 1.0 - 1.1 ms (`Clouds.March` 0.50, `Clouds.Sky` 0.37, `Clouds.Reconstruct` 0.12;
+the GI's rays that leave for the sky 0.1 - 0.2 ms more), and the matte leaves saved `PathTracer.Indirect.Reflect` 0.5 -
+0.7 ms (0.87 ms to 0.32 ms in `woods`: it traces no reflection where a surface reflects nothing). `--clouds 0` times the
+valley without them.
+
+Scatter (`ForestScatter.h`): the pack's scatter manifest (`scatter/scatter_manifest.json`: per class of ground the
+models that lie on it and their weights) strews stones, pebbles, bark and dead wood, tufts and patches of grass, ferns,
+nettles and sprouts over the ground, and boulders over its cliffs: layers about the camera, one for the reaches of each
+factor of two, so that the cells that reach far need not hold the small things between. A model is its
+file's meshes merged per material (every node's transform baked in, mirrored ones wound back) into a rigid model of the
+forest drawn at one level (two levels of the same parts: the first, a plant's full detail, is never drawn, so that a
+prop's parts go to its cell's partition), its meshes simplified within 0.5 mm (14.6 million triangles read, 5.1 million
+kept: the patches of grass and nettles are blades of hundreds of triangles), its textures shared with the other models'
+where they are the same, its foliage looking as the leaves do. The rules are the viewer's: a grid of 0.5 m with a chance
+of 0.75 a place (3 props a square metre), the class's model drawn by weight, clumped by two noise fields (foliage over
+12 m patches, the others over 30 m, 0.6 of the ground each); a prop within its reach, the distance where it spans 3
+pixels of 1080 rows (at least 12 m, at most the configuration's `scatterRadius`, 600 m) times its ground's factor (0.7
+on low and medium vegetation, 0.6 under the large plants), thinning out over its last fifth (1 - t^2); fewer on slopes
+(to 0.15 of them), none where 1 - n.y passes 0.45 (57 degrees), but the cliffs' boulders (the manifest's `cliff`, drawn
+three times their size) only from 0.42 on, sunk into the face by 0.35 of their bounding sphere's radius. Placed
+anywhere, as at first, their 6 m boulders stood every 9 m around the camera. The others sit on the lower of the ground
+at their place and the mean around it, sunk 3 cm and more with their footprint. At most about 100 000 props, the
+viewer's budget: where more lie within their reach of the scene's camera, the reach is scaled for all of the forest
+(`woods`: 182 000, scaled by 0.68 to some 84 000; reading and merging the models takes 8.3 s). The props cost
+the frame what the camera's and the GI's rays meeting them near the camera cost: `woods`' frame took 15.59 ms calm and
+16.93 ms in the wind against 14.97 ms and 16.49 ms (`PathTracer.Trace` +0.37 ms, `PathTracer.Indirect.Gi` +0.1 -
+0.2 ms), the same with 236 000 instances (a budget of 250 000), and 1.1 GB of video memory more (their BLAS 0.47 GB,
+their textures most of the rest); `woods_vista`'s camera stands above its 90 074 props: its frame took 11.55 ms
+against 11.74 ms.
+`Forest_Scatter*` tests check the manifest, the merge (transforms, windings, bounds, shared textures), the placement's
+rules (classes, reach, fading, clumps, slopes and cliffs) and its hash.
+
+Aggregates (the reference's far field: the plants of a region as one BLAS of three cards each, instanced once in place
+of an instance per plant) were built, measured and left out: the partitioned TLAS already carries the instances the
+reference aggregates (2.3 million in `woods`, its build changing only what moved), and the aggregates cost more than
+they saved. With the plants of complete groups in aggregates (278 000) `woods`' frame took 14.57 ms against 14.29 ms
+(all groups: 15.09 ms) and `woods_vista`'s 11.96 ms against 11.22 ms (12.31 ms); they added 131 MiB of BLAS (518 MiB),
+and the TLAS's memory stayed (its tables are sized by capacity). Their code alone, with no aggregate in the scene, took
+`PathTracer.IndirectReflect` from 0.82 ms to 1.12 ms: any branch more on the plant instances' path in the shared hit
+shading cost the reflections' kernel its register allocation; measure a change there first.
+
+Performance (RTX 5070; `woods` and its 2.4 million instances in real time: `pathtracer,dlss,exposure,tonemap`, one
+sample a pixel, the indirect light traced, `--profile`; the median of 90 frames after 30, the 95th percentile in
+brackets). At 1920 x 1080 under DLSS Quality a still camera's frame takes 13.0 ms (13.9) in calm air and 14.5 ms
+(15.2) in a 6 m/s wind (`--wind 6`: the TLAS build 1.1 ms more, `Forest.Collect` 0.4 ms); moving 0.05, 0.5 and 3 m a
+frame 12.7 ms (13.5), 12.3 ms (13.7) and 14.8 ms (15.8), in the wind 13.6 ms (14.2), 12.6 ms (13.8) and 14.9 ms
+(16.1): the GI's rays at half the rate while the camera moves (§8.35) pay for the partitions built again, but at 3 m a
+frame. That the layers' plants stay with the camera, in partitions of their own, costs a still frame 0.4 ms
+(`PathTracer.Trace` 4.42 -> 4.58 ms, `PathTracer.Indirect.Gi` 3.34 -> 3.54 ms; `woods_bare` takes 5.93 ms with and
+without their code). At the maximized editor's 2576 x 1683 under render scale 0.5, in the wind: 16.9 ms (17.8) still,
+15.7 ms (16.8) and 14.6 ms (15.7) moving 0.05 and 0.5 m a frame, DLSS's 3.0 ms of it at the output size. The frame
+thread's work (a frame's `cpuMs` less its `cpuWaitMs`): 0.7 ms (0.8) still, 2.1 ms (2.8), 2.5 ms (3.3) and 3.5 ms
+(4.6) moving 0.05, 0.5 and 3 m a frame. Faster cameras outrun the queues: at 10 m a frame (17.1 ms, the frame thread
+3.6 ms) plants wait for their level until some 15 frames after a stop. A cut of a kilometre costs the frame thread 56
+ms once (the terrain's cut 27 ms, 2936 chunks of the layers most of the rest) and the GPU up to 19 ms a frame; every
+plant has its level 14 frames later. What brought them there: the sun alone (§8.35: the trace 6.8 -> 4.6 ms, a still
+frame in calm air 14.8 -> 12.7 ms) and the terrain's kept and parallel cuts (§8.30: its CPU work 5.3 -> 0.05 ms still,
+4.7 -> 1.1 ms moving; the frame thread's 6.4 -> 2.2 ms moving, with the same cut every frame).
+
+Check a level against the full plant at its distance: `woods_lods` puts the pack's first large tree's levels each at
+its distance, beside the full tree at half the first one's, at 60 degrees on 1440 rows as the errors are measured;
+`woods_lods_full` has the full tree in the same places. Render both accumulated (`--features pathtracer`, linear
+PFMs) and compare each plant's mean (the cards must keep the light the leaves reflect and let through) and its
+differences; `Forest_*` tests check the curve, the bones, the arcs, the cards' coverage and records, the levels, the
+micromaps' links, the placement's rules and hash, the plants' transforms and a scene with a forest on the Null
+device.
+
+---
 
 ## 9. Editor
 

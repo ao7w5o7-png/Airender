@@ -356,7 +356,7 @@ void GiTemporalPass(uint2 pixel)
     t.M = min(t.M, g.maxConfidence);
     // x2 on an instance gone from the scene (hidden: a world's slot given back, or dropped; docs/architecture.md §8.29)
     // goes with it, before the slot may hold another instance, however long the sample would have lived on.
-    if (t.W > 0.0f && (LoadInstance(t.instance).flags & kInstanceHidden) != 0u)
+    if (t.W > 0.0f && (LoadInstanceMesh(t.instance).flags & kInstanceHidden) != 0u)
     {
         t.W = 0.0f;
     }

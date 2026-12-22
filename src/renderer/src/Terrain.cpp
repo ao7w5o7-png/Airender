@@ -128,10 +128,16 @@ std::vector<u8> TerrainTemplateTriangles(u32 mask)
 // --- The heightfield
 // ---------------------------------------------------------------------------------------------------
 
-Terrain::Terrain(const Desc& desc, std::vector<u16> heights, std::vector<TerrainLayer> layers, TerrainLook look)
+Terrain::Terrain(const Desc& desc, std::vector<u16> heights, std::vector<TerrainLayer> layers, TerrainLook look,
+                 TerrainCover cover)
     : mDesc(desc), mLook(look), mQuads(kTerrainGrid << desc.levels), mHeights(std::move(heights)),
-      mLayers(std::move(layers))
+      mLayers(std::move(layers)), mCover(std::move(cover))
 {
+    AIR_CHECK(mCover.size == 0 || (mCover.texels.size() == size_t(mCover.size) * mCover.size && mCover.extent > 0.0f &&
+                                   std::has_single_bit(mCover.size) &&
+                                   (mCover.color.empty() || mCover.color.size() == mCover.texels.size())),
+              "terrain: a cover of {} texels ({} of colour) for {} x {} (a power of two) and {} m",
+              mCover.texels.size(), mCover.color.size(), mCover.size, mCover.size, mCover.extent);
     AIR_CHECK(desc.levels <= 13, "terrain: {} levels, at most 13", desc.levels);
     AIR_CHECK(PowerOfTwo(desc.spacing) && PowerOfTwo(desc.heightStep),
               "terrain: spacing {} and height step {} must be powers of two (vertices are exact)", desc.spacing,
@@ -271,10 +277,11 @@ float TriangleError(const u16* heights, u32 samples, u32 focus, const i64* px, c
 void Terrain::ComputeNodes()
 {
     const u32 levels = mDesc.levels;
-    mErrors.assign(levels + 1, {});
-    mMinY.assign(levels + 1, {});
-    mMaxY.assign(levels + 1, {});
-    mRadius.assign(levels + 1, {});
+    // Computed per level with x fastest, then reordered into the records (TerrainNodeIndex).
+    std::vector<std::vector<float>> errorRows(levels + 1);
+    std::vector<std::vector<float>> minRows(levels + 1);
+    std::vector<std::vector<float>> maxRows(levels + 1);
+    std::vector<std::vector<float>> radiusRows(levels + 1);
     TaskSystem& tasks = TaskSystem::Current();
     const std::vector<u8>& triangleList = ErrorTriangles();
     const u8* triangles = triangleList.data();
@@ -286,13 +293,13 @@ void Terrain::ComputeNodes()
     {
         const u32 n = NodesPerSide(level);
         const size_t count = size_t(n) * n;
-        mErrors[level].assign(count, 0.0f);
-        mMinY[level].assign(count, 0.0f);
-        mMaxY[level].assign(count, 0.0f);
-        mRadius[level].assign(count, 0.0f);
-        float* errors = mErrors[level].data();
-        float* minY = mMinY[level].data();
-        float* maxY = mMaxY[level].data();
+        errorRows[level].assign(count, 0.0f);
+        minRows[level].assign(count, 0.0f);
+        maxRows[level].assign(count, 0.0f);
+        radiusRows[level].assign(count, 0.0f);
+        float* errors = errorRows[level].data();
+        float* minY = minRows[level].data();
+        float* maxY = maxRows[level].data();
         if (level == 0)
         {
             tasks.ParallelFor(
@@ -350,9 +357,9 @@ void Terrain::ComputeNodes()
                     partials[item] = error;
                 },
                 level <= 2 ? 64 : 1);
-            const float* childErrors = mErrors[level - 1].data();
-            const float* childMin = mMinY[level - 1].data();
-            const float* childMax = mMaxY[level - 1].data();
+            const float* childErrors = errorRows[level - 1].data();
+            const float* childMin = minRows[level - 1].data();
+            const float* childMax = maxRows[level - 1].data();
             for (size_t i = 0; i < count; ++i)
             {
                 float error = 0.0f;
@@ -382,10 +389,10 @@ void Terrain::ComputeNodes()
         // The sphere around the node's box, grown to hold its children's spheres: spheres nest, so a coarser node is
         // never farther from the camera than a finer one within it.
         const float side = float(kTerrainGrid << level) * mDesc.spacing;
-        float* radius = mRadius[level].data();
-        const float* childRadius = level > 0 ? mRadius[level - 1].data() : nullptr;
-        const float* childMin = level > 0 ? mMinY[level - 1].data() : nullptr;
-        const float* childMax = level > 0 ? mMaxY[level - 1].data() : nullptr;
+        float* radius = radiusRows[level].data();
+        const float* childRadius = level > 0 ? radiusRows[level - 1].data() : nullptr;
+        const float* childMin = level > 0 ? minRows[level - 1].data() : nullptr;
+        const float* childMax = level > 0 ? maxRows[level - 1].data() : nullptr;
         for (size_t i = 0; i < count; ++i)
         {
             const float halfY = 0.5f * (maxY[i] - minY[i]);
@@ -408,6 +415,22 @@ void Terrain::ComputeNodes()
             radius[i] = r;
         }
     }
+    mNodes.assign(levels + 1, {});
+    for (u32 level = 0; level <= levels; ++level)
+    {
+        const u32 n = NodesPerSide(level);
+        std::vector<NodeRecord>& records = mNodes[level];
+        records.resize(size_t(n) * n);
+        for (u32 z = 0; z < n; ++z)
+        {
+            for (u32 x = 0; x < n; ++x)
+            {
+                const size_t i = size_t(z) * n + x;
+                records[TerrainNodeIndex(x, z)] = {errorRows[level][i], minRows[level][i], maxRows[level][i],
+                                                   radiusRows[level][i]};
+            }
+        }
+    }
 }
 
 void Terrain::NodeSphere(u32 level, u32 x, u32 z, float3& center, float& radius) const
@@ -419,14 +442,14 @@ void Terrain::NodeSphere(u32 level, u32 x, u32 z, float3& center, float& radius)
 
 TerrainNodeBounds Terrain::NodeBounds(u32 level, u32 x, u32 z) const
 {
-    const size_t i = size_t(z) * NodesPerSide(level) + x;
+    const NodeRecord& r = mNodes[level][TerrainNodeIndex(x, z)];
     const float side = float(kTerrainGrid << level) * mDesc.spacing;
     TerrainNodeBounds b;
-    b.minY = mMinY[level][i];
-    b.maxY = mMaxY[level][i];
+    b.minY = r.minY;
+    b.maxY = r.maxY;
     b.center = float3(mDesc.originX + (float(x) + 0.5f) * side, 0.5f * (b.minY + b.maxY),
                       mDesc.originZ + (float(z) + 0.5f) * side);
-    b.radius = mRadius[level][i];
+    b.radius = r.radius;
     return b;
 }
 
@@ -597,12 +620,10 @@ TerrainDetailField::TerrainDetailField(const Terrain& terrain, u32 detailLevels)
                 }
                 else
                 {
-                    const std::vector<float>& below = mMargin[level - 1];
-                    const size_t across = size_t(n) * 2;
-                    const size_t at = size_t(z) * 2 * across + size_t(x) * 2;
-                    m = std::max({below[at], below[at + 1], below[at + across], below[at + across + 1]});
+                    const float* below = mMargin[level - 1].data() + TerrainNodeIndex(x * 2, z * 2); // its children
+                    m = std::max({below[0], below[1], below[2], below[3]});
                 }
-                margin[size_t(z) * n + x] = m;
+                margin[TerrainNodeIndex(x, z)] = m;
             }
         }
     }
@@ -718,7 +739,7 @@ TerrainNodeBounds TerrainDetailField::NodeBounds(u32 level, u32 x, u32 z) const
         if (mDetail > 0)
         {
             const u32 l = level - mDetail;
-            b.radius += mMargin[l][size_t(z) * mTerrain.NodesPerSide(l) + x];
+            b.radius += mMargin[l][TerrainNodeIndex(x, z)];
         }
         return b;
     }
@@ -740,6 +761,24 @@ void TerrainDetailField::NodeSphere(u32 level, u32 x, u32 z, float3& center, flo
     const TerrainNodeBounds b = NodeBounds(level, x, z);
     center = b.center;
     radius = b.radius;
+}
+
+void TerrainDetailField::NodeLod(u32 level, u32 x, u32 z, float3& center, float& radius, float& error) const
+{
+    if (level < mDetail)
+    {
+        NodeSphere(level, x, z, center, radius);
+        error = NodeError(level, x, z);
+        return;
+    }
+    // The heightfield's node's (NodeBounds, NodeError), its sphere grown by its detail levels' margin.
+    const u32 l = level - mDetail;
+    mTerrain.NodeLod(l, x, z, center, radius, error);
+    if (mDetail > 0)
+    {
+        radius += mMargin[l][TerrainNodeIndex(x, z)];
+    }
+    error = std::max(error, DeformedDepth(level, x, z));
 }
 
 float3 TerrainFinePosition(const Terrain& terrain, u32 fx, u32 fz)

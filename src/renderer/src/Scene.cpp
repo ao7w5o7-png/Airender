@@ -5,13 +5,16 @@
 #include "air/core/Profiler.h"
 #include "air/renderer/Glass.h"
 #include "air/renderer/OpacityMicromaps.h"
+#include "air/renderer/PlantCards.h"
 #include "air/renderer/World.h"
+#include "air/renderer/shader/ForestShared.h"
 #include "air/renderer/shader/GlassShared.h"
 
 #include "ClusterScene.h"
 #include "DynamicScene.h"
 #include "FigureScene.h"
 #include "FluidScene.h"
+#include "ForestScene.h"
 #include "OceanScene.h"
 #include "ParallelFor.h"
 #include "TerrainScene.h"
@@ -72,6 +75,23 @@ void WriteBuffer(rhi::Device& device, rhi::BufferHandle buffer, const void* data
 }
 
 } // namespace
+
+void ForestPlantTransform(const ForestPlant& plant, float out[3][4])
+{
+    gpu::PlantPartData rest{};
+    rest.rest0 = {1.0f, 0.0f, 0.0f, 0.0f};
+    rest.rest1 = {0.0f, 1.0f, 0.0f, 0.0f};
+    rest.rest2 = {0.0f, 0.0f, 1.0f, 0.0f};
+    const gpu::PlantRows rows = gpu::PlantInstanceRows({plant.x, plant.y, plant.z, plant.model}, rest, float3(0.0f));
+    const hlsl::float4 r[3] = {rows.object0, rows.object1, rows.object2};
+    for (int i = 0; i < 3; ++i)
+    {
+        out[i][0] = r[i].x;
+        out[i][1] = r[i].y;
+        out[i][2] = r[i].z;
+        out[i][3] = r[i].w;
+    }
+}
 
 bool ValidInstanceTransform(const float m[3][4])
 {
@@ -384,6 +404,11 @@ Scene::~Scene()
     mTerrain.reset();
     mClusters.reset(); // waits for its reads
     mUploads.reset();  // waits for the copies into the resources released below
+    if (mForest)
+    {
+        mForest.reset();
+        mGpu.tlas = {}; // the forest's
+    }
     for (GpuMesh& mesh : mMeshes)
     {
         mDevice.DestroyBuffer(mesh.vertices);
@@ -416,7 +441,8 @@ Scene::~Scene()
     {
         DestroyVolume(volume);
     }
-    for (rhi::BufferHandle table : {mGpu.volumeTable, mGpu.volumeMarchTable, mGpu.volumeLevelTable})
+    for (rhi::BufferHandle table : {mGpu.volumeTable, mGpu.volumeMarchTable, mGpu.volumeLevelTable, mForestPlants,
+                                    mForestParts, mForestSlots, mForestBones, mForestBoneParents, mForestWind})
     {
         if (table.IsValid())
         {
@@ -428,9 +454,16 @@ Scene::~Scene()
     {
         mDevice.DestroyTexture(texture);
     }
+    for (rhi::BufferHandle buffer : mPlantCards)
+    {
+        mDevice.DestroyBuffer(buffer);
+    }
     mDevice.DestroyBuffer(mGpu.textureSetTable);
     mDevice.DestroyBuffer(mInstances);
-    mDevice.DestroyAccelStruct(mGpu.tlas);
+    if (mGpu.tlas.IsValid())
+    {
+        mDevice.DestroyAccelStruct(mGpu.tlas);
+    }
 }
 
 rhi::BufferHandle Scene::UploadBuffer(rhi::BufferDesc desc, const void* data, u64 size)
@@ -553,6 +586,14 @@ void Scene::Upload()
     };
 
     u64 scratchSize = 0;
+    // Plant cards' tables (PlantCards.h): what their hits show.
+    for (const std::shared_ptr<const PlantCards>& cards : mDesc.plantCards)
+    {
+        const std::vector<u32> words = PlantCardTableWords(*cards);
+        mPlantCards.push_back(uploadBuffer(words.data(), words.size() * sizeof(u32), 0, // stride 0: a raw view
+                                           BufferUsage::ShaderResource | BufferUsage::Immutable,
+                                           mDesc.name + ".PlantCards"));
+    }
     // The cut out meshes' opacity micromaps (OpacityMicromaps.h), where the device has them.
     if (mDevice.GetCapabilities().opacityMicromaps)
     {
@@ -604,6 +645,27 @@ void Scene::Upload()
     {
         MakeRegularInstance(i, instances[i], tlasInstances[i]);
     }
+    // A forest (SceneDesc::forest): its plants' parts in slots, their InstanceData made on the GPU from its tables
+    // (MakeForestTables, after every other InstanceData). Where the device has a partitioned TLAS the GPU chooses their
+    // levels every frame (ForestScene, which keeps the TLAS); else they are the levels chosen for the description's
+    // camera, TLAS instances after the regular ones (a terrain's comes after them, the last).
+    const bool forestOnGpu = mDesc.forest && mDevice.GetCapabilities().clusteredGeometry;
+    if (mDesc.forest)
+    {
+        if (!forestOnGpu)
+        {
+            mForestInstances = ChooseForestInstances(*mDesc.forest, mDesc.camera.position);
+            AIR_CHECK(mForestInstances.size() < gpu::kInstancePlant,
+                      "the forest of scene '{}' takes {} instances for its camera (at most {})", mDesc.name,
+                      mForestInstances.size(), gpu::kInstancePlant - 1);
+            const size_t first = tlasInstances.size();
+            tlasInstances.resize(first + mForestInstances.size());
+            TaskSystem::Current().ParallelFor(
+                u32(mForestInstances.size()),
+                [&](u32 i) { MakeForestInstance(mForestInstances[i], i, tlasInstances[first + i]); }, 4096);
+        }
+        MakeForestTables(forestOnGpu);
+    }
     // A world's instances take slots after the clustered instances (WorldStreamer), empty until its cells come in; a
     // terrain (TerrainScene) one TLAS instance of its cluster BLAS, its ID after all others (its place in the TLAS
     // the last regular one's).
@@ -620,8 +682,12 @@ void Scene::Upload()
     std::vector<u32> partitions;
     u32 firstCellPartition = 0;
     u32 cellPartitions = 0;
-    if (clustered && mClusterSettings.partitionedTlas && mDevice.GetCapabilities().clusteredGeometry && !terrain &&
-        !sea)
+    if (forestOnGpu)
+    {
+        // The forest's (below).
+    }
+    else if (clustered && mClusterSettings.partitionedTlas && mDevice.GetCapabilities().clusteredGeometry && !terrain &&
+             !sea)
     {
         std::vector<InstanceBounds> meshBounds(mDesc.meshes.size());
         for (size_t m = 0; m < mDesc.meshes.size(); ++m)
@@ -679,7 +745,7 @@ void Scene::Upload()
         mGpu.tlas = mDevice.CreateTlas(
             {.maxInstances = std::max(tlasCount, 1u), .allowUpdate = refits, .debugName = mDesc.name + ".TLAS"});
     }
-    AIR_CHECK(mGpu.tlas.IsValid(), "failed to create the TLAS of scene '{}'", mDesc.name);
+    AIR_CHECK(forestOnGpu || mGpu.tlas.IsValid(), "failed to create the TLAS of scene '{}'", mDesc.name);
     // The regular instances as the GPU builds TLAS from them: every frame with clustered meshes (ClusterScene), in the
     // frames things move with dynamics (DynamicScene).
     std::vector<u8> regular;
@@ -696,7 +762,7 @@ void Scene::Upload()
                                                   (terrain ? 1u : 0u),
                                               &mGpu.geometryVersion, &mGpu.motionVersion);
     }
-    if (clustered || dynamic || terrain || sea)
+    if (clustered || dynamic || terrain || sea || forestOnGpu)
     {
         regular.resize(tlasInstances.size() * rhi::kTlasInstanceBytes);
         for (size_t i = 0; i < tlasInstances.size(); ++i)
@@ -704,7 +770,32 @@ void Scene::Upload()
             PackTlasInstance(tlasInstances[i], mDevice.GetGpuAddress(tlasInstances[i].blas),
                              regular.data() + i * rhi::kTlasInstanceBytes);
         }
-        if (mTerrain) // last of the regular ones: the GPU builds every TLAS of a scene with a terrain
+        if (forestOnGpu)
+        {
+            // The forest's TLAS: the regular instances first, then a terrain's (written by the frames that build its
+            // BLAS), then the plants' slots.
+            const Forest& forest = *mDesc.forest;
+            std::vector<ForestScene::PartTlas> parts(forest.parts.size());
+            for (size_t i = 0; i < forest.parts.size(); ++i)
+            {
+                rhi::TlasInstance t;
+                MakeForestInstance({0, u32(i)}, 0, t);
+                u8 packed[rhi::kTlasInstanceBytes];
+                PackTlasInstance(t, 0, packed);
+                u32 words[16];
+                std::memcpy(words, packed, sizeof(words));
+                parts[i] = {mDevice.GetGpuAddress(t.blas), words[12] >> 24, words[13] >> 24};
+            }
+            mForest = std::make_unique<ForestScene>(
+                mDevice, *mUploads, mDesc, parts, regular,
+                terrain ? u32(mDesc.instances.size() + mDesc.clusterInstances.size()) + worldSlots : ~0u,
+                ForestScene::Tables{mForestParts, mForestBones, mForestBoneParents, mForestWind}, mOrigin,
+                &mGpu.geometryVersion, &mGpu.motionVersion);
+            mForest->SetTimeStep(mGpu.timeStep);
+            mGpu.tlas = mForest->Tlas();
+            mGeometryBytes += mForest->GeometryBytes();
+        }
+        if (mTerrain && !forestOnGpu) // last of the regular ones: the GPU builds every TLAS of a scene with a terrain
         {
             regular.resize(regular.size() + rhi::kTlasInstanceBytes);
             mTerrain->WriteTlasInstance(regular.data() + regular.size() - rhi::kTlasInstanceBytes);
@@ -760,6 +851,10 @@ void Scene::Upload()
     {
         instances.push_back(mOcean->MakeInstanceData());
     }
+    if (mDesc.forest) // the last: the header of the forest's tables
+    {
+        instances.push_back(ForestHeader());
+    }
     if (dynamic || mWorld || mTerrain || mOcean)
     {
         // The dynamics rewrite their instances' data every frame they move, a world's cells theirs as they come and go,
@@ -811,7 +906,11 @@ void Scene::Upload()
     {
         mFigures->BuildInitial(*cmd);
     }
-    if (!mClusters && !tlasInstances.empty()) // else every frame builds it (ClusterScene; a terrain's first frame)
+    if (mForest)
+    {
+        mForest->RecordInitialBuild(*cmd); // after the BLAS whose bounds it reads
+    }
+    else if (!mClusters && !tlasInstances.empty()) // else every frame builds it (ClusterScene; a terrain's first frame)
     {
         cmd->BuildTlas(mGpu.tlas, tlasInstances, scratch);
     }
@@ -834,7 +933,8 @@ void Scene::Upload()
         // Its passes come before the TLAS is built: the dynamics run them after their steps, else a sea runs them
         // before its own, else it runs the clustered meshes' passes after its own, or builds the TLAS itself. A move of
         // the render origin writes the scene's InstanceData (Scene::MoveOrigin).
-        mTerrain->SetTlasBuilder(mDynamics != nullptr || mOcean != nullptr, mClusters.get(), mGpu.tlas, regular);
+        mTerrain->SetTlasBuilder(mDynamics != nullptr || mOcean != nullptr || mForest != nullptr, mClusters.get(),
+                                 mGpu.tlas, regular);
         mTerrain->SetSceneInstances(mInstances);
         if (mClusters)
         {
@@ -843,6 +943,10 @@ void Scene::Upload()
         if (mDynamics)
         {
             mDynamics->SetTerrain(mTerrain.get());
+        }
+        else if (mForest)
+        {
+            mForest->SetTerrain(mTerrain.get());
         }
         else
         {
@@ -877,6 +981,10 @@ void Scene::Upload()
         mWorld->Attach(mClusters.get(), mGpu.framePasses);
         mGpu.framePasses = mWorld.get(); // it hands its cells' instances over before those passes
     }
+    if (mForest) // (alone: SceneLibrary's Validate keeps dynamics, seas, worlds and clustered meshes out of a forest)
+    {
+        mGpu.framePasses = mForest.get();
+    }
 }
 
 void Scene::MakeRegularInstance(size_t i, gpu::InstanceData& data, rhi::TlasInstance& tlas) const
@@ -894,8 +1002,8 @@ void Scene::MakeRegularInstance(size_t i, gpu::InstanceData& data, rhi::TlasInst
     tlas.blas = mMeshes[in.mesh].blas;
     // Cutouts stop the rays that meet them for the alpha test (Cutout.hlsli); the rest never do.
     const Material& material = mDesc.materials[in.material];
-    tlas.opaque = !material.IsCutout();
-    tlas.forceNonOpaque = !mMicromaps || !mMicromaps->Has(in.mesh); // else its micromaps decide
+    tlas.opaque = !material.IsCutout() && material.plantCards == kNoPlantCards; // cards: their micromaps decide
+    tlas.forceNonOpaque = !mMicromaps || !mMicromaps->Has(in.mesh);             // else its micromaps decide
     tlas.mask = material.IsFoliage() ? gpu::kInstanceMaskFoliage
                 : material.water     ? gpu::kInstanceMaskWater
                                      : gpu::kInstanceMaskStatic;
@@ -976,6 +1084,128 @@ bool Scene::SetMoverTransform(u32 instance, const float (&transform)[3][4])
     return true;
 }
 
+void Scene::MakeForestInstance(const ForestInstance& in, u32 slot, rhi::TlasInstance& tlas) const
+{
+    // As the GPU makes its InstanceData (PlantInstanceRows), its place relative to the render origin in double
+    // precision.
+    const Forest& forest = *mDesc.forest;
+    const ForestPart& part = forest.parts[in.part];
+    const ForestPlant& plant = forest.plants.empty() ? ForestPlant{} : forest.plants[in.plant];
+    gpu::PlantPartData rest{};
+    rest.rest0 = Row(part.rest, 0);
+    rest.rest1 = Row(part.rest, 1);
+    rest.rest2 = Row(part.rest, 2);
+    gpu::PlantRows rows = gpu::PlantInstanceRows({plant.x, plant.y, plant.z, plant.model}, rest, float3(0.0f));
+    const float3 place(plant.x, plant.y, plant.z);
+    const float3 local(float(double(plant.x) - mOrigin.x), float(double(plant.y) - mOrigin.y),
+                       float(double(plant.z) - mOrigin.z));
+    rows.object0.w += local.x - place.x;
+    rows.object1.w += local.y - place.y;
+    rows.object2.w += local.z - place.z;
+    tlas = {};
+    const hlsl::float4 r[3] = {rows.object0, rows.object1, rows.object2};
+    for (int row = 0; row < 3; ++row)
+    {
+        tlas.transform[row][0] = r[row].x;
+        tlas.transform[row][1] = r[row].y;
+        tlas.transform[row][2] = r[row].z;
+        tlas.transform[row][3] = r[row].w;
+    }
+    tlas.instanceId = gpu::kInstancePlant | slot;
+    tlas.blas = mMeshes[part.mesh].blas;
+    const Material& material = mDesc.materials[part.material];
+    tlas.opaque = !material.IsCutout() && material.plantCards == kNoPlantCards;
+    tlas.forceNonOpaque = !mMicromaps || !mMicromaps->Has(part.mesh);
+    tlas.mask = material.IsFoliage() ? gpu::kInstanceMaskFoliage
+                : material.water     ? gpu::kInstanceMaskWater
+                                     : gpu::kInstanceMaskStatic;
+}
+
+void Scene::MakeForestTables(bool onGpu)
+{
+    const Forest& forest = *mDesc.forest;
+    std::vector<gpu::PlantPartData> parts(std::max<size_t>(forest.parts.size(), 1));
+    for (size_t i = 0; i < forest.parts.size(); ++i)
+    {
+        const ForestPart& part = forest.parts[i];
+        gpu::PlantPartData& d = parts[i];
+        d.vertexBuffer = mDevice.GetBindlessSRV(mMeshes[part.mesh].vertices);
+        d.indexBuffer = mDevice.GetBindlessSRV(mMeshes[part.mesh].indices);
+        d.materialIndex = part.material;
+        d.flags = 0;
+        d.rest0 = Row(part.rest, 0);
+        d.rest1 = Row(part.rest, 1);
+        d.rest2 = Row(part.rest, 2);
+        hlsl::float4 normal[3];
+        NormalMatrix(part.rest, normal);
+        d.normal0 = normal[0];
+        d.normal1 = normal[1];
+        d.normal2 = normal[2];
+    }
+    SetForestPartMotion(forest, parts);
+    std::vector<gpu::PlantBoneData> bones;
+    std::vector<u32> boneParents;
+    MakeForestMotionTables(forest, bones, boneParents);
+    auto upload = [&](const auto& data, const char* what)
+    {
+        using T = typename std::decay_t<decltype(data)>::value_type;
+        const rhi::BufferHandle buffer = UploadBuffer(
+            {.stride = u32(sizeof(T)), .usage = BufferUsage::ShaderResource, .debugName = mDesc.name + what},
+            data.data(), data.size() * sizeof(T));
+        AIR_CHECK(buffer.IsValid(), "out of device memory uploading the forest of scene '{}'", mDesc.name);
+        mGeometryBytes += data.size() * sizeof(T);
+        return buffer;
+    };
+    mForestParts = upload(parts, ".ForestParts");
+    mForestBones = upload(bones, ".ForestBones");
+    mForestBoneParents = upload(boneParents, ".ForestBoneParents");
+    // The wind's frame, rewritten every frame by a ForestScene (never Immutable: it may not share a buffer): calm until
+    // then, and without one.
+    const gpu::PlantWindFrame calm = MakePlantWindFrame(Wind{}, WindClock{}, 0.0, nullptr);
+    mForestWind = mDevice.CreateBuffer({.size = sizeof(calm),
+                                        .stride = sizeof(calm),
+                                        .usage = BufferUsage::ShaderResource | BufferUsage::CopyDst,
+                                        .debugName = mDesc.name + ".ForestWind"});
+    AIR_CHECK(mForestWind.IsValid(), "out of device memory for the forest of scene '{}'", mDesc.name);
+    mUploads->WriteBuffer(mForestWind, 0, {reinterpret_cast<const u8*>(&calm), sizeof(calm)});
+    if (!onGpu) // else ForestScene's plants (in its order) and slots
+    {
+        std::vector<gpu::PlantData> plants(std::max<size_t>(forest.plants.size(), 1));
+        for (size_t i = 0; i < forest.plants.size(); ++i)
+        {
+            const ForestPlant& p = forest.plants[i];
+            plants[i] = {p.x, p.y, p.z, p.model};
+        }
+        mForestPlants = upload(plants, ".ForestPlants");
+        std::vector<gpu::PlantSlot> slots(std::max<size_t>(mForestInstances.size(), 1));
+        for (size_t i = 0; i < mForestInstances.size(); ++i)
+        {
+            slots[i] = {mForestInstances[i].plant, mForestInstances[i].part};
+        }
+        mForestSlots = upload(slots, ".ForestSlots");
+    }
+}
+
+gpu::InstanceData Scene::ForestHeader() const
+{
+    gpu::InstanceData header{};
+    header.vertexBuffer = mDevice.GetBindlessSRV(mForest ? mForest->Plants() : mForestPlants);
+    header.indexBuffer = mDevice.GetBindlessSRV(mForestParts);
+    header.materialIndex = mDevice.GetBindlessSRV(mForest ? mForest->Slots() : mForestSlots);
+    header.flags = gpu::kInstanceHidden;
+    // (without a ForestScene the wind stays calm: the posed instances' tables are never read)
+    const u32 posed = mForest ? mDevice.GetBindlessSRV(mForest->Posed()) : 0u;
+    const u32 posedRows = mForest ? mDevice.GetBindlessSRV(mForest->PosedRows()) : 0u;
+    header.normalToWorld0 = {hlsl::asfloat(mDevice.GetBindlessSRV(mForestBones)),
+                             hlsl::asfloat(mDevice.GetBindlessSRV(mForestBoneParents)),
+                             hlsl::asfloat(mDevice.GetBindlessSRV(mForestWind)), hlsl::asfloat(posed)};
+    header.normalToWorld1 = {hlsl::asfloat(posedRows), 0.0f, 0.0f, 0.0f};
+    header.objectToWorld0 = {0.0f, 0.0f, 0.0f, float(mOrigin.x)};
+    header.objectToWorld1 = {0.0f, 0.0f, 0.0f, float(mOrigin.y)};
+    header.objectToWorld2 = {0.0f, 0.0f, 0.0f, float(mOrigin.z)};
+    return header;
+}
+
 bool Scene::FollowCamera(Camera& camera)
 {
     // Where the render origin belongs in the world: a point of the world's grid of kOriginStep nearest the camera
@@ -1015,7 +1245,8 @@ size_t Scene::InstanceCount() const
 
 bool Scene::CanMoveOrigin() const
 {
-    return (mClusters && mWorld) || mTerrain || mOcean;
+    // A forest's TLAS instances are written once, relative to the origin they were made for.
+    return !mDesc.forest && ((mClusters && mWorld) || mTerrain || mOcean);
 }
 
 void Scene::MoveOrigin(const WorldPosition& origin)
@@ -1134,6 +1365,10 @@ void Scene::SetWind(const Wind& wind)
     {
         mOcean->SetWind(wind);
     }
+    if (mForest)
+    {
+        mForest->SetWind(wind);
+    }
 }
 
 void Scene::SetWalker(bool on, std::optional<float3> eyes)
@@ -1160,6 +1395,10 @@ void Scene::SetTimeStep(float seconds)
     {
         mOcean->SetTimeStep(seconds);
     }
+    if (mForest)
+    {
+        mForest->SetTimeStep(seconds);
+    }
 }
 
 bool Scene::Throw(float3 position, float3 velocity, float radius)
@@ -1180,6 +1419,11 @@ std::vector<gpu::LeafState> Scene::ReadLeaves()
 DynamicsStats Scene::GetDynamicsStats() const
 {
     return mDynamics ? mDynamics->GetStats() : DynamicsStats{};
+}
+
+std::optional<ForestStats> Scene::GetForestStats() const
+{
+    return mForest ? std::optional<ForestStats>(mForest->GetStats()) : std::nullopt;
 }
 
 void Scene::SetClusterSettings(const ClusterSettings& settings)
@@ -1485,6 +1729,8 @@ void Scene::Update()
                                            { return m.ToGpu().subsurfaceRadius != float3(0.0f); });
     mGpu.waterMaterials =
         std::any_of(mDesc.materials.begin(), mDesc.materials.end(), [](const Material& m) { return m.water; });
+    mGpu.emissiveMaterials = std::any_of(mDesc.materials.begin(), mDesc.materials.end(),
+                                         [](const Material& m) { return m.emissionNits > 0.0f; });
     mGpu.version += mDirty ? 1u : 0u; // (a render origin that moved the lights changes nothing in the image)
     mDirty = false;
     mOriginMoved = false;
@@ -1498,6 +1744,10 @@ void Scene::WriteDynamicData()
     for (const Material& m : mDesc.materials)
     {
         materials.push_back(m.ToGpu());
+        if (m.plantCards < mPlantCards.size())
+        {
+            materials.back().plantCards = mDevice.GetBindlessSRV(mPlantCards[m.plantCards]);
+        }
     }
     WriteBuffer(mDevice, mMaterialRing[mRingSlot], materials.data(), materials.size() * sizeof(gpu::MaterialData));
     mGpu.materials = mMaterialRing[mRingSlot];

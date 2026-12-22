@@ -17,8 +17,9 @@
 //                   [--crash-dumps off|on|full]   (D3D12: what a GPU crash leaves in out/crashes, .dxdmp)
 //                   [--scene NAME] [--output image.pfm|image.ppm]   (aircli scenes lists them; test scenes by name)
 //                   [--output-frames N]   (also the N - 1 frames before the last: image.<frame>.pfm)
-//                   [--camera-motion RIGHT,UP,FORWARD[,YAW[,PITCH[,FRAMES[,START]]]]]   (every frame: metres,
-//                                    degrees; FRAMES: only so many, then still; START: still for so many first)
+//                   [--camera-motion RIGHT,UP,FORWARD[,YAW[,PITCH[,FRAMES[,START]]]]]...   (every frame: metres,
+//                                    degrees; FRAMES: only so many, then still; START: still for so many first;
+//                                    repeated: one after another, each from where the one before left the camera)
 //                   [--sun ELEVATION,AZIMUTH] [--aerosols DEPTH]   (physical sky, degrees)
 //                   [--clouds COVERAGE[,BOTTOM,TOP[,WIND[,HEADING[,TOWERING[,SCALE,EXTINCTION]]]]]]
 //                   [--clouds-exact] [--clouds-maritime | --clouds-stratocumulus]
@@ -74,6 +75,8 @@
 //                    [--volume-shadow-size N] [--volume-lights N]]   (the real-time volumes' method)
 //   aircli vdb FILE.vdb [--read GRID] [--max-resolution N]   the grids of an OpenVDB file (JSON); --read
 //                    reads one as a volume would and reports its voxels
+//   aircli plant FILE.xml [--lods]   a plant model of the forest pack (JSON): skeleton, branches, twigs; --lods
+//                    its levels of detail and how the wind moves its bones (docs/architecture.md §8.42)
 //   aircli clusters FILE.gltf [--cache FILE] [--budget MTRIANGLES] [--meshes] [--only M,..] [--levels M,..]
 //                    clusters a glTF's meshes at many levels of detail (or loads its cache) and reports the
 //                    result (JSON); --only clusters just those meshes, in memory; --levels reports those
@@ -118,6 +121,9 @@
 #include "air/renderer/FrameRunner.h"
 #include "air/renderer/NeuralNetwork.h"
 #include "air/renderer/Ocean.h"
+#include "air/renderer/PlantCards.h"
+#include "air/renderer/PlantLod.h"
+#include "air/renderer/PlantModel.h"
 #include "air/renderer/ProfileReport.h"
 #include "air/renderer/RenderFeature.h"
 #include "air/renderer/Scene.h"
@@ -141,6 +147,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -178,8 +185,9 @@ int Usage()
         "                [--gpu-validation]   (D3D12 GPU-based validation, slow)\n"
         "                [--crash-dumps off|on|full]   (D3D12: GPU crash dumps in out/crashes, .dxdmp)\n"
         "                [--scene NAME] [--output image.pfm|image.ppm] [--output-frames N]\n"
-        "                [--camera-motion RIGHT,UP,FORWARD[,YAW[,PITCH[,FRAMES[,START]]]]]   (every frame: metres,\n"
-        "                                 degrees; FRAMES: only so many, then still; START: still for so many first)\n"
+        "                [--camera-motion RIGHT,UP,FORWARD[,YAW[,PITCH[,FRAMES[,START]]]]]...   (every frame: metres,\n"
+        "                                 degrees; FRAMES: only so many, then still; START: still for so many first;\n"
+        "                                 repeated: one after another)\n"
         "                [--sun ELEVATION,AZIMUTH] [--aerosols DEPTH]   (physical sky)\n"
         "                [--clouds COVERAGE[,BOTTOM,TOP[,WIND[,HEADING[,TOWERING[,SCALE,EXTINCTION]]]]]]\n"
         "                [--clouds-exact] [--clouds-maritime | --clouds-stratocumulus]\n"
@@ -242,6 +250,7 @@ int Usage()
         "                [--volume-shadow-size N] [--volume-lights N]]\n"
         "  aircli features | scenes\n"
         "  aircli vdb FILE.vdb [--read GRID] [--max-resolution N]\n"
+        "  aircli plant FILE.xml [--lods]\n"
         "  aircli clusters FILE.gltf [--cache FILE] [--budget MTRIANGLES] [--meshes] [--only M,..] [--levels M,..]\n"
         "                  (cluster LOD, JSON)\n"
         "  aircli compare REF TEST [--diff out.ppm] [--max-rmse X] [--threshold T] [--max-differing F]\n"
@@ -1775,6 +1784,27 @@ json::Value TerrainJson(const renderer::TerrainStats& s, bool frame)
     return t;
 }
 
+// A forest's plants on the GPU (Scene::GetForestStats; docs/architecture.md §8.42).
+json::Value ForestJson(const renderer::ForestStats& s)
+{
+    json::Value f = json::Value::MakeObject();
+    f["frame"] = s.frame;
+    f["plants"] = u64(s.plants);
+    f["nearPlants"] = u64(s.nearPlants);
+    f["nearChunks"] = u64(s.nearChunks);
+    f["nearWaiting"] = u64(s.nearWaiting);
+    f["capacity"] = u64(s.capacity);
+    f["live"] = u64(s.live);
+    f["fullDetail"] = u64(s.fullDetail);
+    f["requests"] = u64(s.requests);
+    f["failed"] = u64(s.failed);
+    f["overflow"] = u64(s.overflow);
+    f["writes"] = u64(s.writes);
+    f["posed"] = u64(s.posed);
+    f["cells"] = u64(s.cells);
+    return f;
+}
+
 // A sea's stats (OceanStats); `frame`: one frame's (the counts that change), else the run's last with its sizes.
 json::Value OceanJson(const renderer::OceanStats& s, bool frame)
 {
@@ -2135,6 +2165,184 @@ int CommandClusters(Args& args)
     }
     out["processMemory"] = renderer::ToJson(GetProcessMemory()); // the build's peak commit among them
     std::puts(out.Dump().c_str());
+    return kExitOk;
+}
+
+// A plant model of the forest pack (PlantModel.h): what it holds and how deep its skeleton goes.
+int CommandPlant(Args& args)
+{
+    std::string path;
+    bool lods = false;
+    while (!args.Done())
+    {
+        const std::string_view arg = args.Take();
+        if (arg == "--lods")
+        {
+            lods = true;
+        }
+        else if (path.empty() && !arg.starts_with("--"))
+        {
+            path = arg;
+        }
+        else
+        {
+            AIR_LOG(Error, "aircli", "unknown option '{}'", arg);
+            return Usage();
+        }
+    }
+    if (args.error || path.empty())
+    {
+        return Usage();
+    }
+    std::string error;
+    const auto start = std::chrono::steady_clock::now();
+    const std::optional<renderer::PlantModel> model = renderer::LoadPlantModel(path, &error);
+    if (!model)
+    {
+        AIR_LOG(Error, "aircli", "{}", error);
+        return kExitCheckFailed;
+    }
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    auto vec3 = [](hlsl::float3 v)
+    {
+        json::Value out = json::Value::MakeArray();
+        out.Push(v.x);
+        out.Push(v.y);
+        out.Push(v.z);
+        return out;
+    };
+    std::vector<u32> depth(model->bones.size(), 0);
+    u32 roots = 0, maxDepth = 0;
+    for (size_t b = 0; b < model->bones.size(); ++b)
+    {
+        const u32 parent = model->bones[b].parent;
+        depth[b] = parent == renderer::kNoBone ? 0 : depth[parent] + 1;
+        roots += parent == renderer::kNoBone ? 1 : 0;
+        maxDepth = std::max(maxDepth, depth[b]);
+    }
+    std::vector<u32> twigsOfBone(model->bones.size(), 0), branchesOfBone(model->bones.size(), 0);
+    for (const renderer::PlantTwig& t : model->twigs)
+    {
+        ++twigsOfBone[t.bone];
+    }
+    for (const renderer::PlantBranch& b : model->branches)
+    {
+        ++branchesOfBone[b.bone];
+    }
+    u32 bonesWithGeometry = 0;
+    for (size_t b = 0; b < model->bones.size(); ++b)
+    {
+        bonesWithGeometry += twigsOfBone[b] + branchesOfBone[b] > 0 ? 1 : 0;
+    }
+    json::Value out = json::Value::MakeObject();
+    out["file"] = path;
+    out["name"] = model->name;
+    out["seconds"] = seconds;
+    out["bones"] = u64(model->bones.size());
+    out["roots"] = roots;
+    out["maxDepth"] = maxDepth;
+    out["bonesWithGeometry"] = bonesWithGeometry;
+    out["branches"] = u64(model->branches.size());
+    out["branchTriangles"] = model->BranchTriangles();
+    out["twigs"] = u64(model->twigs.size());
+    out["twigTriangles"] = model->TwigTriangles();
+    out["boundsMin"] = vec3(model->boundsMin);
+    out["boundsMax"] = vec3(model->boundsMax);
+    json::Value templates = json::Value::MakeArray();
+    std::vector<u32> uses(model->templates.size(), 0);
+    for (const renderer::PlantTwig& t : model->twigs)
+    {
+        ++uses[t.templ];
+    }
+    for (size_t i = 0; i < model->templates.size(); ++i)
+    {
+        const renderer::PlantTemplate& t = model->templates[i];
+        json::Value item = json::Value::MakeObject();
+        item["name"] = t.name;
+        item["material"] = t.material;
+        item["triangles"] = u64(t.indices.size() / 3);
+        item["uses"] = uses[i];
+        templates.Push(std::move(item));
+    }
+    out["templates"] = std::move(templates);
+    json::Value materials = json::Value::MakeArray();
+    for (const renderer::PlantMaterial& m : model->materials)
+    {
+        json::Value item = json::Value::MakeObject();
+        item["twoSided"] = m.twoSided;
+        item["color"] = m.color;
+        item["normal"] = m.normal;
+        item["opacity"] = m.opacity;
+        item["roughness"] = m.roughness;
+        item["metallic"] = m.metallic;
+        item["specular"] = m.specular;
+        materials.Push(std::move(item));
+    }
+    out["materials"] = std::move(materials);
+    if (lods)
+    {
+        // Its levels of detail as a scene would make them (MakePlantLods): per level its error, the distance it is
+        // drawn from, its motion groups and triangles (of cards, of branches kept or simplified).
+        const auto lodStart = std::chrono::steady_clock::now();
+        const renderer::PlantLods made = renderer::MakePlantLods(*model, {});
+        json::Value levels = json::Value::MakeArray();
+        for (const renderer::PlantLodLevel& level : made.levels)
+        {
+            json::Value item = json::Value::MakeObject();
+            item["error"] = level.error;
+            item["arc"] = level.arc;
+            item["distance"] = level.distance;
+            item["bounds"] = level.bounds;
+            item["groups"] = u64(level.groupRoots.size());
+            item["parts"] = u64(level.parts.size());
+            item["triangles"] = level.Triangles();
+            item["cardTriangles"] = level.CardTriangles();
+            // The triangles of each of the model's materials (kept leaves, simplified branches).
+            json::Value byMaterial = json::Value::MakeArray();
+            for (u32 m = 0; m < model->materials.size(); ++m)
+            {
+                u64 triangles = 0;
+                for (const renderer::PlantLodPart& part : level.parts)
+                {
+                    triangles += part.material == m ? part.indices.size() / 3 : 0;
+                }
+                byMaterial.Push(triangles);
+            }
+            item["materialTriangles"] = std::move(byMaterial);
+            levels.Push(std::move(item));
+        }
+        // Per bone how the wind moves it (AnalyzePlantBones): its size, its largest angle and frequency.
+        json::Value bones = json::Value::MakeArray();
+        const std::vector<renderer::PlantBoneMotion> motion = renderer::AnalyzePlantBones(*model);
+        for (size_t b = 0; b < motion.size(); ++b)
+        {
+            const renderer::PlantBoneMotion& m = motion[b];
+            json::Value item = json::Value::MakeObject();
+            item["parent"] = model->bones[b].parent == renderer::kNoBone ? -1.0 : double(model->bones[b].parent);
+            item["start"] = vec3(model->bones[b].start);
+            item["end"] = vec3(model->bones[b].end);
+            item["limb"] = m.limb;
+            item["depth"] = m.depth;
+            item["length"] = m.length;
+            item["radius"] = m.radius;
+            item["reach"] = m.reach;
+            item["maxAngle"] = m.maxAngle;
+            item["frequency"] = m.frequency;
+            bones.Push(std::move(item));
+        }
+        json::Value cards = json::Value::MakeObject();
+        cards["triangles"] = made.cards.Triangles();
+        cards["records"] = u64(made.cards.records.size());
+        cards["boxes"] = made.cards.boxes;
+        cards["tableBytes"] = u64(renderer::PlantCardTableWords(made.cards).size() * 4);
+        json::Value result = json::Value::MakeObject();
+        result["seconds"] = std::chrono::duration<double>(std::chrono::steady_clock::now() - lodStart).count();
+        result["levels"] = std::move(levels);
+        result["cards"] = std::move(cards);
+        result["bones"] = std::move(bones);
+        out["lods"] = std::move(result);
+    }
+    std::printf("%s\n", out.Dump().c_str());
     return kExitOk;
 }
 
@@ -2551,6 +2759,39 @@ private:
     rhi::PipelineHandle mPipeline;
 };
 
+// A motion of the camera (--camera-motion): `move` metres a frame along its own axes (right, up, forward), then turned
+// by `yaw` and `pitch` radians, for `frames` frames (0: to the end) after `start` still ones.
+struct CameraMotion
+{
+    hlsl::float3 move{};
+    float yaw = 0.0f;
+    float pitch = 0.0f;
+    float frames = 0.0f;
+    float start = 0.0f;
+};
+
+// Moves the camera into frame `frame` by the motion that holds it: the motions follow one another, each one's still
+// frames counted from the end of the one before.
+void MoveCamera(std::span<const CameraMotion> motions, u32 frame, renderer::Camera& camera)
+{
+    float at = float(frame);
+    for (const CameraMotion& m : motions)
+    {
+        if (at <= m.start)
+        {
+            return;
+        }
+        if (m.frames <= 0.0f || at <= m.start + m.frames)
+        {
+            camera.position += camera.Right() * m.move.x + camera.Up() * m.move.y + camera.Forward() * m.move.z;
+            camera.yaw += m.yaw;
+            camera.pitch += m.pitch;
+            return;
+        }
+        at -= m.start + m.frames;
+    }
+}
+
 int CommandRender(Args& args)
 {
     rhi::Backend backend = rhi::Backend::Null;
@@ -2572,7 +2813,7 @@ int CommandRender(Args& args)
     u32 outputFrames = 0;
     // Per frame: metres right, up, forward; degrees of yaw, pitch; then the frames it moves for (0: all) and the
     // frames it stands still before (what a move does to a converged image, not to one still starting).
-    std::vector<float> cameraMotion;
+    std::vector<CameraMotion> cameraMotions; // --camera-motion, one after another
     // Balls thrown (Scene::Throw) before a frame, and the seconds of simulation per frame.
     struct Throw
     {
@@ -2774,12 +3015,17 @@ int CommandRender(Args& args)
         }
         else if (arg == "--camera-motion")
         {
-            cameraMotion.clear();
+            std::vector<float> values;
             for (const std::string& value : Split(args.Next(), ','))
             {
-                cameraMotion.push_back(std::stof(value));
+                values.push_back(std::stof(value));
             }
-            cameraMotion.resize(7, 0.0f);
+            values.resize(7, 0.0f);
+            cameraMotions.push_back({.move = {values[0], values[1], values[2]},
+                                     .yaw = values[3] * 3.14159265f / 180.0f,
+                                     .pitch = values[4] * 3.14159265f / 180.0f,
+                                     .frames = values[5],
+                                     .start = values[6]});
         }
         else if (arg == "--output-frames")
         {
@@ -3170,15 +3416,7 @@ int CommandRender(Args& args)
             {
                 runner.RequestGraphDump(); // the report and --dump-graph show the first frame's graph
             }
-            if (!cameraMotion.empty() && float(frame) > cameraMotion[6] &&
-                (cameraMotion[5] <= 0.0f || float(frame) <= cameraMotion[6] + cameraMotion[5]))
-            {
-                // Along the camera's own axes, then turned.
-                camera.position += camera.Right() * cameraMotion[0] + camera.Up() * cameraMotion[1] +
-                                   camera.Forward() * cameraMotion[2];
-                camera.yaw += cameraMotion[3] * 3.14159265f / 180.0f;
-                camera.pitch += cameraMotion[4] * 3.14159265f / 180.0f;
-            }
+            MoveCamera(cameraMotions, frame, camera);
             Profiler::Get().BeginFrame();
             const bool trackSites = allocSites > 0 && frame + 1 == frames;
             if (trackSites)
@@ -3356,6 +3594,11 @@ int CommandRender(Args& args)
                 terrain["originMoved"] = originMoved; // the render origin moved before this frame
                 frameJson["terrain"] = std::move(terrain);
             }
+            if (const std::optional<renderer::ForestStats> forest = scene.GetForestStats())
+            {
+                // The forest's plants on the GPU, read back a few frames late (`frame`: the frame they describe).
+                frameJson["forest"] = ForestJson(*forest);
+            }
             if (scene.Desc().dynamics.Any())
             {
                 // What the simulation counted, read back a few frames late (`frame`: the frame it counted in).
@@ -3521,6 +3764,10 @@ int CommandRender(Args& args)
         if (scene.Desc().terrain)
         {
             report["terrain"] = TerrainJson(scene.GetTerrainStats(), false);
+        }
+        if (const std::optional<renderer::ForestStats> forest = scene.GetForestStats())
+        {
+            report["forest"] = ForestJson(*forest);
         }
         if (scene.Desc().sea.enabled)
         {
@@ -3896,6 +4143,10 @@ int main(int argc, char** argv)
     if (command == "vdb")
     {
         return CommandVdb(args);
+    }
+    if (command == "plant")
+    {
+        return CommandPlant(args);
     }
     if (command == "clusters")
     {

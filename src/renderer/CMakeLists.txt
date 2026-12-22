@@ -16,6 +16,13 @@ add_library(air_renderer
     src/FeatureRegistry.cpp
     src/Fog.cpp
     src/FogScenes.cpp
+    src/ForestLayout.cpp
+    src/ForestNear.cpp
+    src/ForestPack.cpp
+    src/ForestPlacement.cpp
+    src/ForestScatter.cpp
+    src/ForestScene.cpp
+    src/ForestScenes.cpp
     src/FluidScene.cpp
     src/FrameRunner.cpp
     src/GpuParticles.cpp
@@ -30,6 +37,9 @@ add_library(air_renderer
     src/OceanSurface.cpp
     src/OpacityMicromaps.cpp
     src/Parameters.cpp
+    src/PlantCards.cpp
+    src/PlantLod.cpp
+    src/PlantModel.cpp
     src/ProfileReport.cpp
     src/QuadtreeCut.cpp
     src/Transfer.cpp

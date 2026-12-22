@@ -12,6 +12,7 @@
 #include "air/renderer/shader/FogShared.h"
 #include "air/renderer/shader/OceanSample.hlsli"
 #include "air/renderer/shader/CoastWaves.h"
+#include "air/renderer/shader/PlantInstances.hlsli"
 #include "air/renderer/shader/TerrainAccess.hlsli"
 #include "air/renderer/shader/TerrainSample.hlsli"
 
@@ -29,8 +30,25 @@ float BsdfLutLoad(uint index)
 InstanceData LoadInstance(uint instance)
 {
     StructuredBuffer<InstanceData> instances = ResourceDescriptorHeap[g.instances];
+    if ((instance & kInstancePlant) != 0u) // a forest's plant (ForestShared.h)
+    {
+        return PlantInstanceData(instances, instance);
+    }
     return instances[instance];
 }
+
+// LoadInstance but the transforms (left zero) where they cost something to make (a forest's plants): what the alpha test
+// and a test of kInstanceHidden read.
+InstanceData LoadInstanceMesh(uint instance)
+{
+    StructuredBuffer<InstanceData> instances = ResourceDescriptorHeap[g.instances];
+    if ((instance & kInstancePlant) != 0u)
+    {
+        return PlantInstanceMesh(instances, instance);
+    }
+    return instances[instance];
+}
+#define AIR_PT_LOAD_INSTANCE_MESH LoadInstanceMesh
 
 uint LoadInstanceLight(uint instance)
 {

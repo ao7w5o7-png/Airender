@@ -14,6 +14,7 @@
 #include "air/renderer/TextureSampling.h"
 #include "air/renderer/Volume.h"
 #include "air/renderer/shader/FogShared.h"
+#include "air/renderer/shader/ForestShared.h"
 #include "air/renderer/shader/OceanShared.h"
 #include "air/renderer/shader/SceneShared.h"
 #include "air/renderer/shader/SkyShared.h"
@@ -115,6 +116,8 @@ struct SceneTables
     // probes (VolumeExplicitGroup); empty: none.
     std::vector<u32> groupMaps;
     std::unique_ptr<Bvh> bvh;
+    // The plant cards' tables (renderer::PlantCardTableWords); MaterialData::plantCards holds their index here.
+    std::vector<std::vector<u32>> plantCards;
     renderer::Wind wind;        // the scene's, for its ripples (Ripples.hlsli)
     std::vector<FogMedium> fog; // the fog's media but its fluids (renderer::MakeFogMedia)
 };
@@ -158,6 +161,7 @@ Params MakeParams(const SceneTables& tables, const ReferenceSettings& settings, 
     params.subsurfaceModel = settings.subsurfaceModel;
     params.cloudEvents = settings.cloudEvents;
     params.volumeEvents = settings.volumeEvents;
+    params.sunAlone = false; // (under an external GI alone)
     params.lightCount = tables.lightPower > 0.0 ? u32(tables.lights.size()) : 0u;
     params.maxBounces = settings.maxBounces;
     params.flags = flags | (settings.furnace ? kFlagFurnace : 0u) | (settings.nextEventEstimation ? 0u : kFlagNoNee) |
@@ -240,6 +244,7 @@ struct SceneHooks
         return 0.0f;
     }
     MaterialData LoadMaterial(uint material) const { return tables.materials[material]; }
+    uint PlantCardLoad(uint table, uint byteOffset) const { return tables.plantCards[table][byteOffset / 4]; }
     TextureSetData LoadTextureSet(uint /*table*/, uint set) const
     {
         // The reference samples level zero and needs no normal spread table.

@@ -72,9 +72,15 @@ float3 SourceColor(uint source)
     }
 }
 
+// Group-shared memory the pass does not need: the driver schedules a compute shader that holds some otherwise, and this
+// one then ran a quarter faster where rays meet much foliage (the woods: 1.03 -> 0.78 ms on an RTX 5070, the same from
+// 256 bytes to 8 KB, 1.08 ms at 16 KB; IndirectGi ran slower so, 3.08 -> 3.19 ms). Measured: measure again on a change.
+groupshared uint gScheduling[64];
+
 [numthreads(8, 8, 1)]
-void Main(uint2 pixel : SV_DispatchThreadID)
+void Main(uint2 pixel : SV_DispatchThreadID, uint index : SV_GroupIndex)
 {
+    gScheduling[index] = pixel.x;
     FrameData f = LoadFrame();
     IndirectFrame q = LoadIndirectFrame();
     if (pixel.x >= f.width || pixel.y >= f.height)
@@ -227,6 +233,10 @@ void Main(uint2 pixel : SV_DispatchThreadID)
     if (q.view == kIndirectViewSources)
     {
         result.xyz = SourceColor(source);
+    }
+    if (q.view == ~0u) // (never: it keeps gScheduling)
+    {
+        result.w = float(gScheduling[index ^ 1u]);
     }
     output[pixel] = result;
 }

@@ -94,6 +94,10 @@ struct BsdfMaterial
     // 1: a mirror whose specular lobes another pass draws (kFlagMirrorElsewhere): the diffuse base alone, as much
     // of it as with them.
     uint mirror;
+    // The share of the dielectric's specular lobes left out (MaterialData::specularCut; 0: kept whole). They scale by
+    // 1 less it, and so do Es and EsAvg in the layering: the diffuse base takes what they no longer reflect, and a
+    // white material still reflects all (a matte one, cut 1, is Lambert's).
+    float specularCut;
 };
 
 struct BsdfEval
@@ -234,6 +238,12 @@ float3 MultiScatterFresnel(float3 f0, float roughness)
 
 // --- Full material -------------------------------------------------------------------------------
 
+// Es(mu, r) of the material's dielectric lobes: the table's, less the share it leaves out (BsdfMaterial::specularCut).
+float DielectricEs(BsdfMaterial m, float mu, float roughness)
+{
+    return (1.0f - saturate(m.specularCut)) * LutBilinear(kLutEs, mu, roughness);
+}
+
 // The parts of a shading point's BSDF that depend only on the material and wo: most of the LUT
 // lookups (4 dependent loads each). Prepared once per point and shared by every evaluation and
 // sample there, which then only look up E(wi) and Es(wi).
@@ -270,9 +280,9 @@ BsdfContext PrepareBsdf(BsdfMaterial m, float3 wo)
     c.roughness = max(m.roughness, kMinRoughness);
     c.alpha = c.roughness * c.roughness;
     c.eo = LutBilinear(kLutE, wo.z, c.roughness);
-    c.eso = LutBilinear(kLutEs, wo.z, c.roughness);
+    c.eso = DielectricEs(m, wo.z, c.roughness);
     float eavg = LutLinear(kLutEavg, c.roughness);
-    float esAvg = LutLinear(kLutEsAvg, c.roughness);
+    float esAvg = (1.0f - saturate(m.specularCut)) * LutLinear(kLutEsAvg, c.roughness);
     c.msScale = 1.0f / (kPi * max(1.0f - eavg, 1e-4f));
     c.diffuseScale = kInvPi / max(1.0f - esAvg, 1e-4f);
     c.metalMsFresnel = MultiScatterFresnelFromAverage(m.baseColor, eavg);
@@ -324,7 +334,8 @@ BsdfEval EvaluateBaseBsdf(BsdfContext c, float3 wi)
     float cosOH = saturate(dot(wo, h));
     float3 dielectricF0 = kDielectricF0;
     float3 metal = FresnelSchlick(c.material.baseColor, cosOH) * ss + c.metalMsFresnel * ms;
-    float3 dielectricSpecular = FresnelSchlick(dielectricF0, cosOH) * ss + c.dielectricMsFresnel * ms;
+    float3 dielectricSpecular =
+        (FresnelSchlick(dielectricF0, cosOH) * ss + c.dielectricMsFresnel * ms) * (1.0f - saturate(c.material.specularCut));
     if (c.material.subsurfaceExit != 0u || c.material.mirror != 0u)
     {
         dielectricSpecular = float3(0.0f, 0.0f, 0.0f);
@@ -333,7 +344,7 @@ BsdfEval EvaluateBaseBsdf(BsdfContext c, float3 wi)
     {
         metal = float3(0.0f, 0.0f, 0.0f);
     }
-    float esi = LutBilinear(kLutEs, wi.z, c.roughness);
+    float esi = DielectricEs(c.material, wi.z, c.roughness);
     float3 diffuse = c.material.baseColor * ((1.0f - c.eso) * (1.0f - esi) * c.diffuseScale * wi.z);
     e.fCos = lerp(dielectricSpecular + diffuse, metal, saturate(c.material.metallic));
     e.fCosDiffuse = diffuse * (1.0f - saturate(c.material.metallic));
@@ -831,7 +842,7 @@ float3 MirrorInSurface(float3 w, float3 ng)
 // The diffuse lobe of EvaluateBaseBsdf alone at wi (z > 0), and its share of the sampling pdf.
 BsdfEval EvaluateBaseDiffuse(BsdfContext c, float3 wi)
 {
-    float esi = LutBilinear(kLutEs, wi.z, c.roughness);
+    float esi = DielectricEs(c.material, wi.z, c.roughness);
     float3 diffuse = c.material.baseColor *
                      ((1.0f - c.eso) * (1.0f - esi) * c.diffuseScale * wi.z * (1.0f - saturate(c.material.metallic)));
     BsdfEval e;
@@ -901,7 +912,7 @@ BsdfSample SampleSurfaceBsdf(BsdfMaterial m, float3 wo, float3 ng, float uLobe, 
 // through metal. Real leaves (baseColor a fifth, translucency about one) stay well within the bound.
 float3 LeafTransmittance(BsdfMaterial m, float translucency, float mu)
 {
-    float es = LutBilinear(kLutEs, saturate(mu), max(m.roughness, kMinRoughness));
+    float es = DielectricEs(m, saturate(mu), max(m.roughness, kMinRoughness));
     float3 left = (1.0f - es) * (float3(1.0f, 1.0f, 1.0f) - saturate(m.baseColor));
     return min(m.baseColor * saturate(translucency), left) * (1.0f - saturate(m.metallic));
 }
@@ -916,7 +927,7 @@ void BaseAlbedos(BsdfMaterial m, float muO, AIR_OUT(float3) diffuse, AIR_OUT(flo
 {
     float roughness = max(m.roughness, kMinRoughness);
     float e = LutBilinear(kLutE, muO, roughness);
-    float es = LutBilinear(kLutEs, muO, roughness);
+    float es = DielectricEs(m, muO, roughness);
     float3 metal = FresnelSchlick(m.baseColor, muO) * e + MultiScatterFresnel(m.baseColor, roughness) * (1.0f - e);
     diffuse = m.baseColor * ((1.0f - saturate(m.metallic)) * (1.0f - es));
     specular = lerp(float3(es, es, es), metal, saturate(m.metallic));

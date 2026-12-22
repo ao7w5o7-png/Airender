@@ -766,6 +766,44 @@ TEST(Terrain_ScenePassesOnNull)
     }
 }
 
+// A cut selected again from the same view over the same field is the cut before: once a still camera's cut has every
+// split it asked for, later frames keep it without selecting (visited 0) and build nothing; a camera moved a millimetre
+// selects again and finds the same cut (nothing made, the same nodes per level), and a camera that moves on changes it.
+TEST(Terrain_StillCameraKeepsItsCut)
+{
+    Headless h({"pathtracer"}, 320, 180);
+    h.scene = std::make_unique<renderer::Scene>(*h.device, *renderer::MakeBuiltinScene("terrain_patch"),
+                                                renderer::ClusterSettings{}, renderer::TerrainSettings{});
+    h.camera = h.scene->Desc().camera;
+    renderer::TerrainStats still{};
+    u32 keptFrames = 0;
+    for (int frame = 0; frame < 8; ++frame)
+    {
+        EXPECT(h.Frame().validationErrors.empty());
+        still = h.scene->GetTerrainStats();
+        keptFrames += still.visited == 0 ? 1u : 0u;
+    }
+    EXPECT(keptFrames >= 4 && still.visited == 0 && !still.built && still.madeThisFrame == 0 && still.nodes > 0);
+    h.camera.position.x += 1e-3f;
+    EXPECT(h.Frame().validationErrors.empty());
+    const renderer::TerrainStats nudged = h.scene->GetTerrainStats();
+    EXPECT(nudged.visited > 0 && nudged.madeThisFrame == 0 && nudged.restitched == 0 && !nudged.built);
+    EXPECT(nudged.nodes == still.nodes &&
+           std::equal(std::begin(nudged.levels), std::end(nudged.levels), std::begin(still.levels)));
+    EXPECT(h.Frame().validationErrors.empty());
+    EXPECT(h.scene->GetTerrainStats().visited == 0);
+    u32 made = 0;
+    for (int frame = 0; frame < 4; ++frame)
+    {
+        h.camera.position += h.camera.Forward() * 9.0f;
+        EXPECT(h.Frame().validationErrors.empty());
+        const renderer::TerrainStats s = h.scene->GetTerrainStats();
+        EXPECT(s.visited > 0);
+        made += s.madeThisFrame;
+    }
+    EXPECT(made > 0);
+}
+
 // The slots a cut's nodes leave (gone from it, or restitched into another template) rest before another node takes one:
 // ReSTIR rebuilds earlier frames' hits and its samples' secondary vertices from slot and triangle (TerrainScene.h), and
 // a slot taken at once made them another node's triangles. With room in the pool, none is taken for 64 frames (every
@@ -878,6 +916,75 @@ TEST(Terrain_VirtualTextureBakesOnNull)
         baked += s.bakedTiles;
     }
     EXPECT(baked > 0);
+}
+
+// A layer made from textures (photographs: MakeTerrainLayer) gets every mip down to 1 x 1, its colour averaged in
+// linear values and its normals as their mean direction.
+TEST(Terrain_LayerFromTexturesHasItsMips)
+{
+    constexpr u32 kSize = 4;
+    std::vector<u32> color(kSize * kSize);
+    std::vector<u32> surface(kSize * kSize);
+    for (u32 i = 0; i < kSize * kSize; ++i)
+    {
+        const bool white = ((i % kSize) + (i / kSize)) % 2 == 0;
+        color[i] = white ? 0xFFFFFFFFu : 0xFF000000u;   // sRGB white or black, roughness 1
+        surface[i] = white ? 0xFF80B080u : 0xFF805080u; // normals leaning +y and -y alike, heights 0.5
+    }
+    const renderer::TerrainLayer layer = renderer::MakeTerrainLayer("checks", 2.0f, kSize, color, surface);
+    EXPECT(layer.name == "checks" && layer.tile == 2.0f && layer.size == kSize);
+    EXPECT(layer.color.size() == 3 && layer.surface.size() == 3);
+    EXPECT(layer.color[0] == color && layer.color[2].size() == 1);
+    // Half white and half black in linear values: sRGB 188 (0.5 encoded).
+    const u32 mean = layer.color[2][0];
+    EXPECT((mean & 0xFFu) >= 187u && (mean & 0xFFu) <= 189u && (mean >> 24) == 255u);
+    // The normals' mean direction stands upright.
+    const u32 s = layer.surface[2][0];
+    EXPECT(((s >> 8) & 0xFFu) >= 127u && ((s >> 8) & 0xFFu) <= 129u && ((s >> 16) & 0xFFu) == 0x80u);
+}
+
+// A terrain with a cover (TerrainCover: what maps say lies on its ground, and its colour) bakes its virtual texture
+// with the cover's maps and its own layers: no validation errors, every level's window baked.
+TEST(Terrain_CoverBakesOnNull)
+{
+    renderer::SceneDesc desc = TexturedPatch();
+    const renderer::Terrain& plain = *desc.terrain;
+    const renderer::Terrain::Desc& d = plain.GetDesc();
+    const float extent = float(plain.Samples() - 1) * d.spacing;
+    renderer::TerrainCover cover;
+    cover.size = 64;
+    cover.originX = d.originX;
+    cover.originZ = d.originZ;
+    cover.extent = extent;
+    cover.texels.resize(64 * 64);
+    for (u32 i = 0; i < 64 * 64; ++i)
+    {
+        // Bands of grass, rock, sand and the fourth layer.
+        cover.texels[i] = 0xFFu << (8 * ((i % 64) / 16));
+    }
+    cover.color.assign(64 * 64, 0xFF406878u);
+    std::vector<renderer::TerrainLayer> layers;
+    for (u32 l = 0; l < gpu::kTerrainLayers; ++l)
+    {
+        layers.push_back(renderer::MakeTerrainLayer("flat", 2.0f, 8, std::vector<u32>(64, 0xC0406080u + l),
+                                                    std::vector<u32>(64, 0xFF808080u)));
+    }
+    desc.terrain =
+        std::make_shared<const renderer::Terrain>(d, std::vector<u16>(plain.Heights().begin(), plain.Heights().end()),
+                                                  std::move(layers), plain.Look(), std::move(cover));
+    Headless h({"pathtracer"}, 320, 180);
+    renderer::TerrainSettings settings;
+    settings.vtResolution = 256;
+    settings.vtLevels = 6;
+    settings.vtTexel = 1.0f / 16.0f;
+    settings.bakeTilesPerFrame = 512;
+    h.scene = std::make_unique<renderer::Scene>(*h.device, desc, renderer::ClusterSettings{}, settings);
+    h.camera = h.scene->Desc().camera;
+    const renderer::FrameResult frame = h.Frame();
+    EXPECT(frame.validationErrors.empty());
+    EXPECT(TerrainHasPass(frame.graphText, "Terrain.Bake"));
+    EXPECT(h.scene->GetTerrainStats().bakedTiles > 3u * (256 / 8) * (256 / 8));
+    EXPECT(h.scene->GetTerrainStats().pendingTiles == 0);
 }
 
 // The rasterized first surface draws the terrain's cut as clusters: culled against the camera (two passes, the second

@@ -38,6 +38,7 @@ struct Material
     float flakeRoughness = 0.3f;
     Rgb flakeColor = {0.9f, 0.9f, 0.9f};
     bool subsurfaceExit = false; // where subsurface light leaves: the exit lobe alone (Bsdf.hlsli)
+    float specular = 1.0f;       // the share of the dielectric's specular lobes kept (renderer::Material::specular)
 };
 
 struct BsdfValue

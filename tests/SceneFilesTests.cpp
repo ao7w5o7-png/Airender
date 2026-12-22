@@ -57,22 +57,6 @@ std::filesystem::path TempDir(const char* name)
     return dir;
 }
 
-void SetEnv(const char* name, const std::string& value)
-{
-#ifdef _WIN32
-    _putenv_s(name, value.c_str());
-#else
-    if (value.empty())
-    {
-        unsetenv(name);
-    }
-    else
-    {
-        setenv(name, value.c_str(), 1);
-    }
-#endif
-}
-
 } // namespace
 
 // The surface texture takes the normal's x, its y flipped (glTF's +y is up the image, the renderer's
@@ -340,11 +324,8 @@ TEST(SceneFiles_NamesAndMissingAssets)
     EXPECT(renderer::MakeScene("cornell_box").has_value());
     std::string error;
     EXPECT(!renderer::MakeScene("no_such_scene", &error) && error.find("unknown scene") != std::string::npos);
-    const char* previous = std::getenv("AIR_SCENE_ASSETS");
-    const std::string saved = previous ? previous : "";
-    SetEnv("AIR_SCENE_ASSETS", TempDir("assets").string());
+    const airtest::ScopedEnv noAssets("AIR_SCENE_ASSETS", TempDir("assets").string());
     EXPECT(!renderer::MakeScene("picapica", &error) && error.find("fetch-scenes picapica") != std::string::npos);
-    SetEnv("AIR_SCENE_ASSETS", saved);
 }
 
 // Lily pads on a pond of 10 x 6 m at y 1 (AddLilyPads): every pad and flower on the water, above it by little, and
@@ -537,12 +518,9 @@ TEST(SceneFiles_LilyPadsFromTemplates)
     EXPECT(again.meshes.size() == models.meshes.size() && again.materials.size() == models.materials.size() &&
            again.textureSets.size() == models.textureSets.size() && again.instances.size() > scene.instances.size());
 
-    const char* previous = std::getenv("AIR_SCENE_ASSETS");
-    const std::string saved = previous ? previous : "";
-    SetEnv("AIR_SCENE_ASSETS", TempDir("no-lilies").string());
+    const airtest::ScopedEnv noLilies("AIR_SCENE_ASSETS", TempDir("no-lilies").string());
     std::string error;
     EXPECT(!renderer::LoadLilyModels(&error) && error.find("fetch-scenes lilies") != std::string::npos);
-    SetEnv("AIR_SCENE_ASSETS", saved);
 }
 
 // The fallen leaves' templates built in Blender from photos (LoadLeafTemplates, docs/architecture.md §8.28): the meshes

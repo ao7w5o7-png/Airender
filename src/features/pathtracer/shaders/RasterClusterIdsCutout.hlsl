@@ -15,11 +15,12 @@ struct RasterClusterCutoutInput
     nointerpolation uint instance : INSTANCE;
     nointerpolation uint primitive : PRIMITIVE;
     nointerpolation uint material : MATERIAL;
+    float3 barycentrics : SV_Barycentrics; // a plant card's micromap's (the mesh's corner order)
 };
 
 uint2 Main(RasterClusterCutoutInput input) : SV_Target0
 {
-    if (input.material != kInvalidIndex && MaterialCutsOut(g.textureSets, input.material, input.uv))
+    if (input.material != kInvalidIndex && MaterialCutsOut(g.textureSets, input.material, input.uv, input.barycentrics.yz))
     {
         discard;
     }

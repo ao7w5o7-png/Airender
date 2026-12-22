@@ -3,6 +3,7 @@
 #include "air/core/Assert.h"
 #include "air/features/pathtracer/Bsdf.h"
 #include "air/features/pathtracer/NeuralCoat.h"
+#include "air/renderer/PlantCards.h"
 
 #include <algorithm>
 #include <cmath>
@@ -158,7 +159,8 @@ SceneTables BuildSceneTables(const renderer::SceneDesc& scene, TaskSystem* tasks
         tables.instances.push_back(renderer::MakeInstanceData(in, in.mesh, in.mesh));
         const renderer::Mesh& mesh = scene.meshes[in.mesh];
         const renderer::Material& material = scene.materials[in.material];
-        const bool cutout = material.alphaCutoff > 0.0f && material.textures != renderer::kNoTextures;
+        const bool cutout = (material.alphaCutoff > 0.0f && material.textures != renderer::kNoTextures) ||
+                            material.plantCards != renderer::kNoPlantCards;         // cards: their micromaps' holes
         const u32 mask = material.water ? kInstanceMaskWater : kInstanceMaskStatic; // as Scene.cpp's TLAS, for water
         for (u32 t = 0; t + 2 < mesh.indices.size(); t += 3)
         {
@@ -173,9 +175,14 @@ SceneTables BuildSceneTables(const renderer::SceneDesc& scene, TaskSystem* tasks
         tables.vertices.emplace_back(mesh.vertices);
         tables.indices.emplace_back(mesh.indices);
     }
+    for (const std::shared_ptr<const renderer::PlantCards>& cards : scene.plantCards)
+    {
+        tables.plantCards.push_back(renderer::PlantCardTableWords(*cards));
+    }
     for (const renderer::Material& m : scene.materials)
     {
         tables.materials.push_back(m.ToGpu());
+        tables.materials.back().plantCards = m.plantCards < tables.plantCards.size() ? m.plantCards : kInvalidIndex;
     }
     for (const renderer::MaterialTextures& t : scene.textureSets)
     {

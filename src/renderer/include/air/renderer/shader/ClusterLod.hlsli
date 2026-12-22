@@ -81,11 +81,10 @@ bool ClusterDetailTouches(uint grid, float3 c, float r)
 // it: reflections, shadows, indirect light). A sphere holding another is never outside when that one is
 // not, and is nearer, so coarser levels stay at least as far from fine enough as finer ones: the cut stays
 // closed. The coarsest groups' error (3.4e38) never is fine enough.
-bool ClusterFineEnough(ClusterTraversalConstants view, ClusterInstanceData instance, float3 center, float radius,
-                       float error)
+// ClusterFineEnough of a sphere (c, r) and an error in world space: the quadtrees' nodes (QuadtreeCut), which have no
+// transform. `foliage`: the instance's kClusterInstanceFoliage.
+bool ClusterFineEnoughWorld(ClusterTraversalConstants view, float3 c, float r, float worldError, bool foliage)
 {
-    float3 c = ClusterToWorld(instance, center);
-    float r = radius * instance.scale;
     float3 d = c - view.cameraPosition;
     float centreDistance = length(d);
     float scale = view.errorScale;
@@ -100,15 +99,21 @@ bool ClusterFineEnough(ClusterTraversalConstants view, ClusterInstanceData insta
         }
     }
     float distance = max(centreDistance - r, view.zNear);
-    float worldError = error * instance.scale;
     if (!(worldError * scale <= distance))
     {
         return false;
     }
     // Where bodies rest on it, no coarser than detailError whatever the camera sees: behind the camera a cut 33 cm
     // coarse let leaves through gaps between its meshes to a valley 80 m down. Finer only, so the cut stays closed.
-    return view.detailError <= 0.0f || worldError <= view.detailError ||
-           (instance.flags & kClusterInstanceFoliage) != 0u || !ClusterDetailTouches(view.detailGrid, c, r);
+    return view.detailError <= 0.0f || worldError <= view.detailError || foliage ||
+           !ClusterDetailTouches(view.detailGrid, c, r);
+}
+
+bool ClusterFineEnough(ClusterTraversalConstants view, ClusterInstanceData instance, float3 center, float radius,
+                       float error)
+{
+    return ClusterFineEnoughWorld(view, ClusterToWorld(instance, center), radius * instance.scale, error * instance.scale,
+                                  (instance.flags & kClusterInstanceFoliage) != 0u);
 }
 
 // ClusterTraverseConstants::motionXY / motionZR: the camera's translation in a frame (xyz) and rotation (w), times

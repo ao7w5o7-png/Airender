@@ -222,6 +222,32 @@ TEST(Editor_ThrowsBallsAndDropsLeaves)
     EXPECT(app.GetLastResult().validationErrors.empty());
 }
 
+// A forest takes no dynamics (docs/architecture.md §8.42): the editor loads one without its balls (they had failed the
+// scene's validation) and drops no leaves onto it; its wind still reaches the plants.
+TEST(Editor_LoadsAForestWithoutDynamics)
+{
+    auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
+    TaskSystem tasks(2);
+    HeadlessUi ui;
+    editor::EditorApp app(*device, tasks, SmallOptions());
+    EXPECT(app.LoadScene("forest_test", ForestScene()));
+    const renderer::SceneDesc& desc = app.GetScene()->Desc();
+    EXPECT(desc.forest && !desc.dynamics.Any());
+    EXPECT(!app.ThrowBall());
+    EXPECT(!app.DropLeaves(100, 1.0f));
+    EXPECT(app.GetScene()->Desc().dynamics.leafCount == 0);
+    for (int i = 0; i < 4; ++i)
+    {
+        ui.Frame(app);
+        EXPECT(app.GetLastResult().validationErrors.empty());
+    }
+    EXPECT(app.GetScene()->GetForestStats().has_value());
+    EXPECT(app.LoadScene("furnace"));
+    EXPECT(app.GetScene()->Desc().dynamics.ballCount == gpu::kMaxBalls);
+    ui.Frame(app);
+    EXPECT(app.GetLastResult().validationErrors.empty());
+}
+
 // A world's render origin follows the camera (docs/architecture.md §8.29): the view the editor keeps across a reload
 // of the scene, and the leaves it drops, stay where they were in the description, not that far from its zero.
 TEST(Editor_KeepsPlacesAcrossRenderOriginMoves)

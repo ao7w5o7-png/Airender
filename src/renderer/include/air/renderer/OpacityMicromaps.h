@@ -13,6 +13,7 @@
 #include "air/rhi/RHIDevice.h"
 
 #include <array>
+#include <span>
 #include <vector>
 
 namespace air::renderer

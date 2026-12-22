@@ -9,6 +9,7 @@
 #include "air/core/Log.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstring>
 #include <format>

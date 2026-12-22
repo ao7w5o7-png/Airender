@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -49,12 +50,83 @@ inline std::string DispatchMeshAfter(const std::vector<std::string>& commands, s
     return {};
 }
 
+// An environment variable with another value while this lives (empty: unset), then with its own again.
+class ScopedEnv
+{
+public:
+    ScopedEnv(const char* name, const std::string& value) : mName(name)
+    {
+        const char* own = std::getenv(name);
+        mOwn = own ? own : "";
+        Set(value);
+    }
+    ~ScopedEnv() { Set(mOwn); }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+private:
+    void Set(const std::string& value) const
+    {
+#ifdef _WIN32
+        _putenv_s(mName, value.c_str());
+#else
+        if (value.empty())
+        {
+            unsetenv(mName);
+        }
+        else
+        {
+            setenv(mName, value.c_str(), 1);
+        }
+#endif
+    }
+
+    const char* mName;
+    std::string mOwn;
+};
+
 // A built-in scene the test names: it must exist.
 inline air::renderer::SceneDesc BuiltinScene(std::string_view name)
 {
     std::optional<air::renderer::SceneDesc> scene = air::renderer::MakeBuiltinScene(name);
     AIR_CHECK(scene.has_value(), "no built-in scene '{}'", name);
     return std::move(*scene);
+}
+
+// A forest of two models on a ground quad: a box of bark, and the box with a cross of two quads of foliage; the second
+// model's quads only the forest draws. Six plants, their parts all drawn (a level each, everywhere).
+inline air::renderer::SceneDesc ForestScene()
+{
+    air::renderer::SceneDesc desc;
+    desc.name = "forest_test";
+    desc.materials.push_back({.name = "Ground", .baseColor = {0.2f, 0.3f, 0.1f}});
+    desc.materials.push_back({.name = "Bark", .baseColor = {0.3f, 0.2f, 0.1f}});
+    desc.materials.push_back({.name = "Leaves", .baseColor = {0.1f, 0.4f, 0.1f}, .foliage = true});
+    desc.meshes.push_back(air::renderer::MakeQuad("Ground", {-20.0f, 0.0f, -20.0f}, {20.0f, 0.0f, -20.0f},
+                                                  {20.0f, 0.0f, 20.0f}, {-20.0f, 0.0f, 20.0f}, {0.0f, 1.0f, 0.0f}));
+    desc.meshes.push_back(air::renderer::MakeBox("Trunk", {0.2f, 1.5f, 0.2f}));
+    desc.meshes.push_back(air::renderer::MakeQuad("Crown", {-1.0f, 2.0f, 0.0f}, {1.0f, 2.0f, 0.0f}, {1.0f, 4.0f, 0.0f},
+                                                  {-1.0f, 4.0f, 0.0f}, {0.0f, 0.0f, 1.0f}));
+    desc.instances.push_back({.name = "Ground", .mesh = 0, .material = 0});
+    auto forest = std::make_shared<air::renderer::Forest>();
+    const float lift[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 1.5f}, {0, 0, 1, 0}};
+    const float turn[3][4] = {{0, 0, 1, 0}, {0, 1, 0, 0}, {-1, 0, 0, 0}};
+    air::renderer::ForestPart trunk{.mesh = 1, .material = 1};
+    std::memcpy(trunk.rest, lift, sizeof(lift));
+    air::renderer::ForestPart crown{.mesh = 2, .material = 2};
+    air::renderer::ForestPart crossed{.mesh = 2, .material = 2};
+    std::memcpy(crossed.rest, turn, sizeof(turn));
+    forest->parts = {trunk, trunk, crown, crossed};
+    forest->levels = {{.firstPart = 0, .partCount = 1}, {.firstPart = 1, .partCount = 3}};
+    forest->models = {{.name = "Box", .firstLevel = 0, .levelCount = 1},
+                      {.name = "Tree", .firstLevel = 1, .levelCount = 1}};
+    for (air::u32 p = 0; p < 6; ++p)
+    {
+        forest->plants.push_back({-6.0f + 2.5f * float(p), 0.0f, -4.0f - float(p % 2), p % 2});
+    }
+    desc.forest = std::move(forest);
+    desc.camera.position = {0.0f, 2.0f, 6.0f};
+    return desc;
 }
 
 inline size_t CountLines(const std::vector<std::string>& lines, std::string_view needle)

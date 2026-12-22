@@ -185,6 +185,35 @@ TEST(HybridIndirect_AddsGiAndReflectionsInRealTime)
     EXPECT(status.find("\"restirGi\":false") != std::string::npos);
 }
 
+// With an external GI and nothing emitting, the first surfaces take the sun alone (FrameData::sunAlone: their BSDF
+// samples, which would look only for its disc, are not traced); an emitter, sunAlone=0 or the kernel's own paths keep
+// them.
+TEST(HybridIndirect_SunAloneWithoutEmitters)
+{
+    Headless h({"pathtracer", "tonemap"});
+    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
+    EXPECT(h.runner->SetParameter("pathtracer.hybridIndirect", "1"));
+    auto sunAlone = [&h]
+    {
+        EXPECT(h.Frame().validationErrors.empty());
+        return h.runner->DescribeFeatures().Dump(0).find("\"sunAlone\":true") != std::string::npos;
+    };
+    EXPECT(!sunAlone()); // the Cornell box's light
+    for (air::u32 m = 0; m < air::u32(h.scene->Desc().materials.size()); ++m)
+    {
+        air::renderer::Material material = h.scene->Desc().materials[m];
+        material.emissionNits = 0.0f;
+        h.scene->SetMaterial(m, material);
+    }
+    EXPECT(sunAlone());
+    EXPECT(h.runner->SetParameter("pathtracer.sunAlone", "0"));
+    EXPECT(!sunAlone());
+    EXPECT(h.runner->SetParameter("pathtracer.sunAlone", "1"));
+    EXPECT(sunAlone());
+    EXPECT(h.runner->SetParameter("pathtracer.hybridIndirect", "0"));
+    EXPECT(!sunAlone());
+}
+
 // Off by default; while accumulating only with hybridIndirect=2 (to measure it against the references).
 TEST(HybridIndirect_RunsWhileAccumulatingOnlyWhenAsked)
 {

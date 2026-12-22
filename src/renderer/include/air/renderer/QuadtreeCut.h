@@ -39,6 +39,13 @@ public:
     virtual u32 Levels() const = 0;
     virtual void NodeSphere(u32 level, u32 x, u32 z, hlsl::float3& center, float& radius) const = 0;
     virtual float NodeError(u32 level, u32 x, u32 z) const = 0;
+    // Both at once (NodeSphere's and NodeError's answers), what a cut asks of every node it tests: a field that keeps
+    // them together answers in one call.
+    virtual void NodeLod(u32 level, u32 x, u32 z, hlsl::float3& center, float& radius, float& error) const
+    {
+        NodeSphere(level, x, z, center, radius);
+        error = NodeError(level, x, z);
+    }
     u32 NodesPerSide(u32 level) const { return 1u << (Levels() - level); }
 
 protected:
@@ -58,6 +65,8 @@ public:
 
     // The coarsest nodes fine enough for `view` (ClusterFineEnough of their spheres and errors) that `refine` let be
     // split down to, then split further until no two neighbours differ by more than a level, with their stitch masks.
+    // The nodes' tests run on the task system (TaskSystem::Current()); `refine` is asked on the calling thread, in the
+    // order one stack takes the nodes: the same cut and the same calls on any number of threads.
     void Select(const QuadtreeField& field, const gpu::ClusterTraversalConstants& view, const RefineFn& refine);
     const std::vector<QuadtreeNode>& Nodes() const { return mNodes; }
     u32 Visited() const { return mVisited; } // nodes tested
@@ -96,6 +105,18 @@ private:
     };
 
     void Split(const QuadtreeField& field, QuadtreeNode node, const RefineFn& refine);
+    // The sides of a node of the cut next to a coarser neighbour (QuadtreeNode::mask), once the split nodes are known.
+    u32 StitchMask(const QuadtreeNode& n, u32 levels) const;
+
+    // Select's passes over the tree: the subtrees kTaskDepth levels under the root are each a task's, kTaskBatch of
+    // them taken at a time (`woods`' 26 000 nodes in 0.6 ms: larger batches left threads waiting for the last, single
+    // subtrees and smaller ones cost more to hand out). A visit's mask: kVisitFine, kVisitSplit (too coarse for the
+    // view), or kVisitTask plus the task whose nodes stand there.
+    static constexpr u32 kTaskDepth = 6;
+    static constexpr u32 kTaskBatch = 4;
+    static constexpr u32 kVisitFine = 0;
+    static constexpr u32 kVisitSplit = 1;
+    static constexpr u32 kVisitTask = 2;
 
     SplitSet mSplit;
     SplitSet mWasSplit;
@@ -103,6 +124,9 @@ private:
     std::vector<QuadtreeNode> mNodes;
     std::vector<QuadtreeNode> mStack;
     std::vector<QuadtreeNode> mWork;
+    std::vector<QuadtreeNode> mVisits;                 // the levels above the tasks', in a stack's order
+    std::vector<QuadtreeNode> mTaskRoots;              // the tasks' subtrees
+    std::vector<std::vector<QuadtreeNode>> mTaskNodes; // each task's visits, or nodes of the cut
     u32 mVisited = 0;
     u32 mForced = 0;
 };

@@ -67,6 +67,9 @@ public:
     u32 SlotOf(const QuadtreeNode& node) const;
     // A node of the new cut keeps its slot when it has one with its template: true, and it stays in the cut this frame.
     bool Keep(const QuadtreeNode& node, u64 frame);
+    // Keep's answer as the node's slot (kNone where it keeps none). A kept node marks only its own slot: calls for
+    // different nodes may run at once.
+    u32 KeepSlot(const QuadtreeNode& node, u64 frame);
     // The new cut is complete (every node kept or able to enter): the slots of the nodes that left it (gone, or with
     // another template) rest. Their number.
     u32 Leave(u64 frame);

@@ -194,45 +194,10 @@ std::vector<float> Blur(const Canvas& c, i32 r)
     return out;
 }
 
-// The layer's textures from the canvas: normals from the height (`relief`: the height's range in texels), occlusion
-// where the height lies below its surroundings, then the mips.
-TerrainLayer Finish(std::string name, float tile, const Canvas& c, float relief, float cavity)
+// Mips: colour averaged in linear values, the normals as their mean direction, the rest as stored.
+void AddMips(TerrainLayer& layer)
 {
-    const u32 n = c.size;
-    TerrainLayer layer;
-    layer.name = std::move(name);
-    layer.tile = tile;
-    layer.size = n;
-    const std::vector<float> around = Blur(c, std::max(2, i32(n / 128)));
-    std::vector<u32> color(size_t(n) * n);
-    std::vector<u32> surface(size_t(n) * n);
-    TaskSystem::Current().ParallelFor(
-        n,
-        [&](u32 y)
-        {
-            for (u32 x = 0; x < n; ++x)
-            {
-                const i32 ix = i32(x);
-                const i32 iy = i32(y);
-                const auto h = [&](i32 dx, i32 dy) { return c.height[c.Index(ix + dx, iy + dy)]; };
-                // Sobel.
-                const float gx = (h(1, -1) + 2.0f * h(1, 0) + h(1, 1)) - (h(-1, -1) + 2.0f * h(-1, 0) + h(-1, 1));
-                const float gy = (h(-1, 1) + 2.0f * h(0, 1) + h(1, 1)) - (h(-1, -1) + 2.0f * h(0, -1) + h(1, -1));
-                const float sx = -gx * relief / 8.0f;
-                const float sy = -gy * relief / 8.0f;
-                const float length = std::sqrt(sx * sx + sy * sy + 1.0f);
-                const size_t i = size_t(y) * n + x;
-                const float occlusion =
-                    std::clamp(1.0f - cavity * std::max(around[i] - c.height[i], 0.0f), 0.35f, 1.0f);
-                const Rgb albedo = c.color[i];
-                color[i] = PackSrgb(albedo.r, albedo.g, albedo.b, c.roughness[i]);
-                surface[i] = Pack(sx / length * 0.5f + 0.5f, sy / length * 0.5f + 0.5f, c.height[i], occlusion);
-            }
-        });
-    layer.color.push_back(std::move(color));
-    layer.surface.push_back(std::move(surface));
-    // Mips: colour averaged in linear values, the normals as their mean direction, the rest as stored.
-    for (u32 size = n / 2; size >= 1; size /= 2)
+    for (u32 size = layer.size / 2; size >= 1; size /= 2)
     {
         const std::vector<u32>& pc = layer.color.back();
         const std::vector<u32>& ps = layer.surface.back();
@@ -274,6 +239,46 @@ TerrainLayer Finish(std::string name, float tile, const Canvas& c, float relief,
         layer.color.push_back(std::move(mc));
         layer.surface.push_back(std::move(ms));
     }
+}
+
+// The layer's textures from the canvas: normals from the height (`relief`: the height's range in texels), occlusion
+// where the height lies below its surroundings, then the mips.
+TerrainLayer Finish(std::string name, float tile, const Canvas& c, float relief, float cavity)
+{
+    const u32 n = c.size;
+    TerrainLayer layer;
+    layer.name = std::move(name);
+    layer.tile = tile;
+    layer.size = n;
+    const std::vector<float> around = Blur(c, std::max(2, i32(n / 128)));
+    std::vector<u32> color(size_t(n) * n);
+    std::vector<u32> surface(size_t(n) * n);
+    TaskSystem::Current().ParallelFor(
+        n,
+        [&](u32 y)
+        {
+            for (u32 x = 0; x < n; ++x)
+            {
+                const i32 ix = i32(x);
+                const i32 iy = i32(y);
+                const auto h = [&](i32 dx, i32 dy) { return c.height[c.Index(ix + dx, iy + dy)]; };
+                // Sobel.
+                const float gx = (h(1, -1) + 2.0f * h(1, 0) + h(1, 1)) - (h(-1, -1) + 2.0f * h(-1, 0) + h(-1, 1));
+                const float gy = (h(-1, 1) + 2.0f * h(0, 1) + h(1, 1)) - (h(-1, -1) + 2.0f * h(0, -1) + h(1, -1));
+                const float sx = -gx * relief / 8.0f;
+                const float sy = -gy * relief / 8.0f;
+                const float length = std::sqrt(sx * sx + sy * sy + 1.0f);
+                const size_t i = size_t(y) * n + x;
+                const float occlusion =
+                    std::clamp(1.0f - cavity * std::max(around[i] - c.height[i], 0.0f), 0.35f, 1.0f);
+                const Rgb albedo = c.color[i];
+                color[i] = PackSrgb(albedo.r, albedo.g, albedo.b, c.roughness[i]);
+                surface[i] = Pack(sx / length * 0.5f + 0.5f, sy / length * 0.5f + 0.5f, c.height[i], occlusion);
+            }
+        });
+    layer.color.push_back(std::move(color));
+    layer.surface.push_back(std::move(surface));
+    AddMips(layer);
     return layer;
 }
 
@@ -851,6 +856,22 @@ TerrainLayer MakeSnow(u32 n, u32 seed)
 }
 
 } // namespace
+
+TerrainLayer MakeTerrainLayer(std::string name, float tile, u32 size, std::vector<u32> color, std::vector<u32> surface)
+{
+    AIR_CHECK(size > 0 && std::has_single_bit(size) && color.size() == size_t(size) * size &&
+                  surface.size() == color.size(),
+              "terrain layer '{}': {} and {} texels for a power-of-two square of {}", name, color.size(),
+              surface.size(), size);
+    TerrainLayer layer;
+    layer.name = std::move(name);
+    layer.tile = tile;
+    layer.size = size;
+    layer.color.push_back(std::move(color));
+    layer.surface.push_back(std::move(surface));
+    AddMips(layer);
+    return layer;
+}
 
 std::vector<TerrainLayer> MakeTerrainLayers(u32 size, u64 seed)
 {

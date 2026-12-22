@@ -326,6 +326,11 @@ struct PathTracerSettings
     // docs/architecture.md §8.9): two rays a pixel from a point along the ray, to the sun and to the sky. Off: the
     // physical sky's tables as they are, as if nothing in the scene shaded the air (a sealed room glows).
     bool airShadows = true;
+    // Real time with an external GI (the hybrid's, probe_gi's) in a scene where nothing emits: the first surface's
+    // BSDF sample, which would look only for the sun's disc there, is not traced where the surface's lobes are broader
+    // than the disc; the sun's next event estimation takes the whole disc (FrameData::sunAlone). Off: traced, to
+    // compare.
+    bool sunAlone = true;
     // NEE at the first lightTreeBounces path vertices chooses lights with the light tree (power,
     // distance and orientation from the vertex), deeper ones by power alone (O(1)). 0: by power only.
     // At every vertex the tree halves the noise of many_lights per sample but costs ~3x the trace
@@ -475,6 +480,9 @@ public:
     // Whether the last traced frame's first vertices in clear water were PathTracer.WaterRefract's
     // (PathTracerSettings::waterRefract).
     bool UsesWaterRefract() const { return mUsedWaterRefract; }
+    // Whether the last traced frame's first vertices took the sun alone (PathTracerSettings::sunAlone: an external GI,
+    // nothing emitting).
+    bool UsesSunAlone() const { return mUsedSunAlone; }
     // Whether the last traced frame's paths ended in the neural radiance cache, and whether it ran
     // on the matrix units (Shader Model 6.10 linear algebra).
     bool UsesRadianceCache() const { return mUsedNrc; }
@@ -600,6 +608,7 @@ private:
     bool mUsedNeuralKernels = false;
     bool mUsedWaterKernels = false;
     bool mUsedWaterRefract = false;
+    bool mUsedSunAlone = false;
     bool mUsedNrc = false;
     bool mUsedHybridIndirect = false;
     const char* mHybridIndirectReason = "";

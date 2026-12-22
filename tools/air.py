@@ -407,12 +407,18 @@ SCENE_ASSETS = {
     # The forest's trees, shrubs and ground (§8.31): tools/blender/trees/photos.json's photos made into oaks, hazels
     # and textures by build_trees.py, with the lilies' and the fallen leaves' filters.
     "vegetation": [("blender", "tools/blender/trees", "build_trees.py")],
+    # NVIDIA's forest content pack (MIT; its scatter/, audio/ and aircraft/ partly CC0 / CC BY, the notices inside;
+    # §8.42): 29 plant models with their skeletons, a 5 x 5 km terrain's maps and materials, props, the scene's
+    # configuration. A 3.0 GB archive, 3.9 GB unpacked; its height map is converted to raw floats in Blender.
+    "forest_pack": [("archive", "https://developer.download.nvidia.com/ProGraphics/nvpro-samples/"
+                                "forest_ray_tracing_assets_20261112.zip", None),
+                    ("blender-script", "tools/blender/forest_pack", "convert_height.py")],
 }
 # What a scene built in Blender uses from outside its folder: a change to it builds the scene again too.
 BLENDER_SHARED = {"leaves": ["tools/blender/lilies/lilyphoto.py"],
                   "vegetation": ["tools/blender/lilies/lilyphoto.py", "tools/blender/leaves/leafphoto.py"]}
 # Fetched only when named: large, needing Blender or used only for a specific test.
-ONLY_WHEN_NAMED = {"zorah", "lilies", "leaves", "vegetation", "skinned"}
+ONLY_WHEN_NAMED = {"zorah", "lilies", "leaves", "vegetation", "skinned", "forest_pack"}
 # What a scene uses of another, fetched with it where it can be: without Blender, zorah makes its lily pads and its
 # leaves itself.
 COMPANIONS = {"zorah": ["lilies", "leaves"]}
@@ -523,7 +529,10 @@ def scene_stamp(name: str) -> str:
     import hashlib
 
     digest = hashlib.sha256()
-    for kind, url, _ in SCENE_ASSETS[name]:
+    for kind, url, extra in SCENE_ASSETS[name]:
+        if kind == "blender-script":  # converted again when the script changes
+            digest.update(extra.encode() + b"\0" + (ROOT / url / extra).read_bytes())
+            return digest.hexdigest()
         if kind == "blender":
             for source in sorted((ROOT / url).glob("*")):
                 if source.suffix in (".py", ".json"):
@@ -585,6 +594,26 @@ def fetch_files(name: str, root: Path, target: Path) -> bool:
             if not run_step(f"unpack {name}", [seven, "x", "-y", f"-o{target}", str(archive)], tail=20):
                 return False
             archive.unlink()
+        elif kind == "archive":  # a zip of the scene's files as they lie in its folder
+            if (target / ".unpacked").exists():
+                continue
+            archive = root / f"{name}.zip"
+            if not download(url, archive, extra):
+                return False
+            with zipfile.ZipFile(archive) as zf:
+                for member in zf.infolist():
+                    parts = Path(member.filename).parts
+                    if member.is_dir() or not parts or ".." in parts or Path(member.filename).is_absolute():
+                        continue
+                    out = target.joinpath(*parts)
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(member) as source, open(out, "wb") as sink:
+                        shutil.copyfileobj(source, sink, 16 << 20)
+            (target / ".unpacked").write_text(url, encoding="utf-8")
+            archive.unlink()
+        elif kind == "blender-script":  # a script run in Blender over the fetched files (conversions)
+            if not blender_run(f"{extra} {name}", ["--python", str(ROOT / url / extra), "--", str(target)], tail=20):
+                return False
         elif kind == "blender":  # photos a manifest names, made into models by a script in Blender (§8.22)
             source = ROOT / url
             manifest = json.loads((source / "photos.json").read_text(encoding="utf-8"))

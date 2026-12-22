@@ -82,9 +82,9 @@ bool SameImage(const PathTracerSettings& a, const PathTracerSettings& b)
            a.regularize == b.regularize && a.regularizeShare == b.regularizeShare &&
            a.textureFilter == b.textureFilter && a.mirrorElsewhere == b.mirrorElsewhere &&
            a.separateMirrorSea == b.separateMirrorSea && a.waterSplit == b.waterSplit &&
-           a.waterShadows == b.waterShadows && a.waterSunOnce == b.waterSunOnce && a.water == b.water &&
-           a.waterRoulette == b.waterRoulette && a.waterBody == b.waterBody && a.waterMirror == b.waterMirror &&
-           a.seaLobe == b.seaLobe && a.ripples == b.ripples && a.hybrid == b.hybrid &&
+           a.waterShadows == b.waterShadows && a.waterSunOnce == b.waterSunOnce && a.sunAlone == b.sunAlone &&
+           a.water == b.water && a.waterRoulette == b.waterRoulette && a.waterBody == b.waterBody &&
+           a.waterMirror == b.waterMirror && a.seaLobe == b.seaLobe && a.ripples == b.ripples && a.hybrid == b.hybrid &&
            a.hybridIndirect == b.hybridIndirect && a.fog == b.fog;
 }
 
@@ -908,6 +908,11 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     if (panes)
     {
         frame.flags |= gpu::kFlagThinGlass;
+    }
+    frame.sunAlone = mSettings.sunAlone && (externalGi || hybridIndirect) && !scene.emissiveMaterials ? 1u : 0u;
+    if (spp > 0)
+    {
+        mUsedSunAlone = frame.sunAlone != 0u;
     }
     frame.lightTreeBounces = mSettings.lightTreeBounces;
     frame.width = mSettings.width;

@@ -33,6 +33,7 @@ add_executable(air_tests
     DynamicsTests.cpp
     MoverTests.cpp
     VegetationTests.cpp
+    ForestTests.cpp
     OpacityMicromapTests.cpp
     VolumeTests.cpp
     VdbTests.cpp

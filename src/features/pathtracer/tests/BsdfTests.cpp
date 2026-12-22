@@ -58,6 +58,38 @@ TEST(Bsdf_WhiteFurnaceDielectric)
     }
 }
 
+// A material that keeps part or none of its specular reflection (renderer::Material::specular) hands the rest to its
+// diffuse base: white, it still reflects all; black, its reflection scales with the share kept.
+TEST(Bsdf_SpecularShareKeepsTheEnergy)
+{
+    for (float roughness : kRoughness)
+    {
+        for (float mu : kCosTheta)
+        {
+            for (float specular : {0.0f, 0.5f})
+            {
+                Material white{{1.0f, 1.0f, 1.0f}, roughness, 0.0f};
+                white.specular = specular;
+                EXPECT(
+                    Near(air::pt::EstimateAlbedo(white, mu, 1 << 15)[1], 1.0f, 0.02f, "matte white albedo", white, mu));
+                if (specular == 0.0f) // Lambert's: uniform directions estimate it well
+                {
+                    EXPECT(Near(air::pt::EstimateAlbedoUniform(white, mu, 1 << 16)[1], 1.0f, 0.02f,
+                                "matte white albedo (uniform)", white, mu));
+                }
+            }
+            Material black{{0.0f, 0.0f, 0.0f}, roughness, 0.0f};
+            const float whole = air::pt::EstimateAlbedoUniform(black, mu, 1 << 16)[1];
+            black.specular = 0.5f;
+            const float half = air::pt::EstimateAlbedoUniform(black, mu, 1 << 16)[1];
+            black.specular = 0.0f;
+            const float none = air::pt::EstimateAlbedoUniform(black, mu, 1 << 16)[1];
+            EXPECT(Near(half, 0.5f * whole, 0.002f + 0.01f * whole, "half the specular albedo", black, mu));
+            EXPECT(Near(none, 0.0f, 1e-6f, "no specular albedo", black, mu));
+        }
+    }
+}
+
 TEST(Bsdf_NeverReflectsMoreThanItReceives)
 {
     for (float roughness : kRoughness)

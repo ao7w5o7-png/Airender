@@ -76,6 +76,14 @@ SceneDesc MakeTerrainForestVista();
 // The forest of terrain_forest on scene.terrain (VegetationScene.cpp), its plants on ground above `shore` metres (a
 // sea's beaches stay bare); without the vegetation assets, none.
 void AddTerrainForest(SceneDesc& scene, float shore);
+// The forest pack's (ForestScenes.cpp, docs/architecture.md §8.42).
+SceneDesc MakeWoods();
+SceneDesc MakeWoodsFull();
+SceneDesc MakeWoodsBare();
+SceneDesc MakeWoodsVista();
+SceneDesc MakeWoodsGallery();
+SceneDesc MakeWoodsLods();
+SceneDesc MakeWoodsLodsFull();
 // The fog's (FogScenes.cpp, docs/architecture.md §8.38).
 SceneDesc MakeForestFog();
 SceneDesc MakeFogLamps();

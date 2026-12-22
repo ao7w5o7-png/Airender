@@ -328,10 +328,15 @@ struct TerrainBakeConstants
     // A sea's coast (TerrainLook): sand below the shore line, wet near the sea's level (-1e9: none).
     float shoreLine;
     float seaLevel;
-    float mud; // TerrainLook::mud
-    uint pad1;
+    float mud;            // TerrainLook::mud
+    uint cover;           // Texture2D<float4> with mips: the cover's shares (TerrainCover; kTerrainNoCover: none)
     float4 layerTiles[2]; // metres per tile of each layer (kTerrainLayers used)
+    float coverOriginX;   // the cover map's corner (metres) and 1 / its extent
+    float coverOriginZ;
+    float coverScale;
+    uint coverColor; // Texture2D<float4> with mips: the cover's colour (kTerrainNoCover: none)
 };
+AIR_CONST uint kTerrainNoCover = 0xFFFFFFFFu;
 
 // A normal in two snorm16 (x in the low half, then z): its octahedral projection about +y, where terrain normals
 // gather.
@@ -375,7 +380,7 @@ static_assert(kTerrainDeformOffset + sizeof(TerrainDeformHeader) <= kTerrainTemp
 static_assert(sizeof(TerrainVertexConstants) == 80 && sizeof(TerrainVertexConstants) <= 128);
 static_assert(sizeof(TerrainDeformConstants) == 96 && sizeof(TerrainDeformConstants) <= 128);
 static_assert(kTerrainMaxDetailLevels <= kTerrainFineShift);
-static_assert(sizeof(TerrainBakeConstants) == 112 && sizeof(TerrainBakeConstants) <= 128);
+static_assert(sizeof(TerrainBakeConstants) == 128);
 } // namespace air::gpu
 #endif
 

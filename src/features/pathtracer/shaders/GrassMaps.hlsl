@@ -17,6 +17,7 @@
 SamplerState gLinearWrap : register(s2);
 
 #include "air/renderer/shader/ClusterAccess.hlsli"
+#include "air/renderer/shader/PlantInstances.hlsli"
 #include "air/renderer/shader/TerrainAccess.hlsli"
 #include "air/renderer/shader/TerrainSample.hlsli"
 
@@ -131,7 +132,16 @@ void GroundTexel(uint2 texel, GrassData d)
         float3 facing;
         float2 b = query.CommittedTriangleBarycentrics();
         StructuredBuffer<InstanceData> instances = ResourceDescriptorHeap[g.instances];
-        InstanceData instance = instances[query.CommittedInstanceID()];
+        const uint id = query.CommittedInstanceID();
+        InstanceData instance;
+        if ((id & kInstancePlant) != 0u)
+        {
+            instance = PlantInstanceData(instances, id);
+        }
+        else
+        {
+            instance = instances[id];
+        }
         HitTriangle(instance, ClusterHitPrimitive(query.CommittedPrimitiveIndex(), query.CommittedGeometryIndex()), b,
                     p, uv, material, facing);
         if (facing.y <= 0.0f)

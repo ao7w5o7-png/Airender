@@ -3,6 +3,7 @@
 #include "ClusterScene.h"
 #include "air/core/Log.h"
 #include "air/core/Profiler.h"
+#include "air/core/TaskSystem.h"
 #include "air/renderer/RenderFeature.h"
 #include "air/renderer/Transfer.h"
 #include "air/renderer/UploadQueue.h"
@@ -36,6 +37,41 @@ constexpr bool kBlasFastTrace = false;
 i32 FloorDiv(i32 a, i32 b)
 {
     return a >= 0 ? a / b : -((-a + b - 1) / b);
+}
+
+// A cover's map and its mips, each texel the mean of the four below as stored.
+void UploadCoverMips(UploadQueue& uploads, rhi::TextureHandle texture, u32 size, const std::vector<u32>& texels)
+{
+    std::vector<u32> level = texels;
+    for (u32 m = 0, side = size;; ++m, side /= 2)
+    {
+        uploads.WriteTexture(texture, m, 0,
+                             std::span(reinterpret_cast<const u8*>(level.data()), level.size() * sizeof(u32)));
+        if (side == 1)
+        {
+            return;
+        }
+        const u32 half = side / 2;
+        std::vector<u32> next(size_t(half) * half);
+        for (u32 y = 0; y < half; ++y)
+        {
+            for (u32 x = 0; x < half; ++x)
+            {
+                u32 packed = 0;
+                for (u32 c = 0; c < 4; ++c)
+                {
+                    u32 sum = 2; // (rounded)
+                    for (u32 k = 0; k < 4; ++k)
+                    {
+                        sum += (level[size_t(y * 2 + (k >> 1)) * side + x * 2 + (k & 1)] >> (8 * c)) & 0xFFu;
+                    }
+                    packed |= (sum / 4) << (8 * c);
+                }
+                next[size_t(y) * half + x] = packed;
+            }
+        }
+        level = std::move(next);
+    }
 }
 
 } // namespace
@@ -191,6 +227,20 @@ void TerrainScene::CreateVirtualTexture(const SceneDesc& desc)
             uploads.WriteTexture(mLayerSurface, m, l, bytes(layers[l].surface[m]));
         }
     }
+    // The cover's maps and their mips (each texel the mean of the four below as stored: shares average, and the colour
+    // map is smooth enough that its sRGB values may).
+    const TerrainCover& cover = t.Cover();
+    if (cover.size > 0)
+    {
+        const u32 coverMips = u32(std::bit_width(cover.size));
+        mCover = texture(Format::RGBA8_UNORM, cover.size, 1, coverMips, layerUsage, "Cover");
+        if (!cover.color.empty())
+        {
+            mCoverColor = texture(Format::RGBA8_SRGB, cover.size, 1, coverMips, layerUsage, "CoverColor");
+            UploadCoverMips(uploads, mCoverColor, cover.size, cover.color);
+        }
+        UploadCoverMips(uploads, mCover, cover.size, cover.texels);
+    }
     uploads.MakeAvailable(rhi::QueueType::Graphics, Access::SRVCompute);
     const TextureUsage usage = TextureUsage::ShaderResource | TextureUsage::UnorderedAccess;
     mVtColor = texture(Format::RGBA8_UNORM, resolution, levels, 1, usage, "VirtualTexture");
@@ -319,6 +369,7 @@ void TerrainScene::PlanDeformation(const FrameContext& context, const Handover& 
         mRemadeBoxes.clear();
     }
     mDeformWritten = false;
+    mFieldTouched = false;
     mStats.deformTiles = 0;
     mStats.clearedTiles = 0;
     if (mDeformResolution == 0)
@@ -467,6 +518,7 @@ void TerrainScene::PlanDeformation(const FrameContext& context, const Handover& 
     const i32 cz0 = mWindowZ / cellUnits;
     const auto refresh = [&](i32 i0, i32 j0, i32 i1, i32 j1)
     {
+        mFieldTouched = true;
         for (i32 j = j0; j <= j1; ++j)
         {
             const size_t row = size_t((cz0 + j) & (side - 1)) * side;
@@ -646,7 +698,8 @@ TerrainScene::~TerrainScene()
     {
         mDevice.DestroyBuffer(r.buffer);
     }
-    for (rhi::TextureHandle texture : {mVtColor, mVtNormal, mLayerColor, mLayerSurface, mDeformMap})
+    for (rhi::TextureHandle texture :
+         {mVtColor, mVtNormal, mLayerColor, mLayerSurface, mCover, mCoverColor, mDeformMap})
     {
         if (texture.IsValid())
         {
@@ -901,6 +954,14 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
     }
     const float lodScale = mLodShare ? mLodShare->GetStats().lodScale : mLodScale;
     const gpu::ClusterTraversalConstants view = MakeView(context, lodScale);
+    // The cut depends on the view and the field alone where the last selection was granted every split it asked for:
+    // the same view over the same field selects the same cut, which is kept with its slots and pages.
+    gpu::ClusterTraversalConstants cutView = view;
+    cutView.frame = 0;
+    // NOLINTNEXTLINE(bugprone-suspicious-memory-comparison): equal floats of other bits only select once more
+    const bool sameView = std::memcmp(&cutView, &mCutView, sizeof(cutView)) == 0;
+    const bool keepCut = sameView && !first && !remake && mCutSettled && !mFieldTouched && mRemadeBoxes.empty();
+    mCutView = cutView;
 
     // --- The cut ---
     // The first frame takes everything it needs at once; later ones what their budgets allow (the rest comes in the
@@ -924,12 +985,16 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
             return false;
         }
         // Children new to the cut: without clusters, and not split in the cut before either (a child split further
-        // needs no slot of its own: counting those, a large cut's own inner nodes used up the budget every frame).
+        // needs no slot of its own: counting those, a large cut's own inner nodes used up the budget every frame). A
+        // node the last cut split, where that cut was made, had each child in it (with its slot) or split: none.
         u32 entering = 0;
-        for (u32 c = 0; c < 4; ++c)
+        if (!mCutMade || !mCut.WasSplit(node.level, node.x, node.z))
         {
-            const TerrainNode child{node.level - 1, node.x * 2 + (c & 1u), node.z * 2 + (c >> 1u), 0};
-            entering += mSurface->SlotOf(child) == kNone && !mCut.WasSplit(child.level, child.x, child.z) ? 1u : 0u;
+            for (u32 c = 0; c < 4; ++c)
+            {
+                const TerrainNode child{node.level - 1, node.x * 2 + (c & 1u), node.z * 2 + (c >> 1u), 0};
+                entering += mSurface->SlotOf(child) == kNone && !mCut.WasSplit(child.level, child.x, child.z) ? 1u : 0u;
+            }
         }
         if (!forced && nodes + 3 > nodeLimit)
         {
@@ -948,7 +1013,22 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
     const TerrainDetailField& field = *mField;
     {
         AIR_PROFILE_SCOPE("Terrain.Select");
-        mCut.Select(field, view, refine);
+        if (keepCut)
+        {
+            // Its pages stay in use (the pool's clock takes the places no frame used for two frames).
+            for (u64& used : mPoolUsed)
+            {
+                if (used + 1 == frame)
+                {
+                    used = frame;
+                    ++mPagesUsed;
+                }
+            }
+        }
+        else
+        {
+            mCut.Select(field, view, refine);
+        }
     }
 
     // Slots that rested long enough are free again (TerrainScene.h).
@@ -996,10 +1076,16 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
         mEntering.clear();
         mEnteringCover.clear();
         restitched = 0;
-        bool fits = mCut.Nodes().size() <= mSettings.maxNodes;
-        for (const TerrainNode& n : mCut.Nodes())
+        const std::vector<TerrainNode>& nodes = mCut.Nodes();
+        bool fits = nodes.size() <= mSettings.maxNodes;
+        // Which nodes keep their slots, on tasks (each kept node marks its own slot), then the others in order.
+        mKeptSlots.resize(nodes.size());
+        TaskSystem::Current().ParallelFor(
+            u32(nodes.size()), [&](u32 i) { mKeptSlots[i] = surface.KeepSlot(nodes[i], frame); }, 512);
+        for (size_t i = 0; i < nodes.size(); ++i)
         {
-            if (!surface.Keep(n, frame))
+            const TerrainNode& n = nodes[i];
+            if (mKeptSlots[i] == kNone)
             {
                 restitched += surface.SlotOf(n) != kNone ? 1u : 0u;
                 mEntering.push_back(n);
@@ -1013,7 +1099,7 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
         }
         return fits;
     };
-    bool complete = classify();
+    bool complete = keepCut || classify(); // (a kept cut keeps every node's slot)
     if (!complete && !mBuilt)
     {
         // The first cut must be built (the TLAS refers to the BLAS from the start): the root alone, then.
@@ -1037,14 +1123,16 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
         mStats.deformTiles = 0;
         mDeformWritten = !mClearTiles.empty();
     }
-    else
+    else if (!keepCut)
     {
         // The slots their nodes left (gone from the cut, or restitched) rest.
         left = surface.Leave(frame);
         u32 entered = 0;
-        for (const TerrainNode& n : cut)
+        for (size_t i = 0; i < cut.size(); ++i)
         {
-            u32 slot = surface.SlotOf(n);
+            // A kept node's slot (Leave let go only of the nodes that left the cut or were restitched).
+            const TerrainNode& n = cut[i];
+            u32 slot = mKeptSlots[i];
             if (slot == kNone)
             {
                 // The entering nodes in their order (classify): what the node replaced.
@@ -1325,6 +1413,17 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
         c.shoreLine = t.Look().shoreLine;
         c.seaLevel = t.Look().seaLevel;
         c.mud = t.Look().mud;
+        c.cover = gpu::kTerrainNoCover;
+        c.coverColor = gpu::kTerrainNoCover;
+        if (mCover.IsValid())
+        {
+            const TerrainCover& cover = t.Cover();
+            c.cover = mDevice.GetBindlessSRV(mCover);
+            c.coverColor = mCoverColor.IsValid() ? mDevice.GetBindlessSRV(mCoverColor) : gpu::kTerrainNoCover;
+            c.coverOriginX = cover.originX;
+            c.coverOriginZ = cover.originZ;
+            c.coverScale = 1.0f / cover.extent;
+        }
         c.seed = 0x5eed7e11u;
         c.layerSize = layers[0].size;
         float tile[8] = {};
@@ -1461,8 +1560,8 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
     mStats.restitched = restitched;
     mStats.leftThisFrame = left;
     mStats.restingSlots = surface.RestingCount();
-    mStats.visited = mCut.Visited();
-    mStats.forced = mCut.Forced();
+    mStats.visited = keepCut ? 0u : mCut.Visited();
+    mStats.forced = keepCut ? 0u : mCut.Forced();
     mStats.built = changed;
     mStats.residentPages = u32(mPoolPage.size() - mFreePool.size());
     mStats.pagesUploaded = u32(mUploads.size());
@@ -1471,6 +1570,8 @@ rdg::BufferRef TerrainScene::AddTerrainPasses(FrameContext& context, const std::
     mStats.slotFill = float(cutSlots.size()) / float(mSettings.maxNodes);
     mStats.cpuMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     mNodesWanted = nodesWanted;
+    mCutSettled = complete && !nodesWanted && pagesWanted == 0 && !nodeLimited && !poolFull;
+    mCutMade = complete;
     return changed ? refs.blas : rdg::BufferRef{};
 }
 

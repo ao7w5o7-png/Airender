@@ -217,6 +217,10 @@ public:
                         "The air's light in front of the surfaces only where the air is lit: its sun's part where "
                         "the sun reaches a point drawn along the camera ray, its sky's part where the sky does (two "
                         "rays a pixel); off: the physical sky's tables everywhere, as if nothing shaded the air");
+        mParameters.Add("sunAlone", &mSettings.sunAlone,
+                        "With an external GI (hybridIndirect, probe_gi) and nothing emitting: the first surface's BSDF "
+                        "sample is not traced where its lobes are broader than the sun's disc, whose next event "
+                        "estimation takes it whole (off: traced, to find the disc by MIS; the same estimate)");
         mParameters.Add("lightTreeBounces", &mSettings.lightTreeBounces,
                         "Path vertices whose NEE chooses lights with the light tree (power, distance, orientation); "
                         "deeper ones choose by power. 0: by power only",
@@ -750,6 +754,7 @@ public:
         status["neuralKernels"] = mTracer && mTracer->UsesNeuralKernels(); // AIR_PT_NEURAL
         status["waterKernels"] = mTracer && mTracer->UsesWaterKernels();   // AIR_PT_WATER
         status["waterRefract"] = mTracer && mTracer->UsesWaterRefract();
+        status["sunAlone"] = mTracer && mTracer->UsesSunAlone();
         status["neuralCoatLoss"] = mTracer ? mTracer->GetNeuralCoatLoss() : 0.0f;
         status["nrc"] = mTracer && mTracer->UsesRadianceCache();
         status["cloudMarch"] = mTracer && mTracer->UsesCloudMarch();

@@ -157,9 +157,6 @@ EditorApp::~EditorApp()
 
 bool EditorApp::LoadScene(const std::string& name)
 {
-    std::error_code ec;
-    const std::filesystem::file_time_type fileTime =
-        renderer::IsModelFile(name) ? std::filesystem::last_write_time(name, ec) : std::filesystem::file_time_type{};
     std::string problem;
     std::optional<renderer::SceneDesc> desc = renderer::MakeScene(name, &problem);
     if (!desc)
@@ -167,7 +164,15 @@ bool EditorApp::LoadScene(const std::string& name)
         AIR_LOG(Error, "Editor", "{}", problem);
         return false;
     }
-    if ((!desc->clusterInstances.empty() || desc->world || desc->terrain || desc->sea.enabled) &&
+    return LoadScene(name, std::move(*desc));
+}
+
+bool EditorApp::LoadScene(const std::string& name, renderer::SceneDesc desc)
+{
+    std::error_code ec;
+    const std::filesystem::file_time_type fileTime =
+        renderer::IsModelFile(name) ? std::filesystem::last_write_time(name, ec) : std::filesystem::file_time_type{};
+    if ((!desc.clusterInstances.empty() || desc.world || desc.terrain || desc.sea.enabled) &&
         !mDevice.GetCapabilities().clusteredGeometry)
     {
         AIR_LOG(Error, "Editor",
@@ -179,10 +184,10 @@ bool EditorApp::LoadScene(const std::string& name)
     // The default clouds over a sky that has none, at the layer's own default heights unless the scene around its
     // camera stands higher: then 200 m above it. A backdrop of mountains further out reaches into the layer, as real
     // mountains do (lifted over Zorah's, up to 13.8 km, its clouds stood at 14 - 19 km, scattered puffs).
-    if (mOptions.defaultClouds && desc->sky.physical && !desc->clouds.enabled)
+    if (mOptions.defaultClouds && desc.sky.physical && !desc.clouds.enabled)
     {
-        renderer::Clouds& clouds = desc->clouds;
-        const float around = renderer::HighestPointNear(*desc, desc->camera.position, kCloudsAround);
+        renderer::Clouds& clouds = desc.clouds;
+        const float around = renderer::HighestPointNear(desc, desc.camera.position, kCloudsAround);
         const float lift = std::max(around + kCloudClearance - clouds.bottom, 0.0f);
         clouds.enabled = true;
         clouds.bottom += lift;
@@ -193,7 +198,7 @@ bool EditorApp::LoadScene(const std::string& name)
     // the last instances. Append the throwable balls afterwards.
     const bool sameScene = mScene && name == mSceneName;
     std::vector<LeafDrop> drops = sameScene ? mLeafDrops : std::vector<LeafDrop>{};
-    renderer::Dynamics& dynamics = desc->dynamics;
+    renderer::Dynamics& dynamics = desc.dynamics;
     if (sameScene)
     {
         dynamics.wind = mScene->Desc().dynamics.wind;
@@ -202,24 +207,27 @@ bool EditorApp::LoadScene(const std::string& name)
     if (!drops.empty())
     {
         if (dynamics.ballCount > 0 ||
-            (dynamics.leafCount > 0 && u64(dynamics.firstLeaf) + dynamics.leafCount != desc->instances.size()))
+            (dynamics.leafCount > 0 && u64(dynamics.firstLeaf) + dynamics.leafCount != desc.instances.size()))
         {
             AIR_LOG(Warning, "Editor", "scene '{}': its leaves are not its last instances, so none are dropped", name);
             drops.clear();
         }
         else
         {
-            const renderer::LeafKinds kinds = renderer::AddLeafKinds(*desc);
+            const renderer::LeafKinds kinds = renderer::AddLeafKinds(desc);
             for (const LeafDrop& drop : drops)
             {
-                renderer::ScatterLeaves(*desc, kinds, drop.centre, drop.radius, drop.count, drop.seed);
+                renderer::ScatterLeaves(desc, kinds, drop.centre, drop.radius, drop.count, drop.seed);
             }
         }
     }
-    renderer::AddBalls(*desc, gpu::kMaxBalls);
+    if (!desc.forest) // a forest takes no dynamics (renderer::Validate)
+    {
+        renderer::AddBalls(desc, gpu::kMaxBalls);
+    }
     mDevice.WaitIdle(); // the GPU may still read the old scene
     mScene.reset();
-    mScene = std::make_unique<renderer::Scene>(mDevice, std::move(*desc), mOptions.clusters);
+    mScene = std::make_unique<renderer::Scene>(mDevice, std::move(desc), mOptions.clusters);
     mScene->SetAsyncRebuilds(mOptions.asyncSceneRebuilds);
     mSceneName = name;
     mLeafDrops = std::move(drops);
@@ -264,7 +272,7 @@ bool EditorApp::ThrowBall()
 
 bool EditorApp::DropLeaves(u32 count, float radius)
 {
-    if (!mScene || count == 0 || !(radius > 0.0f))
+    if (!mScene || mScene->Desc().forest || count == 0 || !(radius > 0.0f))
     {
         return false;
     }
@@ -1955,6 +1963,11 @@ void EditorApp::BuildDynamicsSection()
     if (windChanged)
     {
         mScene->SetWind(wind);
+    }
+    if (mScene->Desc().forest)
+    {
+        ImGui::TextDisabled("A forest's plants sway in this wind; it takes no leaves, balls or walker.");
+        return;
     }
     bool walker = dynamics.walker;
     if (ImGui::Checkbox("Feet under the camera", &walker))

@@ -64,8 +64,46 @@ enum class TerrainLayerKind : u32
 // tiling seamlessly. Deterministic.
 std::vector<TerrainLayer> MakeTerrainLayers(u32 size, u64 seed);
 
+// A layer from its textures' first mips (`size` x `size` texels each, `size` a power of two; colour and surface as
+// TerrainLayer's: a material's photographs, say), its mips made as the procedural layers' are: the colour averaged in
+// linear values, the normals as their mean direction.
+TerrainLayer MakeTerrainLayer(std::string name, float tile, u32 size, std::vector<u32> color, std::vector<u32> surface);
+
+// What maps say lies on a terrain's ground (docs/architecture.md §8.30, "Cover"): per texel of a map over it, the
+// shares (0 - 255) of four of its layers, r grass, g rock, b sand and a snow, whatever their textures hold (a forest's
+// low vegetation, the trails between its plants, the floor under its trees). The rest of the ground is soil or scree by
+// the look's rules; rock also where the ground is too steep to hold anything else. These shares take the place of the
+// look's rules for the four layers; their borders are broken up as the rules' are. With `color`, the ground's colour
+// over tens of metres follows that map: the layers' colours scaled by its colour over their mean colour under the
+// shares there, so that their own variety stays.
+struct TerrainCover
+{
+    u32 size = 0;         // texels a side (0: no cover)
+    float originX = 0.0f; // the map's corner (texel (0, 0)'s), metres; beyond its sides, its mirror image
+    float originZ = 0.0f;
+    float extent = 0.0f;     // metres a side
+    std::vector<u32> texels; // RGBA8 (r in the low byte), rows of increasing z
+    std::vector<u32> color;  // empty, or as many texels: RGBA8, an sRGB albedo
+};
+
 // A node of the quadtree, and in a cut the sides it stitches to coarser neighbours (gpu::kTerrainStitch*).
 using TerrainNode = QuadtreeNode;
+
+// A node's place among its level's (Terrain's and TerrainDetailField's tables): x's bits interleaved with z's (Morton
+// order), so that a node's four children follow one another, x fastest.
+inline size_t TerrainNodeIndex(u32 x, u32 z)
+{
+    const auto spread = [](u64 v)
+    {
+        v = (v | (v << 16)) & 0x0000FFFF0000FFFFull;
+        v = (v | (v << 8)) & 0x00FF00FF00FF00FFull;
+        v = (v | (v << 4)) & 0x0F0F0F0F0F0F0F0Full;
+        v = (v | (v << 2)) & 0x3333333333333333ull;
+        v = (v | (v << 1)) & 0x5555555555555555ull;
+        return v;
+    };
+    return size_t(spread(x) | (spread(z) << 1));
+}
 
 struct TerrainNodeBounds
 {
@@ -108,11 +146,13 @@ public:
 
     // `heights`: Samples() rows of Samples() values, x fastest. Computes the quadtree's errors and bounds (in parallel,
     // on TaskSystem::Current()).
-    Terrain(const Desc& desc, std::vector<u16> heights, std::vector<TerrainLayer> layers = {}, TerrainLook look = {});
+    Terrain(const Desc& desc, std::vector<u16> heights, std::vector<TerrainLayer> layers = {}, TerrainLook look = {},
+            TerrainCover cover = {});
 
     const Desc& GetDesc() const { return mDesc; }
     const TerrainLook& Look() const { return mLook; }
     const std::vector<TerrainLayer>& Layers() const { return mLayers; }
+    const TerrainCover& Cover() const { return mCover; }
     u32 Quads() const { return mQuads; } // a side
     u32 Samples() const { return mQuads + 1; }
     float Size() const { return float(mQuads) * mDesc.spacing; } // metres a side
@@ -137,11 +177,17 @@ public:
 
     // The quadtree: levels 0 (the finest) to GetDesc().levels (the root), NodesPerSide(level) nodes a side.
     u32 Levels() const override { return mDesc.levels; }
-    float NodeError(u32 level, u32 x, u32 z) const override
-    {
-        return mErrors[level][size_t(z) * NodesPerSide(level) + x];
-    }
+    float NodeError(u32 level, u32 x, u32 z) const override { return mNodes[level][TerrainNodeIndex(x, z)].error; }
     void NodeSphere(u32 level, u32 x, u32 z, float3& center, float& radius) const override;
+    void NodeLod(u32 level, u32 x, u32 z, float3& center, float& radius, float& error) const override
+    {
+        const NodeRecord& r = mNodes[level][TerrainNodeIndex(x, z)];
+        const float side = float(gpu::kTerrainGrid << level) * mDesc.spacing;
+        center = float3(mDesc.originX + (float(x) + 0.5f) * side, 0.5f * (r.minY + r.maxY),
+                        mDesc.originZ + (float(z) + 0.5f) * side);
+        radius = r.radius;
+        error = r.error;
+    }
     TerrainNodeBounds NodeBounds(u32 level, u32 x, u32 z) const;
     // A node's vertex (i, j) (each in [0, kTerrainGrid]): the sample it is.
     u32 NodeSampleX(const TerrainNode& n, u32 i) const { return (n.x * gpu::kTerrainGrid + i) << n.level; }
@@ -167,13 +213,19 @@ private:
     u32 mQuads = 0;
     std::vector<u16> mHeights;
     std::vector<TerrainLayer> mLayers;
+    TerrainCover mCover;
     float mMinHeight = 0.0f;
     float mMaxHeight = 0.0f;
-    // Per level, per node (x fastest): error, height range, the sphere's centre height and radius.
-    std::vector<std::vector<float>> mErrors;
-    std::vector<std::vector<float>> mMinY;
-    std::vector<std::vector<float>> mMaxY;
-    std::vector<std::vector<float>> mRadius;
+    // Per level, per node (TerrainNodeIndex: a node's four children one after the other, in a cache line): its error,
+    // height range and sphere's radius (about the middle of its box), which a cut reads together.
+    struct NodeRecord
+    {
+        float error;
+        float minY;
+        float maxY;
+        float radius;
+    };
+    std::vector<std::vector<NodeRecord>> mNodes;
 };
 
 // The heightfield's quadtree with detail levels below its samples (docs/architecture.md §8.30): levels [0,
@@ -210,6 +262,7 @@ public:
     u32 Levels() const override { return mTerrain.Levels() + mDetail; }
     float NodeError(u32 level, u32 x, u32 z) const override;
     void NodeSphere(u32 level, u32 x, u32 z, float3& center, float& radius) const override;
+    void NodeLod(u32 level, u32 x, u32 z, float3& center, float& radius, float& error) const override;
     TerrainNodeBounds NodeBounds(u32 level, u32 x, u32 z) const;
     void SetDeformation(const Deformation& deformation) { mDeformation = deformation; }
     // The largest depth recorded in the cells the node's vertices read (its edges' included).
@@ -236,7 +289,8 @@ public:
 private:
     const Terrain& mTerrain;
     u32 mDetail = 0;
-    // Per node of the heightfield's levels, what its sphere grows by to hold its detail levels' (and its children's).
+    // Per node of the heightfield's levels (TerrainNodeIndex), what its sphere grows by to hold its detail levels' (and
+    // its children's).
     std::vector<std::vector<float>> mMargin;
     Deformation mDeformation;
 };

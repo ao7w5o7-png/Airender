@@ -63,11 +63,12 @@ struct VirtualShadowCutoutInput
     nointerpolation uint instance : INSTANCE;
     nointerpolation uint primitive : PRIMITIVE;
     nointerpolation uint material : MATERIAL;
+    float3 barycentrics : SV_Barycentrics; // a plant card's micromap's (the mesh's corner order)
 };
 
 void Main(VirtualShadowCutoutInput input)
 {
-    if (MaterialCutsOut(g.textureSets, input.material, input.uv))
+    if (MaterialCutsOut(g.textureSets, input.material, input.uv, input.barycentrics.yz))
     {
         discard;
     }

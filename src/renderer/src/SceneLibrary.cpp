@@ -4,8 +4,10 @@
 
 #include "air/renderer/ClusterGeometry.h"
 #include "air/renderer/Glass.h"
+#include "air/renderer/PlantCards.h"
 #include "air/renderer/Terrain.h"
 #include "air/renderer/World.h"
+#include "air/renderer/shader/ForestShared.h"
 
 #include "GlassScenes.h"
 #include "SceneBuilders.h"
@@ -80,7 +82,9 @@ gpu::MaterialData Material::ToGpu() const
     out.alphaCutoff = textures == kNoTextures ? 0.0f : alphaCutoff;
     out.undersideOffset = textures == kNoTextures ? 0.0f : undersideOffset;
     out.translucency = std::clamp(translucency, 0.0f, 1.0f);
+    out.specularCut = 1.0f - std::clamp(specular, 0.0f, 1.0f);
     out.ripples = std::max(ripples, 0.0f);
+    out.plantCards = gpu::kInvalidIndex; // the scene's buffer (Scene::WriteDynamicData)
     if (water)
     {
         out.metallic = 0.0f;
@@ -89,6 +93,7 @@ gpu::MaterialData Material::ToGpu() const
         out.subsurfaceRadius = float3(0.0f);
         out.mirror = 0u;
         out.alphaCutoff = 0.0f;
+        out.specularCut = 0.0f;
         out.waterIor = waterIor;
         out.waterAbsorption = waterAbsorption;
         out.waterScattering = waterScattering;
@@ -399,6 +404,13 @@ constexpr BuiltinScene kBuiltinScenes[] = {
     {"terrain_forest", detail::MakeTerrainForest, false},
     {"terrain_forest_edge", detail::MakeTerrainForestEdge, false},
     {"terrain_forest_vista", detail::MakeTerrainForestVista, false},
+    {"woods", detail::MakeWoods, true},
+    {"woods_full", detail::MakeWoodsFull, true},
+    {"woods_bare", detail::MakeWoodsBare, true},
+    {"woods_vista", detail::MakeWoodsVista, true},
+    {"woods_gallery", detail::MakeWoodsGallery, true},
+    {"woods_lods", detail::MakeWoodsLods, true},
+    {"woods_lods_full", detail::MakeWoodsLodsFull, true},
     {"ocean", detail::MakeOcean, false},
     {"ocean_vista", detail::MakeOceanVista, false},
     {"coast", detail::MakeCoast, false},
@@ -792,6 +804,10 @@ std::string Validate(const SceneDesc& desc)
         {
             return std::format("material '{}' references missing textures {}", m.name, m.textures);
         }
+        if (m.plantCards != kNoPlantCards && (m.plantCards >= desc.plantCards.size() || !desc.plantCards[m.plantCards]))
+        {
+            return std::format("material '{}' references missing plant cards {}", m.name, m.plantCards);
+        }
         if (!(m.alphaCutoff >= 0.0f && m.alphaCutoff <= 1.0f) || (m.alphaCutoff > 0.0f && m.textures == kNoTextures))
         {
             return std::format("material '{}': an alpha cutoff (in [0, 1]) needs textures", m.name);
@@ -831,6 +847,115 @@ std::string Validate(const SceneDesc& desc)
             return std::format("instance '{}' references a missing mesh or material", instance.name);
         }
     }
+    if (desc.forest)
+    {
+        const Forest& forest = *desc.forest;
+        if (desc.clusterGeometry || desc.dynamics.Any() || desc.moverCount > 0 || desc.sea.enabled || desc.world)
+        {
+            return "a forest takes no clustered meshes, dynamics, movers, sea or world besides it";
+        }
+        for (const ForestPart& part : forest.parts)
+        {
+            if (part.mesh >= desc.meshes.size() || part.material >= desc.materials.size())
+            {
+                return "a forest's part references a missing mesh or material";
+            }
+        }
+        for (const ForestModel& model : forest.models)
+        {
+            if (model.levelCount == 0 || u64(model.firstLevel) + model.levelCount > forest.levels.size())
+            {
+                return std::format("forest model '{}' has no levels or references missing ones", model.name);
+            }
+            if (u64(model.firstBone) + model.boneCount > forest.bones.size())
+            {
+                return std::format("forest model '{}' references missing bones", model.name);
+            }
+            // The wind's bones: within the model, and no chain from a bone to its root longer than the GPU walks.
+            const auto valid = [&](u32 bone) { return bone == ~0u || bone < model.boneCount; };
+            for (u32 b = 0; b < model.boneCount; ++b)
+            {
+                u32 depth = 0;
+                for (u32 at = b; at != ~0u && depth <= gpu::kPlantMaxChain; ++depth)
+                {
+                    at = forest.bones[model.firstBone + at].parent;
+                    if (!valid(at))
+                    {
+                        return std::format("a bone of forest model '{}' has a missing parent", model.name);
+                    }
+                }
+                if (depth > gpu::kPlantMaxChain)
+                {
+                    return std::format("forest model '{}' has bones more than {} deep (or a cycle)", model.name,
+                                       gpu::kPlantMaxChain);
+                }
+                if (!valid(forest.bones[model.firstBone + b].limb))
+                {
+                    return std::format("a bone of forest model '{}' sways with a missing limb", model.name);
+                }
+            }
+            for (u32 k = 0; k < model.levelCount; ++k)
+            {
+                const ForestLevel& level = forest.levels[model.firstLevel + k];
+                if (level.firstParent != ~0u && u64(level.firstParent) + model.boneCount > forest.boneParents.size())
+                {
+                    return std::format("a level of forest model '{}' references missing moving parents", model.name);
+                }
+                for (u32 b = 0; level.firstParent != ~0u && b < model.boneCount; ++b)
+                {
+                    if (!valid(forest.boneParents[level.firstParent + b]))
+                    {
+                        return std::format("a level of forest model '{}' has a missing moving parent", model.name);
+                    }
+                }
+                for (u32 i = 0; u64(level.firstPart) + level.partCount <= forest.parts.size() && i < level.partCount;
+                     ++i)
+                {
+                    if (!valid(forest.parts[level.firstPart + i].bone))
+                    {
+                        return std::format("a part of forest model '{}' references a missing bone", model.name);
+                    }
+                }
+            }
+        }
+        for (const ForestLevel& level : forest.levels)
+        {
+            if (u64(level.firstPart) + level.partCount > forest.parts.size())
+            {
+                return "a forest's level references missing parts";
+            }
+            if (level.partCount > kForestMaxLevelParts)
+            {
+                return std::format("a forest's level of {} parts (at most {})", level.partCount, kForestMaxLevelParts);
+            }
+        }
+        for (const ForestPlant& plant : forest.plants)
+        {
+            if (plant.model >= forest.models.size())
+            {
+                return "a forest's plant references a missing model";
+            }
+        }
+        if (forest.layerPlants > forest.plants.size())
+        {
+            return std::format("a forest of {} plants, {} of them its layers'", forest.plants.size(),
+                               forest.layerPlants);
+        }
+        for (const ForestLayer& layer : forest.layers)
+        {
+            if (!layer.place || !(layer.cellSize > 0.0f) || layer.side == 0 || layer.models.empty())
+            {
+                return "a forest's layer without cells, models or a way to make its plants";
+            }
+            for (const u32 m : layer.models)
+            {
+                if (m >= forest.models.size() || !std::isfinite(forest.models[m].radius))
+                {
+                    return "a forest's layer of a missing model, or of one drawn from any distance";
+                }
+            }
+        }
+    }
     for (const ClusterInstance& instance : desc.clusterInstances)
     {
         if (!desc.clusterGeometry || instance.mesh >= desc.clusterGeometry->meshes.size())
@@ -845,7 +970,8 @@ std::string Validate(const SceneDesc& desc)
             }
         }
     }
-    if (desc.instances.empty() && desc.clusterInstances.empty() && !desc.terrain && !desc.sea.enabled)
+    if (desc.instances.empty() && desc.clusterInstances.empty() && !desc.terrain && !desc.sea.enabled &&
+        (!desc.forest || desc.forest->plants.empty()))
     {
         return "scene has no instances";
     }
