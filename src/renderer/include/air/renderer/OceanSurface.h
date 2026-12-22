@@ -5,8 +5,8 @@
 // and stitched with the terrain's templates), its nodes' vertices made from the cascades (OceanVertices.hlsl; the CPU
 // twin here, MakeVertices).
 //
-// The quadtree has kLevels levels above the finest: 2^24 nodes of 8 quads of `spacing0` metres a side, 33 500 km at
-// 0.25 m: the sea reaches every horizon and the cut never meets its edge. Its split nodes are kept as a set
+// The quadtree has kLevels levels above the finest: 2^24 nodes of 8 quads of `spacing0` metres a side, 8 389 km at
+// 0.0625 m: the sea reaches every horizon and the cut never meets its edge. Its split nodes are kept as a set
 // (QuadtreeCut), so that a cut costs what it holds, never what the sea covers; the levels past the waves' reach are
 // flat (no cascade survives their filter) and the restriction alone grows the cut there, by a ring of nodes a level.
 //
@@ -17,6 +17,7 @@
 // anywhere in a large world, and wherever the scene lies in it (the anchor is in the scene's coordinates).
 
 #include "air/core/Types.h"
+#include "air/renderer/OceanSettings.h"
 #include "air/renderer/QuadtreeCut.h"
 #include "air/renderer/shader/OceanShared.h"
 #include "air/renderer/shader/TerrainShared.h"
@@ -35,7 +36,8 @@ public:
     static constexpr double kAnchorStep = 4096.0;
 
     // `spacing0`: the finest level's spacing (a power of two, metres); `seaLevel`: the mean surface's height.
-    explicit OceanSurface(const Ocean& ocean, float spacing0 = 0.25f, float seaLevel = 0.0f);
+    explicit OceanSurface(const Ocean& ocean, float spacing0 = OceanDesc::kDefaultSpacing, float seaLevel = 0.0f,
+                          OceanBasin basin = {});
 
     // QuadtreeField, relative to the anchor: the node's sphere holds its square and the waves' typical displacement
     // (twice their RMS: how near its surface comes, for its level of detail), its error is what its vertices miss of
@@ -55,6 +57,9 @@ public:
     float SeaLevel() const { return mConstants.seaLevel; }
     // The levels from which the vertices read no cascade (the nodes there are flat, made once).
     u32 FlatLevel() const { return mConstants.flatLevel; }
+    // Account for short hull waves even when the wind spectrum is flat.
+    // Zero restores the spectrum-only cut and its geomorph distances.
+    void SetWakeDetail(float weight);
     // How far the waves displace the surface at most (metres): the culling spheres' margin.
     float Reach() const { return mReach; }
     // Whether the waves run over a seabed (a depth map shapes them, OceanShallowFactors): the culling spheres then take
@@ -92,14 +97,17 @@ public:
                       hlsl::float3* normals, const gpu::OceanMorph* morph = nullptr) const;
 
 private:
-    float mSpacing0 = 0.25f;
+    float mSpacing0;
     float mHalf = 0.0f;     // half the root's side
     double mRms = 0.0;      // the waves' RMS displacement (metres; deep water)
     float mReach = 0.0f;    // the culling spheres' margin
     float mCutReach = 0.0f; // the cut's spheres'
     double mAnchorX = 0.0;
     double mAnchorZ = 0.0;
+    OceanBasin mBasin; // scene coordinates; mShallow.shelter is relative to the current anchor
     std::array<double, gpu::kOceanMaxCascades> mTiles{};
+    u32 mSpectrumFlat = 0;
+    std::array<float, kLevels + 1> mSpectrumError{};
     std::array<float, kLevels + 1> mLevelError{};
     gpu::OceanSurfaceConstants mConstants{};
     gpu::OceanShallowConstants mShallow{};

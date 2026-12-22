@@ -102,7 +102,8 @@ public:
         float originX = 0.0f; // where sample (0, 0) is
         float originZ = 0.0f;
         float heightBase = 0.0f;         // the height of sample value 0 (a multiple of heightStep)
-        float heightStep = 1.0f / 32.0f; // metres per sample value: a power of two
+        float heightStep = 1.0f / 32.0f; // metres per base step: a power of two
+        u32 heightFocus = 0;             // zero for linear samples, else first fine interval + 1 (TerrainShared.h)
     };
 
     // `heights`: Samples() rows of Samples() values, x fastest. Computes the quadtree's errors and bounds (in parallel,
@@ -117,7 +118,9 @@ public:
     float Size() const { return float(mQuads) * mDesc.spacing; } // metres a side
     std::span<const u16> Heights() const { return mHeights; }
     u16 Sample(u32 x, u32 z) const { return mHeights[size_t(z) * Samples() + x]; }
-    float SampleHeight(u32 x, u32 z) const { return mDesc.heightBase + float(Sample(x, z)) * mDesc.heightStep; }
+    // Heights and Sample return storage codes. Decode before interpolation or differencing.
+    float SampleValue(u32 x, u32 z) const { return gpu::TerrainHeightValue(Sample(x, z), mDesc.heightFocus); }
+    float SampleHeight(u32 x, u32 z) const { return mDesc.heightBase + SampleValue(x, z) * mDesc.heightStep; }
     // Sample (x, z)'s position: the float bits the GPU makes its vertex from (TerrainVertices.hlsl), exact.
     float3 SamplePosition(u32 x, u32 z) const;
     float MinHeight() const { return mMinHeight; }

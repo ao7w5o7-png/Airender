@@ -7,6 +7,7 @@
 #include "TestHelpers.h"
 
 #include "air/features/pathtracer/ReferenceRenderer.h"
+#include "air/renderer/Ocean.h"
 #include "air/renderer/Water.h"
 
 #include <algorithm>
@@ -510,6 +511,73 @@ TEST(WaterRender_ScenesRunTheirKernels)
         }
     }
     EXPECT(!renderer::Validate(bad).empty());
+}
+
+// Only the post pass consumes the current frame's mirror layer. TAA must finish writing its output first.
+TEST(WaterRender_MirrorSeaAfterTemporalFiltering)
+{
+    airtest::Headless h({"pathtracer", "taa"});
+    renderer::SceneDesc scene = renderer::MakeCornellBox();
+    renderer::OceanDesc sea;
+    sea.cascades.resolution = 32;
+    renderer::AddSea(scene, sea);
+    h.device->WaitIdle();
+    h.scene = std::make_unique<renderer::Scene>(*h.device, std::move(scene));
+    h.camera = h.scene->Desc().camera;
+    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
+    EXPECT(h.runner->SetParameter("pathtracer.waterMirror", "1"));
+    EXPECT(h.runner->SetParameter("pathtracer.waterSplit", "1"));
+    auto check = [&](bool expected)
+    {
+        const renderer::FrameResult frame = h.Frame();
+        EXPECT(frame.validationErrors.empty());
+        const auto status = h.runner->FindFeature("pathtracer")->GetStatus();
+        const auto* active = status.Find("mirrorSea");
+        EXPECT(active && active->IsBool() && active->AsBool() == expected);
+        EXPECT(airtest::CountLines(frame.commands, "BeginEvent 'PathTracer.MirrorSea'") == (expected ? 1u : 0u));
+        EXPECT(PassAccesses(frame, "PathTracer.Resolve", "write", "PathTracer.MirrorSeaLayer") == expected);
+        EXPECT(PassAccesses(frame, "PathTracer.MirrorSea", "read ", "PathTracer.MirrorSeaLayer") == expected);
+        if (expected)
+        {
+            EXPECT(!PassAccesses(frame, "TAA", "read ", "PathTracer.MirrorSeaLayer"));
+            const auto mirror = frame.graphText.find("] PathTracer.MirrorSea (");
+            const auto tonemap = frame.graphText.find("] Tonemap (");
+            EXPECT(frame.graphText.find("] TAA.Output (") < mirror && mirror < tonemap && tonemap != std::string::npos);
+        }
+    };
+    check(false); // No consumer of kMirrorSea.
+
+    renderer::FeatureRegistry registry;
+    renderer::RegisterBuiltinFeatures(registry);
+    for (const char* name : {"mirrorSea", "tonemap"})
+    {
+        auto feature = registry.Create(name);
+        EXPECT(feature != nullptr);
+        if (!feature)
+        {
+            return;
+        }
+        EXPECT(h.runner->AddFeature(name, std::move(feature)));
+    }
+    check(true);
+    EXPECT(h.runner->SetParameter("pathtracer.waterMirror", "0"));
+    check(false);
+    EXPECT(h.runner->SetParameter("pathtracer.waterMirror", "1"));
+    EXPECT(h.runner->SetParameter("pathtracer.waterSplit", "0"));
+    check(false);
+    EXPECT(h.runner->SetParameter("pathtracer.waterSplit", "2")); // Keep splitting even during accumulation.
+    EXPECT(h.runner->SetParameter("pathtracer.debugView", "29"));
+    check(false);
+    EXPECT(h.runner->SetParameter("pathtracer.debugView", "0"));
+    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "1"));
+    check(false);
+    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
+    check(true);
+
+    h.device->WaitIdle();
+    h.scene = std::make_unique<renderer::Scene>(*h.device, renderer::MakeCornellBox());
+    h.camera = h.scene->Desc().camera;
+    check(false);
 }
 
 // At one sample a pixel the water kernel leaves its reflection paths to a pass of their own (waterBranchPass), as many

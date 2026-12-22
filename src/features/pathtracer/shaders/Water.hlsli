@@ -143,6 +143,46 @@ float WaterSideFoamProbability(WaterSurface w, float3 wo, bool sameSide)
     return foam / max(foam + dielectric, 1e-12f);
 }
 
+// Share of radiance on the deterministic mirror ray. The uncovered interface transmits the
+// remaining 1 - foam - reflected, while the covered area returns foam * foamColor diffusely.
+float WaterMirrorShare(WaterSurface w, float cosO)
+{
+    return (1.0f - w.foam) * FrDielectric(cosO, w.ior);
+}
+
+// Above the water, the split mirror branch draws either a diffuse foam ray or one exact reflection.
+// Only foam has a density in solid angle. The delta sample carries its Fresnel weight and has pdf zero,
+// signalling that an emitter reached by that ray cannot also be sampled by a direct light connection.
+float WaterMirrorPdf(WaterSurface w, float3 wo, float3 wi)
+{
+    return WaterSideFoamProbability(w, wo, true) * max(wi.z, 0.0f) * kInvPi;
+}
+
+BsdfSample SampleWaterMirror(WaterSurface w, float3 wo, float uLobe, float2 u)
+{
+    BsdfSample s = InvalidBsdfSample();
+    if (wo.z <= 0.0f)
+    {
+        return s;
+    }
+    float foam = WaterSideFoamProbability(w, wo, true);
+    if (foam >= 1.0f || uLobe < foam)
+    {
+        s.wi = SampleCosineHemisphere(u);
+        s.weight = w.foamColor * (w.foam / foam);
+        s.diffuseWeight = s.weight;
+        s.pdf = WaterMirrorPdf(w, wo, s.wi);
+        s.valid = s.pdf > 0.0f;
+    }
+    else
+    {
+        s.wi = float3(-wo.x, -wo.y, wo.z);
+        s.weight = WaterMirrorShare(w, wo.z) / (1.0f - foam);
+        s.valid = true;
+    }
+    return s;
+}
+
 // The solid angle pdf of SampleWaterSide drawing wi.
 float WaterSidePdf(WaterSurface w, float3 wo, float3 wi, bool sameSide)
 {

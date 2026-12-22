@@ -2,12 +2,16 @@
 
 #include "air/features/pathtracer/PathTracer.h"
 #include "air/renderer/RenderFeature.h"
+#include "air/renderer/CoastalState.h"
+#include "air/renderer/ShaderLoader.h"
 
+#include "CoastShared.h"
 #include "PathTracerShared.h"
 #include "ReSTIRShared.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace air::pt
 {
@@ -41,6 +45,154 @@ json::Value DescribeVirtualShadows(const VirtualShadowStats& s)
     v["memoryBytes"] = s.memoryBytes;
     return v;
 }
+
+// The play renderer inserts this before exposure and tone mapping. It runs after any
+// temporal reconstruction, including the frame runner's fallback spatial upscale.
+class MirrorSeaFeature final : public renderer::RenderFeature
+{
+public:
+    ~MirrorSeaFeature() override
+    {
+        if (mDevice)
+        {
+            mPipeline.Destroy(*mDevice);
+            mCoast.Destroy(*mDevice);
+        }
+    }
+
+    bool Initialize(const renderer::FeatureInitContext& context) override
+    {
+        mDevice = &context.device;
+        mPipeline.Load(context.device, context.shaderDir.parent_path() / "pathtracer", "MirrorSea.cs",
+                       "PathTracer.MirrorSea", sizeof(gpu::MirrorSeaConstants));
+        mCoast.Load(context.device, context.shaderDir.parent_path() / "pathtracer", "CoastComposite.cs",
+                    "PathTracer.CoastComposite", sizeof(gpu::CoastPush));
+        // Only advertise a consumer when the layer can actually be restored.
+        return mPipeline.Get(*mDevice).IsValid();
+    }
+
+    std::vector<std::string_view> ConsumedSlots() const override
+    {
+        return {renderer::slots::kMirrorSea, renderer::slots::kDiffuseAlbedo, renderer::slots::kViewDepth};
+    }
+
+    void AddPasses(renderer::FrameContext& context) override
+    {
+        RestoreMirror(context);
+        const auto coast = renderer::CoastalState::Read(context.blackboard);
+        const auto depth = context.blackboard.FindTexture(renderer::slots::kViewDepth);
+        if (coast.time < 0 || !depth || !context.scene.desc || context.scene.desc->coast.enabled <= 0.f)
+            return;
+        const auto pipeline = mCoast.Get(*mDevice);
+        if (!pipeline.IsValid())
+            return;
+        auto layer = context.blackboard.FindTexture(renderer::slots::kMirrorSea);
+        const bool mirror = layer.has_value();
+        if (!layer)
+            layer = context.blackboard.FindTexture(renderer::slots::kDiffuseAlbedo);
+        const auto& camera = context.camera;
+        // Keep the procedural weather frame fixed when the render origin moves.
+        const auto& origin = context.scene.desc->origin;
+        const auto eye = context.scene.origin + camera.position - origin;
+        const auto f = camera.Forward(), r = camera.Right(), u = camera.Up();
+        gpu::CoastFrame constants{};
+        constants.model =
+            air::coast::CoastParametersRelativeTo(context.scene.desc->coast, origin.x, origin.y, origin.z);
+        const auto& model = constants.model;
+        constants.width = context.width;
+        constants.height = context.height;
+        // A bright strand occupies most of the metering histogram and would
+        // meter like grey pavement. Fade the bias out over open water and at dusk.
+        const auto& sky = context.scene.sky;
+        const float day = std::clamp(sky.sunDirection.y * 3.f, 0.f, 1.f);
+        const float distance = float(std::hypot(eye.x - model.shoreX, eye.z - model.shoreZ, eye.y - model.meterY));
+        const float beach =
+            model.meterRadius > 0.f ? std::clamp((model.meterRadius - distance) / model.meterWidth, 0.f, 1.f) : 0.f;
+        const float cloud = std::clamp((coast.air[0] - .33f) / .62f, 0.f, 1.f);
+        const float bias = day * beach * beach * (3.f - 2.f * beach) * (.95f - .78f * cloud);
+        context.blackboard.SetValue("scene.meterBias", bias);
+
+        // Unit diffuse response in the same exposed linear units as the water.
+        const auto luminance = [](const auto& rgb) { return .2126f * rgb.x + .7152f * rgb.y + .0722f * rgb.z; };
+        const float exposure = float(context.blackboard.GetValue(renderer::slots::kExposure));
+        constants.ambient = exposure * luminance(sky.meanRadiance);
+        constants.direct = exposure * luminance(sky.sunRadiance) *
+                           (2.f * (1.f - sky.sunCosRadius)) * std::max(0.f, sky.sunDirection.y);
+        constants.eyeTime = {float(eye.x), float(eye.y), float(eye.z), coast.time};
+        constants.forward = {f.x, f.y, f.z, std::tan(.5f * camera.verticalFov)};
+        constants.right = {r.x, r.y, r.z, float(context.blackboard.GetValue(renderer::slots::kJitterX))};
+        constants.up = {u.x, u.y, u.z, float(context.blackboard.GetValue(renderer::slots::kJitterY))};
+        // Keep the mirror flag and the daytime sun direction in the same packed representation.
+        const auto sunComponent = [](float n) { return u32(std::clamp(n * .5f + .5f, 0.f, 1.f) * 32767.f + .5f); };
+        constants.mirror =
+            mirror ? 1u | (sunComponent(sky.sunDirection.x) << 1u) | (sunComponent(sky.sunDirection.z) << 16u) : 0u;
+        constants.air = {coast.air[0], coast.air[1], coast.air[2], coast.air[3]};
+        constants.storm = {coast.storm[0], coast.storm[1], coast.storm[2], coast.storm[3]};
+        const auto output = context.output;
+        const auto upload = context.graph.AllocateUpload(sizeof(constants), 16);
+        context.graph.AddPass(
+            "PathTracer.CoastComposite", rdg::PassFlags::Compute,
+            [&](rdg::PassBuilder& b)
+            {
+                b.Read(*depth, rhi::Access::SRVCompute);
+                if (layer)
+                    b.Read(*layer, rhi::Access::SRVCompute);
+                b.Write(output, rhi::Access::UAVCompute);
+            },
+            [=](rdg::PassContext& ctx) mutable
+            {
+                constants.depth = ctx.SRV(*depth);
+                constants.layer = layer ? ctx.SRV(*layer) : ~0u;
+                constants.output = ctx.UAV(output);
+                ctx.cmd.SetPipeline(pipeline);
+                std::memcpy(upload.cpu, &constants, sizeof(constants));
+                const gpu::CoastPush push{upload.srv, u32(upload.offset)};
+                ctx.cmd.PushConstants(&push, sizeof(push));
+                ctx.cmd.Dispatch((constants.width + 7) / 8, (constants.height + 7) / 8, 1);
+            });
+    }
+
+private:
+    renderer::LazyComputePipeline mCoast;
+
+    void RestoreMirror(renderer::FrameContext& context)
+    {
+        const auto layer = context.blackboard.FindTexture(renderer::slots::kMirrorSea);
+        if (!layer)
+        {
+            return;
+        }
+
+        gpu::MirrorSeaConstants constants{};
+        constants.width = context.width;
+        constants.height = context.height;
+        constants.renderWidth = context.renderWidth;
+        constants.renderHeight = context.renderHeight;
+        constants.jitterX = float(context.blackboard.GetValue(renderer::slots::kJitterX));
+        constants.jitterY = float(context.blackboard.GetValue(renderer::slots::kJitterY));
+        const auto output = context.output;
+        const auto pipeline = mPipeline.Get(*mDevice);
+        context.graph.AddPass(
+            "PathTracer.MirrorSea", rdg::PassFlags::Compute,
+            [&](rdg::PassBuilder& b)
+            {
+                b.Read(*layer, rhi::Access::SRVCompute);
+                b.Write(output, rhi::Access::UAVCompute);
+            },
+            [=](rdg::PassContext& ctx) mutable
+            {
+                constants.layer = ctx.SRV(*layer);
+                constants.output = ctx.UAV(output);
+                ctx.cmd.SetPipeline(pipeline);
+                ctx.cmd.PushConstants(&constants, sizeof(constants));
+                ctx.cmd.Dispatch((constants.width + 7) / 8, (constants.height + 7) / 8, 1);
+            });
+    }
+
+private:
+    rhi::Device* mDevice = nullptr;
+    renderer::LazyComputePipeline mPipeline;
+};
 
 class PathTracerFeature final : public renderer::RenderFeature
 {
@@ -327,6 +479,9 @@ public:
                         "the water sends back up is the body's term (its reflectance over the bed, lit by the sun and "
                         "the sky above) instead of the paths through it: biased, cheap; 0 off; accumulating: off",
                         0.0f, 1e5f);
+        mParameters.Add("waterMirror", &mSettings.waterMirror,
+                        "Water in real time: mirror the sky and scene about the wave normal on split surfaces, "
+                        "retaining diffuse foam and transmission");
         mParameters.Add("seaLobe", &mSettings.seaLobe,
                         "The sea in real time: the share of the slope variance a pixel's footprint averages away that "
                         "the waves' GGX lobe takes as alpha^2 (less: a brighter far sea and a narrower glitter)",
@@ -552,8 +707,11 @@ public:
         live.airLightGuide = live.guides && context.Consumes(slots::kAirLight);
         live.externalGi = context.Consumes(slots::kExternalGi);
         live.mirrorElsewhere = context.Consumes(slots::kMirrorSurfaces);
+        live.separateMirrorSea = context.Consumes(slots::kMirrorSea);
         live.auxView = context.Consumes(slots::kAuxView);
         live.rayReconstruction = context.Consumes(slots::kRayReconstruction);
+        live.motionDepth =
+            live.guides && !live.accumulate && !live.rayReconstruction && context.Consumes(slots::kMotionDepth);
         mTracer->AddPasses(context.graph, context.scene, context.camera, context.blackboard, context.sceneColor);
         // Real-time frames advance the clouds' clock.
         mSettings.cloudMarch.time = live.cloudMarch.time;
@@ -575,6 +733,7 @@ public:
         status["neuralCoatLoss"] = mTracer ? mTracer->GetNeuralCoatLoss() : 0.0f;
         status["nrc"] = mTracer && mTracer->UsesRadianceCache();
         status["cloudMarch"] = mTracer && mTracer->UsesCloudMarch();
+        status["mirrorSea"] = mTracer && mTracer->UsesMirrorSea();
         status["hybridIndirect"] = mTracer && mTracer->UsesHybridIndirect();
         status["hybridIndirectReason"] = std::string(mTracer ? mTracer->GetHybridIndirectReason() : "");
         status["hybridIndirectRate"] = mTracer ? mTracer->GetHybridIndirectRate() : 0u; // the last frame's
@@ -631,6 +790,8 @@ namespace air::features
 
 void Register_pathtracer(renderer::FeatureRegistry& registry)
 {
+    registry.Register({"mirrorSea", "Restore the current mirror ocean after reconstruction",
+                       [] { return std::make_unique<pt::MirrorSeaFeature>(); }});
     registry.Register({"pathtracer", "Progressive DXR path tracer: GGX multi-scatter BSDF, NEE + MIS, physical units",
                        [] { return std::make_unique<pt::PathTracerFeature>(); }});
 }

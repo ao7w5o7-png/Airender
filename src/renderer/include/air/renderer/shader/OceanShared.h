@@ -231,6 +231,7 @@ struct OceanShallowConstants
     float depthTexel;     // level 0's texel (metres)
     float referenceDepth; // the depth the cascades were made for (metres; 0: deep)
     float breaking;       // the highest significant wave height per metre of depth (the surf zone's, 0.5)
+    float4 shelter;       // centre relative to anchor (xz), unit offshore vector divided by reach. Zero disables it.
 };
 
 // The shoaling coefficient sqrt(cg_deep / cg) of waves of angular frequency `omega` over `depth` metres (1 in deep
@@ -293,6 +294,93 @@ AIR_INLINE void OceanShallowFactors(OceanShallowConstants s, uint cascades, floa
     horizontal = float4(h[0], h[1], h[2], h[3]);
 }
 
+// The depth cap describes oscillations of a permanently wet column. Applying it right up to the beach pins the
+// waterline to mean sea level. Let the longest band carry a sheet across that contour. Its available head follows
+// the offshore RMS height up to 30 cm. The bed hides the sheet wherever its instantaneous level falls below ground.
+AIR_INLINE float OceanRunupHead(OceanShallowConstants s)
+{
+    return min(0.30f, s.cascadeSigma.x);
+}
+
+AIR_INLINE float OceanRamp(float t)
+{
+    float u = saturate(t);
+    return u * u * (3.0f - 2.0f * u);
+}
+
+// A sheltered basin has little local fetch. Short wind waves lose more energy
+// than long swell. The smooth falloff preserves the outer sea and leaves the
+// wake alone. Use the same factors for vertices, shading and floating bodies.
+AIR_INLINE float OceanShelter(float4 basin, float x, float z)
+{
+    if (basin.z == 0.0f && basin.w == 0.0f)
+        return 0.0f;
+    float dx = x - basin.x;
+    float dz = z - basin.y;
+    float offshore = dx * basin.z + dz * basin.w;
+    float along = (dz * basin.z - dx * basin.w) * 0.36f;
+    float t = saturate(1.0f - offshore * offshore - along * along);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+AIR_INLINE float OceanLocalFactors(OceanShallowConstants s, uint cascades, float x, float z, float depth, float known,
+                                   AIR_OUT(float4) vertical, AIR_OUT(float4) horizontal, AIR_OUT(float) surf)
+{
+    OceanShallowFactors(s, cascades, depth, known, vertical, horizontal, surf);
+    float calm = OceanShelter(s.shelter, x, z);
+    float head = OceanRunupHead(s);
+    if (known > 0.0f && head > 0.001f && depth > -head && depth < 4.0f * head)
+    {
+        // Keep a third of the head as RMS at the mean shoreline. Blend back to the shoaling solution offshore,
+        // including the horizontal orbit that compresses the face of an incoming wave. No extra clock or phase.
+        float d = depth / head;
+        float sheet = known * (1.0f - calm) * OceanRamp(1.0f + d) * OceanRamp(1.0f - 0.25f * d);
+        float transfer = head / (3.0f * s.cascadeSigma.x);
+        vertical.x = lerp(vertical.x, transfer, sheet);
+        horizontal.x = lerp(horizontal.x, kOceanMaxChop * transfer, sheet);
+    }
+    float4 gain = float4(1.0f, 1.0f, 1.0f, 1.0f) - float4(0.15f, 0.43f, 0.69f, 0.79f) * calm;
+    vertical = vertical * gain;
+    horizontal = horizontal * gain;
+    surf *= gain.x;
+    return calm;
+}
+
+// Velocity at a submerged point in a terrain column. A rising sheet runs up the beach, a falling one drains.
+// Differentiate depth + elevation = 0 along the moving contact line. Regularise the inverse grade on flat beds
+// and bound this estimate by the local shallow-water wave speed. Preserve the alongshore orbital velocity.
+AIR_INLINE float3 OceanColumnFlow(float3 flow, float column, float aboveBed, float2 depthSlope, float known)
+{
+    if (known <= 0.0f || column >= 2.0f)
+        return flow;
+    float wet = max(column, 0.0f);
+    float slope2 = dot(depthSlope, depthSlope);
+    float across = (flow.y + flow.x * depthSlope.x + flow.z * depthSlope.y) / (slope2 + 0.0016f);
+    float speed2 = kOceanGravity * max(wet, 0.01f);
+    across *= sqrt(speed2 / (speed2 + slope2 * across * across)) * OceanRamp(1.0f - wet / 0.45f);
+    // A logarithmic boundary layer over a millimetre of bed roughness and no vertical motion at the bed.
+    float h = clamp(aboveBed, 0.0f, wet);
+    float drag = log(1.0f + 1000.0f * h) / log(1.0f + 1000.0f * max(wet, 0.001f));
+    float3 local = float3((flow.x - across * depthSlope.x) * drag, flow.y * h / max(wet, 0.001f),
+                          (flow.z - across * depthSlope.y) * drag);
+    return flow + (local - flow) * (known * OceanRamp(2.0f - column));
+}
+
+// Dynamics samples the surface and the body in the same anchor frame. Only a fully mapped bed
+// can rule out water. Blend the velocity back to the offshore value at the edge of the map.
+AIR_INLINE bool OceanBodyFlow(float y, float seaLevel, float height, float advance, float depth, float2 depthSlope,
+                              float known, AIR_INOUT(float3) flow)
+{
+    if (known > 0.0f)
+    {
+        float column = depth + (height - seaLevel) + advance;
+        if (known >= 1.0f && column <= 0.0f)
+            return false;
+        flow = OceanColumnFlow(flow, column, (y - seaLevel) + depth, depthSlope, known);
+    }
+    return true;
+}
+
 // How much of a depth level's texel coordinate (u, v) (texel centres at integers) lies inside it, away from its edge.
 AIR_INLINE float OceanDepthCover(float u, float v)
 {
@@ -325,6 +413,12 @@ AIR_INLINE float OceanBilerp(float a, float b, float c, float d, float tu, float
     float bottom = a + (b - a) * tu;
     float top = c + (d - c) * tu;
     return bottom + (top - bottom) * tv;
+}
+
+// Derivative of OceanBilerp in metres of depth per horizontal metre, towards deeper water.
+AIR_INLINE float2 OceanDepthGradient(float a, float b, float c, float d, float tu, float tv, float texel)
+{
+    return float2(lerp(b - a, d - c, tv), lerp(c - a, d - b, tu)) / texel;
 }
 
 // The depth bake (OceanDepth.hlsl): a thread per texel, groups of 8 x 8, z = level.
@@ -361,12 +455,12 @@ struct OceanSurfaceConstants
     float4 mipBias;    // log2(spacing0 * texelScale): a vertex of filter level l reads mip l + mipBias
     uint resolution;
     uint cascades;
-    uint mips;      // log2(resolution) + 1
-    float spacing0; // the finest level's spacing (metres, a power of two)
-    uint flatLevel; // vertices of this filter level and coarser read no cascade
-    float seaLevel; // the mean surface's height
-    uint pad0;
-    uint pad1;
+    uint mips;          // log2(resolution) + 1
+    float spacing0;     // the finest level's spacing (metres, a power of two)
+    uint flatLevel;     // vertices of this filter level and coarser read no cascade
+    float seaLevel;     // the mean surface's height
+    float breakerPhase; // radians, bounded by the simulation clock; optical wash only
+    float groupPhase;
 };
 
 // A node's corners' filter levels above its own (0 - 2: across a corner the cut's levels differ by two at most),
@@ -422,7 +516,7 @@ struct OceanVertexConstants
 // kTerrainPlainMaterial: no virtual texture; boundsOffset at kTerrainBoundsField), then what the shading reads.
 struct OceanHeader
 {
-    uint terrain[8]; // TerrainHeader's virtual texture and origin: unused
+    uint terrain[8]; // Wake track when enabled, in place of the terrain virtual texture and origin.
     float4 plainMaterial;
     uint mips;
     uint quads;
@@ -433,8 +527,21 @@ struct OceanHeader
     uint derivatives;
     uint shading;              // Texture2DArray<float4>: slopes' second moments and foam (OceanFoam.hlsl)
     uint previousDisplacement; // the frame before's displacement (motion vectors)
-    float4 foam;               // albedo of foam (rgb), its share at full coverage
     OceanShallowConstants shallow;
+};
+
+// Keep the commonly loaded header unchanged. Read this optional tail only inside the analytic-coast branch.
+AIR_CONST uint kOceanCoastOffset = 256u;
+struct OceanCoastConstants
+{
+    uint parameters; // ByteAddressBuffer of CoastParameters
+    uint offset;
+};
+
+struct OceanSceneHeader
+{
+    OceanHeader ocean;
+    OceanCoastConstants coast;
 };
 
 #ifdef __cplusplus
@@ -449,11 +556,14 @@ static_assert(sizeof(OceanSurfaceConstants) == 96);
 static_assert(sizeof(OceanVertexJob) == 32);
 static_assert(sizeof(OceanVertexConstants) == 48);
 static_assert(sizeof(OceanMorph) == 16 + 8 * kOceanMorphLevels);
-static_assert(sizeof(OceanShallowConstants) == 64);
+static_assert(sizeof(OceanShallowConstants) == 80);
 static_assert(sizeof(OceanDepthConstants) == 64);
 static_assert(sizeof(OceanHeader) == 256 && offsetof(OceanHeader, flags) == 56 &&
               offsetof(OceanHeader, boundsOffset) == 60);
 static_assert(offsetof(OceanHeader, surface) == 64);
+static_assert(sizeof(OceanCoastConstants) == 8);
+static_assert(sizeof(OceanSceneHeader) == 264 && offsetof(OceanSceneHeader, ocean) == 0 &&
+              offsetof(OceanSceneHeader, coast) == kOceanCoastOffset);
 } // namespace air::gpu
 #endif
 

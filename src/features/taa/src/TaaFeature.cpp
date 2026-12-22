@@ -35,6 +35,7 @@ public:
     TaaFeature()
     {
         mParameters.Add("enabled", &mEnabled, "Temporal anti-aliasing of real-time frames");
+        mParameters.Add("depthReject", &mDepthReject, "Reject occluded history where view depth is available");
         mParameters.Add("blend", &mBlend, "Weight of the current frame", 0.02f, 1.0f);
         mParameters.Add("clip", &mClip, "History clipped to the fast history's mean +- this many deviations", 0.5f,
                         4.0f);
@@ -46,18 +47,14 @@ public:
         if (mDevice)
         {
             mDevice->WaitIdle();
-            for (rhi::TextureHandle& t : mHistory)
+            for (const auto& history : {mHistory, mFastHistory, mDepthHistory})
             {
-                if (t.IsValid())
+                for (rhi::TextureHandle t : history)
                 {
-                    mDevice->DestroyTexture(t);
-                }
-            }
-            for (rhi::TextureHandle& t : mFastHistory)
-            {
-                if (t.IsValid())
-                {
-                    mDevice->DestroyTexture(t);
+                    if (t.IsValid())
+                    {
+                        mDevice->DestroyTexture(t);
+                    }
                 }
             }
             mPipeline.Destroy(*mDevice);
@@ -94,6 +91,12 @@ public:
                  .height = mHeight,
                  .usage = rhi::TextureUsage::UnorderedAccess | rhi::TextureUsage::ShaderResource,
                  .debugName = i == 0 ? "TAA.FastHistory[0]" : "TAA.FastHistory[1]"});
+            mDepthHistory[i] = context.device.CreateTexture(
+                {.format = rhi::Format::R16_FLOAT,
+                 .width = mWidth,
+                 .height = mHeight,
+                 .usage = rhi::TextureUsage::UnorderedAccess | rhi::TextureUsage::ShaderResource,
+                 .debugName = i == 0 ? "TAA.Depth[0]" : "TAA.Depth[1]"});
         }
         return true;
     }
@@ -102,7 +105,15 @@ public:
 
     std::vector<std::string_view> ConsumedSlots() const override
     {
-        return mEnabled ? std::vector<std::string_view>{slots::kMotionVectors} : std::vector<std::string_view>{};
+        if (!mEnabled)
+        {
+            return {};
+        }
+        if (mDepthReject)
+        {
+            return {slots::kMotionVectors, slots::kViewDepth, slots::kMotionDepth, slots::kSeaMotion};
+        }
+        return {slots::kMotionVectors};
     }
 
     json::Value GetStatus() const override
@@ -110,23 +121,34 @@ public:
         json::Value status = json::Value::MakeObject();
         status["filtered"] = mFiltered;
         status["cameraMoved"] = mCameraMoved;
+        status["depthHistory"] = mDepthValid;
+        status["motionDepth"] = mMotionDepth;
         return status;
     }
 
     void AddPasses(renderer::FrameContext& context) override
     {
         mFiltered = false;
+        mMotionDepth = false;
         const auto motion = context.blackboard.FindTexture(slots::kMotionVectors);
         if (!mEnabled || context.outputWritten || !motion || context.blackboard.GetValue(slots::kRealTime) == 0.0 ||
             context.blackboard.GetValue(slots::kOutputIsDisplay) != 0.0 ||
             context.Consumes(slots::kColorBeforeTransparency))
         {
             mValid = false; // the next filtered frame starts over
+            mDepthValid = false;
             return;
         }
         mFiltered = true;
         rdg::RenderGraph& graph = context.graph;
-        const bool history = mValid && context.blackboard.GetValue(slots::kHistoryReset) == 0.0;
+        const auto viewDepth = context.blackboard.FindTexture(slots::kViewDepth);
+        const bool useDepth = mDepthReject && viewDepth && mDepthHistory[0].IsValid() && mDepthHistory[1].IsValid();
+        // Without depth the colour-only filter still runs. Restart both histories when the guide returns.
+        mMotionDepth = useDepth && context.blackboard.GetValue(slots::kMotionDepth) != 0.0;
+        const bool sea = mMotionDepth && context.blackboard.GetValue(slots::kSeaMotion) != 0.0;
+        const bool history = mValid && (!useDepth || mDepthValid) && sea == mSeaHistory &&
+                             context.blackboard.GetValue(slots::kHistoryReset) == 0.0;
+        mSeaHistory = sea;
         const u32 current = mCurrent;
         const rdg::TextureRef result = graph.ImportTexture(mHistory[current], mAccess[current], Access::CopySrc);
         mAccess[current] = Access::CopySrc;
@@ -135,6 +157,17 @@ public:
         mFastAccess[current] = Access::SRVCompute;
         rdg::TextureRef past;
         rdg::TextureRef fastPast;
+        rdg::TextureRef depthResult;
+        rdg::TextureRef depthPast;
+        if (useDepth)
+        {
+            depthResult = graph.ImportTexture(mDepthHistory[current], mDepthAccess[current], Access::SRVCompute);
+            mDepthAccess[current] = Access::SRVCompute;
+            if (history)
+            {
+                depthPast = graph.ImportTexture(mDepthHistory[current ^ 1u], Access::SRVCompute, Access::SRVCompute);
+            }
+        }
         if (history)
         {
             past = graph.ImportTexture(mHistory[current ^ 1u], mAccess[current ^ 1u], Access::CopySrc);
@@ -144,6 +177,7 @@ public:
         }
         mCurrent ^= 1u;
         mValid = true;
+        mDepthValid = useDepth;
 
         gpu::TaaConstants c{};
         c.renderWidth = mRenderWidth;
@@ -160,9 +194,15 @@ public:
         renderer::FollowOrigin(mPreviousCamera, mPreviousOrigin, context.scene.origin);
         mCameraMoved = history && !(context.camera == mPreviousCamera);
         c.cameraMoved = mCameraMoved ? 1.0f : 0.0f;
+        c.motionDepth = sea ? gpu::kSeaMotionDepth : (mMotionDepth ? 1u : 0u);
+        c.previousZ =
+            gpu::PreviousViewAxis(context.camera, mPreviousCamera, float(mRenderWidth) / float(mRenderHeight));
         mPreviousCamera = context.camera;
         c.history = air::gpu::kInvalidIndex;
         c.fastHistory = air::gpu::kInvalidIndex;
+        c.viewDepth = air::gpu::kInvalidIndex;
+        c.depthHistory = air::gpu::kInvalidIndex;
+        c.depthResult = air::gpu::kInvalidIndex;
         const rdg::TextureRef color = context.sceneColor;
         const rdg::TextureRef motionVectors = *motion;
         const rhi::PipelineHandle fastPipeline = mFastPipeline.Get(*mDevice);
@@ -176,6 +216,15 @@ public:
                 {
                     b.Read(fastPast, Access::SRVCompute);
                 }
+                if (depthPast.IsValid())
+                {
+                    b.Read(depthPast, Access::SRVCompute);
+                }
+                if (depthResult.IsValid())
+                {
+                    b.Read(*viewDepth, Access::SRVCompute);
+                    b.Write(depthResult, Access::UAVCompute);
+                }
                 b.Write(fastResult, Access::UAVCompute);
             },
             [=](rdg::PassContext& ctx) mutable
@@ -185,6 +234,15 @@ public:
                 if (fastPast.IsValid())
                 {
                     c.fastHistory = ctx.SRV(fastPast);
+                }
+                if (depthPast.IsValid())
+                {
+                    c.depthHistory = ctx.SRV(depthPast);
+                }
+                if (depthResult.IsValid())
+                {
+                    c.viewDepth = ctx.SRV(*viewDepth);
+                    c.depthResult = ctx.UAV(depthResult);
                 }
                 c.fastResult = ctx.UAV(fastResult);
                 ctx.cmd.SetPipeline(fastPipeline);
@@ -203,6 +261,10 @@ public:
                 {
                     b.Read(past, Access::SRVCompute);
                 }
+                if (depthResult.IsValid())
+                {
+                    b.Read(depthResult, Access::SRVCompute);
+                }
                 b.Write(result, Access::UAVCompute);
             },
             [=](rdg::PassContext& ctx) mutable
@@ -213,6 +275,10 @@ public:
                 if (past.IsValid())
                 {
                     c.history = ctx.SRV(past);
+                }
+                if (depthResult.IsValid())
+                {
+                    c.depthResult = ctx.SRV(depthResult);
                 }
                 c.result = ctx.UAV(result);
                 ctx.cmd.SetPipeline(pipeline);
@@ -235,6 +301,7 @@ public:
 
 private:
     bool mEnabled = true;
+    bool mDepthReject = true;
     float mBlend = 0.1f;
     float mClip = 1.25f;
     float mFastBlend = 0.25f;
@@ -250,13 +317,18 @@ private:
     std::array<Access, 2> mAccess{Access::None, Access::None};
     std::array<rhi::TextureHandle, 2> mFastHistory;
     std::array<Access, 2> mFastAccess{Access::None, Access::None};
+    std::array<rhi::TextureHandle, 2> mDepthHistory;
+    std::array<Access, 2> mDepthAccess{Access::None, Access::None};
     u32 mCurrent = 0;
     u32 mFrame = 0;
     renderer::Camera mPreviousCamera;
     renderer::WorldPosition mPreviousOrigin;
     bool mValid = false;
+    bool mDepthValid = false;
     bool mFiltered = false;
     bool mCameraMoved = false;
+    bool mMotionDepth = false;
+    bool mSeaHistory = false;
 };
 
 } // namespace

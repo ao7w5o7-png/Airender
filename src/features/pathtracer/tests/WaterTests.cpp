@@ -241,6 +241,77 @@ TEST(Water_SidesSplitTheIntegral)
     }
 }
 
+TEST(Water_MirrorUsesTheWaveNormalAtEveryRoughness)
+{
+    for (float roughness : {0.0f, 0.15f, 0.85f})
+    {
+        const WaterBsdf w{1.33f, roughness};
+        for (float cosO : {0.01f, 0.5f, 1.0f})
+        {
+            const Direction wo = FromAngles(cosO, 1.3f);
+            const float cosT = std::sqrt(1.0f - (1.0f - cosO * cosO) / (w.ior * w.ior));
+            const float rs = (cosO - w.ior * cosT) / (cosO + w.ior * cosT);
+            const float rp = (w.ior * cosO - cosT) / (w.ior * cosO + cosT);
+            const float fresnel = 0.5f * (rs * rs + rp * rp);
+            R2 r;
+            for (int i = 0; i < 32; ++i)
+            {
+                r.Next();
+                const auto d = air::pt::SampleWaterMirror(w, wo, float(r.x), float(r.y), float(r.z));
+                EXPECT(d.valid && d.pdf == 0.0f);
+                EXPECT(d.wi[0] == -wo[0] && d.wi[1] == -wo[1] && d.wi[2] == wo[2]);
+                EXPECT(Near(d.weight[0], fresnel, 2e-6f, "mirror Fresnel"));
+            }
+        }
+    }
+}
+
+TEST(Water_MirrorRetainsDiffuseFoamEnergy)
+{
+    for (float foam : {0.08f, 0.5f, 1.0f})
+    {
+        const WaterBsdf w{1.33f, 0.3f, foam, {0.77f, 0.85f, 0.97f}};
+        const Direction wo{0, 0, 1};
+        const float normal = (w.ior - 1.0f) / (w.ior + 1.0f);
+        const float delta = (1.0f - foam) * normal * normal;
+        const float diffuse = foam * (0.2126f * w.foamColor[0] + 0.7152f * w.foamColor[1] + 0.0722f * w.foamColor[2]);
+        const float p = diffuse / (diffuse + delta);
+        const auto f = air::pt::SampleWaterMirror(w, wo, 0.0f, 0.27f, 0.41f);
+        EXPECT(f.valid && f.wi[2] > 0.0f);
+        EXPECT(Near(f.pdf, p * f.wi[2] / kPi, 1e-5f, "foam density"));
+        const auto r = air::pt::SampleWaterMirror(w, wo, 0.999999f, 0.27f, 0.41f);
+        EXPECT(r.valid && (r.pdf > 0.0f) == (foam == 1.0f));
+        for (int i = 0; i < 3; ++i)
+        {
+            const float reflected = f.weight[i] * p + r.weight[i] * (1.0f - p);
+            EXPECT(Near(reflected, delta + foam * w.foamColor[i], 1e-5f, "foam and mirror reflectance"));
+        }
+    }
+}
+
+// Undo the sampler's lobe selection to exercise the same unweighted WaterMirrorShare used
+// by the real-time ocean. Foam coverage must attenuate the mirror equally at every angle.
+TEST(Water_MirrorCoverageAtGrazingAngles)
+{
+    for (float cosO : {0.005f, 0.08f, 0.35f, 1.0f})
+    {
+        const Direction wo = FromAngles(cosO, 0.7f);
+        const auto clear = air::pt::SampleWaterMirror(WaterBsdf{1.33f, 0.0f}, wo, 0.5f, 0.3f, 0.7f);
+        for (float foam : {0.03f, 0.45f, 0.93f})
+        {
+            const WaterBsdf w{1.33f, 0.8f, foam, {0.81f, 0.86f, 0.9f}};
+            const auto f = air::pt::SampleWaterMirror(w, wo, 0.0f, 0.3f, 0.7f);
+            const auto r = air::pt::SampleWaterMirror(w, wo, 0.999999f, 0.3f, 0.7f);
+            EXPECT(f.valid && f.pdf > 0.0f && f.wi[2] > 0.0f);
+            EXPECT(r.valid && r.pdf == 0.0f && r.wi == clear.wi);
+            const float p = f.pdf * kPi / f.wi[2];
+            const float mirror = r.weight[0] * (1.0f - p);
+            EXPECT(Near(mirror, (1.0f - foam) * clear.weight[0], 3e-6f, "uncovered mirror"));
+            EXPECT(mirror >= 0.0f && mirror <= 1.0f - foam);
+        }
+    }
+}
+
 // A smooth interface reflects as Fresnel says, and from below it reflects everything outside Snell's window.
 TEST(Water_SmoothFresnelAndTotalInternalReflection)
 {

@@ -6,6 +6,7 @@
 #include "air/core/Profiler.h"
 #include "air/renderer/RenderFeature.h"
 #include "air/renderer/Transfer.h"
+#include "air/renderer/shader/WakeShared.h"
 
 #include <algorithm>
 #include <bit>
@@ -13,6 +14,7 @@
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <numbers>
 
 namespace air::renderer
 {
@@ -29,8 +31,6 @@ namespace
 constexpr u32 kMaxGroups = 65535; // a dispatch's groups along x
 // The cluster BLAS is built again in every frame the sea moves: built fast.
 constexpr bool kBlasFastTrace = false;
-// Foam (bubbles in a film of sea water): its albedo, and its share of a texel the foam covers fully.
-constexpr float4 kFoam = {0.80f, 0.82f, 0.83f, 1.0f};
 // The depth map: level 0's texel (metres, a power of two), and the steps its levels' windows move in (texels).
 constexpr double kDepthTexel = 2.0;
 constexpr double kDepthStep = 64.0;
@@ -44,6 +44,8 @@ OceanScene::OceanScene(rhi::Device& device, const SceneDesc& desc, const OceanSe
     : mDevice(device), mName(desc.name), mDesc(desc.sea), mWind(desc.dynamics.wind), mSettings(settings), mLod(lod),
       mInstance(instance), mGeometryVersion(geometryVersion), mMotionVersion(motionVersion), mTime(settings.startTime)
 {
+    mCoastParameters = desc.coast;
+    mCoastWorldOrigin = desc.origin;
     AIR_CHECK(mDesc.enabled, "scene '{}' has no sea", mName);
     if (desc.terrain)
     {
@@ -105,6 +107,29 @@ OceanScene::OceanScene(rhi::Device& device, const SceneDesc& desc, const OceanSe
     auto cmd = mDevice.CreateCommandList(rhi::QueueType::Graphics);
     cmd->Begin();
     cmd->Barriers(barriers);
+    if (desc.firstMoverWake)
+    {
+        const auto wakeTexture = [&](u32 size, rhi::Format format, const char* name)
+        {
+            auto field =
+                mDevice.CreateTexture({.format = format,
+                                       .width = size,
+                                       .height = size,
+                                       .usage = rhi::TextureUsage::ShaderResource | rhi::TextureUsage::UnorderedAccess,
+                                       .debugName = mName + name});
+            AIR_CHECK(field.IsValid(), "out of video memory for the wake");
+            const std::array transition = {rhi::Barrier::Tex(field, Access::None, Access::SRVCompute)};
+            cmd->Barriers(transition);
+            mTextureBytes += u64(size) * size * (format == rhi::Format::RGBA16_FLOAT ? 8 : 4);
+            return field;
+        };
+        for (u32 i = 0; i < 2; ++i)
+        {
+            mWakeFields[i] = wakeTexture(gpu::kWakeSize, rhi::Format::RGBA16_FLOAT, ".Ocean.Wake");
+            mWakeAir[i] = wakeTexture(gpu::kWakeSize, rhi::Format::RGBA16_FLOAT, ".Ocean.Air");
+        }
+        mWakeDetail = wakeTexture(gpu::kWakeDetailSize, rhi::Format::RGBA8_UNORM, ".Ocean.FoamDetail");
+    }
     cmd->End();
     rhi::CommandList* lists[] = {cmd.get()};
     mDevice.Submit(rhi::QueueType::Graphics, lists);
@@ -120,7 +145,8 @@ OceanScene::~OceanScene()
             mDevice.DestroyBuffer(b);
         }
     }
-    for (rhi::TextureHandle t : {mDisplacement[0], mDisplacement[1], mDerivatives, mShading, mDepth})
+    for (rhi::TextureHandle t : {mDisplacement[0], mDisplacement[1], mDerivatives, mShading, mDepth, mWakeFields[0],
+                                 mWakeFields[1], mWakeAir[0], mWakeAir[1], mWakeDetail})
     {
         if (t.IsValid())
         {
@@ -133,6 +159,7 @@ OceanScene::~OceanScene()
     mPipelines.mips.Destroy(mDevice);
     mPipelines.vertices.Destroy(mDevice);
     mPipelines.depth.Destroy(mDevice);
+    mPipelines.wake.Destroy(mDevice);
 }
 
 void OceanScene::SetSeabed(const TerrainScene* terrain)
@@ -176,7 +203,7 @@ void OceanScene::MakeWaves()
     const double anchorX = mSurface ? mSurface->AnchorX() : std::round(mOrigin.x / step) * step;
     const double anchorZ = mSurface ? mSurface->AnchorZ() : std::round(mOrigin.z / step) * step;
     mOcean = std::make_unique<Ocean>(mWaves, mDesc.cascades);
-    mSurface = std::make_unique<OceanSurface>(*mOcean, mDesc.spacing, mDesc.level);
+    mSurface = std::make_unique<OceanSurface>(*mOcean, mDesc.spacing, mDesc.level, mDesc.basin);
     mSurface->SetAnchor(anchorX, anchorZ);
     mSurface->SetSeabed(mSeabed != nullptr);
     mSignificantHeight = float(4.0 * std::sqrt(mOcean->DrawnVariance()));
@@ -298,6 +325,8 @@ void OceanScene::LoadPipelines(const std::filesystem::path& shaderRoot)
     mPipelines.mips.Load(mDevice, dir, "OceanMips.cs", "Ocean.Mips", sizeof(gpu::OceanMipConstants));
     mPipelines.vertices.Load(mDevice, dir, "OceanVertices.cs", "Ocean.Vertices", sizeof(gpu::OceanVertexConstants));
     mPipelines.depth.Load(mDevice, dir, "OceanDepth.cs", "Ocean.Depth", sizeof(gpu::OceanDepthConstants));
+    if (mWakeFields[0].IsValid())
+        mPipelines.wake.Load(mDevice, dir, "OceanWake.cs", "Ocean.Wake", sizeof(gpu::WakeConstants));
     AIR_CHECK(mPipelines.spectrum.IsAvailable() && mPipelines.fft.IsAvailable() && mPipelines.foam.IsAvailable() &&
                   mPipelines.mips.IsAvailable() && mPipelines.vertices.IsAvailable() && mPipelines.depth.IsAvailable(),
               "the sea's shaders are missing in {} (build the renderer's shaders)", dir.string());
@@ -327,6 +356,7 @@ gpu::ClusterTraversalConstants OceanScene::MakeView(const FrameContext& context,
 
 void OceanScene::WriteHeader()
 {
+    static_assert(sizeof(gpu::OceanSceneHeader) <= gpu::kTerrainTemplateOffset);
     gpu::OceanHeader h{};
     h.plainMaterial = {0.0f, 0.0f, 0.0f, 0.0f}; // (kTerrainPlainMaterial: the instance's material)
     h.mips = mOcean->Mips();
@@ -338,7 +368,6 @@ void OceanScene::WriteHeader()
     h.shading = mDevice.GetBindlessSRV(mShading);
     // The frame before's displacement where this frame's moved the sea from it, else this frame's (no motion).
     h.previousDisplacement = mDevice.GetBindlessSRV(mDisplacement[mHavePrevious ? mParity ^ 1u : mParity]);
-    h.foam = kFoam;
     h.shallow = mSurface->Shallow();
     h.shallow.breaking = kBreaking;
     if (mDepth.IsValid() && mDepthBaked[0] && mDepthBaked[1])
@@ -351,7 +380,205 @@ void OceanScene::WriteHeader()
         h.shallow.depthOrigin = {float(mDepthOrigin[0][0] - ax), float(mDepthOrigin[0][1] - az),
                                  float(mDepthOrigin[1][0] - ax), float(mDepthOrigin[1][1] - az)};
     }
-    mHeader = h;
+    // A procedural coast has no depth atlas. In this mode the four unused
+    // atlas coordinates carry the evaluation origin, time and wind for both displaced
+    // vertices and ray hits. Negative texel size tags the previous clock.
+    if (mCoastParameters.enabled > 0.f && mCoast.time >= 0 && h.shallow.depthMap == gpu::kOceanNoDepth)
+    {
+        const auto& prev = mHeader.ocean.shallow;
+        const bool valid = mHavePrevious && prev.depthMap == gpu::kOceanNoDepth && prev.depthTexel < 0.f;
+        h.shallow.depthTexel = -1.f - (valid ? prev.depthOrigin.z : mCoast.time);
+        // Parameters are rebased to the anchor before upload. Adding the absolute
+        // anchor to float vertices would discard their sub-millimetre detail.
+        h.shallow.depthOrigin = {0.f, 0.f, mCoast.time, mCoast.air[2]};
+    }
+    mHeader = {h, {}};
+}
+
+OceanScene::WakeRefs OceanScene::AddWake(FrameContext& context, float dt, float3 camera)
+{
+    const SceneDesc& scene = *context.scene.desc;
+    using hlsl::float2;
+    // The sea gets its material from the instance. Use the spare terrain material slot for a bounded
+    // drift in metres and the opt-in flag, even at rest. The simulation clock also stops on pause.
+    // Short ripples and a slower orbital motion carry the foam at different rates.
+    // Align the longer excursion with the wind instead of repeating a circular path.
+    const double angle = mWaves.windHeading * std::numbers::pi / 180.0;
+    const double down = 0.17 * std::cos(0.79 * mTime) + 0.044 * std::sin(2.17 * mTime);
+    const double across = 0.085 * std::sin(1.13 * mTime) + 0.025 * std::sin(2.81 * mTime);
+    const double c = std::cos(angle), s = std::sin(angle);
+    // Hull size is measured in reference hull lengths. Zero selects the separate floatplane profile.
+    const float hull = mSettings.wakePropellers ? std::clamp(mSettings.wakeScale, 0.5f, 4.0f) : 0.0f;
+    mHeader.ocean.plainMaterial = {float(c * down - s * across), float(s * down + c * across), hull, 1.0f};
+    // Keep both periods smooth across long sessions and moving origins. A breaking
+    // front advances through the shallows faster than the sets feeding it.
+    constexpr double turn = 2.0 * std::numbers::pi;
+    mHeader.ocean.surface.breakerPhase = float(std::remainder(mTime * 1.09, turn));
+    mHeader.ocean.surface.groupPhase = float(std::remainder(mTime * 0.37, turn));
+    // WriteHeader cleared the wake. Keep the wind foam active even with no hull selected.
+    if (mSettings.wakeMover >= scene.moverCount || !mPipelines.wake.IsAvailable())
+    {
+        mWakeMover = ~0u;
+        mWakeRemaining = 0.0f;
+        return {};
+    }
+    const auto& m = scene.instances[scene.firstMover + mSettings.wakeMover].transform;
+    const float2 p(m[0][3], m[2][3]);
+    const float2 step = p - mWakePosition;
+    const float distance = hlsl::length(step);
+    const float height = m[1][3] - mDesc.level;
+    // A new emitter, a tow or a long stall invalidates the patch. An airborne float
+    // cannot inject a line of white water across the sea on its next landing.
+    if (!mBuilt || mWakeMover != mSettings.wakeMover || hull != mWakeHull || dt > 0.125f ||
+        distance > 0.5f + 40.0f * dt || std::abs(height) > 2.5f)
+    {
+        mWakeMover = mSettings.wakeMover;
+        mWakePosition = p;
+        mWakeHeight = height;
+        mWakeHull = hull;
+        mWakeVelocity = {};
+        mWakeRemaining = 0.0f;
+        return {};
+    }
+
+    // Gravity-wave time scales with the square root of hull length. At 60 Hz this takes
+    // a single step. Bound the Courant number at lower rates and interpolate the source.
+    const float scale = hull > 0.f ? hull : 1.f;
+    const float root = std::sqrt(scale);
+    const float cell = 0.125f * root;
+    const float waveSpeed = 2.85f * root;
+    const float span = cell * float(gpu::kWakeSize);
+    const bool reset = mWakeRemaining <= 0.f;
+    WakeRefs current;
+    if (dt > 0.f)
+    {
+        // Filter displacement before taking its magnitude, including repeated physics poses.
+        mWakeVelocity += (step / dt - mWakeVelocity) * -std::expm1(-dt / 0.075f);
+        const float speed = std::min(hlsl::length(mWakeVelocity), 32.f);
+        const float impact = std::clamp((mWakeHeight - height) / dt - 0.85f, 0.f, 4.f);
+        mWakeHeight = height;
+        mWakePosition = p;
+        const float contact = std::clamp((2.5f - std::abs(height)) * 1.5f, 0.f, 1.f);
+        const float lifetime = std::clamp(mSettings.foamLifetime * 0.68f, 0.8f, 2.0f);
+        if (contact > 0.f && (speed > 0.35f || impact > 0.1f))
+            mWakeRemaining = lifetime * 5.f;
+        else
+            mWakeRemaining -= dt;
+        if (mWakeRemaining <= 0.f)
+            return {};
+
+        // Keep more of the patch astern without rotating or filtering the stored field.
+        const float2 target = p - mWakeVelocity * std::min(0.8f, 0.2f * span / std::max(speed, 1.f));
+        const float2 centre(std::round(target.x / cell) * cell, std::round(target.y / cell) * cell);
+        float2 bow(-m[0][2], -m[2][2]);
+        bow = bow / std::max(hlsl::length(bow), 1e-4f);
+        const u32 steps = u32(std::ceil(dt * waveSpeed / (gpu::kWakeMaxCourant * cell)));
+        gpu::WakeConstants k{};
+        k.floats = hull == 0.f ? 1u : 0u;
+        k.bow = bow;
+        k.drift = float2(float(c), float(s)) * std::clamp(0.021f * mWaves.windSpeed, 0.f, 0.36f);
+        k.cell = cell;
+        k.hull = scale;
+        k.speed = contact * speed;
+        k.advance = contact * hlsl::dot(mWakeVelocity, bow);
+        k.dt = dt / float(steps);
+        k.courant = waveSpeed * k.dt / cell;
+        // Aerated water damps locally in OceanWake. Give the free fronts
+        // time to clear the prop wash before the boundary absorbs them.
+        k.drag = std::exp(-(hull > 0.f ? .36f : .73f) * k.dt / root);
+        k.drain = std::exp(-k.dt / lifetime);
+        k.impact = contact * impact;
+        k.slip = contact * std::clamp(hlsl::dot(mWakeVelocity, float2(-bow.y, bow.x)), -3.f, 3.f);
+        k.trim = {std::clamp(-m[1][2], -0.24f, 0.24f), std::clamp(m[1][0], -0.32f, 0.32f)};
+        const auto pipeline = mPipelines.wake.Get(mDevice);
+        if (!pipeline.IsValid())
+        {
+            mWakeRemaining = 0.f;
+            return {};
+        }
+        rdg::TextureRef fields[2], air[2];
+        for (u32 i = 0; i < 2; ++i)
+        {
+            fields[i] = context.graph.ImportTexture(mWakeFields[i], Access::SRVCompute, Access::SRVCompute);
+            air[i] = context.graph.ImportTexture(mWakeAir[i], Access::SRVCompute, Access::SRVCompute);
+        }
+        if (!mWakeDetailReady)
+        {
+            const auto detail = context.graph.ImportTexture(mWakeDetail, Access::SRVCompute, Access::SRVCompute);
+            current.detail = detail;
+            context.graph.AddPass(
+                "Ocean.WakeBake", rdg::PassFlags::Compute,
+                [&](rdg::PassBuilder& b) { b.Write(detail, Access::UAVCompute); },
+                [pipeline, detail](rdg::PassContext& ctx)
+                {
+                    gpu::WakeConstants bake{};
+                    bake.reset = gpu::kWakeBake;
+                    bake.outputField = ctx.UAV(detail);
+                    ctx.cmd.SetPipeline(pipeline);
+                    ctx.cmd.PushConstants(&bake, sizeof(bake));
+                    constexpr u32 groups = gpu::kWakeDetailSize / gpu::kWakeGroup;
+                    ctx.cmd.Dispatch(groups, groups, 1);
+                });
+            mWakeDetailReady = true;
+        }
+        for (u32 i = 0; i < steps; ++i)
+        {
+            k.reset = reset && i == 0 ? 1u : 0u;
+            k.substep = i;
+            k.scroll = !reset && i == 0 ? (centre - mWakeCentre) / cell : float2{};
+            k.scroll = {std::round(k.scroll.x), std::round(k.scroll.y)};
+            const float age = (float(steps - i) - 0.5f) / float(steps);
+            k.source = p - centre - step * age;
+            k.phase = float(std::remainder(0.71 * (mTime - dt * age) / root, turn));
+            const rdg::TextureRef history = fields[mWakeIndex];
+            const rdg::TextureRef airHistory = air[mWakeIndex];
+            mWakeIndex ^= 1u;
+            current.field = fields[mWakeIndex];
+            current.air = air[mWakeIndex];
+            context.graph.AddPass(
+                "Ocean.Wake", rdg::PassFlags::Compute,
+                [&](rdg::PassBuilder& b)
+                {
+                    b.Read(history, Access::SRVCompute);
+                    b.Read(airHistory, Access::SRVCompute);
+                    b.Write(current.field, Access::UAVCompute);
+                    b.Write(current.air, Access::UAVCompute);
+                },
+                [k, pipeline, history, airHistory, current](rdg::PassContext& ctx)
+                {
+                    auto constants = k;
+                    constants.history = ctx.SRV(history);
+                    constants.outputField = ctx.UAV(current.field);
+                    constants.airHistory = ctx.SRV(airHistory);
+                    constants.airOutput = ctx.UAV(current.air);
+                    ctx.cmd.SetPipeline(pipeline);
+                    ctx.cmd.PushConstants(&constants, sizeof(constants));
+                    constexpr u32 groups = gpu::kWakeSize / gpu::kWakeGroup;
+                    ctx.cmd.Dispatch(groups, groups, 1);
+                });
+        }
+        mWakeCentre = centre;
+    }
+    if (mWakeRemaining > 0.f)
+    {
+        // The terrain prefix is unused for the sea. Reserve zero for an inactive patch.
+        auto& wake = mHeader.ocean.terrain;
+        const float2 centre(float(double(mWakeCentre.x) - mSurface->AnchorX()),
+                            float(double(mWakeCentre.y) - mSurface->AnchorZ()));
+        const float distanceToPatch = hlsl::length(centre - float2(camera.x, camera.z));
+        current.meshWeight = std::clamp(2.f - distanceToPatch / span, 0.f, 1.f) * std::min(mWakeRemaining, 1.f);
+        wake[0] = std::bit_cast<u32>(centre.x);
+        wake[1] = std::bit_cast<u32>(centre.y);
+        wake[2] = std::bit_cast<u32>(1.f / span);
+        wake[3] = mDevice.GetBindlessSRV(mWakeFields[mWakeIndex]) + 1u;
+        wake[4] = std::bit_cast<u32>(cell);
+        wake[5] = mDevice.GetBindlessSRV(mWakeAir[mWakeIndex]);
+        wake[6] = mDevice.GetBindlessSRV(mWakeDetail);
+        // Phase of a four-metre repeating tile at the snapped centre, in 1/65536 turns.
+        const auto phase = [](float x) { return u32(std::llround(double(x) * 16384.0)) & 65535u; };
+        wake[7] = phase(mWakeCentre.x) | (phase(mWakeCentre.y) << 16u);
+    }
+    return current;
 }
 
 u32 OceanScene::PlanDepth(float3 camera)
@@ -600,6 +827,16 @@ void OceanScene::AddSimulationPasses(FrameContext& context, float dt, bool resta
     {
         thresholds[c] = o.FoamThreshold(c);
         rates[c] = mSettings.foamRate * o.FoamGain(c);
+        if (context.scene.desc->firstMoverWake)
+        {
+            // An isolated breaking tip covers only a fraction of the texel in both directions.
+            // Weight coarse samples by that area so a single peak cannot paint a bright oval.
+            // Resolved wind crests and the two propeller wakes retain their detail.
+            constexpr float kCrestWidth = 0.12f;
+            const float texel = mDesc.cascades.tiles[c] / float(n);
+            const float coverage = std::min(1.0f, kCrestWidth / texel);
+            rates[c] *= coverage * coverage;
+        }
     }
     foam.threshold = {thresholds[0], thresholds[1], thresholds[2], thresholds[3]};
     foam.rate = {rates[0], rates[1], rates[2], rates[3]};
@@ -659,6 +896,8 @@ void OceanScene::AddSimulationPasses(FrameContext& context, float dt, bool resta
 rdg::BufferRef OceanScene::AddOceanPasses(FrameContext& context, const std::filesystem::path& shaderRoot,
                                           Handover& handover)
 {
+    if (mCoastParameters.enabled > 0.f)
+        mCoast.Publish(context.blackboard);
     AIR_PROFILE_SCOPE("Ocean.AddPasses");
     const auto start = std::chrono::steady_clock::now();
     LoadPipelines(shaderRoot);
@@ -694,6 +933,33 @@ rdg::BufferRef OceanScene::AddOceanPasses(FrameContext& context, const std::file
     mLastForward = forward;
     const float lodScale = mLodScale;
     const gpu::ClusterTraversalConstants view = MakeView(context, camera, lodScale);
+    // Resolve the moving patch before selecting nodes. Even a windless sea
+    // needs displaced vertices under a near, active wake.
+    const u32 depthLevels = PlanDepth(camera);
+    mHavePrevious = simulate && !restart;
+    mParity ^= simulate ? 1u : 0u;
+    const gpu::OceanSceneHeader before = mHeader;
+    WriteHeader();
+    if (mHeader.ocean.shallow.depthTexel < 0.f)
+    {
+        const auto model =
+            coast::CoastParametersRelativeTo(mCoastParameters, mSurface->AnchorX() + mCoastWorldOrigin.x,
+                                             mCoastWorldOrigin.y, mSurface->AnchorZ() + mCoastWorldOrigin.z);
+        const auto parameters = context.graph.AllocateUpload(sizeof(mCoastParameters), 16);
+        std::memcpy(parameters.cpu, &model, sizeof(model));
+        mHeader.coast.parameters = parameters.srv;
+        mHeader.coast.offset = u32(parameters.offset);
+    }
+    const WakeRefs wake = context.scene.desc->firstMoverWake ? AddWake(context, dt, camera) : WakeRefs{};
+    if (context.scene.desc->firstMoverWake)
+    {
+        const u32 flatBefore = mSurface->FlatLevel();
+        mSurface->SetWakeDetail(wake.meshWeight);
+        mHeader.ocean.surface.flatLevel = mSurface->FlatLevel();
+        // A formerly dynamic slot becoming flat must shed its last displaced vertices.
+        if (mSurface->FlatLevel() != flatBefore && !anchorMoved && !restart)
+            mClusters->Forget(frame);
+    }
     // The geomorph follows the camera: when it moves, every node with waves is made again (as when the sea moves).
     const gpu::OceanMorph morph = mSurface->Morph(camera, view.errorScale);
     const bool morphMoved = std::memcmp(&morph, &mMorph, sizeof(morph)) != 0;
@@ -735,8 +1001,10 @@ rdg::BufferRef OceanScene::AddOceanPasses(FrameContext& context, const std::file
     }
     const u32 left = mClusters->Leave(frame);
     const u32 flat = mSurface->FlatLevel();
-    const u32 depthLevels = PlanDepth(camera);
-    const u32 change = FloatToHalf(2.0f * mSurface->Reach());
+    // WakeHeight is bounded by 1/3 m. Include its full excursion even when
+    // the spectral sea is calm and the hull is stationary.
+    const float wakeReach = mWakeFields[0].IsValid() ? 0.334f : 0.0f;
+    const u32 change = FloatToHalf(2.0f * (mSurface->Reach() + wakeReach));
     mJobs.clear();
     u32 entered = 0;
     for (const QuadtreeNode& n : cut)
@@ -747,8 +1015,9 @@ rdg::BufferRef OceanScene::AddOceanPasses(FrameContext& context, const std::file
         bool make = slot == TemplateSurface::kNone;
         if (make)
         {
-            slot = mClusters->Enter(n, gpu::TerrainSlotWord(n.mask, n.level, change),
-                                    mSurface->CullSphere(n.level, n.x, n.z), frame);
+            auto bounds = mSurface->CullSphere(n.level, n.x, n.z);
+            bounds.w += wakeReach;
+            slot = mClusters->Enter(n, gpu::TerrainSlotWord(n.mask, n.level, change), bounds, frame);
             ++entered;
         }
         else
@@ -785,9 +1054,6 @@ rdg::BufferRef OceanScene::AddOceanPasses(FrameContext& context, const std::file
         mInstanceMoved = false;
         mMovedFrame = frame;
     }
-    // This frame's displacement goes into the other texture: the last one's stays for the motion vectors.
-    mHavePrevious = simulate && !restart;
-    mParity ^= simulate ? 1u : 0u;
     const rdg::TextureRef displacement = fields.displacement[mParity];
     const rdg::TextureRef derivatives = fields.derivatives;
     const rdg::TextureRef shading = fields.shading;
@@ -802,15 +1068,14 @@ rdg::BufferRef OceanScene::AddOceanPasses(FrameContext& context, const std::file
         AddDepthPass(context, depthLevels, depth);
         written = true;
     }
-    const gpu::OceanHeader before = mHeader;
-    WriteHeader();
     const bool headerChanged = first || std::memcmp(&before, &mHeader, sizeof(mHeader)) != 0;
-    written = mClusters->AddUploads(graph, refs,
-                                    headerChanged
-                                        ? std::span<const u8>(reinterpret_cast<const u8*>(&mHeader), sizeof(mHeader))
-                                        : std::span<const u8>(),
-                                    cutChanged, mInstance) ||
-              written;
+    const size_t headerBytes = mHeader.ocean.shallow.depthTexel < 0.f ? sizeof(mHeader) : sizeof(mHeader.ocean);
+    written =
+        mClusters->AddUploads(graph, refs,
+                              headerChanged ? std::span<const u8>(reinterpret_cast<const u8*>(&mHeader), headerBytes)
+                                            : std::span<const u8>(),
+                              cutChanged, mInstance) ||
+        written;
     context.blackboard.SetBuffer(slots::kOceanDrawList, refs.drawList);
     context.blackboard.SetBuffer(slots::kOceanDrawCount, refs.drawCount);
     context.blackboard.SetValue(slots::kOceanDrawCapacity, double(maxNodes));
@@ -832,7 +1097,7 @@ rdg::BufferRef OceanScene::AddOceanPasses(FrameContext& context, const std::file
         c.jobOffset = u32(jobs.offset + sizeof(gpu::OceanMorph));
         c.jobCount = count;
         c.depth = gpu::kOceanNoDepth;
-        const bool seabed = mHeader.shallow.depthMap != gpu::kOceanNoDepth;
+        const bool seabed = mHeader.ocean.shallow.depthMap != gpu::kOceanNoDepth;
         const rhi::PipelineHandle pipeline = mPipelines.vertices.Get(mDevice);
         const rdg::BufferRef vertices = refs.vertices;
         const rdg::BufferRef info = refs.info;
@@ -843,6 +1108,8 @@ rdg::BufferRef OceanScene::AddOceanPasses(FrameContext& context, const std::file
                 b.Read(info, Access::SRVCompute);
                 b.Read(displacement, Access::SRVCompute);
                 b.Read(derivatives, Access::SRVCompute);
+                if (wake.field.IsValid())
+                    b.Read(wake.field, Access::SRVCompute);
                 if (seabed)
                 {
                     b.Read(depth, Access::SRVCompute);
@@ -893,6 +1160,9 @@ rdg::BufferRef OceanScene::AddOceanPasses(FrameContext& context, const std::file
                 b.Read(displacement, Access::SRVCompute);
                 b.Read(derivatives, Access::SRVCompute);
                 b.Read(shading, Access::SRVCompute);
+                for (auto texture : {wake.field, wake.air, wake.detail})
+                    if (texture.IsValid())
+                        b.Read(texture, Access::SRVCompute);
                 if (depth.IsValid())
                 {
                     b.Read(depth, Access::SRVCompute);
@@ -925,7 +1195,7 @@ rdg::BufferRef OceanScene::AddOceanPasses(FrameContext& context, const std::file
     mStats.flatLevel = flat;
     mStats.madeThisFrame = u32(mJobs.size());
     mStats.depthBaked = u32(std::popcount(depthLevels));
-    mStats.seabed = mHeader.shallow.depthMap != gpu::kOceanNoDepth;
+    mStats.seabed = mHeader.ocean.shallow.depthMap != gpu::kOceanNoDepth;
     mStats.entered = entered;
     mStats.leftThisFrame = left;
     mStats.restingSlots = mClusters->RestingCount();

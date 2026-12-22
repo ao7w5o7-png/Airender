@@ -68,11 +68,19 @@ struct FeatureInitContext
 namespace slots
 {
 // Textures (all at the render resolution).
-inline constexpr std::string_view kDiffuseAlbedo = "guide.diffuseAlbedo";     // RGBA16F, rgb
+// RGBA16F, rgb. Alpha is normally 1. A resolved sea tags its surface with -1 minus foam coverage,
+// its refracted bed with 0.5 and the separate mirror layer with -3.
+inline constexpr std::string_view kDiffuseAlbedo = "guide.diffuseAlbedo";
 inline constexpr std::string_view kSpecularAlbedo = "guide.specularAlbedo";   // RGBA16F, rgb
 inline constexpr std::string_view kNormalRoughness = "guide.normalRoughness"; // RGBA16F, world normal, a = roughness
 inline constexpr std::string_view kViewDepth = "guide.viewDepth";             // R32F, metres along the view axis
-inline constexpr std::string_view kMotionVectors = "guide.motionVectors";     // RG16F, previous - current, pixels
+inline constexpr std::string_view kMotionVectors = "guide.motionVectors";     // xy: previous - current, pixels
+// 1: RGBA16F with z = previous - current view depth in metres and w = 1 on moving instances.
+// In [-1,0), w is the negated grazing mirror weight. Other surfaces have w = 0 except as below.
+// 0 or absent: RG16F, including the Ray Reconstruction input and auxiliary cameras.
+inline constexpr std::string_view kMotionDepth = "guide.motionDepth";
+// 1 with kMotionDepth when w also distinguishes rough sea (-2) and a bed seen through it (-3).
+inline constexpr std::string_view kSeaMotion = "guide.seaMotion";
 // RGBA16F, like sceneColor: the frame before transparent media (real-time volumes) were laid over it.
 // Consumed by a denoiser of the whole frame, which also wants the guides to describe those media where
 // they hide the surfaces.
@@ -117,6 +125,10 @@ inline constexpr std::string_view kExternalSpecular = "gi.externalSpecular";
 // docs/architecture.md §8.26): the producer of sceneColor then leaves the first surface's specular lobes out where it
 // is a mirror (its diffuse base stays), and its specular albedo guide there is 0.
 inline constexpr std::string_view kMirrorSurfaces = "mirror.surfaces";
+
+// Current frame's exposed mirror sea, at render resolution. Alpha is one on visible sea,
+// zero elsewhere. Restore after denoising and upscaling, before exposure and tonemapping.
+inline constexpr std::string_view kMirrorSea = "water.mirrorSea";
 // Consumed by DLSS Ray Reconstruction, a denoiser of the whole frame that tells noise from detail best on samples drawn
 // independently from pixel to pixel and from frame to frame: a producer that would reuse its samples across pixels and
 // frames (the hybrid's GI, docs/architecture.md §8.35) leaves them independent, as correlated noise flickered through
@@ -180,6 +192,7 @@ inline constexpr std::string_view kSceneTlasBuilt = "scene.tlasBuilt";
 // gpu::Collider> of gpu::kMaxColliders, the walker's feet then the balls (radius 0: none), as this frame left them.
 // The raster grass bends away from them (§8.31).
 inline constexpr std::string_view kDynamicsColliders = "dynamics.colliders";
+inline constexpr std::string_view kDynamicsColliderCount = "dynamics.colliderCount";
 // Buffers, of a scene with clustered meshes (docs/architecture.md §8.22): the frame's clusters, the same
 // as its TLAS's, for raster views (StructuredBuffer<uint2>: scene instance, slot of the instance's slot
 // table, InstanceData::vertexBuffer), and their count (StructuredBuffer<uint>: [0], clamp it to the list's

@@ -3,6 +3,7 @@
 #include "air/renderer/Ocean.h"
 
 #include "air/core/Assert.h"
+#include "air/renderer/shader/OceanWhitecap.h"
 
 #include "PortableMath.h"
 
@@ -207,6 +208,12 @@ float OceanWindAt10m(float speed, float height)
 
 std::string ValidateOcean(const OceanDesc& desc)
 {
+    const auto& basin = desc.basin;
+    if (!std::isfinite(basin.x) || !std::isfinite(basin.z) || !std::isfinite(basin.offshoreX) ||
+        !std::isfinite(basin.offshoreZ))
+    {
+        return "non-finite ocean basin";
+    }
     const OceanCascades& c = desc.cascades;
     if (c.count < 1 || c.count > gpu::kOceanMaxCascades)
     {
@@ -359,7 +366,33 @@ double OceanSpectrum::Density(double kx, double kz) const
     double s = 0.0;
     if (mAlpha > 0.0)
     {
-        s += WindSea(w) * Spreading(WindSpread(w), (kx * mWindX + kz * mWindZ) / k);
+        const double along = (kx * mWindX + kz * mWindZ) / k;
+        double spread = Spreading(WindSpread(w), along);
+        // Above the wind peak, measured short gravity waves have two oblique
+        // maxima (Romero and Melville, 2010). Blend in a normalized pair at
+        // +/-37 degrees, retaining the broad background and the single peak.
+        // This only changes the initial modes. Swell has its own heading.
+        const double ratio = w / mPeak;
+        if (ratio > 1.25)
+        {
+            const double across = (kz * mWindX - kx * mWindZ) / k;
+            const double x = along * 0.7986355100472928;
+            const double y = across * 0.6018150231520483;
+            const auto lobe = [](double cosine)
+            {
+                // cos^32(theta/2), normalized by 2 pi (32 choose 16) / 4^16.
+                double u = std::clamp(0.5 + 0.5 * cosine, 0.0, 1.0);
+                u *= u;
+                u *= u;
+                u *= u;
+                return u * u * (4294967296.0 / (2.0 * kPi * 601080390.0));
+            };
+            const double t = std::clamp((ratio - 1.25) / 1.25, 0.0, 1.0);
+            // The very shortest waves lose the two preferred directions.
+            const double weight = 0.58 * t * t * (3.0 - 2.0 * t) / (1.0 + 0.0025 * ratio * ratio);
+            spread += weight * (0.5 * (lobe(x + y) + lobe(x - y)) - spread);
+        }
+        s += WindSea(w) * spread;
     }
     if (mSwellScale > 0.0)
     {
@@ -483,6 +516,10 @@ Ocean::Ocean(const OceanWaves& waves, const OceanCascades& cascades) : mSpectrum
     // whitecaps' coverage goes to the waves that break with air, longer than kWhitecapWavelength: a cascade's share by
     // the part of its band (in log wavelength) above that (the shortest waves' micro-breaking makes no foam).
     const double coverage = 3.84e-6 * detail::PortablePow(std::max(double(waves.windSpeed), 0.0), 3.41);
+    // The wind law measures visible white water, including foam left behind.
+    // At larger coverage, fewer new folds are needed to sustain that area.
+    // Bound this empirical correction outside the 7-12 m/s calibration range.
+    const double folds = coverage / (1.0 + std::clamp(24.0 * (coverage - 0.004), 0.0, 0.34));
     std::array<double, gpu::kOceanMaxCascades> weight{};
     double weights = 0.0;
     for (u32 c = 0; c < cascades.count; ++c)
@@ -515,7 +552,7 @@ Ocean::Ocean(const OceanWaves& waves, const OceanCascades& cascades) : mSpectrum
             }
         }
         const double spread = double(waves.choppiness) * std::sqrt(divergence);
-        const double share = weights > 0.0 ? coverage * weight[c] / weights : 0.0;
+        const double share = weights > 0.0 ? folds * weight[c] / weights : 0.0;
         mFoamThreshold[c] = share > 0.0 ? float(1.0 + spread * NormalQuantile(std::clamp(share, 1e-6, 0.2))) : kNoFoam;
         mFoamGain[c] = spread > 0.0 ? float(1.0 / spread) : 0.0f;
         mCascadeSigma[c] = float(std::sqrt(variance));
@@ -734,7 +771,7 @@ void Ocean::StepFoam(float dt, float decay, float rate)
             const float4 g = derivatives[i];
             const float jacobian = gpu::OceanJacobian(g.z, g.w, displacement[i].w);
             const float foam =
-                gpu::OceanFoam(shading[i].w, jacobian, decay, mFoamThreshold[c], rate * mFoamGain[c], dt);
+                gpu::OceanWhitecap(shading[i].w, jacobian, decay, mFoamThreshold[c], rate * mFoamGain[c], dt);
             shading[i] = RoundToHalf(float4(g.x * g.x, g.y * g.y, g.x * g.y, foam));
         }
     }
@@ -761,13 +798,13 @@ float4 Ocean::Bilinear(const std::vector<float4>& field, u32 cascade, double x, 
     return top * (1.0f - fz) + bottom * fz;
 }
 
-float3 Ocean::DisplacementAt(double x, double z) const
+float3 Ocean::DisplacementAt(double x, double z, float4 gain) const
 {
     float3 d(0.0f, 0.0f, 0.0f);
     for (u32 c = 0; c < mCascades.count; ++c)
     {
         const float4 f = Bilinear(mDisplacement, c, x, z);
-        d = d + float3(f.x, f.y, f.z);
+        d = d + float3(f.x, f.y, f.z) * gpu::OceanComponent(gain, c);
     }
     return d;
 }
@@ -788,24 +825,24 @@ void Ocean::DerivativesAt(double x, double z, float& hx, float& hz, float& jxx, 
 
 // The point resting where the displacement carries it to (x, z): x - D(p) iterated (the horizontal displacement's
 // gradient is below 1 wherever the surface does not fold, so that it converges).
-void Ocean::FindRest(double x, double z, double& px, double& pz) const
+void Ocean::FindRest(double x, double z, double& px, double& pz, float4 gain) const
 {
     px = x;
     pz = z;
     for (int i = 0; i < 8; ++i)
     {
-        const float3 d = DisplacementAt(px, pz);
+        const float3 d = DisplacementAt(px, pz, gain);
         px = x - double(d.x);
         pz = z - double(d.z);
     }
 }
 
-float Ocean::HeightAt(double x, double z) const
+float Ocean::HeightAt(double x, double z, float4 gain) const
 {
     double px = 0.0;
     double pz = 0.0;
-    FindRest(x, z, px, pz);
-    return DisplacementAt(px, pz).y;
+    FindRest(x, z, px, pz, gain);
+    return DisplacementAt(px, pz, gain).y;
 }
 
 float3 Ocean::NormalAt(double x, double z) const

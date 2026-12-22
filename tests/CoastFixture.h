@@ -1,0 +1,53 @@
+#pragma once
+
+#include "air/renderer/shader/CoastParameters.h"
+
+// Arbitrary legacy regression data, paired with the frozen CoastReference.h expectations.
+inline air::coast::CoastParameters CoastFixture()
+{
+    return {.enabled = 1.f,
+            .seaLevel = -.85f,
+            .shoreX = 460.f,
+            .shoreZ = -320.f,
+            .shoreRadius = 60.f,
+            .radiusCos2 = 6.7f,
+            .phaseCos2 = .65f,
+            .radiusSin3 = 4.f,
+            .phaseSin3 = -.8f,
+            .radiusCos5 = 2.7f,
+            .phaseCos5 = 1.25f,
+            .radiusSin8 = 1.4f,
+            .phaseSin8 = -1.3f,
+            .radiusCos12 = .65f,
+            .phaseCos12 = .4f,
+            .waveOriginX = 0.f,
+            .waveOriginZ = 0.f,
+            .offshoreStart = 125.f,
+            .offshoreWidth = 165.f,
+            .shelterAlongStart = 414.f,
+            .shelterAlongWidth = 112.f,
+            .shelterCentreZ = 0.f,
+            .shelterHalfWidth = 94.f,
+            .shelterSideWidth = 102.f,
+            .exposureStartX = 550.f,
+            .exposureStartZ = -58.f,
+            .exposureSlope = .31f,
+            .exposureWidth = 185.f,
+            .crossingStart = 388.f,
+            .crossingWidth = 140.f,
+            .rippleWindReference = .26f,
+            .meterRadius = 210.f,
+            .meterWidth = 110.f,
+            .meterY = 0.f,
+            .strikeX = 1080.f,
+            .strikeZ = -260.f,
+            .strikeSpanX = 420.f,
+            .strikeSpanZ = 500.f,
+            .spoutX = 960.f,
+            .spoutZ = -255.f,
+            .spoutRadius = 146.f,
+            .spoutWanderX = 19.f,
+            .spoutWanderZ = 34.f,
+            .spoutFrequencyX = .026f,
+            .spoutFrequencyZ = .041f};
+}

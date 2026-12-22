@@ -35,7 +35,7 @@ namespace
 {
 
 // Rows of the inverse transpose of the upper 3x3 (cofactor matrix / determinant).
-void NormalMatrix(const float m[3][4], hlsl::float4 out[3])
+bool NormalMatrix(const float m[3][4], hlsl::float4 out[3])
 {
     const float3 r0(m[0][0], m[0][1], m[0][2]);
     const float3 r1(m[1][0], m[1][1], m[1][2]);
@@ -44,11 +44,15 @@ void NormalMatrix(const float m[3][4], hlsl::float4 out[3])
     const float3 c1 = hlsl::cross(r2, r0);
     const float3 c2 = hlsl::cross(r0, r1);
     const float det = hlsl::dot(r0, c0);
-    AIR_CHECK(std::abs(det) > 1e-12f, "instance transform is singular");
+    if (!std::isfinite(det) || std::abs(det) <= 1e-12f)
+    {
+        return false;
+    }
     const float inv = 1.0f / det;
     out[0] = {c0 * inv, 0.0f};
     out[1] = {c1 * inv, 0.0f};
     out[2] = {c2 * inv, 0.0f};
+    return true;
 }
 
 hlsl::float4 Row(const float m[3][4], int r)
@@ -64,6 +68,23 @@ void WriteBuffer(rhi::Device& device, rhi::BufferHandle buffer, const void* data
 }
 
 } // namespace
+
+bool ValidInstanceTransform(const float m[3][4])
+{
+    hlsl::float4 n[3];
+    if (!NormalMatrix(m, n))
+    {
+        return false;
+    }
+    for (size_t i = 0; i < 3; ++i)
+    {
+        if (!std::isfinite(m[i][3]) || !std::isfinite(n[i].x) || !std::isfinite(n[i].y) || !std::isfinite(n[i].z))
+        {
+            return false;
+        }
+    }
+    return true;
+}
 
 float3 TransformPoint(const float m[3][4], float3 p)
 {
@@ -133,7 +154,7 @@ gpu::InstanceData MakeInstanceData(const Instance& in, u32 vertexBuffer, u32 ind
     data.objectToWorld1 = Row(in.transform, 1);
     data.objectToWorld2 = Row(in.transform, 2);
     hlsl::float4 normal[3];
-    NormalMatrix(in.transform, normal);
+    AIR_CHECK(NormalMatrix(in.transform, normal), "instance transform is singular");
     data.normalToWorld0 = normal[0];
     data.normalToWorld1 = normal[1];
     data.normalToWorld2 = normal[2];
@@ -614,6 +635,7 @@ void Scene::Upload()
     std::vector<gpu::InstanceData> instances(mDesc.instances.size());
     std::vector<rhi::TlasInstance> tlasInstances(mDesc.instances.size());
     const Dynamics& dynamics = mDesc.dynamics;
+    const bool dynamic = dynamics.Any() || mDesc.moverCount > 0;
     mGpu.origin = mDesc.origin + mOrigin;
     for (size_t i = 0; i < mDesc.instances.size(); ++i)
     {
@@ -660,7 +682,8 @@ void Scene::Upload()
         {
             const Instance& in = mDesc.instances[i];
             bounds.push_back(TransformBounds(meshBounds[in.mesh], in.transform));
-            global.push_back(i >= dynamics.firstBall && i - dynamics.firstBall < dynamics.ballCount ? 1 : 0);
+            const bool ball = i >= dynamics.firstBall && i - dynamics.firstBall < dynamics.ballCount;
+            global.push_back(ball || mDesc.IsMover(i) ? 1 : 0);
         }
         for (const ClusterInstance& in : mDesc.clusterInstances)
         {
@@ -689,7 +712,7 @@ void Scene::Upload()
     else
     {
         // Refit between builds where the GPU builds it in frames things change (TlasRefits).
-        const bool refits = mClusterSettings.tlasRefits > 0 && (clustered || dynamics.Any() || terrain || sea);
+        const bool refits = mClusterSettings.tlasRefits > 0 && (clustered || dynamic || terrain || sea);
         mGpu.tlas = mDevice.CreateTlas(
             {.maxInstances = std::max(tlasCount, 1u), .allowUpdate = refits, .debugName = mDesc.name + ".TLAS"});
     }
@@ -710,7 +733,7 @@ void Scene::Upload()
                                                   (terrain ? 1u : 0u),
                                               &mGpu.geometryVersion, &mGpu.motionVersion);
     }
-    if (clustered || dynamics.Any() || terrain || sea)
+    if (clustered || dynamic || terrain || sea)
     {
         regular.resize(tlasInstances.size() * rhi::kTlasInstanceBytes);
         for (size_t i = 0; i < tlasInstances.size(); ++i)
@@ -774,7 +797,7 @@ void Scene::Upload()
     {
         instances.push_back(mOcean->MakeInstanceData());
     }
-    if (dynamics.Any() || mWorld || mTerrain || mOcean)
+    if (dynamic || mWorld || mTerrain || mOcean)
     {
         // The dynamics rewrite their instances' data every frame they move, a world's cells theirs as they come and go,
         // a moved render origin every instance's: no shared, immutable buffer.
@@ -828,12 +851,12 @@ void Scene::Upload()
     mDevice.Submit(rhi::QueueType::Graphics, lists);
     mDevice.DestroyBuffer(scratch); // deferred until the GPU is done with the builds
     mGpu.instances = mInstances;
-    if (dynamics.Any())
+    if (dynamic)
     {
-        mDynamics = std::make_unique<DynamicScene>(mDevice, mDesc, regular, mInstances, mGpu.tlas, mClusters.get(),
-                                                   &mGpu.motionVersion, mClusterSettings.tlasRefits);
+        mDynamics = std::make_unique<DynamicScene>(mDevice, mDesc, regular, instances, mInstances, mGpu.tlas,
+                                                   mClusters.get(), &mGpu.motionVersion, mClusterSettings.tlasRefits);
         mGpu.framePasses = mDynamics.get(); // it runs the clustered meshes' passes after its own
-        mGpu.movers = dynamics.leafCount > 0;
+        mGpu.movers = dynamics.leafCount > 0 || mDesc.moverCount > 0;
     }
     if (mTerrain)
     {
@@ -920,6 +943,27 @@ void Scene::MakeRegularInstance(size_t i, gpu::InstanceData& data, rhi::TlasInst
         data.flags |= gpu::kInstanceMoving | gpu::kInstanceHidden;
         tlas.mask = 0;
     }
+    else if (mDesc.IsMover(i))
+    {
+        // Same visibility as thrown rigid bodies: present in traced shadows, absent from static collision rays.
+        data.flags |= gpu::kInstanceMoving;
+        tlas.mask = gpu::kInstanceMaskBall;
+    }
+}
+
+bool Scene::SetMoverTransform(u32 instance, const float (&transform)[3][4])
+{
+    if (!mDesc.IsMover(instance) || !ValidInstanceTransform(transform))
+    {
+        return false;
+    }
+    auto& current = mDesc.instances[instance].transform;
+    if (std::memcmp(current, transform, sizeof(current)) != 0)
+    {
+        std::memcpy(current, transform, sizeof(current));
+        mDynamics->MarkMoversDirty();
+    }
+    return true;
 }
 
 bool Scene::FollowCamera(Camera& camera)
@@ -988,10 +1032,14 @@ void Scene::MoveOrigin(const WorldPosition& origin)
         PackTlasInstance(tlas, mDevice.GetGpuAddress(tlas.blas), descs.data() + i * rhi::kTlasInstanceBytes);
     }
     std::vector<std::pair<u32, u32>> ranges{{0u, u32(mDesc.instances.size())}};
-    if (mDynamics && mDynamics->IsSimulated())
+    if (mDynamics)
     {
         const Dynamics& d = mDesc.dynamics;
-        for (const auto& [first, count] : {std::pair{d.firstLeaf, d.leafCount}, std::pair{d.firstBall, d.ballCount}})
+        // DynamicScene writes both poses of CPU movers relative to the new origin, even on devices without simulation.
+        const bool simulated = mDynamics->IsSimulated();
+        for (const auto& [first, count] :
+             {std::pair{d.firstLeaf, simulated ? d.leafCount : 0u},
+              std::pair{d.firstBall, simulated ? d.ballCount : 0u}, std::pair{mDesc.firstMover, mDesc.moverCount}})
         {
             if (count == 0)
             {
@@ -1155,6 +1203,12 @@ TerrainStats Scene::GetTerrainStats() const
     return mTerrain ? mTerrain->GetStats() : TerrainStats{};
 }
 
+void Scene::SetCoast(const CoastalState& state)
+{
+    if (mOcean)
+        mOcean->SetCoast(state);
+}
+
 void Scene::SetOceanSettings(const OceanSettings& settings)
 {
     mOceanSettings = settings;
@@ -1195,7 +1249,19 @@ void Scene::SetMaterial(u32 index, const Material& material)
     Material changed = material;
     changed.alphaCutoff = mDesc.materials[index].alphaCutoff; // the acceleration structure holds it
     changed.foliage = mDesc.materials[index].foliage;         // as do its instances' masks
-    if ((mMicromaps && mMicromaps->Uses(index)) ||            // and its opacity micromaps its cutout
+    if (changed.emissionNits > 0.0f || changed.water)
+    {
+        for (u32 i = 0; i < mDesc.moverCount; ++i)
+        {
+            if (mDesc.instances[mDesc.firstMover + i].material == index)
+            {
+                changed.emissionNits = 0.0f;
+                changed.water = false;
+                break;
+            }
+        }
+    }
+    if ((mMicromaps && mMicromaps->Uses(index)) || // and its opacity micromaps its cutout
         (mClusterMicromaps && mClusterMicromaps->Uses(index)))
     {
         changed.textures = mDesc.materials[index].textures;

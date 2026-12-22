@@ -149,7 +149,7 @@ void OceanSurfacePoint(OceanSurfaceConstants s, OceanShallowConstants shallow, f
     float4 vertical;
     float4 horizontal;
     float surf;
-    OceanShallowFactors(shallow, s.cascades, depth, known, vertical, horizontal, surf);
+    OceanLocalFactors(shallow, s.cascades, x, z, depth, known, vertical, horizontal, surf);
     float4 d;
     float4 g;
     OceanSurfaceFields(s, vertical, horizontal, x, z, level, d, g);

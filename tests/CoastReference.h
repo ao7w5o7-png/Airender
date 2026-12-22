@@ -1,0 +1,204 @@
+// Frozen pre-parameterization surface reference. Used only by Ocean_CoastParametersMatchTheReference.
+// Its coordinates are arbitrary regression data paired with CoastFixture.h.
+#pragma once
+
+// Metres in absolute world space. This is evaluated after FFT displacement on
+// the GPU and after inversion of the same displacement by the buoyancy probes.
+#ifdef __cplusplus
+#include <cmath>
+namespace air::coast_reference
+{
+using std::atan2;
+using std::cos;
+using std::sin;
+using std::sqrt;
+#define AIR_COAST inline
+#else
+#define AIR_COAST
+#endif
+
+AIR_COAST float CoastRamp(float x)
+{
+    float t = x < 0.f ? 0.f : (x > 1.f ? 1.f : x);
+    return t * t * (3.f - 2.f * t);
+}
+
+AIR_COAST float CoastRadius(float a)
+{
+    return 60.f + 6.7f * cos(2.f * a + .65f) + 4.f * sin(3.f * a - .8f) + 2.7f * cos(5.f * a + 1.25f) +
+           1.4f * sin(8.f * a - 1.3f) + .65f * cos(12.f * a + .4f);
+}
+
+AIR_COAST float CoastInland(float x, float z)
+{
+    float dx = x - 460.f, dz = z + 320.f;
+    float r = sqrt(dx * dx + dz * dz);
+    return (r < 1.f ? 60.f : CoastRadius(atan2(dz, dx))) - r;
+}
+
+// Sand ridges deflect the waterline and leave small channels behind the
+// retreating sheet. Shared by the actual ground mesh and the wetting pass.
+AIR_COAST float CoastStrand(float x, float z, float d)
+{
+    x -= 460.f;
+    z += 320.f;
+    float bar = .034f * sin(.63f * x + .30f * z + .82f * sin(.68f * z)) + .023f * sin(.24f * x - .95f * z);
+    // A shallow trough under the breaking line keeps the bed covered
+    // between wave groups. Leave the last two metres and run-up intact.
+    float trough = .16f * CoastRamp((-d - 2.f) / 3.f) * CoastRamp((d + 18.f) / 8.f);
+    return .073f * d + .012f * sin(.97f * x + .31f * z) * cos(.53f * z) +
+           bar * CoastRamp((d + 4.f) / 4.f) * CoastRamp((11.f - d) / 4.f) - trough;
+}
+
+struct CoastBreaker
+{
+    float phase;
+    float strength;
+};
+
+// Sampling the contour only for the envelope keeps a wave group on one
+// stretch of beach. Its carrier always uses the full cross-shore distance,
+// including the last metres where the crest collapses into a sheet.
+AIR_COAST CoastBreaker CoastFront(float x, float z, float d, float t, float wind)
+{
+    float dx = x - 460.f, dz = z + 320.f;
+    float r = sqrt(dx * dx + dz * dz);
+    float inv = 1.f / (r > 1.f ? r : 1.f);
+    float exposure = CoastRamp(.46f + .65f * (.94f * dx - .34f * dz) * inv);
+    float sx = dx * ((r + d) * inv), sz = dz * ((r + d) * inv);
+
+    // Groups travel in with the wave train. Their centres wander locally
+    // instead of sweeping around the perimeter as time increases.
+    float age = t - .29f * (d < -2.f ? d + 2.f : 0.f);
+    float a = sin(.19f * sz + .12f * sx + 1.25f * sin(.39f * age + .056f * sx));
+    float b = cos(.32f * sx - .34f * sz + 1.17f * sin(.53f * age + .034f * sz));
+    float group = CoastRamp(.54f + .42f * a + .31f * b + .15f * sin(.12f * sz - .21f * age));
+    // A small delay at promontories breaks up the line of arrival without a
+    // persistent alongshore phase gradient.
+    float bend = 1.17f * sin(.043f * sz + .027f * sx) + .32f * sin(.119f * sz - .073f * sx);
+    CoastBreaker front;
+    front.strength = (.24f + .76f * group) * (.32f + .22f * wind + (.68f - .22f * wind) * exposure);
+    // Two beats carried with the incident sets change the interval between
+    // crests. The bounded delay stops advancing with depth at the beach toe.
+    float delay = .48f * sin(.34f * age + .64f * bend) + .29f * sin(.57f * age - .35f * bend);
+    front.phase = .58f * d - 1.44f * t + bend + .14f * a + delay;
+    return front;
+}
+
+AIR_COAST float CoastBore(CoastBreaker front, float d, float wind)
+{
+    // From four metres out, the wave breaks and feeds a connected swash.
+    // Smoothly limit the phase delay of the water level at the beach toe.
+    // Continuing a full sinusoid up the sand would leave detached crests.
+    float x = d + 4.f;
+    float loss = x <= 0.f ? 0.f : (x < 4.f ? .125f * x * x : x - 2.f);
+    float phase = front.phase - .58f * loss;
+    // A stronger shoaling wave has a narrower crest and a steeper front.
+    float steep = front.strength * CoastRamp((d + 20.f) / 13.f);
+    float crest = cos(phase) + (.16f + .14f * steep) * cos(2.f * phase + .43f + .25f * steep);
+    if (crest < 0.f)
+        crest *= 1.f - .72f * CoastRamp((d + 6.f) / 4.f);
+    float water = (.41f + .40f * wind * wind) * front.strength * crest;
+    // Leave a low, advancing ripple in the thin sheet. Its slope is much
+    // smaller than the beach grade, even during the backwash.
+    float sheet = CoastRamp((d + 3.f) / 3.f);
+    return water * (1.f - .28f * CoastRamp((d + 2.f) / 9.f)) + .018f * sheet * front.strength * cos(front.phase);
+}
+
+// Along-axis and lateral ramps reduce shelter as wind strength increases.
+AIR_COAST float CoastOffshore(float x, float z, float wind)
+{
+    float along = CoastRamp((x - 414.f) / 112.f);
+    float side = CoastRamp(((z < 0.f ? -z : z) - 94.f) / 102.f);
+    float gale = CoastRamp((wind - .39f) / .56f);
+    return CoastRamp((x - 125.f) / 165.f) * (1.f - (1.f - along) * (1.f - side) * (1.f - gale));
+}
+
+// Vessel probes use the full field. A distant mesh cannot represent the
+// shorter waves, but the corresponding reflection can still resolve them.
+AIR_COAST float CoastHeightFiltered(float x, float z, float t, float wind, float footprint)
+{
+    float offshore = CoastOffshore(x, z, wind);
+    if (offshore <= 0.f)
+        return 0.f;
+    float energy = wind * wind;
+    // The incoming short-wave component has limited fetch in the sheltered region.
+    // Preserve long, low swell while oblique exposure and stronger wind
+    // build the shorter waves and crossing swell.
+    float exposed = CoastRamp((.31f * (x - 550.f) - z - 58.f) / 185.f);
+    float fetch = exposed + (1.f - exposed) * CoastRamp((wind - .39f) / .56f);
+    // Nearby wave vectors interfere to form travelling groups in each train.
+    // All frequencies follow sqrt(g * |k|) in deep water.
+    float swell = .64f * sin(-.135f * x + .061f * z - 1.205f * t) +
+                  .28f * sin(-.093f * x + .084f * z - 1.109f * t + .7f) +
+                  .18f * cos(-.192f * x + .023f * z - 1.377f * t);
+    float crossSea = .35f * sin(-.165f * x - .194f * z - 1.58f * t) + .23f * cos(-.125f * x - .255f * z - 1.669f * t);
+    float shortSea = .19f * cos(.138f * x - .455f * z - 2.16f * t) + .14f * sin(.009f * x - .41f * z - 2.006f * t);
+    // A second swell crosses the existing train in the exposed region.
+    // Let adjacent wave numbers beat against each other. Their group
+    // velocity is lower than the speed of individual passing crests.
+    float open = exposed * CoastRamp((x - 388.f) / 140.f);
+    float group = .5f + .5f * cos(-.058f * x + .022f * z - .196f * t + 1.33f);
+    float crossing =
+        .37f * cos(-.094f * x - .049f * z - 1.020f * t + 1.63f) + .22f * sin(-.115f * x - .019f * z - 1.069f * t);
+    float wave = swell + crossSea + shortSea + open * (crossing + .44f * (group - .5f) * crossSea);
+    // Lift converging crests and widen troughs without raising mean sea level.
+    // The expected square is half the sum of squared component amplitudes.
+    float variance = .37575f + .09265f * open * open;
+    float shaped = wave + fetch * (.13f + .06f * wind + .055f * open) * (wave * wave - variance);
+    float outer = (.048f + .63f * energy + fetch * (.13f + .18f * wind - .24f * energy)) * shaped;
+    float chop = fetch * (1.f - CoastRamp((footprint - 1.4f) / 5.6f));
+    if (chop > 0.f)
+    {
+        // Short wind waves grow on the exposed crests and fade in the troughs.
+        float ripples = .70f * sin(-.69f * x + .32f * z - 2.73f * t) + .40f * sin(-.49f * x - .75f * z - 2.96f * t) +
+                        .30f * cos(-.93f * x - .11f * z - 3.03f * t) + .20f * cos(-1.25f * x + .39f * z - 3.58f * t);
+        outer += (.050f + .074f * wind) * chop * (.92f + .38f * wave) * ripples;
+        // Shorter, steeper sets arrive in patches, then weaken on the
+        // back of a swell. Filter these before the coarser wind waves.
+        float fine = open * (1.f - CoastRamp((footprint - .32f) / 1.06f));
+        if (fine > 0.f)
+        {
+            float facets = .61f * cos(-1.64f * x + .72f * z - 4.192f * t) +
+                           .47f * sin(-2.11f * x - .33f * z - 4.577f * t + 2.11f) +
+                           .33f * sin(-1.59f * x + 2.03f * z - 5.030f * t) +
+                           .24f * cos(-3.47f * x + .28f * z - 5.844f * t + .57f);
+            float packet = (.34f + 1.12f * group) * (.46f + .70f * CoastRamp(.5f + .56f * wave));
+            outer += fine * (.018f + .037f * wind) * packet * facets;
+        }
+    }
+    float dx = x - 460.f, dz = z + 320.f;
+    if (dx * dx + dz * dz < 110.f * 110.f)
+    {
+        float d = CoastInland(x, z);
+        float blend = CoastRamp((d + 31.f) / 24.f);
+        float wash = CoastRamp((d + 8.f) / 6.f);
+        float breaker = CoastBore(CoastFront(x, z, d, t, wind), d, wind);
+        float level = outer * (1.f - .70f * blend - .30f * wash) + blend * breaker;
+        if (wind > .34f && d < -1.f && level < 0.f)
+        {
+            // Reserve water above the strand's ridges when storm troughs
+            // coincide. Compress just the last quarter of the available
+            // column, with matching slope at the transition. The fade at
+            // the beach leaves the swash free to run back down the sand.
+            float column = -.065f * d + .09f * CoastRamp((-d - 2.f) / 3.f) - .04f;
+            float excess = -level - .75f * column;
+            if (excess > 0.f)
+            {
+                float weight = blend * CoastRamp((-d - 1.f) / 2.f) * CoastRamp((wind - .34f) / .32f);
+                level += weight * excess * excess / (.25f * column + excess);
+            }
+        }
+        return level * CoastRamp((11.f - d) / 7.f);
+    }
+    return outer * offshore;
+}
+
+AIR_COAST float CoastHeight(float x, float z, float t, float wind)
+{
+    return CoastHeightFiltered(x, z, t, wind, 0.f);
+}
+#undef AIR_COAST
+#ifdef __cplusplus
+} // namespace air::coast_reference
+#endif

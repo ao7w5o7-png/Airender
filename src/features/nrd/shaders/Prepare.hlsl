@@ -28,7 +28,9 @@ void Main(uint3 id : SV_DispatchThreadID)
 
     float viewZ = viewDepth[id.xy];
     float4 nr = normalRoughness[id.xy];
-    if (!(viewZ < g.denoisingRange) || dot(nr.xyz, nr.xyz) == 0.0f)
+    // Mirror ocean (-3) is restored from an independent current-frame layer after reconstruction.
+    float4 guide = diffuseAlbedo[id.xy];
+    if (!(viewZ < g.denoisingRange) || dot(nr.xyz, nr.xyz) == 0.0f || guide.a < -2.5f)
     {
         inDiffuse[id.xy] = float4(0.0f, 0.0f, 0.0f, 0.0f);
         inSpecular[id.xy] = float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -37,7 +39,7 @@ void Main(uint3 id : SV_DispatchThreadID)
     }
     float4 d = diffuseSignal[id.xy];
     float4 s = specularSignal[id.xy];
-    float3 diffuse = d.rgb / max(diffuseAlbedo[id.xy].rgb, kNrdAlbedoFloor);
+    float3 diffuse = d.rgb / max(guide.rgb, kNrdAlbedoFloor);
     float3 specular = s.rgb / max(specularAlbedo[id.xy].rgb, kNrdAlbedoFloor);
     float roughness = saturate(nr.w);
     if (g.denoiser == kNrdReblur)
@@ -53,5 +55,8 @@ void Main(uint3 id : SV_DispatchThreadID)
         inDiffuse[id.xy] = RELAX_FrontEnd_PackRadianceAndHitDist(diffuse, d.a, true);
         inSpecular[id.xy] = RELAX_FrontEnd_PackRadianceAndHitDist(specular, s.a, true);
     }
-    inNormalRoughness[id.xy] = NRD_FrontEnd_PackNormalAndRoughness(normalize(nr.xyz), roughness, 0.0f);
+    // The sea resolves its own radiance. Its raw lobes can have very small albedos
+    // and must not be remodulated by the much brighter sand across a breaking wave.
+    float material = NrdMaterial(guide.a);
+    inNormalRoughness[id.xy] = NRD_FrontEnd_PackNormalAndRoughness(normalize(nr.xyz), roughness, material);
 }

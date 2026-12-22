@@ -137,11 +137,12 @@ public:
 
     // The surface point resting at world (x, z): its displacement (every cascade's points at full resolution,
     // bilinear, the tiles' phases from the doubles reduced per tile), its slopes and its Jacobian's terms.
-    hlsl::float3 DisplacementAt(double x, double z) const;
+    // A basin scales horizontal and vertical displacement by the same per-band gain.
+    hlsl::float3 DisplacementAt(double x, double z, hlsl::float4 gain = hlsl::float4(1.0f)) const;
     void DerivativesAt(double x, double z, float& hx, float& hz, float& jxx, float& jzz, float& jxz) const;
     // The surface's height above the mean level over world (x, z) (at the point whose displacement carries it
     // there), and its unit normal there.
-    float HeightAt(double x, double z) const;
+    float HeightAt(double x, double z, hlsl::float4 gain = hlsl::float4(1.0f)) const;
     hlsl::float3 NormalAt(double x, double z) const;
 
     // The inverse FFT of one complex signal of `resolution` points in place, as OceanFft.hlsl computes it: bit-reversed
@@ -158,7 +159,7 @@ private:
     const hlsl::float4* Field(const std::vector<hlsl::float4>& field, u32 cascade, u32 mip) const;
     void MakeMips(std::vector<hlsl::float4>& field, bool half);
     hlsl::float4 Bilinear(const std::vector<hlsl::float4>& field, u32 cascade, double x, double z) const;
-    void FindRest(double x, double z, double& px, double& pz) const;
+    void FindRest(double x, double z, double& px, double& pz, hlsl::float4 gain = hlsl::float4(1.0f)) const;
 
     OceanSpectrum mSpectrum;
     OceanCascades mCascades;
@@ -210,7 +211,7 @@ struct OceanCheckResult
     u32 waterPoints = 0;       // where the sea answered them
     bool passed = false;
 };
-OceanCheckResult CheckOcean(rhi::Device& device, TaskSystem& tasks, const std::filesystem::path& shaderRoot,
-                            u32 frames);
+OceanCheckResult CheckOcean(rhi::Device& device, TaskSystem& tasks, const std::filesystem::path& shaderRoot, u32 frames,
+                            bool shelter = false);
 
 } // namespace air::renderer

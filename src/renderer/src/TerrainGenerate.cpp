@@ -501,6 +501,15 @@ std::shared_ptr<const Terrain> Generate(const ProceduralTerrain& desc)
     terrainDesc.originZ = world(z0);
     terrainDesc.heightBase = 0.0f;
     terrainDesc.heightStep = 1.0f / 32.0f;
+    // At a 4% grade a single 1/32 m step terraces almost 80 cm of beach.
+    // Center the fine band on the sea in world coordinates, also for windows.
+    if (desc.coast.enabled)
+    {
+        const float start =
+            std::floor(desc.coast.seaLevel / terrainDesc.heightStep + 0.5f) - float(gpu::kTerrainFineRange / 2u);
+        if (start >= 0.0f && start <= float(gpu::kTerrainCoarseStart - gpu::kTerrainFineRange))
+            terrainDesc.heightFocus = u32(start) + 1u;
+    }
     float cubic[kStrideB][4];
     for (i32 t = 0; t < kStrideB; ++t)
     {
@@ -576,7 +585,8 @@ std::shared_ptr<const Terrain> Generate(const ProceduralTerrain& desc)
                         CoastMix(CoastMix(c0[cx], c0[cx + 1], ux), CoastMix(c1[cx], c1[cx + 1], ux), uz);
                     h = CoastHeight(desc.coast, place, h);
                 }
-                const float value = std::floor((h - terrainDesc.heightBase) * inverseStep + 0.5f);
+                const float value = std::floor(
+                    gpu::TerrainHeightCode((h - terrainDesc.heightBase) * inverseStep, terrainDesc.heightFocus) + 0.5f);
                 line[i] = u16(std::clamp(value, 0.0f, 65535.0f));
             }
         },

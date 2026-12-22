@@ -6,6 +6,7 @@
 #include "air/renderer/shader/HlslCompat.h"
 
 #include "../shaders/HybridIndirectShared.h"
+#include "../shaders/PathTracerShared.h"
 
 #include <algorithm>
 #include <cmath>
@@ -17,6 +18,14 @@ using namespace airtest;
 
 namespace
 {
+
+namespace motion
+{
+using namespace air::hlsl;
+using air::pt::gpu::CameraData;
+#include "../shaders/Camera.hlsli"
+#include "../shaders/IndirectMotion.hlsli"
+} // namespace motion
 
 // The world radiance cache's keys as the passes make them (WorldCacheKey.hlsli).
 namespace cache
@@ -112,6 +121,35 @@ char Reservoirs(const std::string& graph, std::string_view pass, std::string_vie
 }
 
 } // namespace
+
+TEST(HybridIndirect_ReprojectsMovingReceiversInThePreviousView)
+{
+    using namespace motion;
+    const float2 size(1286.0f, 724.0f);
+    const CameraData previous{{12, 3, -9, 0.5f}, {0, 0, 1, size.x / size.y}, {1, 0, 0, 0}, {0, 1, 0, 0}};
+
+    // The camera and hull have both travelled three metres. Testing the current point
+    // against the old camera would reject the correct nine-metre reservoir as twelve.
+    const float2 centre = size * 0.5f;
+    const float4 hull = IndirectPreviousPoint(previous, size, centre, 9, float4(0, 0, 0, 1));
+    EXPECT(std::abs(hull.w - 9.0f) < 1e-5f);
+    EXPECT(length(Xyz(hull) - float3(12, 3, 0)) < 1e-5f);
+
+    // An off-axis sample moved across the image and changed depth. Its previous ray
+    // distance is longer than its previous view depth. Use a non-centred jitter.
+    const float2 samplePixel = float2(780.5f, 274.5f) + float2(-0.3125f, 0.25f);
+    const float3 oldPoint(16, 4, -1);
+    const float2 xy = CameraProject(previous, oldPoint, 1.0f, size) - samplePixel;
+    for (const float currentZ : {6.0f, 11.0f})
+    {
+        const float4 guide(xy.x, xy.y, 8.0f - currentZ, 1);
+        const float4 prior = IndirectPreviousPoint(previous, size, samplePixel, currentZ, guide);
+        EXPECT(length(Xyz(prior) - oldPoint) < 1e-5f);
+        EXPECT(std::abs(prior.w - 9.0f) < 1e-5f);
+    }
+    EXPECT(IndirectPreviousPoint(previous, size, centre, 8, float4(0, 0, -8, 1)).w == 0.0f);
+    EXPECT(IndirectPreviousPoint(previous, size, centre, 8, float4(0, 0, -9, 1)).w == 0.0f);
+}
 
 // In real time the kernel computes the first surface's direct light alone (no ReSTIR GI, no paths beyond the first
 // surface's BSDF sample), and the passes add the GI (a ray per pixel), the reflections, the cache's update and the

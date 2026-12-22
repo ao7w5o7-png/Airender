@@ -37,7 +37,7 @@ struct SurfaceTwin
     // NOLINTBEGIN(readability-identifier-naming)
     const Ocean* ocean = nullptr;
     const float* const* depthTexels = nullptr;
-    const OceanMorph* morph = nullptr;
+    const OceanMorph* ranges = nullptr;
     float4 OceanTexel(uint field, uint cascade, uint mip, uint x, uint z) const
     {
         const float4* texels = field == 0u ? ocean->Displacement(cascade, mip) : ocean->Derivatives(cascade, mip);
@@ -47,15 +47,16 @@ struct SurfaceTwin
     {
         return depthTexels[level][size_t(z) * kOceanDepthResolution + x];
     }
-    float3 OceanMorphCamera() const { return morph->camera; }
-    float2 OceanMorphRange(uint level) const { return level < morph->levels ? morph->range[level] : float2(0.0f); }
+    float3 OceanMorphCamera() const { return ranges->camera; }
+    float2 OceanMorphRange(uint level) const { return level < ranges->levels ? ranges->range[level] : float2(0.0f); }
 #include "air/renderer/shader/OceanSurface.hlsli"
     // NOLINTEND(readability-identifier-naming)
 };
 
 } // namespace
 
-OceanSurface::OceanSurface(const Ocean& ocean, float spacing0, float seaLevel) : mSpacing0(spacing0)
+OceanSurface::OceanSurface(const Ocean& ocean, float spacing0, float seaLevel, OceanBasin basin)
+    : mSpacing0(spacing0), mBasin(basin)
 {
     int exponent = 0;
     AIR_CHECK(spacing0 > 0.0f && std::frexp(spacing0, &exponent) == 0.5f, "the sea's spacing {} is no power of two",
@@ -126,12 +127,13 @@ OceanSurface::OceanSurface(const Ocean& ocean, float spacing0, float seaLevel) :
             break;
         }
     }
-    mConstants.flatLevel = flat;
+    mSpectrumFlat = flat;
     for (u32 l = 0; l <= kLevels; ++l)
     {
         const double missed = l >= flat ? shown[0] : shown[0] - shown[l];
-        mLevelError[l] = float(kErrorScale * std::sqrt(std::max(missed, 0.0)));
+        mSpectrumError[l] = float(kErrorScale * std::sqrt(std::max(missed, 0.0)));
     }
+    SetWakeDetail(0.f);
     mRms = std::sqrt(total);
     mReach = float(kSigma * mRms);
     mCutReach = float(kCutSigma * mRms);
@@ -151,9 +153,29 @@ OceanSurface::OceanSurface(const Ocean& ocean, float spacing0, float seaLevel) :
     SetAnchor(0.0, 0.0);
 }
 
+void OceanSurface::SetWakeDetail(float weight)
+{
+    mConstants.flatLevel = mSpectrumFlat;
+    mLevelError = mSpectrumError;
+    if (weight <= 0.f)
+        return;
+    // The local solver is absent from the FFT's variance. Estimate the lost
+    // displacement from a 16% face slope and cap its LOD influence at 4 cm.
+    // Keep the same monotone error for traversal and the parent morph.
+    for (u32 l = 1; l <= kLevels; ++l)
+    {
+        const float missed = std::min(0.04f, 0.16f * (Spacing(l) - Spacing(0)));
+        mLevelError[l] = std::max(mLevelError[l], missed * weight);
+    }
+    // OceanVertices reads the wake only below a pitch of 1.25 m.
+    while (mConstants.flatLevel < kLevels && Spacing(mConstants.flatLevel) < 1.25f)
+        ++mConstants.flatLevel;
+}
+
 void OceanSurface::SetDepthMap(const OceanShallowConstants& shallow, const float* level0, const float* level1)
 {
     mShallow = shallow;
+    mShallow.shelter = mBasin.Relative(mAnchorX, mAnchorZ);
     mDepthTexels[0] = level0;
     mDepthTexels[1] = level1;
     if (!level0 || !level1)
@@ -203,6 +225,7 @@ void OceanSurface::SetAnchor(double x, double z)
 {
     mAnchorX = x;
     mAnchorZ = z;
+    mShallow.shelter = mBasin.Relative(x, z);
     float offsetX[kOceanMaxCascades] = {};
     float offsetZ[kOceanMaxCascades] = {};
     for (u32 c = 0; c < mConstants.cascades; ++c)
@@ -297,7 +320,7 @@ void OceanSurface::MakeVertices(const Ocean& ocean, const OceanVertexJob& job, f
     SurfaceTwin twin;
     twin.ocean = &ocean;
     twin.depthTexels = mDepthTexels;
-    twin.morph = morph ? morph : &none;
+    twin.ranges = morph ? morph : &none;
     const float spacing = Spacing(job.level);
     for (u32 v = 0; v < kTerrainNodeVertices; ++v)
     {

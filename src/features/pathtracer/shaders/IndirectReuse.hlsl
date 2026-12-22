@@ -47,6 +47,7 @@
 #define AIR_PT_INDIRECT_CONSTANTS_DECLARED 1
 
 #include "IndirectCommon.hlsli"
+#include "IndirectMotion.hlsli"
 #include "IndirectReuse.hlsli"
 #include "air/renderer/shader/ScreenMarch.hlsli"
 
@@ -180,10 +181,21 @@ IndirectSample PreviousSample(FrameData f, IndirectFrame q, uint2 pixel, Receive
     }
     float2 size = float2(f.width, f.height);
     float2 previous;
+    float expected = length(r.position - f.previousCamera.position.xyz);
     if (g.motionVectors != kInvalidIndex)
     {
-        Texture2D<float2> motion = ResourceDescriptorHeap[g.motionVectors];
-        previous = float2(pixel) + 0.5f + motion.Load(int3(pixel, 0));
+        float4 guide = IndirectMotionGuide(g.motionVectors, pixel, f.motionDepth);
+        previous = float2(pixel) + 0.5f + guide.xy;
+        if (guide.w > 0.0f)
+        {
+            // A tracked subject can stay at the same distance while the camera travels.
+            float z = dot(r.position - f.camera.position.xyz, f.camera.forward.xyz);
+            expected = IndirectPreviousPoint(f.previousCamera, size, float2(pixel) + 0.5f + f.jitter, z, guide).w;
+            if (!(expected > 0.0f))
+            {
+                return none;
+            }
+        }
     }
     else
     {
@@ -194,7 +206,6 @@ IndirectSample PreviousSample(FrameData f, IndirectFrame q, uint2 pixel, Receive
     {
         centre = int2(floor(previous * 0.5f));
     }
-    float expected = length(r.position - f.previousCamera.position.xyz);
     StructuredBuffer<IndirectHistory> reservoirs = ResourceDescriptorHeap[g.previous];
     int2 last = int2(q.traceWidth, q.traceHeight) - 1;
     for (uint i = 0u; i < 9u; ++i)

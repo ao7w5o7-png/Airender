@@ -24,7 +24,8 @@ using hlsl::float3;
 using hlsl::float4;
 using rhi::Access;
 
-OceanCheckResult CheckOcean(rhi::Device& device, TaskSystem& tasks, const std::filesystem::path& shaderRoot, u32 frames)
+OceanCheckResult CheckOcean(rhi::Device& device, TaskSystem& tasks, const std::filesystem::path& shaderRoot, u32 frames,
+                            bool shelter)
 {
     OceanCheckResult result;
     if (device.GetBackend() == rhi::Backend::Null)
@@ -39,6 +40,10 @@ OceanCheckResult CheckOcean(rhi::Device& device, TaskSystem& tasks, const std::f
     }
     std::optional<SceneDesc> desc = MakeBuiltinScene("ocean");
     AIR_CHECK(desc.has_value(), "no ocean scene");
+    // A rotated basin crosses part of the 8 x 8 sample grid, including its edge
+    // and open water. The sea and the camera retain separate render origins.
+    if (shelter)
+        desc->sea.basin = {desc->camera.position.x + 7.0f, desc->camera.position.z - 8.0f, 0.015f, 0.020f};
     u64 geometryVersion = 0;
     u64 motionVersion = 0;
     OceanScene ocean(device, *desc, {}, {}, 0, &geometryVersion, &motionVersion);
@@ -107,7 +112,9 @@ OceanCheckResult CheckOcean(rhi::Device& device, TaskSystem& tasks, const std::f
     {
         rdg::RenderGraph graph(device);
         Blackboard blackboard;
-        const GpuScene scene{};
+        // The sea reads the scene's wake settings even in this standalone pass.
+        // Use the same description as OceanScene so the foam matches the CPU twin.
+        const GpuScene scene{.desc = &*desc};
         FrameContext context{.device = device,
                              .tasks = tasks,
                              .graph = graph,
@@ -193,9 +200,9 @@ OceanCheckResult CheckOcean(rhi::Device& device, TaskSystem& tasks, const std::f
     // The bodies' surface against the twin's at the same places of the sea: a point's GPU coordinates less the sea's
     // translation, from the anchor (DynamicsWater samples the waves over 5 cm, the twin at full resolution).
     {
-        const std::vector<u8> read = ReadbackBuffer(device, waterOutput, Access::SRVCompute);
-        AIR_CHECK(read.size() >= sizeof(points), "the sea's check read {} bytes", read.size());
-        const float4* gpu = reinterpret_cast<const float4*>(read.data());
+        const std::vector<u8> samples = ReadbackBuffer(device, waterOutput, Access::SRVCompute);
+        AIR_CHECK(samples.size() >= sizeof(points), "the sea's check read {} bytes", samples.size());
+        const float4* gpu = reinterpret_cast<const float4*>(samples.data());
         const float3 t = ocean.LastTranslation();
         const OceanSurface& surface = ocean.Surface();
         for (u32 i = 0; i < kWaterPoints; ++i)
@@ -206,7 +213,13 @@ OceanCheckResult CheckOcean(rhi::Device& device, TaskSystem& tasks, const std::f
             }
             const double x = surface.AnchorX() + double(points[i].x - t.x);
             const double z = surface.AnchorZ() + double(points[i].z - t.z);
-            const float expected = surface.SeaLevel() + t.y + twin.HeightAt(x, z);
+            // Resolve the reference in scene space without borrowing the GPU header or its anchor.
+            ::air::gpu::OceanShallowConstants waterColumn{};
+            waterColumn.shelter = desc->sea.basin.Relative(x, z);
+            float4 gain, horizontal;
+            float surf;
+            ::air::gpu::OceanLocalFactors(waterColumn, cascades, 0, 0, 0, 0, gain, horizontal, surf);
+            const float expected = surface.SeaLevel() + t.y + twin.HeightAt(x, z, gain);
             result.waterError =
                 std::max(result.waterError, std::isfinite(gpu[i].x) ? std::abs(gpu[i].x - expected) : 1e30f);
             ++result.waterPoints;

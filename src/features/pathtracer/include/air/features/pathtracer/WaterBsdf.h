@@ -24,6 +24,8 @@ BsdfDraw SampleWater(const WaterBsdf& water, const Direction& wo, float uLobe, f
 // camera sees (Water.hlsli SampleWaterSide), and the pdf of that drawing wi.
 BsdfDraw SampleWaterSide(const WaterBsdf& water, const Direction& wo, float uLobe, float u0, float u1, bool sameSide);
 float WaterSidePdf(const WaterBsdf& water, const Direction& wo, const Direction& wi, bool sameSide);
+// The real-time mirror branch seen from above. A valid sample of zero pdf is the discrete reflection.
+BsdfDraw SampleWaterMirror(const WaterBsdf& water, const Direction& wo, float uLobe, float u0, float u1);
 
 // A free flight through water of these coefficients (1/m) along a segment of length tMax (1e30: without end), drawn
 // with u: where it scatters (scattered) or that it passes, and what it multiplies the path's throughput by.

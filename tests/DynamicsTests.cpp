@@ -693,6 +693,112 @@ TEST(Dynamics_BallFloatsAtItsBuoyancyDepthAndDriftsWithTheWater)
     EXPECT(std::abs(s.velocity.y) < 0.01f);
 }
 
+TEST(Dynamics_BallImmersionFollowsTheWavesTangentPlane)
+{
+    World world = Sea(float3(0.f));
+    dynamics_cpu::gWorld = &world;
+    auto dropped = [&](float y, float3 up)
+    {
+        world.water = [up](float3, float, float& surface, float3& velocity, float3& normal)
+        {
+            surface = 0.f;
+            velocity = float3(0.f);
+            normal = up;
+            return true;
+        };
+        BallState ball{};
+        ball.position = float3(0.f, y, 0.f);
+        ball.radius = 0.10f;
+        ball.orientation = float4(0.f, 0.f, 0.f, 1.f);
+        dynamics_cpu::BallSubstep(ball, 0.45f, renderer::MakeWindData({}, {}), 0.f, 1.f / 240.f);
+        return ball;
+    };
+    // At 11 cm the bottom clears a horizontal surface. On a slope the plane is only 8.8 cm away.
+    const float3 vertical(0.f, 1.f, 0.f);
+    const auto dry = dropped(0.11f, vertical);
+    const auto slope = dropped(0.11f, float3(0.6f, 0.8f, 0.f));
+    const auto sameCap = dropped(0.088f, vertical);
+    const auto folded = dropped(0.3f, float3(1.f, 0.f, 0.f));
+    dynamics_cpu::gWorld = nullptr;
+    EXPECT((dry.flags & kBodyAfloat) == 0u && (folded.flags & kBodyAfloat) == 0u);
+    EXPECT((slope.flags & kBodyAfloat) != 0u && slope.velocity.y > dry.velocity.y);
+    EXPECT(std::abs(slope.velocity.y - sameCap.velocity.y) < 1e-6f);
+}
+
+TEST(Dynamics_ReturningWaterLiftsAStrandedLeafInStillAir)
+{
+    LeafRun run;
+    run.shapes = LeafShapes();
+    run.world = Floor(8.f);
+    u32 queries = 0;
+    bool wet = true;
+    run.world.water = [&](float3 p, float, float& surface, float3& flow, float3& normal)
+    {
+        ++queries;
+        surface = 0.15f;
+        flow = float3(0.3f, 0.f, 0.f);
+        normal = float3(0.f, 1.f, 0.f);
+        return wet && p.z < 0.f;
+    };
+    for (float z : {-1.f, 1.f})
+    {
+        LeafState s = LeafAt(float3(0.f, 1.f, z), 0.f, 0);
+        s.flags |= kLeafPlace;
+        run.leaves.push_back(s);
+    }
+    run.Step(1);
+    EXPECT((run.leaves[0].flags & kBodyAfloat) != 0u);
+    wet = false;
+    run.Step(180);
+    for (const auto& s : run.leaves)
+        EXPECT((s.flags & (kBodyAsleep | kBodyContact | kBodyAfloat | kBodyLost)) == (kBodyAsleep | kBodyContact));
+    const float x = run.leaves[0].position.x;
+    const float3 dry = run.leaves[1].position;
+    wet = true;
+    queries = 0;
+    run.Step(1);
+    EXPECT(queries == run.substeps + 1u); // One per wet substep and one for the dry sleeper.
+    run.Step(29);
+    const auto& leaf = run.leaves[0];
+    EXPECT((leaf.flags & (kBodyAsleep | kBodyContact | kBodyAfloat | kBodyLost)) == kBodyAfloat);
+    EXPECT(leaf.position.y >= 0.15f && leaf.position.x > x + 0.05f && leaf.velocity.x > 0.1f);
+    EXPECT((run.leaves[1].flags & kBodyAsleep) != 0u && run.leaves[1].position == dry);
+}
+
+TEST(Dynamics_ReturningWaterWakesAGroundedBall)
+{
+    World world = Floor(8.f);
+    dynamics_cpu::gWorld = &world;
+    BallState s{};
+    s.radius = 0.11f;
+    s.position = float3(0.f, s.radius, 0.f);
+    s.orientation = float4(0.f, 0.f, 0.f, 1.f);
+    const WindData calm = renderer::MakeWindData({}, {});
+    auto step = [&] { dynamics_cpu::BallFrameStep(s, 0.45f, calm, 4, 1.f / 240.f, -10.f); };
+    s.flags = kBodyAsleep | kBodyContact;
+    s.still = dynamics_cpu::kBallSleepSeconds;
+    u32 queries = 0;
+    float level = -1.f;
+    world.water = [&](float3, float, float& surface, float3& flow, float3& normal)
+    {
+        ++queries;
+        surface = level;
+        flow = float3(0.3f, 0.f, 0.f);
+        normal = float3(0.f, 1.f, 0.f);
+        return true;
+    };
+    step();
+    EXPECT((s.flags & kBodyAsleep) != 0u);
+    EXPECT(queries == 1u);
+    queries = 0;
+    level = 0.20f;
+    step();
+    EXPECT(queries == 4u); // The wake check is the first substep's query.
+    EXPECT((s.flags & (kBodyAsleep | kBodyLost | kBodyAfloat)) == kBodyAfloat);
+    EXPECT(s.velocity.y > 0.f && s.velocity.x > 0.f);
+    dynamics_cpu::gWorld = nullptr;
+}
+
 TEST(Dynamics_LeavesFloatFlatAndDriftWithTheWaterAndTheWind)
 {
     LeafRun run;

@@ -23,6 +23,7 @@ namespace
 
 constexpr float kBeachSlope = 0.04f; // the beach above the water
 constexpr float kBeachWidth = 50.0f;
+constexpr float kPlatformSlope = 0.06f;
 constexpr float kBankSlope = 0.3f;  // the bank behind it
 constexpr float kFaceSlope = 5.0f;  // a cliff's face
 constexpr float kAboveSlope = 0.7f; // the land above a cliff (35 degrees)
@@ -117,12 +118,19 @@ float CoastHeight(const TerrainCoast& coast, const CoastPlace& place, float land
         const float face = kShore + kFaceSlope * (d - place.platform);
         const float faceTop = place.platform + (top - kShore) / kFaceSlope;
         const float slope = top + kAboveSlope * (d - faceTop);
-        const float rock = std::max(kShore + 0.06f * d, std::min(face, slope));
+        const float rock = std::max(kShore + kPlatformSlope * d, std::min(face, slope));
         profile = beach + (rock - beach) * cliff;
     }
     else
     {
-        profile = kShore * cliff - (place.sand + (place.rock - place.sand) * cliff) +
+        // The coarse grid interpolates distance and offshore depth separately. A cell
+        // crossing the shore can carry positive depth even at zero distance. Continue
+        // the dry slope through the contact, then join the shelf with matching tangents.
+        const float depth = place.sand + (place.rock - place.sand) * cliff;
+        const float grade = kBeachSlope + (kPlatformSlope - kBeachSlope) * cliff;
+        const float strand = std::min(grade * s, std::min(coast.depth, sea));
+        const float join = detail::SmoothStep(0.0f, 12.0f, s);
+        profile = kShore * cliff - (depth + (strand - depth) * (1.0f - join)) +
                   place.bed * detail::SmoothStep(0.0f, 40.0f, s);
     }
     return sea + std::min(above, profile);

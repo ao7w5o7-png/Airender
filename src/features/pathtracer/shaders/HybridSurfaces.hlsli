@@ -286,6 +286,7 @@ void SurfacePass(uint2 pixel)
         cameraInWater = waterCamera[0] != kInvalidIndex;
     }
     float previousViewDepth = kHybridSkyDepth;
+    bool moving = false;
     if (surface)
     {
         // (A water surface's light is the water kernel's, below: its geometry is enough. Without the water kernels it
@@ -325,6 +326,7 @@ void SurfacePass(uint2 pixel)
             InstanceData moved = LoadInstance(hit.instance);
             if ((moved.flags & kInstanceMoving) != 0u)
             {
+                moving = true;
                 previousPosition = InstancePreviousPosition(moved, s.position);
             }
             else if ((moved.flags & kInstanceOcean) != 0u)
@@ -398,12 +400,11 @@ void SurfacePass(uint2 pixel)
         RWTexture2D<float4> specularOut = ResourceDescriptorHeap[g.specularAlbedo];
         RWTexture2D<float4> normalRoughness = ResourceDescriptorHeap[g.normalRoughness];
         RWTexture2D<float> viewDepthOut = ResourceDescriptorHeap[g.viewDepth];
-        RWTexture2D<float2> motionVectors = ResourceDescriptorHeap[g.motionVectors];
         diffuseOut[pixel] = float4(diffuseAlbedo, 1.0f);
         specularOut[pixel] = float4(specularAlbedo, 1.0f);
         normalRoughness[pixel] = float4(surface ? s.shadingNormal : float3(0.0f, 0.0f, 0.0f), guide.roughness);
         viewDepthOut[pixel] = viewDepth;
-        motionVectors[pixel] = motion;
+        StoreMotion(g.motionVectors, pixel, f.motionDepth, motion, previousViewDepth - viewDepth, moving);
     }
     if (g.emission != kInvalidIndex)
     {

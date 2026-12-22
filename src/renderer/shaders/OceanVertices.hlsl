@@ -3,8 +3,11 @@
 // twin's, so that the nodes sharing a vertex make it alike) and its normal, into its slot of the vertex pool.
 
 #include "air/renderer/shader/OceanShared.h"
+#include "air/renderer/shader/CoastWaves.h"
+#include "air/renderer/shader/WakeShared.h"
 
 [[vk::push_constant]] ConstantBuffer<OceanVertexConstants> g : register(b0);
+SamplerState gWakeSampler : register(s0);
 
 float4 OceanTexel(uint field, uint cascade, uint mip, uint x, uint z)
 {
@@ -132,6 +135,33 @@ void Main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
             float3 own = normalize(n);
             p = p + (target - p) * morph;
             n = own + (targetNormal - own) * morph;
+        }
+    }
+    [branch]
+    if (h.shallow.depthMap == kOceanNoDepth && h.shallow.depthTexel < 0.f)
+    {
+        OceanCoastConstants address = info.Load<OceanCoastConstants>(kOceanCoastOffset);
+        CoastParameters model = CoastLoadParameters(address.parameters, address.offset);
+        float4 coast = h.shallow.depthOrigin;
+        float x = p.x + coast.x, z = p.z + coast.y;
+        // Shared vertices use their stitched level. Fade to zero before
+        // reaching static horizon nodes, which are not refitted each frame.
+        float pitch = h.surface.spacing0 * float(1u << at) * (1.f + morph);
+        float gain = at < h.surface.flatLevel ? 1.f - smoothstep(2.f, 10.f, pitch) : 0.f;
+        float h0 = CoastHeightFiltered(model, x, z, coast.z, coast.w, 2.f * pitch);
+        p.y += gain * h0;
+        n.xz -= (float2(CoastHeightFiltered(model, x + .2f, z, coast.z, coast.w, 2.f * pitch),
+                        CoastHeightFiltered(model, x, z + .2f, coast.z, coast.w, 2.f * pitch)) - h0) * (5.f * n.y * gain);
+    }
+    if (h.terrain[3] != 0u && at < h.surface.flatLevel)
+    {
+        float2 uv = 0.5f + (p.xz - asfloat(uint2(h.terrain[0], h.terrain[1]))) * asfloat(h.terrain[2]);
+        float pitch = h.surface.spacing0 * float(1u << at) * (1.f + morph);
+        if (all(abs(uv - 0.5f) < 0.49f) && pitch < 1.25f)
+        {
+            Texture2D<float4> wake = ResourceDescriptorHeap[h.terrain[3] - 1u];
+            float4 state = wake.SampleLevel(gWakeSampler, uv, 0.0f);
+            p.y += WakeHeight(state) * (1.0f - smoothstep(0.32f, 1.25f, pitch));
         }
     }
     vertices.Store4((job.slot * kTerrainNodeVertices + v) * 16u, uint4(asuint(p), TerrainEncodeNormal(normalize(n))));

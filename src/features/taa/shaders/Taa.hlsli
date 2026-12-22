@@ -81,24 +81,62 @@ float4 SampleCatmullRom(Texture2D<float4> t, float2 uv, float2 size)
 // the first two moments of the samples in YCoCg.
 struct Neighbourhood
 {
+    uint2 center; // render sample shared by the motion and depth guides
     float3 current;
     float3 mean;
     float3 deviation;
     float2 previous; // where the pixel was in the last frame (uv)
     bool onScreen;
-    float moving; // 0: still, 1: moved half a render pixel or more since the last frame
+    bool water;   // the camera ray crossed the rough sea, even if its guide follows the bed
+    float moving; // 0: still, 1: clip to current samples
+    float depthDelta;
+    float2 blend; // current colour and fast history weights
 };
 
 Neighbourhood Gather(uint2 id)
 {
     Texture2D<float4> color = ResourceDescriptorHeap[g.color];
-    Texture2D<float2> motion = ResourceDescriptorHeap[g.motion];
     float2 renderSize = float2(g.renderWidth, g.renderHeight);
     float2 uv = (float2(id) + 0.5f) / float2(g.width, g.height);
     float2 at = uv * renderSize; // in render pixels
     int2 center = int2(floor(at));
     int2 last = int2(renderSize) - 1;
     float2 jitter = float2(g.jitterX, g.jitterY);
+
+    Neighbourhood n;
+    // Keep the colour neighbourhood fixed during jitter. Follow its strongest sample for the guides.
+    n.center = uint2(GuideIndex(at.x, jitter.x, g.renderWidth), GuideIndex(at.y, jitter.y, g.renderHeight));
+    float2 moved;
+    bool tracked = false;
+    float sea = 0.0f;
+    bool bed = false;
+    bool boundary = false;
+    n.water = false;
+    n.depthDelta = 0.0f;
+    if (g.motionDepth != 0u)
+    {
+        Texture2D<float4> motion = ResourceDescriptorHeap[g.motion];
+        float4 guide = motion[n.center];
+        moved = guide.xy;
+        n.depthDelta = guide.z;
+        tracked = guide.w > 0.0f;
+        n.water = g.motionDepth == kSeaMotionDepth && guide.w < -1.5f;
+        bed = n.water && guide.w < -2.5f;
+        if (g.motionDepth == kSeaMotionDepth)
+        {
+            // At a moving waterline the nearest sample alone would give a hard,
+            // jittering step. Reconstruct coverage from this frame's footprint.
+            float2 corner = floor(at - jitter - 0.5f);
+            float4 tags = motion.GatherAlpha(gLinearClamp, (corner + 1.0f) / renderSize);
+            boundary = any(tags < -1.5f) && any(tags >= -1.5f);
+        }
+        sea = guide.w >= -1.0f ? saturate(-guide.w) : 0.0f;
+    }
+    else
+    {
+        Texture2D<float2> motion = ResourceDescriptorHeap[g.motion];
+        moved = motion[n.center];
+    }
 
     float3 sum = 0.0f;
     float weights = 0.0f;
@@ -111,7 +149,17 @@ Neighbourhood Gather(uint2 id)
             int2 q = clamp(center + int2(dx, dy), int2(0, 0), last);
             float3 c = max(color[uint2(q)].rgb, 0.0f);
             float2 d = at - (float2(q) + 0.5f + jitter);
-            float w = exp(-2.29f * dot(d, d));
+            // The reflected ray above a visible bed is outside NRD's lobe signals.
+            // Give nearby samples of that same layer more support, never foam or dry sand.
+            float falloff = boundary ? 0.92f : 2.29f;
+            [branch]
+            if (bed)
+            {
+                Texture2D<float4> motion = ResourceDescriptorHeap[g.motion];
+                if (motion[q].w < -2.5f)
+                    falloff = 0.72f;
+            }
+            float w = exp(-falloff * dot(d, d));
             sum += c * w;
             weights += w;
             float3 y = ToYCoCg(c);
@@ -119,14 +167,22 @@ Neighbourhood Gather(uint2 id)
             m2 += y * y;
         }
     }
-    Neighbourhood n;
     n.current = weights > 0.0f ? sum / weights : max(color[uint2(clamp(center, int2(0, 0), last))].rgb, 0.0f);
     n.mean = m1 / 9.0f;
     n.deviation = sqrt(max(m2 / 9.0f - n.mean * n.mean, 0.0f));
-    float2 moved = motion[uint2(clamp(center, int2(0, 0), last))];
     n.previous = uv + moved / renderSize;
     n.onScreen = all(n.previous >= 0.0f) && all(n.previous <= 1.0f);
-    n.moving = max(saturate(2.0f * length(moved)), g.cameraMoved);
+    float pixels = length(moved);
+    n.moving = SeaHistoryMotion(HistoryMotion(pixels, g.cameraMoved, tracked), pixels, sea);
+    if (n.water)
+        n.moving = SeaHistoryMotion(n.moving, pixels, 1.0f);
+    n.blend = HistoryBlend(g.blend, g.fastBlend, sea, tracked, n.moving);
+    if (boundary)
+    {
+        // A partial-coverage sample should not carry last frame's foam inland.
+        n.moving = 1.0f;
+        n.blend = max(n.blend, float2(0.8f, 0.8f));
+    }
     return n;
 }
 

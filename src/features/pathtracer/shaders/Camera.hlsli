@@ -30,4 +30,23 @@ float2 CameraProject(CameraData c, float3 p, float w, float2 size)
     return float2((ndcX + 1.0f) * 0.5f * size.x, (1.0f - ndcY) * 0.5f * size.y);
 }
 
+#ifndef __cplusplus
+// One writer for every guide override. The XY contract is identical in both formats. Z follows the
+// same material point through both the instance transform and the camera motion. Misses keep Z zero.
+void StoreMotion(uint target, uint2 pixel, uint withDepth, float2 motion, float depthDelta, bool moving,
+                 float sea = 0.0f)
+{
+    if (withDepth != 0u)
+    {
+        RWTexture2D<float4> vectors = ResourceDescriptorHeap[target];
+        vectors[pixel] = float4(motion, clamp(depthDelta, -65504.0f, 65504.0f), moving ? 1.0f : -sea);
+    }
+    else
+    {
+        RWTexture2D<float2> vectors = ResourceDescriptorHeap[target];
+        vectors[pixel] = motion;
+    }
+}
+#endif
+
 #endif

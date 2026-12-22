@@ -122,13 +122,63 @@ AIR_INLINE uint TerrainPagesPerSide(uint quads, uint mip)
     return q > kTerrainPageQuads ? q / kTerrainPageQuads : 1u;
 }
 
-// Sample (x, z) of the heightfield at sample value `value`: the vertex the CPU and the GPU make alike (spacing and
+// Sample (x, z) of a linear heightfield at sample value `value`: the vertex the CPU and the GPU make alike (spacing and
 // heightStep are powers of two, origin and heightBase their multiples: every position is exact).
 AIR_INLINE float3 TerrainSamplePosition(float originX, float originZ, float spacing, float heightBase, float heightStep,
                                         uint x, uint z, uint value)
 {
     return float3(originX + float(x) * spacing, heightBase + float(value) * heightStep, originZ + float(z) * spacing);
 }
+
+// A finer vertical interval in a 16-bit heightfield. In units of heightStep, 64 intervals
+// use 32 codes each. Recover the 1984 extra codes by doubling the step in the top 3968
+// intervals. The endpoints, all other samples and the size of each page are unchanged.
+AIR_CONST uint kTerrainFineRange = 64u;
+AIR_CONST uint kTerrainFineScale = 32u;
+AIR_CONST uint kTerrainExtraCodes = kTerrainFineRange * (kTerrainFineScale - 1u);
+AIR_CONST uint kTerrainCoarseStart = 65535u - 2u * kTerrainExtraCodes;
+
+AIR_INLINE float TerrainHeightValue(uint code, uint focus)
+{
+    if (focus == 0u || code < focus)
+        return float(code);
+    uint start = focus - 1u;
+    if (code < start + kTerrainFineRange * kTerrainFineScale)
+        return float(start) + float(code - start) / float(kTerrainFineScale);
+    uint value = code - kTerrainExtraCodes;
+    return float(value + (value > kTerrainCoarseStart ? value - kTerrainCoarseStart : 0u));
+}
+
+// The eight-argument TerrainSamplePosition above is for linear uint samples only.
+// Pass the raw code and the field's focus here to retain fractional steps on a procedural coast.
+AIR_INLINE float3 TerrainSamplePosition(float originX, float originZ, float spacing, float heightBase, float heightStep,
+                                        uint x, uint z, uint code, uint focus)
+{
+    return float3(originX + float(x) * spacing, heightBase + TerrainHeightValue(code, focus) * heightStep,
+                  originZ + float(z) * spacing);
+}
+
+#ifdef __cplusplus
+inline float TerrainHeightCode(float value, uint focus)
+{
+    if (focus == 0u || value <= float(focus - 1u))
+        return value;
+    float start = float(focus - 1u);
+    if (value < start + float(kTerrainFineRange))
+        return start + (value - start) * float(kTerrainFineScale);
+    return value + float(kTerrainExtraCodes) - 0.5f * max(0.0f, value - float(kTerrainCoarseStart));
+}
+#else
+// The first row's padding halfword holds the focus for the entire page, including its apron.
+float TerrainPageValue(ByteAddressBuffer pages, uint page, int x, int z)
+{
+    uint base = page * kTerrainPageBytes;
+    uint focus = pages.Load(base + (kTerrainPagePitch - 2u) * 2u) >> 16u;
+    uint at = base + uint((z + 1) * int(kTerrainPagePitch) + x + 1) * 2u;
+    uint code = (pages.Load(at & ~3u) >> ((at & 2u) * 8u)) & 0xFFFFu;
+    return TerrainHeightValue(code, focus);
+}
+#endif
 
 // A slot's word: its template (stitch bits), its node's level and, as a half float, how far the surface may lie from
 // where it was before the node entered the cut (its error and its parent's: a split, a merge or another template moves

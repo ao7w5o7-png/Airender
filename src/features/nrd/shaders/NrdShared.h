@@ -15,6 +15,13 @@ AIR_CONST uint kNrdReblur = 1u; // NRD's REBLUR_DIFFUSE_SPECULAR
 // The albedos the signals are divided by (and multiplied by again) are at least this.
 AIR_CONST float kNrdAlbedoFloor = 0.01f;
 
+// Distinct IDs in the two spare bits of the packed normal. The bed keeps
+// NRD's lobe replacement, but never shares its illumination with dry land.
+AIR_INLINE float NrdMaterial(float guideAlpha)
+{
+    return guideAlpha < 0.0f ? 1.0f : (guideAlpha == 0.5f ? 2.0f : 0.0f);
+}
+
 // The path tracer's signals and guides -> NRD's inputs.
 struct NrdPrepareConstants
 {

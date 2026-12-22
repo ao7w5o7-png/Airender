@@ -41,7 +41,15 @@ void Main(uint3 id : SV_DispatchThreadID)
     Texture2D<float4> outSpecular = ResourceDescriptorHeap[g.outSpecular];
     RWTexture2D<float4> color = ResourceDescriptorHeap[g.color];
 
-    float3 da = max(diffuseAlbedo[id.xy].rgb, kNrdAlbedoFloor);
+    // A negative alpha marks the independently resolved sea. Its colour
+    // no longer contains this pixel's raw lobes. Subtracting them leaves cyan
+    // speckles along reflected highlights and reintroduces the original noise.
+    float4 diffuseGuide = diffuseAlbedo[id.xy];
+    if (g.view == 0u && diffuseGuide.a < 0.0f)
+    {
+        return;
+    }
+    float3 da = max(diffuseGuide.rgb, kNrdAlbedoFloor);
     float3 sa = max(specularAlbedo[id.xy].rgb, kNrdAlbedoFloor);
     float3 diffuse;
     float3 specular;

@@ -3,7 +3,7 @@
 // slopes' second moments go with it, so that the mips give their variance over a footprint. renderer::Ocean::StepFoam
 // computes the same on the CPU.
 
-#include "air/renderer/shader/OceanShared.h"
+#include "air/renderer/shader/OceanWhitecap.h"
 
 [[vk::push_constant]] ConstantBuffer<OceanFoamConstants> g : register(b0);
 
@@ -20,6 +20,6 @@ void Main(uint3 id : SV_DispatchThreadID)
     float4 s = derivatives[id];
     float jacobian = OceanJacobian(s.z, s.w, displacement[id].w);
     float previous = g.restart != 0u ? 0.0f : shading[id].w;
-    float foam = OceanFoam(previous, jacobian, g.decay, g.threshold[id.z], g.rate[id.z], g.dt);
+    float foam = OceanWhitecap(previous, jacobian, g.decay, g.threshold[id.z], g.rate[id.z], g.dt);
     shading[id] = float4(s.x * s.x, s.y * s.y, s.x * s.y, foam);
 }

@@ -187,6 +187,7 @@ Params MakeParams(const SceneTables& tables, const ReferenceSettings& settings, 
         params.waterCamera = kInvalidIndex; // the air (water kernels: set from the camera by the caller)
         params.waterRoulette = settings.waterRoulette;
         params.waterBody = 0.0f; // (real time only)
+        params.waterMirror = false;
     }
     return params;
 }
@@ -221,13 +222,14 @@ struct SceneHooks
         return false;
     }
     // The sea likewise (docs/architecture.md §8.36): the reference renders no sea (aircli reference refuses one).
-    void OceanMaterialSample(InstanceData /*instance*/, float2 /*rest*/, float /*footprint*/, float3& normal,
-                             float& slopeVariance, float& foam, float& foamAlbedo) const
+    void OceanMaterialSample(InstanceData /*instance*/, float2 /*rest*/, float3 /*displaced*/, float /*footprint*/,
+                             float3& normal, float& slopeVariance, float& foam, float3 /*absorption*/,
+                             float3& foamAlbedo) const
     {
         normal = float3(0.0f, 1.0f, 0.0f);
         slopeVariance = 0.0f;
         foam = 0.0f;
-        foamAlbedo = 1.0f;
+        foamAlbedo = float3(1.0f, 1.0f, 1.0f);
     }
     float OceanTriangleSlopeVariance(InstanceData /*instance*/, uint /*primitive*/, float2 /*rest*/) const
     {
@@ -236,7 +238,9 @@ struct SceneHooks
     MaterialData LoadMaterial(uint material) const { return tables.materials[material]; }
     TextureSetData LoadTextureSet(uint /*table*/, uint set) const
     {
-        return {set * 2, set * 2 + 1, 0, 0, air::gpu::kInvalidIndex}; // no spread: level 0, as when accumulating
+        // The reference samples level zero and needs no normal spread table.
+        constexpr uint unused = air::gpu::kInvalidIndex;
+        return {set * 2, set * 2 + 1, unused, unused, unused};
     }
     float4 MaterialTextureSample(uint texture, float2 uv) const
     {

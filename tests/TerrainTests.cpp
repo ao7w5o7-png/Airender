@@ -89,7 +89,8 @@ std::vector<float3> NodeVertices(const renderer::Terrain& t, const renderer::Ter
             const u32 lz = (n.z % 16) * kGrid + j;
             const u32 value = page[size_t(lz + 1) * gpu::kTerrainPagePitch + lx + 1];
             out.push_back(gpu::TerrainSamplePosition(d.originX, d.originZ, d.spacing, d.heightBase, d.heightStep,
-                                                     t.NodeSampleX(n, i), t.NodeSampleZ(n, j), value));
+                                                     t.NodeSampleX(n, i), t.NodeSampleZ(n, j), value,
+                                                     page[gpu::kTerrainPageSide]));
         }
     }
     return out;
@@ -401,6 +402,56 @@ TEST(Terrain_CutsKeepToWhatRefineAllows)
         EXPECT(n.level >= 3);
     }
     EXPECT(cut.Visited() > 0);
+}
+
+TEST(Terrain_FineHeightBandPreservesRangeAndPages)
+{
+    const u32 focus = 865u;
+    // Both ends of the 16-bit range and both joins of the piecewise scale.
+    float last = -1.f;
+    for (u32 code = 0; code <= 65535; ++code)
+    {
+        const float value = gpu::TerrainHeightValue(code, focus);
+        EXPECT(value > last);
+        EXPECT(gpu::TerrainHeightCode(value, focus) == float(code));
+        EXPECT(gpu::TerrainHeightValue(code, 0) == float(code));
+        last = value;
+    }
+    EXPECT(last == 65535.f);
+    EXPECT(gpu::TerrainHeightValue(focus, focus) == 864.f + 1.f / 32.f);
+    EXPECT(gpu::TerrainHeightValue(864u + 2048u, focus) == 928.f);
+    EXPECT(gpu::TerrainHeightValue(864u + 2049u, focus) == 929.f);
+    renderer::Terrain::Desc d;
+    d.levels = 5;
+    d.heightFocus = focus;
+    const u32 n = (kGrid << d.levels) + 1;
+    std::vector<u16> heights(n * n);
+    // A tilted plane across a page boundary. Every sample lies exactly on the
+    // fine lattice and all levels should reproduce it, including normals.
+    for (u32 z = 0; z < n; ++z)
+        for (u32 x = 0; x < n; ++x)
+            heights[z * n + x] = u16(1024u + 4u * x + z);
+    renderer::Terrain t(d, std::move(heights));
+    std::vector<u16> page(gpu::kTerrainPageBytes / 2);
+    for (u32 level = 0; level <= t.Levels(); ++level)
+    {
+        EXPECT(t.NodeError(level, 0, 0) == 0.f);
+        for (u32 px = 0; px < t.PagesPerSide(level); ++px)
+        {
+            t.FillPage(level, px, 0, page.data());
+            const u32 col = (128u >> level) - px * gpu::kTerrainPageQuads + 1;
+            const u32 row = (64u >> level) + 1;
+            const auto point =
+                gpu::TerrainSamplePosition(d.originX, d.originZ, d.spacing, d.heightBase, d.heightStep, 128u, 64u,
+                                           page[row * gpu::kTerrainPagePitch + col], page[gpu::kTerrainPageSide]);
+            EXPECT(point == t.SamplePosition(128, 64));
+            EXPECT(point.y == t.SampleHeight(128, 64));
+            EXPECT(point.y == 27.f + (160.f + 4.f * 128.f + 64.f) / 1024.f);
+        }
+    }
+    EXPECT(t.HeightAt(128.5f, 64.5f) == t.SampleHeight(128, 64) + 2.5f / 1024.f);
+    EXPECT(t.SamplePosition(128, 64).y == t.HeightAt(128.f, 64.f));
+    EXPECT(t.SampleNormal(0, 128, 64) == normalize(float3(-4.f / 1024.f, 1.f, -1.f / 1024.f)));
 }
 
 TEST(Terrain_ProceduralWindowsMatchTheWorld)

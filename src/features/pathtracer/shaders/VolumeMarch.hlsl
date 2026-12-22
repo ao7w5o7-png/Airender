@@ -292,11 +292,14 @@ void DescribeVolumesInGuides(FrameData f, uint2 pixel, float3 o, float3 d, float
     if (opacity >= 0.5f)
     {
         RWTexture2D<float> viewDepth = ResourceDescriptorHeap[g.viewDepth];
-        RWTexture2D<float2> motionVectors = ResourceDescriptorHeap[g.motionVectors];
         normal.xyz = -d;
-        viewDepth[pixel] = r.depth * dot(d, Xyz(f.camera.forward));
+        float z = r.depth * dot(d, Xyz(f.camera.forward));
+        viewDepth[pixel] = z;
         float2 at = float2(pixel) + f.jitter + 0.5f;
-        motionVectors[pixel] = CameraProject(f.previousCamera, o + d * r.depth, 1.0f, size) - at;
+        float3 p = o + d * r.depth;
+        float priorZ = dot(p - f.previousCamera.position.xyz, f.previousCamera.forward.xyz);
+        StoreMotion(g.motionVectors, pixel, f.motionDepth, CameraProject(f.previousCamera, p, 1.0f, size) - at,
+                    priorZ - z, false);
     }
     normalRoughness[pixel] = normal;
 }

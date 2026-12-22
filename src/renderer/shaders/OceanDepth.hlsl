@@ -10,8 +10,7 @@
 
 float PageHeight(ByteAddressBuffer pages, uint page, int x, int z)
 {
-    uint at = page * kTerrainPageBytes + uint((z + 1) * int(kTerrainPagePitch) + x + 1) * 2u;
-    return g.heightBase + float((pages.Load(at & ~3u) >> ((at & 2u) * 8u)) & 0xFFFFu) * g.heightStep;
+    return g.heightBase + TerrainPageValue(pages, page, x, z) * g.heightStep;
 }
 
 // The terrain's height at `xz` (its coordinates; clamped to the heightfield) from mip `mip`'s page there, when it is

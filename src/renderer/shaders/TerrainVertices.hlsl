@@ -14,8 +14,7 @@
 // Sample (x, z) of a page, x and z in [-1, kTerrainPageQuads + 1] (its apron).
 float PageSample(ByteAddressBuffer pages, uint page, int x, int z)
 {
-    uint at = page * kTerrainPageBytes + uint((z + 1) * int(kTerrainPagePitch) + x + 1) * 2u;
-    return float((pages.Load(at & ~3u) >> ((at & 2u) * 8u)) & 0xFFFFu);
+    return TerrainPageValue(pages, page, x, z);
 }
 
 // The smooth normal at a page's sample, `step` samples of the heightfield apart: central differences.

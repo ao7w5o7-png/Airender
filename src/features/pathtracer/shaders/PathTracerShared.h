@@ -168,6 +168,9 @@ AIR_CONST uint kFlagWaterSunOnce = 67108864u; // 1 << 26
 // docs/architecture.md §8.9): its sun's part times the sun's visibility, its sky's part times the sky's, at a point
 // drawn along the ray (Integrator.hlsli's LitAerialPerspective). Without it the air glows as if nothing shaded it.
 AIR_CONST uint kFlagAirShadows = 134217728u; // 1 << 27
+// Negative diffuse albedo alpha selects ocean pixels. Rough sea stores -1 - foam coverage
+// for its one-sample spatial resolve. Mirror sea uses -3 for the isolated current-frame layer.
+AIR_CONST uint kFlagSeaResolve = 268435456u; // 1 << 28
 // Clear water, for kFlagWaterRefract: its light scatters little within this distance (metres): the scattering
 // coefficient's largest channel times it under 1 (pools, mountain lakes; not the sea, coastal or murky waters).
 AIR_CONST float kWaterRefractFreePath = 25.0f;
@@ -276,9 +279,9 @@ struct FrameData
     uint fogCount;
     uint fogTable;
     uint fogSunLayer;
-    uint fogPad;
+    uint waterMirror; // First split reflection uses the wave normal directly.
     float3 fogDrift;
-    float fogPad1;
+    uint motionDepth; // motion guide carries view-depth deltas (slots::kMotionDepth)
     RasterData raster; // with kFlagRaster
     GrassData grass;   // the rasterized first surface's grass (GrassShared.h)
 };
@@ -298,7 +301,7 @@ struct TraceConstants
     uint specularAlbedo;  // RWTexture2D<float4>
     uint normalRoughness; // RWTexture2D<float4>
     uint viewDepth;       // RWTexture2D<float>
-    uint motionVectors;   // RWTexture2D<float2>
+    uint motionVectors;   // RWTexture2D<float2>, or <float4> with motionDepth
     uint instanceLights;  // StructuredBuffer<uint>: first light-list entry per instance
     uint lightTree;       // StructuredBuffer<LightTreeNode>
     uint primaryHits;     // RWStructuredBuffer<PrimaryHit>, written with kFlagReSTIR, kFlagReSTIRGI or kFlagPrimaryHits
@@ -340,6 +343,7 @@ struct ResolveConstants
     uint output;       // RWTexture2D<float4>
     // Under real-time volumes, for a denoiser (kInvalidIndex: none): the frame's surfaces alone
     // (Texture2D<float4>, the march's input) resolved into `before` (RWTexture2D<float4>, like output).
+    // In the mutually exclusive sea resolve, surface holds the normal and roughness guide instead.
     uint surface;
     uint before;
     // For a denoiser that takes them (kInvalidIndex: none): the specular signal (Texture2D<float4>), whose a, the
@@ -358,7 +362,21 @@ struct ResolveConstants
     uint fogDepth;
     uint fogTransmittance;
     uint fogTransmittanceScale;
-    uint pad0;
+    uint seaGuide;   // kFlagSeaResolve: the diffuse albedo's alpha, otherwise kInvalidIndex
+    uint mirrorSea;  // Optional RGBA16F UAV. Receives the current sea sample before reconstruction.
+    uint terrainSea; // Keep more fine detail close to a beach. Wakes retain their wider filter.
+};
+
+struct MirrorSeaConstants
+{
+    uint layer;
+    uint output;
+    uint width;
+    uint height;
+    uint renderWidth;
+    uint renderHeight;
+    float jitterX;
+    float jitterY;
 };
 
 #ifdef __cplusplus

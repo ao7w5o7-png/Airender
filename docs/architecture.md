@@ -4347,14 +4347,14 @@ Files: `renderer/Dynamics.h` (the description, scene building), `renderer/Wind.h
   a gap narrower than itself (paving's joints, a grate), tips off a ledge, and slides against Coulomb friction: it
   stirs once the air's drag beats friction, a curled leaf in a lighter wind than a flat one (in the editor's terms,
   from about 4 m/s at 2 m they slide, from about 7 m/s they fly). A leaf lying still for 0.5 s sleeps: no step and no
-  ray until the air at it or a collider near it could move it again. Lying still is resting on the ground slower than
-  4 cm/s; where nothing stirs it (the test that wakes a sleeper), also touching the ground slower than 0.5 m/s or not
-  moving at all, and there a jolt or hop below 1 m/s neither counts nor ends it: on a grate's bars a leaf bridged an
-  opening in one step and fell into it in the next, and two wedged in a drain jolted on the spot, so that in still
-  air Zorah never stopped moving (every frame built the TLAS again and restarted an accumulation). A slope steeper
-  than its friction soon slides it faster than that. A leaf in the air for 3 s with no ground within 30 m below it has
-  fallen through a gap or off the scene's edge into nothing: lost (Zorah's bounds reach 1.7 km down, past its
-  mountains: leaves fell towards them for some twenty minutes).
+  ground ray until wind, a collider or rising water can move it, apart from the periodic support check. Lying still
+  includes resting on the ground slower than 4 cm/s. Where nothing stirs the leaf, touching the ground slower than
+  0.5 m/s or staying in place also counts. For an unstirred leaf a jolt or hop below 1 m/s neither counts nor ends
+  its rest. A leaf bridged an opening in one step and fell into it in the next, and two wedged in a drain jolted
+  on the spot, so that in still air Zorah never stopped moving (every frame built the TLAS again and restarted
+  an accumulation). On a slope too steep for friction a leaf soon exceeds the settling speed. A leaf in the air
+  for 3 s with no ground within 30 m below it has fallen through a gap or off the scene's edge. It is lost
+  (Zorah's bounds reach 1.7 km down, past its mountains. Leaves fell towards them for some twenty minutes).
 - **Colliders** (`DynamicsBodies.hlsl`, one group): beach balls (the thrown radius, 0.45 kg, bounce 0.55, rolling
   resistance; asleep after 1 s at rest) and the walker's feet, spheres of 4.5 cm that step a stride of 1.4 m on the
   ground under the camera when it is within 2.5 m of it (lifted 8 cm, 11 cm either side of the hips; a camera that
@@ -4370,7 +4370,7 @@ Files: `renderer/Dynamics.h` (the description, scene building), `renderer/Wind.h
   materials marked `foliage`, loose blades and cards) has its own too, which the leaves settle through. A frame
   simulates the time `Scene::SetTimeStep` gives (aircli `--sim-step`, 1/60 s; the editor's wall time between frames),
   at most 50 ms of it, in steps of at most 1/240 s (up to 8). A frame changes nothing when nothing was awake at the
-  last readback and nothing could stir it (no wind, no feet, no throw): no steps, no TLAS build, and an accumulating
+  last readback and nothing could stir it (no wind, waves, feet or throw): no steps, no TLAS build, and an accumulating
   render goes on accumulating. A wind too weak to lift the leaves still steps them, to wake those it can.
 - **What moves, rendered**: a leaf's or ball's `InstanceData` has `kInstanceMoving` and keeps the frame before's
   transform (`previousToWorld`) for motion vectors; a ball not thrown and a dropped leaf before it lands are hidden
@@ -4697,7 +4697,7 @@ virtual texture), `TerrainErosion.h` (the erosion, public for its tests), `src/r
 passes), `TerrainScenes.cpp`, `shaders/TerrainVertices.hlsl`, `TerrainBake.hlsl`; tests `tests/TerrainTests.cpp`.
 
 - **Heightfield** (`Terrain`, `SceneDesc::terrain` with its `terrainMaterial`): `(8 << levels) + 1` samples a side,
-  `uint16` heights (`heightBase + value * heightStep`, 1/32 m by default) every `spacing` metres from
+  `uint16` codes (`heightBase + TerrainHeightValue(code, heightFocus) * heightStep`) every `spacing` metres from
   `(originX, originZ)`, and up to five material layers (`TerrainLayer`). A scene holds one terrain, beside its
   instances (with or without clustered meshes); it is the scene's last instance (`kInstanceTerrain`, after a world's
   slots, §8.29; its vertices in the description's coordinates, its transform a translation to the render origin), in
@@ -4707,6 +4707,14 @@ passes), `TerrainScenes.cpp`, `shaders/TerrainVertices.hlsl`, `TerrainBake.hlsl`
   and its triangles (whichever of its templates it takes), raised to its children's: errors never fall up the tree
   (`Terrain_NodeErrorsAreMonotoneAndBoundTheSurface`). Its bounds: the height range of its samples and the sphere around
   them.
+- **Vertical precision** (`TerrainShared.h`): zero `heightFocus` is linear, 1/32 m by default. A procedural
+  coast puts 32 times as many codes into the two metres around sea level. On a 4% beach a 1/32 m rise
+  spans 78 cm of sand. The new 1/1024 m rise spans 2.4 cm. The uppermost 124 m of the representable
+  range above 1923.96875 m use steps of 1/16 m to keep the same endpoints and page size. A window uses
+  the whole world's encoding. The first row's padding word (16 bits) carries the focus in every mip's page.
+  The CPU queries, node bounds and errors, vertices, layer bake, deformation and depth map decode
+  samples before computing slopes or interpolating. `Terrain_FineHeightBandPreservesRangeAndPages`
+  checks the codes, page boundaries, mip agreement and a tilted plane.
 - **The cut** (`TerrainCut::Select`, on the frame thread, 0.2 - 0.6 ms for 3000 - 3700 nodes): the coarsest nodes whose
   error the camera cannot see, the clustered meshes' test (`ClusterFineEnough`, `ClusterErrorAngles` with
   `ClusterSettings::lodPixels`, `--lod-error`) and their memory-driven scale (`NextClusterLodScale`; the report's
@@ -6256,6 +6264,69 @@ slots, CLAS, BLAS, draw list and TLAS shared with the terrain), `OceanScene.*` (
   and material. The scene's wind (`SceneDesc::dynamics.wind`, `--wind`, §8.28, at 2 m) sets the waves' wind where it
   blows (`OceanWindAt10m`: the log profile over the sea, about 1.17 times). `Scene::SetOceanSettings` (`--sea-time`)
   and `GetOceanStats` (the report's `ocean` and every frame's).
+- **Optional analytic coast** (`SceneDesc::coast`, `shader/CoastParameters.h`, `shader/CoastWaves.h`): the scene
+  supplies the place; the renderer supplies the wave, breaker, wetting and weather models. Value initialization
+  disables this model, independently of `sea.enabled`. `Scene::SetCoast(CoastalState)` supplies simulation time
+  and weather strength; it only activates the analytic model when `coast.enabled` is positive. The built-in
+  `ocean*` and `coast*` scenes use the spectral sea and terrain-derived shallows above, publish no coastal state,
+  and leave these optional parameters disabled. They carry their sea and terrain settings in `OceanScenes.cpp`.
+
+  | Parameters | Meaning |
+  | --- | --- |
+  | `shoreX`, `shoreZ`, `shoreRadius`, `radiusCos2` / `phaseCos2` through `radiusCos12` / `phaseCos12` | Shore centre, mean radius and five radial harmonics; zero radius omits the analytic shore. Harmonics 3 and 8 use sine. |
+  | `offshoreStart`, `offshoreWidth` | Along-X ramp from sheltered to open water. |
+  | `shelterAlongStart`, `shelterAlongWidth`, `shelterCentreZ`, `shelterHalfWidth`, `shelterSideWidth` | End and sides of the sheltered region; increasing weather wind weakens its shelter. |
+  | `exposureStartX`, `exposureStartZ`, `exposureSlope`, `exposureWidth`, `crossingStart`, `crossingWidth` | Oblique fetch ramp and the along-X ramp of the crossing swell. |
+  | `waveOriginX`, `waveOriginZ` | Origin of the analytic wave phases; translate it with the masks to move the entire field. |
+  | `seaLevel` | Absolute world Y of the analytic shore's mean waterline, wetting and local weather. |
+  | `rippleWindReference` | Weather wind strength corresponding to `sea.waves.windSpeed`; zero keeps `dynamics.wind` directly. |
+  | `meterRadius`, `meterWidth`, `meterY` | Local metering region about the shore centre at absolute world `meterY`; zero radius omits the bias. |
+  | `strikeX`, `strikeZ`, `strikeSpanX`, `strikeSpanZ` | Lightning landing rectangle; zero span omits lightning and its sea reflection. |
+  | `spoutX`, `spoutZ`, `spoutRadius`, `spoutWanderX`, `spoutWanderZ`, `spoutFrequencyX`, `spoutFrequencyZ` | Waterspout centre, bound and sinusoidal motion; zero radius omits it. |
+
+  All positions are absolute world metres, even when `SceneDesc::origin` is nonzero or the render origin moves;
+  widths and radii are metres, motion frequencies radians per second. Enabled descriptions require finite
+  parameters, positive ramp widths and nonnegative optional radii, spans and wind reference. Parameters have the
+  same scalar layout in C++ and HLSL (180 bytes). The sea rebases an uploaded copy to its anchor in double precision,
+  keeping sub-millimetre vertex coordinates out of absolute-world floats. The post feature rebases its copy and
+  camera to the fixed scene origin, so the procedural weather does not jump when the render origin moves.
+  Active frames use the frame's upload allocator;
+  `OceanHeader` retains its original 256-byte prefix; an optional `OceanCoastConstants` tail at byte 256
+  carries their descriptor and byte offset for `OceanVertices` and `SceneAccess`. Only the existing enabled
+  coast branch loads that tail, so disabled sea hits perform no additional parameter read or branch. The post feature
+  uploads the same scene parameters with its frame data, referenced by an 8-byte push block, staying within the
+  128-byte push-constant contract. Disabled scenes allocate neither coastal parameter block.
+
+  CPU queries take this same description as their first argument: `air::coast::CoastHeight(scene.coast, x, z,
+  time, wind)` (the analytic vertical displacement, added after inversion of spectral displacement), or
+  `CoastHeightFiltered` with a footprint in metres. No overload supplies an implicit place. Tests
+  `Ocean_CoastParameters*` compare with a frozen pre-parameterization reference, translate the field, validate
+  descriptions and exercise opt-in and opt-out frames on the Null device.
+  Whitecap trains, their advected film, capillary highlights and lightning glitter use `waveOrigin`;
+  surf foam uses the shore centre. Rain and squall bands use `waveOrigin` horizontally and `seaLevel`
+  vertically, as do the cloud-base floor and spindrift heights. Translating these scene parameters
+  therefore keeps the surface and its shading together without requiring a change to `SceneDesc::origin`.
+  `Ocean_CoastParametersMoveWhitecapsWithTheHeightField` runs the whitecap shader on the CPU with the
+  weather lattice hooks, checking surface film and entrained bubbles at translated phases and waterlines.
+  `CoastContourReach` shares the conservative radial envelope between C++ and HLSL: mean radius plus/minus
+  the sum of absolute harmonic amplitudes, clamping the inner radius to zero. Height and surf broad phases
+  extend its outer radius by their widest seaward blends (31 and 29 metres). Spray includes its 16-metre
+  seaward activity band and the ray's at-most-26-metre reach, with a clamped inner exclusion derived from
+  the same envelope. Wet-sand classification also uses this envelope, with 12 metres on each side for
+  inland wetting and the seaward vertical-slab support. No branch assumes the former contour's size or
+  slope. The waterspout integrates the supplied `spoutRadius` cylinder without an implicit cone tied to
+  the former radius; its density profile remains an artistic model inside that cylinder.
+  CPU tests sample small strands and harmonic extrema, check height continuity across former cutoffs,
+  and use the same surf selection as HLSL; both harmonic regression scenes also record frames on Null.
+  For large coordinates, `CoastParametersRelativeTo(model, originX, originY, originZ)` returns a rebased copy;
+  subtract that same origin from double-precision query points before converting them to floats.
+  The opt-in D3D12 target `air_coastcheck` captures the enabled fixture, a repeat and a disabled control:
+  `air_coastcheck build/shaders OUTPUT_DIRECTORY --check-origin`. It checks finite readbacks, repeatability,
+  the composite pass's presence and translated normal/depth images. A second invocation can use frozen
+  shaders for a surface reference; their coastal composite must match the current upload ABI.
+  For built-in surface comparisons, use `pathtracer.accumulate=0` to make display debug views unjittered,
+  and set `pathtracer.debugScale` large enough to resolve the depths. Accumulated one-sample normals use
+  random camera jitter seeded by the frame index, which includes the variable number of streaming frames.
 - **Spectrum** (`OceanSpectrum`): fetch-limited JONSWAP (the peak frequency and Phillips' alpha from the wind and the
   fetch, gamma 3.3), times the directional spreading cos^2s((theta - heading) / 2) normalised over theta (Mitsuyasu's
   s, peaking at the spectrum's peak, Hasselmann's beyond), the TMA depth factor for a finite depth, and a swell: a
@@ -6331,17 +6402,77 @@ slots, CLAS, BLAS, draw list and TLAS shared with the terrain), `OceanScene.*` (
   x 512, 8 times apart, from the terrain's height pages, again when the camera moves a level's texels or pages arrive).
   Every vertex and shaded point scales its cascades by its depth: shoaling (Green's law through the group velocity), the
   horizontal motion growing against the vertical (coth k d, at most 2.5 times: steeper crests), and the significant
-  height held to half the depth (breaking), the long waves first; the surf and the swash add foam
+  height held to half the depth (breaking) before the final run-up
   (`Ocean_ShallowWaterCalmsAndSteepensTheWaves`). The nodes' culling spheres take the most these factors raise the
   displacement (`OceanSurface::SetSeabed`): 5 times the deep water's RMS fell to 2 - 2.5 near the shore.
+- **Run-up on terrain** (`OceanLocalFactors`): a depth cap alone makes the mean shoreline immobile. The longest
+  cascade carries a sheet across it, with a head H equal to its offshore RMS height limited to 30 cm. Blend its
+  vertical RMS towards H/3 and its horizontal orbit towards 2.5 times that amplitude, at full strength at zero
+  depth, fading out over H above sea level and 4H below. The gains never exceed one in the sheet. Shelter damps
+  the sheet and the short waves still break at their depth limit. Vertices, shading, previous positions and body
+  queries use the same gains. The intersection of the moving surface with the ground defines the waterline.
+  This is a local estimate driven by the spectrum. It has no persistent water volume, inundation behind obstacles
+  or sediment transport. The comparison with [Swash](https://github.com/Zicore/swash/tree/339d120/src/sim)
+  motivated the distinction between column depth, the breaking face and the drifting foam.
+- **Surf optics** (`OceanSurfFilm`): the ordinary terrain sea estimates the column at a visible hit from the
+  displaced height and the depth gradient along the horizontal orbit. This first-order estimate can miss the
+  terrain at a cell boundary. A hit still has a surface film at zero depth, but no submerged bubbles. Ground
+  masks the dry part of the sheet. Near the breaking limit a high crest with a small horizontal Jacobian carries
+  the most foam. The pattern follows part of the horizontal orbit. In the last 23 cm of water, the fraction of
+  gaps filled by draining froth rises quadratically towards the contact. It still needs breaking waves and exposure.
+  Only openings in the film show the entrained air, with a round trip bounded by twice the local column and
+  3.2 m. The material uses the existing water absorption, light and shadow paths. Seas with a hull wake
+  retain their dedicated foam and bubble mixture.
 - **Coasts** (`TerrainCoast`, `ProceduralTerrain::coast`): the procedural world falls to the sea along a wandering
   coastline (and near its edges: an island), beaches with a sandbar and a bank where the land is low, cliffs over a
   rocky platform where hills meet the sea, the shelf's shallows falling to the seabed. Its look: sand below the shore
   line (a sixth layer, `TerrainLayerKind::Sand`: grains, ripples, shells), the ground wet near the sea's level.
+  The coarse grid interpolates distance and offshore depth separately. In cells that straddle zero
+  distance the interpolated depth can be positive there. `CoastHeight` carries the beach or platform
+  grade through the waterline and blends it into the offshore depth over 12 m with zero end derivatives.
+  `Ocean_InterpolatedBedMeetsTheStrand` exercises sand, rock and the blend between them.
+- **One-sample sea reconstruction** (`ResolveSea`, `Resolve.hlsl`): rough terrain seas use the spatial
+  reconstruction also used for wakes. Negative guide alpha selects only the actual sea surface. Sky,
+  dry land and guides following the bed through water stay separate. The normal and foam weights use
+  a broader horizontal footprint at grazing incidence. On a coast a steeper view increases the centre weight to
+  retain the pattern of resolved ripples. Debug views, accumulation, the mirror layer, transmission
+  guides and multiple samples per pixel keep their own paths.
+- **Shoreline history**: sharing a normal and a depth does not mean that a wave and the beach have
+  interchangeable lighting. `NRD.Prepare` maps the diffuse guide's alpha to distinct material IDs for
+  exposed surfaces, rough sea and a visible bed. RELAX and REBLUR check both lobes. This keeps a
+  wave's demodulated light out of the sand, including when the surface has its own spatial resolve
+  and skips lobe replacement in `NRD.Composite`.
+  The motion guide marks both water layers so that a change in transparency within the sea can still
+  use history, but the beach uncovered by a wave cannot inherit the foam. When `kSeaMotion` is set,
+  `TAA.Fast` uses one low bit in the existing half-depth history for water coverage. The sign still
+  tells both passes whether history was accepted this frame. A format change resets history.
+  The four reprojected taps must pass coverage as well as depth. At distance, only water-to-water
+  taps get a wider depth tolerance for rays that sample different crests. At a visible bed the
+  reconstruction gives other bed samples more weight, since the water reflection above it is
+  outside the denoised lobes. When the four nearest motion samples straddle water and land, both
+  TAA passes widen the current filter and give the current frame at least 80% of the weight. This
+  smooths partial coverage without dragging foam onto newly exposed sand.
 - **Floating** (`DynamicsStep.hlsli`'s `DynamicsWater`, its includer's: the sea's fields on the GPU, any function in
   `tests/DynamicsTests.cpp`): a leaf on the water takes its motion (4 a second) and drifts at 3% of the wind, lies on
   the surface and turns flat on the waves; a ball floats by the buoyancy of its cap under the surface and the water's
-  drag on its wetted section. The bodies step before the sea's passes, on the fields of the frame before, the surface
+  drag on its wetted section. The cap depth uses the distance to the local tangent plane, limiting its reach to
+  two radii on folded waves. Over terrain `OceanBodyFlow` measures the predicted surface and the body relative to
+  the same bed. A fully mapped dry column gives no buoyancy. In the last 45 cm of water
+  `OceanColumnFlow` estimates contact motion from the rise rate and the bilinear bed gradient, bounding the
+  cross-slope correction by the wave speed at a minimum depth of 1 cm. Velocity falls towards the bed, vertically
+  in proportion to height and horizontally with a logarithmic profile. This correction fades between 1 and 2 m
+  depth. Even with all bodies asleep, waves keep the water checks running. A sleeping leaf tests the water's
+  reach before tracing its support and a sleeping ball tests its immersed cap. Dry bodies stay asleep. Empty
+  ball slots and lost balls alone do not keep the water checks running. Waking uses the first substep's
+  water sample. Where all vertical and horizontal gains vanish, there is no orbit to invert or wave texture to read.
+  Elsewhere height, motion and normal share the displacement lookup for each cascade.
+  On an RTX 5070 (D3D12, coast without the forest, 320 by 180, zero wind, steps of 1/30 s), swapping only
+  the body kernels from the pre-surf kit to these in the same executable, the GPU pass for one active ball
+  in eight slots went from 113.4 to 89.5 us on dry sand and from 111.2 to 121.5 us afloat. The latter includes
+  the changed trajectory. For 1024 floating leaves the pass went from 156.7 to 146.9 us. With 16384 sleeping
+  leaves on dry land the full dynamics cost went from 27.6 to 71.9 us including the new water checks,
+  comparing the two complete builds. These are medians over the last 64 frames of two 160-frame runs each.
+  The bodies step before the sea's passes, on the fields of the frame before, the surface
   carried forward by its motion over the step; their ground rays go on past the sea (they rest on the seabed only where
   it is dry). `Dynamics_BallFloatsAtItsBuoyancyDepthAndDriftsWithTheWater`,
   `Dynamics_LeavesFloatFlatAndDriftWithTheWaterAndTheWind`, `Dynamics_LeavesRideTheWaves`; `aircli ocean-check` reads

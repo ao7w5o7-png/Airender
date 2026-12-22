@@ -10,6 +10,8 @@
 #include "SceneBuilders.h"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <format>
 #include <numbers>
@@ -639,6 +641,25 @@ std::string ValidateDynamics(const SceneDesc& desc)
     {
         return "dynamics: the leaves and balls must be instances of the scene";
     }
+    if (!inside(desc.firstMover, desc.moverCount))
+    {
+        return "movers must be regular instances of the scene";
+    }
+    for (u32 j = 0; j < desc.moverCount; ++j)
+    {
+        const u32 i = desc.firstMover + j;
+        const Instance& instance = desc.instances[i];
+        const Material& material = desc.materials[instance.material];
+        if ((i >= d.firstLeaf && i - d.firstLeaf < d.leafCount) || (i >= d.firstBall && i - d.firstBall < d.ballCount))
+        {
+            return "movers cannot overlap simulated bodies";
+        }
+        if (material.water || material.emissionNits > 0.0f || !ValidInstanceTransform(instance.transform))
+        {
+            return std::format("mover '{}' needs a valid transform and a non-emitting, non-water material",
+                               instance.name);
+        }
+    }
     if (d.leafCount > 0 && d.ballCount > 0 && d.firstLeaf < d.firstBall + d.ballCount &&
         d.firstBall < d.firstLeaf + d.leafCount)
     {
@@ -698,6 +719,21 @@ std::string ValidateDynamics(const SceneDesc& desc)
 
 std::string Validate(const SceneDesc& desc)
 {
+    if (desc.coast.enabled != 0.f)
+    {
+        const auto& c = desc.coast;
+        for (float value : std::bit_cast<std::array<float, 45>>(c))
+        {
+            if (!std::isfinite(value))
+                return "coast: parameters must be finite";
+        }
+        if (!(c.offshoreWidth > 0.f && c.shelterAlongWidth > 0.f && c.shelterSideWidth > 0.f && c.exposureWidth > 0.f &&
+              c.crossingWidth > 0.f) ||
+            c.shoreRadius < 0.f || c.shelterHalfWidth < 0.f || c.rippleWindReference < 0.f || c.meterRadius < 0.f ||
+            (c.meterRadius > 0.f && c.meterWidth <= 0.f) || c.spoutRadius < 0.f || c.strikeSpanX < 0.f ||
+            c.strikeSpanZ < 0.f)
+            return "coast: ramp widths must be positive and optional radii, spans and wind reference nonnegative";
+    }
     for (const Mesh& mesh : desc.meshes)
     {
         if (mesh.vertices.empty() || mesh.indices.empty() || mesh.indices.size() % 3 != 0)

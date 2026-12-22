@@ -27,6 +27,7 @@
 [[vk::push_constant]] ConstantBuffer<IndirectUpsampleConstants> g : register(b0);
 
 #include "Camera.hlsli"
+#include "IndirectMotion.hlsli"
 #include "IndirectPixels.hlsli"
 
 [numthreads(8, 8, 1)]
@@ -92,13 +93,25 @@ void Main(uint2 pixel : SV_DispatchThreadID)
         }
         if (g.historyDiffuse != kInvalidIndex)
         {
-            Texture2D<float2> motion = ResourceDescriptorHeap[g.motionVectors];
+            float4 guide = IndirectMotionGuide(g.motionVectors, pixel, f.motionDepth);
             Texture2D<float4> historySurface = ResourceDescriptorHeap[g.historySurface];
-            float2 previous = float2(pixel) + 0.5f + motion.Load(int3(pixel, 0));
+            float2 previous = float2(pixel) + 0.5f + guide.xy;
             float2 here = float2(pixel) + 0.5f + f.jitter;
             int2 at = int2(TracedTexel(uint2(clamp(previous, 0.0f, float2(f.width, f.height) - 1.0f)), q.rate));
             int2 lastTexel = int2(q.traceWidth, q.traceHeight) - 1;
             float best = 1.0f; // pixels
+            float3 shift = g.originShift;
+            if (guide.w > 0.0f)
+            {
+                // Translate the old footprint by the motion of its centre before the
+                // current camera and plane tests. The old points alone trail the mover.
+                float4 prior = IndirectPreviousPoint(f.previousCamera, float2(f.width, f.height), here, z, guide);
+                shift += p - prior.xyz;
+                if (!(prior.w > 0.0f))
+                {
+                    best = 0.0f;
+                }
+            }
             int2 found = int2(-1, -1);
             for (int dy = -1; dy <= 1; ++dy)
             {
@@ -114,7 +127,7 @@ void Main(uint2 pixel : SV_DispatchThreadID)
                     {
                         continue;
                     }
-                    float3 pq = sq.xyz + g.originShift;
+                    float3 pq = sq.xyz + shift;
                     float far = length(CameraProject(f.camera, pq, 1.0f, float2(f.width, f.height)) - here);
                     if (far < best && abs(dot(pq - p, n)) < 0.02f * z + 2.0f * footprint &&
                         dot(n, IndirectUnpackNormal(sq.w)) > 0.9f)

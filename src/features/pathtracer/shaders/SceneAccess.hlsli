@@ -10,6 +10,7 @@
 #include "air/renderer/shader/ClusterAccess.hlsli"
 #include "air/renderer/shader/FogShared.h"
 #include "air/renderer/shader/OceanSample.hlsli"
+#include "air/renderer/shader/CoastWaves.h"
 #include "air/renderer/shader/TerrainAccess.hlsli"
 #include "air/renderer/shader/TerrainSample.hlsli"
 
@@ -94,16 +95,34 @@ bool TerrainMaterialSample(InstanceData instance, float3 position, float footpri
 // `rest` (the hit's texture coordinates, OceanTriangleRest), over a footprint of `footprint` metres (0: the finest), the
 // normal of the waves there, the variance of the slopes the footprint averages away (what widens the lobe: it adds to
 // GGX's alpha^2, WidenRoughness), and its foam's coverage and albedo (water's foam layer, Water.hlsli).
-void OceanMaterialSample(InstanceData instance, float2 rest, float footprint, out float3 normal, out float slopeVariance,
-                         out float foam, out float foamAlbedo)
+void OceanMaterialSample(InstanceData instance, float2 rest, float3 displaced, float footprint,
+                         out float3 normal, out float slopeVariance, out float foam, float3 absorption,
+                         out float3 foamAlbedo)
 {
     ByteAddressBuffer info = ResourceDescriptorHeap[NonUniformResourceIndex(instance.indexBuffer)];
     OceanHeader h = OceanLoadHeader(info);
     OceanShading o = OceanShade(h, gLinearWrap, rest, footprint);
     normal = o.normal; // the sea's axes are the world's (its instance only moves it)
+    // The coast's swell follows the FFT in OceanVertices. Carry its slope into
+    // the specular ray as well, keeping the cascades' filtered short waves.
+    [branch]
+    if (h.shallow.depthMap == kOceanNoDepth && h.shallow.depthTexel < 0.f)
+    {
+        OceanCoastConstants address = info.Load<OceanCoastConstants>(kOceanCoastOffset);
+        CoastParameters model = CoastLoadParameters(address.parameters, address.offset);
+        float4 coast = h.shallow.depthOrigin;
+        // Only FFT textures live in rest space. The breaker was added
+        // after horizontal displacement, at the actual vertex position.
+        float2 p = displaced.xz + coast.xy;
+        float y = CoastHeightFiltered(model, p.x, p.y, coast.z, coast.w, footprint);
+        float2 sides = float2(CoastHeightFiltered(model, p.x + .2f, p.y, coast.z, coast.w, footprint),
+                              CoastHeightFiltered(model, p.x, p.y + .2f, coast.z, coast.w, footprint));
+        normal.xz -= (sides - y) * (5.f * normal.y);
+        normal = normalize(normal);
+    }
     slopeVariance = o.slopeVariance;
-    foam = o.foam;
-    foamAlbedo = o.foamAlbedo;
+    foam = o.film.coverage;
+    foamAlbedo = OceanFilmColor(o.film, absorption);
 }
 
 // The variance of the sea's slopes at a hit that its triangle does not show: the waves its node's vertices filter out,
@@ -128,8 +147,26 @@ float3 OceanHitPreviousPosition(InstanceData instance, uint primitive, float2 ba
     OceanTriangleRest(info, primitive, index, r0, r1, r2);
     float2 rest = r0 * (1.0f - barycentrics.x - barycentrics.y) + r1 * barycentrics.x + r2 * barycentrics.y;
     OceanHeader h = OceanLoadHeader(info);
-    float spacing = h.surface.spacing0 * float(1u << OceanSlotLevel(TerrainHitWord(info, primitive)));
-    return OceanPreviousPosition(h, gLinearWrap, position, rest, spacing);
+    uint level = OceanSlotLevel(TerrainHitWord(info, primitive));
+    float spacing = h.surface.spacing0 * float(1u << level);
+    float3 prev = OceanPreviousPosition(h, gLinearWrap, position, rest, spacing);
+    [branch]
+    if (h.shallow.depthMap == kOceanNoDepth && h.shallow.depthTexel < 0.f)
+    {
+        OceanCoastConstants address = info.Load<OceanCoastConstants>(kOceanCoastOffset);
+        CoastParameters model = CoastLoadParameters(address.parameters, address.offset);
+        float4 coast = h.shallow.depthOrigin;
+        // Positions here are relative to the render origin. Cancel the
+        // ocean instance translation to convert both hits to the coast's anchor frame.
+        float2 origin = coast.xy - float2(instance.objectToWorld0.w, instance.objectToWorld2.w);
+        float2 p = position.xz + origin;
+        float2 prior = prev.xz + origin;
+        float last = -h.shallow.depthTexel - 1.f;
+        float gain = level < h.surface.flatLevel ? 1.f - smoothstep(2.f, 10.f, spacing) : 0.f;
+        prev.y += gain * (CoastHeightFiltered(model, prior.x, prior.y, last, coast.w, 2.f * spacing)
+                        - CoastHeightFiltered(model, p.x, p.y, coast.z, coast.w, 2.f * spacing));
+    }
+    return prev;
 }
 
 // A hit's triangle and material: a mesh's from its buffers, a clustered mesh's from the hit cluster's

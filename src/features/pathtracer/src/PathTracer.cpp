@@ -1,4 +1,5 @@
 #include "air/features/pathtracer/PathTracer.h"
+#include "air/renderer/CoastalState.h"
 
 #include "air/core/Assert.h"
 #include "air/core/Log.h"
@@ -76,10 +77,10 @@ bool SameImage(const PathTracerSettings& a, const PathTracerSettings& b)
            a.subsurfaceModel == b.subsurfaceModel && a.denoiseDirect == b.denoiseDirect &&
            a.externalGi == b.externalGi && a.fireflyClamp == b.fireflyClamp && a.raster == b.raster &&
            a.regularize == b.regularize && a.regularizeShare == b.regularizeShare &&
-           a.textureFilter == b.textureFilter && a.mirrorElsewhere == b.mirrorElsewhere &&
+           a.textureFilter == b.textureFilter && a.mirrorElsewhere == b.mirrorElsewhere && a.separateMirrorSea == b.separateMirrorSea &&
            a.waterSplit == b.waterSplit && a.waterShadows == b.waterShadows && a.waterSunOnce == b.waterSunOnce &&
            a.water == b.water && a.waterRoulette == b.waterRoulette && a.waterBody == b.waterBody &&
-           a.seaLobe == b.seaLobe && a.ripples == b.ripples && a.hybrid == b.hybrid &&
+           a.waterMirror == b.waterMirror && a.seaLobe == b.seaLobe && a.ripples == b.ripples && a.hybrid == b.hybrid &&
            a.hybridIndirect == b.hybridIndirect && a.fog == b.fog;
 }
 
@@ -296,7 +297,7 @@ bool PathTracer::Initialize(const std::filesystem::path& shaderDir)
            mFrameRing.IsValid();
 }
 
-void PathTracer::AdvanceRipples(const renderer::GpuScene& scene)
+void PathTracer::AdvanceRipples(float timeStep, double heading, float speed)
 {
     if (mSettings.accumulate)
     {
@@ -304,10 +305,8 @@ void PathTracer::AdvanceRipples(const renderer::GpuScene& scene)
     }
     // How far the wind has blown (the gusts' patches drift by eighths of it, RipplePatch): the clock wraps where the
     // waves repeat (whole cycles), the drift where every share of it is whole tiles.
-    const renderer::Wind wind = scene.desc ? scene.desc->dynamics.wind : renderer::Wind{};
-    const double step = std::clamp(double(scene.timeStep), 0.0, 0.05);
-    const double heading = double(wind.heading) * (std::numbers::pi / 180.0);
-    const double carried = step * double(std::max(wind.speed, 0.0f));
+    const double step = std::clamp(double(timeStep), 0.0, 0.05);
+    const double carried = step * double(speed);
     mRippleTime = std::fmod(mRippleTime + step, double(gpu::RippleConstants::kRipplePeriod));
     mRippleDriftX =
         std::fmod(mRippleDriftX + carried * std::cos(heading), double(gpu::RippleConstants::kRippleDriftWrap));
@@ -687,6 +686,7 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     gpu::FrameData frame{};
     frame.camera = ToGpu(camera, aspect);
     frame.previousCamera = ToGpu(previousCamera, aspect);
+    frame.motionDepth = mSettings.motionDepth ? 1u : 0u;
     float exposure = renderer::ExposureScale(camera.ev100);
     frame.sky = scene.sky;
     if (scene.aerialInscatter.IsValid())
@@ -717,6 +717,28 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     blackboard.SetValue(slots::kExposure, exposure);
     blackboard.SetValue(slots::kFurnace, mSettings.furnace ? 1.0 : 0.0);
     frame.clouds = scene.clouds;
+    const auto coast = renderer::CoastalState::Read(blackboard);
+    if (coast.time >= 0 && scene.desc && scene.desc->coast.enabled > 0.f)
+    {
+        // One maritime volume drives the sky, its shadow and its reflection.
+        // As humid air arrives, lower the cloud base and close small gaps in
+        // the field. Keep layer thickness fixed and stay inside the baked
+        // extinction bound so the existing volume majorants remain valid.
+        const float cover = std::min(1.f, coast.air[0] / .33f);
+        const float t = std::clamp((coast.air[0] - .33f) / .67f, 0.f, 1.f);
+        const float low = t * t * (3.f - 2.f * t);
+        frame.clouds.extinction *= cover * cover * (.70f + .30f * low);
+        frame.clouds.cirrusDepth *= cover * (.68f + 2.15f * low);
+        frame.clouds.cirrusThreshold -= .51f * low;
+        frame.clouds.detailStrength *= 1.32f - .76f * low;
+        const float aboveSea = frame.clouds.bottom - scene.desc->coast.seaLevel;
+        const float descent = low * std::min(740.f, std::max(0.f, aboveSea - 310.f));
+        frame.clouds.bottom -= descent;
+        frame.clouds.top -= descent;
+        const float below = std::clamp((frame.clouds.bottom + 260.f - float(scene.origin.y) - camera.position.y) /
+                                           300.f, 0.f, 1.f);
+        frame.sky.sunRadiance *= 1.f - .68f * low * below;
+    }
     if (scene.clouds.enabled != 0)
     {
         frame.clouds.baseTexture = mDevice.GetBindlessSRV(scene.cloudBase);
@@ -801,6 +823,17 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     const bool lobeView = view == gpu::kDebugGiIrradiance || view == gpu::kDebugGiSpecular;
     const bool signals =
         mSettings.signals && mSettings.guides && !mSettings.accumulate && (view == gpu::kDebugNone || lobeView);
+    // The one-sample sea uses its spatial resolve only under a surface denoiser.
+    // A mirror uses an independent current-frame layer even with whole-frame reconstruction.
+    const bool litWater = mUsedWaterKernels && waterSplit && !mSettings.accumulate && mSettings.guides && spp > 0 &&
+                          view == gpu::kDebugNone && !mSettings.furnace;
+    const bool terrainSea = scene.desc && scene.desc->sea.enabled && scene.desc->terrain && !scene.desc->firstMoverWake;
+    const bool seaResolve = litWater && !mSettings.waterMirror && scene.desc &&
+                            (scene.desc->firstMoverWake || terrainSea) && !mSettings.transparencyGuides && !march &&
+                            spp == 1;
+    const bool separateSea =
+        litWater && mSettings.waterMirror && mSettings.separateMirrorSea && scene.desc && scene.desc->sea.enabled;
+    mUsedMirrorSea = separateSea;
     blackboard.SetValue(slots::kSignalView, signals && lobeView ? (view == gpu::kDebugGiIrradiance ? 1.0 : 2.0) : 0.0);
     frame.flags =
         (mResetPending ? gpu::kFlagReset : 0u) | (mSettings.furnace ? gpu::kFlagFurnace : 0u) |
@@ -821,6 +854,10 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
         (mSettings.waterShadows ? 0u : gpu::kFlagWaterBlocked) | (mSettings.airShadows ? gpu::kFlagAirShadows : 0u) |
         (mSettings.waterSunOnce && !mSettings.accumulate ? gpu::kFlagWaterSunOnce : 0u) |
         (mUsedWaterKernels && mSettings.water == 1 && !mSettings.accumulate ? gpu::kFlagWaterPixels : 0u);
+    if (seaResolve || separateSea)
+    {
+        frame.flags |= gpu::kFlagSeaResolve;
+    }
     frame.lightTreeBounces = mSettings.lightTreeBounces;
     frame.width = mSettings.width;
     frame.height = mSettings.height;
@@ -835,13 +872,24 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     frame.regularization = regularize ? mSettings.regularizeShare : 0.0f;
     frame.waterRoulette = mSettings.accumulate ? 4.0f : mSettings.waterRoulette;
     frame.waterBody = mSettings.accumulate ? 0.0f : mSettings.waterBody;
+    frame.waterMirror = !mSettings.accumulate && waterSplit && mSettings.waterMirror ? 1u : 0u;
     frame.seaLobe = mSettings.seaLobe;
-    AdvanceRipples(scene);
-    const renderer::Wind wind = scene.desc ? scene.desc->dynamics.wind : renderer::Wind{};
+    renderer::Wind wind = scene.desc ? scene.desc->dynamics.wind : renderer::Wind{};
+    if (coast.time >= 0 && scene.desc && scene.desc->coast.enabled > 0.f && scene.desc->sea.enabled &&
+        scene.desc->coast.rippleWindReference > 0.f)
+    {
+        // The game disables ground wind at the pier. Use the offshore
+        // spectrum's heading and scale the breeze with the weather blend.
+        // Integrate speed to keep gusts continuous through a wind change.
+        const auto& sea = scene.desc->sea.waves;
+        wind.heading = sea.windHeading;
+        wind.speed = sea.windSpeed * std::clamp(coast.air[2], 0.f, 1.f) / scene.desc->coast.rippleWindReference;
+    }
     const double heading = double(wind.heading) * (std::numbers::pi / 180.0);
+    frame.rippleWind = std::max(wind.speed, 0.0f);
+    AdvanceRipples(scene.timeStep, heading, frame.rippleWind);
     frame.rippleHeading = {float(std::cos(heading)), float(std::sin(heading))};
     frame.rippleTime = float(mRippleTime);
-    frame.rippleWind = std::max(wind.speed, 0.0f);
     frame.rippleDrift = {float(mRippleDriftX), float(mRippleDriftZ)};
     frame.rippleGusts = std::clamp(wind.gustiness, 0.0f, 1.0f);
     frame.rippleScale = std::max(mSettings.ripples, 0.0f);
@@ -916,13 +964,16 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     rdg::TextureRef colorBefore;
     // The fog's froxels for the resolve (FroxelFog.h), and the transmittance it writes them into (scaled: the march's).
     FroxelFog::Output fogOut;
-    rdg::TextureRef fogDepth;
+    // The same linear depth guide feeds both fog and the mirror footprint in Resolve.
+    rdg::TextureRef resolveDepth;
     rdg::TextureRef fogTransmittance;
     bool fogTransmittanceScale = false;
     // For a denoiser that takes them (slots::kSpecularHitDistance): the specular rays' lengths, which the resolve
     // copies from the specular signal.
     rdg::TextureRef hitSignal;
     rdg::TextureRef specularHitDistance;
+    rdg::TextureRef seaGuide;
+    rdg::TextureRef seaNormal, mirrorSea;
     if (spp > 0)
     {
         mResetPending = false;
@@ -945,12 +996,25 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
             guides.specularAlbedo = make(rhi::Format::RGBA16_FLOAT, "PathTracer.SpecularAlbedo");
             guides.normalRoughness = make(rhi::Format::RGBA16_FLOAT, "PathTracer.NormalRoughness");
             guides.viewDepth = make(rhi::Format::R32_FLOAT, "PathTracer.ViewDepth");
-            guides.motionVectors = make(rhi::Format::RG16_FLOAT, "PathTracer.MotionVectors");
+            const auto motionFormat = mSettings.motionDepth ? rhi::Format::RGBA16_FLOAT : rhi::Format::RG16_FLOAT;
+            guides.motionVectors = make(motionFormat, "PathTracer.MotionVectors");
+            blackboard.SetValue(slots::kMotionDepth, mSettings.motionDepth ? 1.0 : 0.0);
+            blackboard.SetValue(slots::kSeaMotion, mSettings.motionDepth && seaResolve ? 1.0 : 0.0);
             blackboard.SetTexture(slots::kDiffuseAlbedo, guides.diffuseAlbedo);
             blackboard.SetTexture(slots::kSpecularAlbedo, guides.specularAlbedo);
             blackboard.SetTexture(slots::kNormalRoughness, guides.normalRoughness);
             blackboard.SetTexture(slots::kViewDepth, guides.viewDepth);
             blackboard.SetTexture(slots::kMotionVectors, guides.motionVectors);
+            if (seaResolve || separateSea)
+                seaGuide = guides.diffuseAlbedo;
+            if (seaResolve)
+                seaNormal = guides.normalRoughness;
+            if (separateSea)
+            {
+                resolveDepth = guides.viewDepth;
+                mirrorSea = make(rhi::Format::RGBA16_FLOAT, "PathTracer.MirrorSeaLayer");
+                blackboard.SetTexture(slots::kMirrorSea, mirrorSea);
+            }
             if (mSettings.emissionGuide)
             {
                 emissionGuide = make(rhi::Format::RGBA16_FLOAT, "PathTracer.Emission");
@@ -1470,6 +1534,7 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
                 auxCamera.position = centre + sun * kAuxSunDistance;
             }
             gpu::FrameData aux = frame;
+            aux.motionDepth = 0u; // the auxiliary cameras use a separate RG16F target
             aux.camera = ToGpu(auxCamera, 1.0f);
             aux.previousCamera = aux.camera;
             aux.jitter = {0.0f, 0.0f};
@@ -1633,7 +1698,7 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
             fogFrame.historyValid = !historyInvalid;
             fogFrame.accumulating = mSettings.accumulate;
             fogOut = mFroxelFog->AddPasses(graph, scene, mSettings.fog, fogFrame);
-            fogDepth = guides.viewDepth;
+            resolveDepth = guides.viewDepth;
             // A denoiser of the whole frame takes the frame before the fog (as before the volumes), one of the
             // surfaces alone how much of their light comes through it.
             if (mSettings.transparencyGuides && !mSettings.accumulate && !colorBefore.IsValid())
@@ -1668,7 +1733,7 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
         // The accumulation is complete and nothing is traced: the last traced frame's froxels over it again.
         const FroxelFog::Kept kept = mFroxelFog->AddKept(graph, width, height);
         fogOut = kept.output;
-        fogDepth = kept.viewDepth;
+        resolveDepth = kept.viewDepth;
     }
 
     const rhi::PipelineHandle resolvePipeline = mResolvePipeline;
@@ -1679,6 +1744,14 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
         {
             b.Read(accumulation, Access::SRVCompute);
             b.Write(output, Access::UAVCompute);
+            if (seaGuide.IsValid())
+                b.Read(seaGuide, Access::SRVCompute);
+            if (seaResolve)
+                b.Read(seaNormal, Access::SRVCompute);
+            if (mirrorSea.IsValid())
+                b.Write(mirrorSea, Access::UAVCompute);
+            if (resolveDepth.IsValid())
+                b.Read(resolveDepth, Access::SRVCompute);
             if (colorBefore.IsValid())
             {
                 b.Read(frameSamples, Access::SRVCompute);
@@ -1693,7 +1766,6 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
             {
                 b.Read(fogOut.fog, Access::SRVCompute);
                 b.Read(fogOut.far, Access::SRVCompute);
-                b.Read(fogDepth, Access::SRVCompute);
                 if (fogTransmittance.IsValid())
                 {
                     b.Write(fogTransmittance, Access::UAVCompute);
@@ -1707,7 +1779,12 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
             resolve.frameSlot = slot;
             resolve.accumulation = ctx.SRV(accumulation);
             resolve.output = ctx.UAV(output);
-            resolve.surface = colorBefore.IsValid() ? ctx.SRV(frameSamples) : air::gpu::kInvalidIndex;
+            resolve.terrainSea = terrainSea ? 1u : 0u;
+            resolve.seaGuide = seaGuide.IsValid() ? ctx.SRV(seaGuide) : air::gpu::kInvalidIndex;
+            resolve.mirrorSea = mirrorSea.IsValid() ? ctx.UAV(mirrorSea) : air::gpu::kInvalidIndex;
+            resolve.surface = seaResolve              ? ctx.SRV(seaNormal)
+                              : colorBefore.IsValid() ? ctx.SRV(frameSamples)
+                                                      : air::gpu::kInvalidIndex;
             resolve.before = colorBefore.IsValid() ? ctx.UAV(colorBefore) : air::gpu::kInvalidIndex;
             resolve.specularSignal = specularHitDistance.IsValid() ? ctx.SRV(hitSignal) : air::gpu::kInvalidIndex;
             resolve.specularHitDistance =
@@ -1716,7 +1793,7 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
             resolve.fogFar = fogOut.fog.IsValid() ? ctx.SRV(fogOut.far) : air::gpu::kInvalidIndex;
             resolve.fogData = fogOut.data;
             resolve.fogOffset = fogOut.offset;
-            resolve.fogDepth = fogOut.fog.IsValid() ? ctx.SRV(fogDepth) : air::gpu::kInvalidIndex;
+            resolve.fogDepth = resolveDepth.IsValid() ? ctx.SRV(resolveDepth) : air::gpu::kInvalidIndex;
             resolve.fogTransmittance = fogTransmittance.IsValid() ? ctx.UAV(fogTransmittance) : air::gpu::kInvalidIndex;
             resolve.fogTransmittanceScale = fogTransmittanceScale ? 1u : 0u;
             ctx.cmd.SetPipeline(resolvePipeline);

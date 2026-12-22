@@ -208,8 +208,16 @@ struct IntegratorParams
     // Metres; 0: none. Where the camera's ray met a water surface farther than this, the light the water sends back up
     // to it is the body's term (WaterBodyLight) instead of the paths through the water (biased, cheap).
     float waterBody;
+    bool waterMirror; // Exact reflection at the camera's first split surface.
 #endif
 };
+
+#if AIR_PT_WATER
+// No valid MIS density is negative. The deterministic ray uses the negative
+// range to carry its angular width without expanding the branch buffer.
+// The original sentinel decodes to a sharp mirror in either tracing path.
+AIR_CONST float kOceanMirrorBranch = -1.0f;
+#endif
 
 // Path regularization: light that only a narrow lobe leads to after a rough bounce (the low sun mirrored by
 // water onto a wall, seen again in the water; a glossy floor's caustic) reaches a path as a rare spike that
@@ -256,6 +264,7 @@ struct Surface
     bool waterFront;
     float waterFoam;
     float3 waterFoamColor;
+    float mirrorVariance; // unresolved ocean slope variance, both axes
 #endif
 };
 
@@ -319,6 +328,7 @@ struct PathSample
     // itself (ReSTIR and an external GI leave the pixel alone). waterTransmittance: what the water let through from
     // the camera, or from that surface, to the next vertex (kDebugWaterTransmittance).
     bool water;
+    float surfaceFoam; // the camera's water surface, for the one-sample sea resolve
     float3 waterTransmittance;
     // Behind a water surface first (kFlagWaterSplit, the path went through it): the surface the path met there, for
     // the guides: its shading normal, roughness, albedos, the share of its light that reaches the camera (the
@@ -336,7 +346,7 @@ struct PathSample
     float3 branchOrigin;
     float3 branchDirection;
     float3 branchWeight;
-    float branchPdf;    // of the sample that chose its direction, for MIS at its first vertex
+    float branchPdf;    // for MIS at its first vertex, or kOceanMirrorBranch minus reflected angular width
     float3 branchVertex; // the surface's point (the light tree's view of it)
     bool branchTree;     // the vertex chose its lights with the light tree
     uint branchMedium;   // the water it starts in
@@ -631,6 +641,9 @@ Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, u
     Surface s;
     s.position = p0 * b0 + p1 * b1 + p2 * b2;
     s.seaWeight = 1.0f;
+#if AIR_PT_WATER
+    s.mirrorVariance = 0.0f;
+#endif
     float3 ng = normalize(cross(p1 - p0, p2 - p0)); // the emitting side of a light triangle
     bool frontFace = dot(ng, rayDirection) < 0.0f;
     s.geometricNormal = frontFace ? ng : -ng;
@@ -662,8 +675,9 @@ Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, u
     s.material.coatSeed = Pcg(hit.instance * 0x9e3779b9u ^ Pcg(hit.primitive ^ Pcg(asuint(hit.barycentrics.x) ^
                                                                                 Pcg(asuint(hit.barycentrics.y) +
                                                                                     params.textureSeed))));
+    float mirrorFootprint = 0.0f;
     float seaFoam = 0.0f;       // the sea's foam at the hit: its coverage
-    float seaFoamAlbedo = 1.0f; // and its albedo
+    float3 seaFoamAlbedo = float3(1.0f, 1.0f, 1.0f); // including light returned by submerged bubbles
     if ((instance.flags & kInstanceOcean) != 0u && textures != kSurfaceGeometry)
     {
         // The sea's waves and foam at the hit's rest point (docs/architecture.md §8.36): at the camera's footprint
@@ -672,21 +686,36 @@ Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, u
         float slant = max(abs(dot(rayDirection, s.geometricNormal)), 1.0f / 16.0f);
         float footprint = textures == kSurfaceDetail ? hit.t * params.pixelSpread / sqrt(slant)
                                                      : (params.pixelSpread > 0.0f ? hit.t / 32.0f : 0.0f);
+#if AIR_PT_WATER
+        // Conserve the area of the projected pixel on the mean sea plane.
+        // The footprint stretches along sight, not across the entire wave
+        // crest. Use its geometric mean for the isotropic mip. The reflected
+        // ray rotates twice as far as the facet, so retain a two-pixel margin.
+        if (params.waterMirror && frontFace && textures == kSurfaceDetail && m.waterIor > 0.0f)
+        {
+            float projected = max(abs(rayDirection.y), 1.0f / 64.0f);
+            mirrorFootprint = 2.0f * hit.t * params.pixelSpread / sqrt(projected);
+            footprint = mirrorFootprint;
+        }
+#endif
         float2 rest = float2(v0.u, v0.v) * b0 + float2(v1.u, v1.v) * b1 + float2(v2.u, v2.v) * b2;
         float3 n;
         float slopes;
-        OceanMaterialSample(instance, rest, footprint, n, slopes, seaFoam, seaFoamAlbedo);
+        float3 displaced = v0.position * b0 + v1.position * b1 + v2.position * b2;
+        OceanMaterialSample(instance, rest, displaced, footprint, n, slopes, seaFoam, m.waterAbsorption, seaFoamAlbedo);
         // The slopes the footprint averages away widen the lobe as the textures' normals do (below), by the share of
         // their variance that makes GGX reflect what Gaussian slopes do (IntegratorParams::seaLobe).
         s.material.roughness = WidenRoughness(s.material.roughness, params.seaLobe * slopes);
+#if AIR_PT_WATER
+        s.mirrorVariance = max(0.0f, slopes);
+#endif
 #if AIR_PT_WATER
         if (m.waterIor <= 0.0f)
 #endif
         {
             // Where no water's foam layer takes it (the kernels without water, a sea of another material), the foam
             // mixed into the surface's colour, rough.
-            s.material.baseColor = lerp(s.material.baseColor, float3(seaFoamAlbedo, seaFoamAlbedo, seaFoamAlbedo),
-                                        seaFoam);
+            s.material.baseColor = lerp(s.material.baseColor, seaFoamAlbedo, seaFoam);
             s.material.roughness = lerp(s.material.roughness, 0.6f, seaFoam);
         }
         n = frontFace ? n : -n; // from under the water
@@ -855,6 +884,7 @@ Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, u
         {
             float footprint = textures == kSurfaceDetail ? hit.t * params.pixelSpread / sqrt(slant)
                                                          : (params.pixelSpread > 0.0f ? hit.t / 32.0f : 0.0f);
+            footprint = max(footprint, mirrorFootprint);
             float2 slope = RippleSlope(float2(s.position.x, s.position.z), rippleAmplitude, params.rippleWind,
                                        params.rippleHeading, params.rippleTime, params.rippleDrift, params.rippleGusts,
                                        footprint, unresolved);
@@ -863,9 +893,23 @@ Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, u
             float3 bent = normalize(float3(n.x - slope.x * n.y, n.y, n.z - slope.y * n.y));
             if (dot(bent, s.geometricNormal) > 0.0f)
             {
+#if AIR_PT_WATER
+                // Ripple slopes come after the ocean's facing correction.
+                // Roll them continuously back towards the visible hemisphere
+                // before a grazing facet could flip to the triangle normal.
+                if (mirrorFootprint > 0.0f)
+                {
+                    float cosine = dot(-rayDirection, bent);
+                    float lift = 0.5f * (sqrt(cosine * cosine + 0.0016f) - cosine);
+                    bent = normalize(bent - lift * rayDirection);
+                }
+#endif
                 s.shadingNormal = bent;
             }
         }
+#if AIR_PT_WATER
+        s.mirrorVariance += max(0.0f, unresolved);
+#endif
         float widen = min(params.seaLobe * unresolved, min(0.18f, 0.25f * slant * slant));
         s.material.roughness = WidenRoughness(s.material.roughness, widen);
     }
@@ -1321,6 +1365,13 @@ float3 AddAerialPerspective(IntegratorParams params, float3 origin, float3 direc
     {
         return float3(0.0f, 0.0f, 0.0f);
     }
+#if AIR_PT_WATER
+    // The unfiltered ocean needs the integrated air tables, without a random visibility sample.
+    if (s.branchPdf <= kOceanMirrorBranch)
+    {
+        params.flags &= ~kFlagAirShadows;
+    }
+#endif
     Aerial air = LitAerialPerspective(params, origin, direction, s.hitDistance, seed);
     s.radiance = air.inscatter + air.transmittance * s.radiance;
     s.directRadiance = air.inscatter + air.transmittance * s.directRadiance;
@@ -1364,15 +1415,10 @@ void RecordThrough(AIR_INOUT(PathSample) result, Surface s, float3 direction, fl
     result.throughDistance = distance;
 }
 
-// The light a water body sends back up just below its surface at `surface` (IntegratorParams::waterBody), radiance
-// per unit of the light arriving from above: the body's irradiance reflectance over the bed under it (Gordon's
+// The body's irradiance reflectance over the bed under it (Gordon's
 // 0.33 b_b / (a + b_b) of the deep water, the bed's albedo shining through 2 x 1.2 times its depth; WaterBodyColor,
-// Water.h, with the light lost and returned at the surface) times the sun's and the sky's irradiance there (the sun
-// through the surface as WaterSun sees it from `below`, the sky by one cosine-weighted direction, shadowed by what
-// lies over the water), over pi: the body as a diffuse reflector. `depth`: the bed's depth under the surface (1e30:
-// none), `bed` its albedo.
-float3 WaterBodyLight(IntegratorParams params, uint medium, WaterMedium water, float3 surface, float3 below,
-                      float depth, float3 bed, AIR_INOUT(uint) seed)
+// Water.h, with the light lost and returned at the surface). A depth of 1e30 means open water.
+float3 WaterBodyReflectance(WaterMedium water, float depth, float3 bed)
 {
     float g = water.anisotropy;
     float backward = abs(g) < 1e-3f ? 0.5f : (1.0f - g) / (2.0f * g) * ((1.0f + g) / sqrt(1.0f + g * g) - 1.0f);
@@ -1380,7 +1426,15 @@ float3 WaterBodyLight(IntegratorParams params, uint medium, WaterMedium water, f
     float3 k = water.absorption + bb;
     float3 deep = 0.33f * bb / max(k, float3(1e-30f, 1e-30f, 1e-30f));
     float3 reflectance = deep + (bed - deep) * exp(-2.4f * k * min(depth, 1e4f));
-    reflectance = reflectance / (1.0f - 0.46f * reflectance);
+    return reflectance / (1.0f - 0.46f * reflectance);
+}
+
+// Diffuse light returned just below the surface: the sun through the surface as WaterSun sees it
+// from `below`, the sky by one cosine-weighted direction, shadowed by what lies over the water.
+float3 WaterBodyLight(IntegratorParams params, uint medium, WaterMedium water, float3 surface, float3 below,
+                      float depth, float3 bed, AIR_INOUT(uint) seed)
+{
+    float3 reflectance = WaterBodyReflectance(water, depth, bed);
     float3 wi;
     float3 sun = WaterSun(params, medium, below, seed, wi);
     float3 up = float3(0.0f, 1.0f, 0.0f);
@@ -1393,6 +1447,193 @@ float3 WaterBodyLight(IntegratorParams params, uint medium, WaterMedium water, f
     }
     // (1 - 0.066: the Fresnel transmittance of diffuse light into water.)
     return reflectance * (sun * max(wi.y, 0.0f) + 0.934f * kPi * sky) / kPi;
+}
+
+// Irradiance / pi for foam, the water body and reflected objects. A single fixed sun ray
+// avoids both jitter across the disc and the raster shadow map's rotating filter.
+float3 OceanDiffuseLight(IntegratorParams params, float3 origin, float3 n)
+{
+    float3 light = params.sky.meanRadiance * (0.5f + 0.5f * n.y);
+    float3 sun = params.sky.sunDirection;
+    float cosine = dot(n, sun);
+    if (HasSun(params.sky) && cosine > 0.0f && TraceVisible(origin, sun, 1e30f))
+    {
+        float t = FogSunLayerTransmittance(params, origin, sun);
+        if ((params.flags & kFlagCloudMaps) != 0u)
+        {
+            t *= CloudShadowMapTransmittance(params.clouds, origin, sun);
+        }
+        light += params.sky.sunRadiance * (SunSolidAngle(params.sky) * kInvPi * cosine * t);
+    }
+    return light;
+}
+
+// Integrate the reflected cloud radiance and transmittance together.
+// A centred five-point quadrature keeps the cloud edge deterministic.
+// More of the normal variation rotates the ray in the incidence plane
+// than across it when the view grazes the water.
+float4 OceanCloudFootprint(CloudData clouds, float3 d, float spread)
+{
+    float4 centre = CloudSkyMapLookup(clouds, d);
+    if (spread <= 0.002f || clouds.enabled == 0u)
+        return centre;
+    float3 side = normalize(abs(d.y) < 0.999f ? float3(d.z, 0.0f, -d.x) : float3(1.0f, 0.0f, 0.0f));
+    float3 rise = cross(d, side);
+    float3 dy = rise * (1.73205f * spread);
+    float3 dx = side * (1.73205f * spread * max(0.20f, abs(d.y)));
+    float4 vertical = CloudSkyMapLookup(clouds, normalize(d + dy)) +
+                      CloudSkyMapLookup(clouds, normalize(d - dy));
+    float4 across = CloudSkyMapLookup(clouds, normalize(d + dx)) +
+                    CloudSkyMapLookup(clouds, normalize(d - dx));
+    float x = saturate((spread - 0.002f) * 100.0f);
+    float weight = x * x * (3.0f - 2.0f * x) / 6.0f;
+    return centre + (vertical + across - centre * 4.0f) * weight;
+}
+
+// Distribute the sun's solid angle over a normalized angular footprint.
+float3 OceanSky(IntegratorParams params, float3 origin, float3 d, float spread)
+{
+    Escape sky;
+    sky.surface = false;
+    sky.rest = SkyRadiance(params.sky, d);
+    sky.sun = float3(0.0f, 0.0f, 0.0f);
+    if (HasSun(params.sky))
+    {
+        float omega = SunSolidAngle(params.sky);
+        float variance = max(0.022f * 0.022f + spread * spread + params.pixelSpread * params.pixelSpread,
+                             omega / (2.0f * kPi));
+        float falloff = exp((min(dot(d, params.sky.sunDirection), 1.0f) - 1.0f) / variance);
+        sky.sun = params.sky.sunRadiance * (omega * falloff / (2.0f * kPi * variance));
+    }
+    if ((params.flags & kFlagCloudMaps) != 0u)
+    {
+        float4 clouds = OceanCloudFootprint(params.clouds, d, spread);
+        sky.rest = float3(clouds.x, clouds.y, clouds.z) + sky.rest * clouds.w;
+        sky.sun *= clouds.w;
+    }
+    if (params.fogSunLayer != 0u)
+    {
+        FogEscape(params, origin, d, sky);
+    }
+    return sky.rest + sky.sun;
+}
+
+// One actual reflection hit. Close the path with direct lighting instead of a random walk.
+// Where a crest hides the horizon it reflects the sky again, with its own Fresnel term.
+float3 OceanReflection(IntegratorParams params, float3 origin, float3 direction, HitInfo hit, float spread)
+{
+    if (!hit.hit)
+    {
+        return OceanSky(params, origin, direction, spread);
+    }
+    Surface s = LoadSurface(hit, direction, params, kSurfaceCoarse);
+    float3 p = OffsetRayOrigin(s.position, s.geometricNormal);
+    float3 light = OceanDiffuseLight(params, p, s.shadingNormal);
+    float3 color = s.emission + s.material.baseColor * light;
+    if (s.water != kInvalidIndex)
+    {
+        float3 n = dot(direction, s.shadingNormal) < 0.0f ? s.shadingNormal : s.geometricNormal;
+        float r = (1.0f - s.waterFoam) * FrDielectric(saturate(-dot(direction, n)), s.waterIor);
+        float3 body = WaterBodyReflectance(LoadWaterMedium(s.water, false), 1e30f, float3(0.0f, 0.0f, 0.0f));
+        color = r * OceanSky(params, p, reflect(direction, n), spread) +
+                light * (s.waterFoam * s.waterFoamColor + (1.0f - s.waterFoam - r) * body);
+    }
+    Aerial air = AerialPerspective(params.sky, direction, hit.t);
+    return air.inscatter + air.transmittance * color;
+}
+
+#ifndef __cplusplus
+#include "CoastCaustics.hlsli"
+
+// A finite, lit ridge above mean level. Estimate the chord across its raised
+// face from the displaced height and the slope towards the eye. The reflected
+// ray, foam and the light from the bed remain separate. This is single scatter
+// with an approximate entry path, reusing the visible sun and sky of this hit.
+float3 OceanCrestScatter(IntegratorParams params, WaterMedium water, float3 light, float3 viewRay, float3 n,
+                         float height, float depth)
+{
+    float face = saturate(-dot(n.xz, viewRay.xz));
+    float crest = smoothstep(0.012f, 0.33f, height) * smoothstep(0.04f, 0.46f, depth);
+    crest *= (0.32f + 0.68f * smoothstep(0.0f, 0.22f, face)) * saturate(dot(viewRay.xz, viewRay.xz));
+    if (crest <= 0.0f)
+        return 0.0f;
+
+    // Integrate the scattering source over the exit segment, attenuated
+    // over the sunward side. Shallow swash has little scattering volume.
+    float chord = min(min(1.7f * depth, 4.5f), height / (0.09f + 0.65f * face) + 0.65f);
+    float3 extinction = water.absorption + water.scattering;
+    float3 albedo = water.scattering / max(extinction, 1e-6f);
+    float3 transmittance = exp(-extinction * chord);
+    float3 scatter = albedo * (1.0f - transmittance) * transmittance;
+
+    // A broad forward lobe for light entering the far face. The separate
+    // skylight term keeps cloud shadows and occluded crests from glowing.
+    float3 sky = params.sky.meanRadiance * (0.5f + 0.5f * n.y);
+    float3 sun = max(0.0f, light - sky);
+    float towards = saturate(dot(viewRay.xz, params.sky.sunDirection.xz));
+    float forward = towards * towards * towards * saturate(water.anisotropy);
+    return crest * scatter * (0.56f * sky + (0.46f + 2.6f * forward) * sun);
+}
+
+#endif
+
+// Look through the water along Snell's direction for the local bottom colour and depth.
+float3 OceanBody(IntegratorParams params, uint medium, float3 pWater, float3 direction, float3 up, float ior,
+                 InstanceData instance, float3 light, float pixel)
+{
+    float eta = 1.0f / ior;
+    float c = saturate(-dot(direction, up));
+    float3 transmitted = eta * direction + (eta * c - sqrt(max(0.0f, 1.0f - eta * eta * (1.0f - c * c)))) * up;
+    HitInfo hit = TraceClosest(pWater, transmitted, 1u);
+    float depth = 1e30f;
+    float3 bed = float3(0.0f, 0.0f, 0.0f);
+#ifndef __cplusplus
+    float3 bedNormal = 0.f;
+#endif
+    if (hit.hit)
+    {
+        Surface bottom = LoadSurface(hit, transmitted, params, kSurfaceCoarse);
+        if (bottom.water == kInvalidIndex)
+        {
+            depth = hit.t * abs(transmitted.y);
+            bed = bottom.material.baseColor * (1.0f - bottom.material.metallic);
+#ifndef __cplusplus
+            bedNormal = bottom.shadingNormal;
+#endif
+        }
+    }
+    WaterMedium water = LoadWaterMedium(medium, false);
+    float3 body = WaterBodyReflectance(water, depth, bed) * light;
+#ifndef __cplusplus
+    ByteAddressBuffer info = ResourceDescriptorHeap[NonUniformResourceIndex(instance.indexBuffer)];
+    OceanHeader h = OceanLoadHeader(info);
+    if (h.shallow.depthMap == kOceanNoDepth && h.shallow.depthTexel < 0.0f)
+    {
+        float height = pWater.y - instance.objectToWorld1.w - h.surface.seaLevel;
+        // The existing visibility ray includes clouds, fog and local
+        // occlusion. Focus just the transmitted bed term, before foam,
+        // scattering and the independently traced mirror contribution.
+        float3 direct = max(0.f, light - params.sky.meanRadiance * (.5f + .5f * up.y));
+        [branch]
+        if (depth < 4.6f && depth > .025f && transmitted.y < 0.f && any(direct > 0.f) && any(bed > 0.f))
+        {
+            float amplitude = LoadMaterial(instance.materialIndex).ripples * params.rippleScale;
+            float2 receiver = pWater.xz + hit.t * transmitted.xz;
+            // Anchor the projected sun ray to mean sea level, independent
+            // of the crest through which the camera happens to see the bed.
+            float bedDepth = max(0.f, depth - height);
+            float focus = CoastFocus(params, receiver, bedNormal, bedDepth, eta, amplitude, pixel);
+            focus *= smoothstep(.025f, .16f, depth) * (1.f - smoothstep(3.6f, 4.6f, depth));
+            float3 attenuation = exp(-2.4f * depth * (water.absorption + water.scattering));
+            body += focus * direct * bed * attenuation;
+        }
+        body += OceanCrestScatter(params, water, light, direction, up, height, depth);
+    }
+#else
+    (void)instance;
+    (void)pixel;
+#endif
+    return body * (0.934f * eta * eta);
 }
 
 // Whether kFlagWaterRefract ends the camera's paths at their first vertex in this water: where its light scatters
@@ -1456,6 +1697,7 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
     result.giSpecular = float3(0.0f, 0.0f, 0.0f);
 #if AIR_PT_WATER
     result.water = false;
+    result.surfaceFoam = 0.0f;
     result.waterTransmittance = float3(1.0f, 1.0f, 1.0f);
     result.through = false;
     result.throughShare = 0.0f;
@@ -1614,6 +1856,7 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
     for (uint bounce = firstBounce; bounce <= params.maxBounces + events; ++bounce)
     {
 #if AIR_PT_WATER
+        bool mirrorRay = params.waterMirror && start.bounce == 1u && bounce == 1u && start.bsdfPdf == 0.0f;
         // In water, past the segments whose hits the guides describe (below), the free flight is drawn first and the
         // ray traced only that far: the same flights and hits (a hit before the flight's end is the closest one),
         // shorter rays.
@@ -1642,6 +1885,14 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
             result.reflectionDistance = hit.hit ? hit.t : kMissReflectionDistance;
         }
 #if AIR_PT_WATER
+        if (start.bounce == 1u && start.bsdfPdf <= kOceanMirrorBranch)
+        {
+            float spread = kOceanMirrorBranch - start.bsdfPdf;
+            result.radiance = OceanReflection(params, origin, direction, hit, spread);
+            result.directRadiance = result.radiance;
+            result.bounces = hit.hit ? 2u : 1u;
+            break;
+        }
         if (bounce == 2u && waterFirst && reflected)
         {
             result.reflectionDistance = hit.hit ? hit.t : kMissReflectionDistance;
@@ -1984,6 +2235,7 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
             {
                 float sunWeight = bounce > 0u ? PowerHeuristic(previousBsdfPdf, sunPdf) : 1.0f;
 #if AIR_PT_WATER
+                sunWeight = mirrorRay ? 1.0f : sunWeight;
                 sun *= waterKeep;
 #endif
                 if (hybridSun && bounce == 1u && !beneath)
@@ -2052,6 +2304,7 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
             {
                 // A water surface first: the pixel is the path's alone.
                 result.water = true;
+                result.surfaceFoam = s.waterFoam;
                 restir = false;
                 gi = false;
                 recordGi = false;
@@ -2115,6 +2368,12 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
                 float pmf = previousTree ? LightTreePmf(s.lightIndex, previousPosition, previousNormal) : light.probability;
                 lightPdf = LightPdf(pmf, light.area, hit.t, dot(-direction, s.geometricNormal));
                 weight = PowerHeuristic(previousBsdfPdf, lightPdf);
+#if AIR_PT_WATER
+                weight = mirrorRay ? 1.0f : weight;
+#endif
+#if AIR_PT_THIN_GLASS
+                weight = paneReflection ? 1.0f : weight;
+#endif
             }
             if (beyondX2 && bounce == 2u)
             {
@@ -2249,6 +2508,41 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
             // seen from below: there the reflection is total outside Snell's window and the dim water's inside it
             // (the split cost 2.6 ms of coast's frame under the sea for as little flicker under DLSS).
             bool split = bounce == 0u && s.waterFront && (params.flags & kFlagWaterSplit) != 0u;
+            bool mirror = split && params.waterMirror;
+            if (mirror && (params.flags & kFlagFurnace) == 0u && (LoadInstance(hit.instance).flags & kInstanceOcean) != 0u)
+            {
+                // Keep the interface and the foam together at every pixel. The existing water
+                // branch carries only the exact mirror ray and receives aerial attenuation once.
+                // Very shallow rays see preferentially the facets tipped
+                // towards the eye. Estimate their projected cosine from
+                // the second moment, bounded by the normal-incidence case.
+                // The transmitted branch receives exactly the remainder.
+                float mu = saturate(woLocal.z);
+                float variance = params.pixelSpread > 0.0f ? min(0.04f, s.mirrorVariance) : 0.0f;
+                float projected = sqrt(mu * mu + (1.0f - mu * mu) * variance);
+                float r = WaterMirrorShare(w, projected);
+                float3 light = OceanDiffuseLight(params, pAir, up);
+                float pixel = hit.t * params.pixelSpread / sqrt(max(.04f, abs(direction.y)));
+                float3 body = OceanBody(params, s.water, pWater, direction, up, w.ior,
+                                        LoadInstance(hit.instance), light, pixel);
+                float3 returned = throughput * (w.foam * w.foamColor * light + (1.0f - w.foam - r) * body);
+                result.radiance += returned;
+                result.directRadiance += returned;
+                float3 ray = reflect(direction, up);
+                // A shading normal can send a grazing ray into its own triangle.
+                ray += max(0.0f, 0.001f - dot(ray, upGeometric)) * upGeometric;
+                result.branchOrigin = pAir;
+                result.branchDirection = normalize(ray);
+                result.branchWeight = throughput * r;
+                // Reflection doubles a small facet rotation. Split total
+                // slope variance between the two tangent directions.
+                float spread = min(0.19f, sqrt(2.0f * variance));
+                result.branchPdf = kOceanMirrorBranch - (params.pixelSpread > 0.0f ? spread : 0.0f);
+                result.branchVertex = s.position;
+                result.branchTree = false;
+                result.branchMedium = kInvalidIndex;
+                break;
+            }
             // The vertex the ray left (in this water) took the light from the air across this surface in straight
             // lines: of that light only what the foam lets through is left here (taken).
             bool taken = waterNee && !s.waterFront;
@@ -2271,7 +2565,7 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
                     wiLocal = ToLocal(frame, wi);
                     e = EvaluateWater(w, woLocal, wiLocal);
                 }
-                float3 fCos = taken && air ? e.fCosDiffuse : e.fCos;
+                float3 fCos = (taken || mirror) && air ? e.fCosDiffuse : e.fCos;
                 if (wiLocal.z * dot(wi, upGeometric) > 0.0f && any(fCos))
                 {
                     // A light on the water's side counts only in this water, dimmed along the way: one beyond another
@@ -2292,7 +2586,9 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
                         pass = WaterTransmittance(LoadWaterMedium(s.water, false), shadow); // (no NEE in a furnace)
                     }
                     bool sameSide = air == s.waterFront;
-                    float bsdfPdf = split ? WaterSidePdf(w, woLocal, wiLocal, sameSide) : e.pdf;
+                    float bsdfPdf = mirror && air ? WaterMirrorPdf(w, woLocal, wiLocal)
+                                    : split       ? WaterSidePdf(w, woLocal, wiLocal, sameSide)
+                                                  : e.pdf;
                     light += fCos * emitter.radiance * pass * (PowerHeuristic(lightPdf, bsdfPdf) / lightPdf);
                 }
             }
@@ -2301,7 +2597,7 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
                 float3 wiSun = SampleSunDirection(params.sky, Rand2(seed));
                 float3 wiLocal = ToLocal(frame, wiSun);
                 BsdfEval e = EvaluateWater(w, woLocal, wiLocal);
-                float3 fCos = taken ? e.fCosDiffuse : e.fCos;
+                float3 fCos = taken || mirror ? e.fCosDiffuse : e.fCos;
                 if (dot(wiSun, upGeometric) > 0.0f && wiLocal.z > 0.0f && any(fCos))
                 {
                     float visible = SunVisibility(pAir, wiSun, upGeometric, bounce);
@@ -2310,7 +2606,9 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
                         // One estimate after the other: the operands of * are unsequenced in C++.
                         float t = visible * CloudSunTransmittance(params, pAir, wiSun, seed);
                         t *= SunTransmittance(params, pAir, wiSun, seed);
-                        float bsdfPdf = split ? WaterSidePdf(w, woLocal, wiLocal, s.waterFront) : e.pdf;
+                        float bsdfPdf = mirror ? WaterMirrorPdf(w, woLocal, wiLocal)
+                                        : split ? WaterSidePdf(w, woLocal, wiLocal, s.waterFront)
+                                                : e.pdf;
                         light += fCos * params.sky.sunRadiance * (t * PowerHeuristic(sunPdf, bsdfPdf) / sunPdf);
                     }
                 }
@@ -2332,7 +2630,16 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
             {
                 // The reflection's path: run by the kernel (TracePathFrom), from wo's side of the surface.
                 float uBranch = Rand(seed);
-                BsdfSample r = SampleWaterSide(w, woLocal, uBranch, Rand2(seed), true);
+                float2 uReflection = Rand2(seed);
+                BsdfSample r;
+                if (mirror)
+                {
+                    r = SampleWaterMirror(w, woLocal, uBranch, uReflection);
+                }
+                else
+                {
+                    r = SampleWaterSide(w, woLocal, uBranch, uReflection, true);
+                }
                 float3 wiBranch = ToWorld(frame, r.wi);
                 if (r.valid && dot(wiBranch, upGeometric) * dot(wo, upGeometric) > 0.0f)
                 {

@@ -303,6 +303,7 @@ struct PathTracerSettings
     // Set by the feature when another draws the mirrors' reflections after the denoiser (slots::kMirrorSurfaces): the
     // first surface of a mirror material keeps its diffuse base alone (kFlagMirrorElsewhere).
     bool mirrorElsewhere = false;
+    bool separateMirrorSea = false; // A post feature consumes the raw, current-frame sea layer.
     bool emissionGuide = false;
     // Set by the feature (not a parameter): another feature takes the air out of the frame (slots::kAirLight).
     bool airLightGuide = false;
@@ -313,6 +314,7 @@ struct PathTracerSettings
     // Set by the feature (not a parameter): DLSS Ray Reconstruction denoises the frame (slots::kRayReconstruction), so
     // that the hybrid's GI keeps its samples independent (HybridIndirectSettings::reuse).
     bool rayReconstruction = false;
+    bool motionDepth = false; // a temporal filter requested previous view depth (slots::kMotionDepth)
     u32 auxResolution = 128;
     float auxSunExtent = 48.0f; // metres around the camera the view from the sun covers (half its side)
     bool nextEventEstimation = true;
@@ -379,6 +381,8 @@ struct PathTracerSettings
     // 1.3% darker by rows, for 0.82 ms less; docs/architecture.md §8.37).
     float waterRoulette = 1.0f;
     float waterBody = 25.0f;
+    // In real time, reflect the camera's ray about the wave normal on split water surfaces. Foam stays diffuse.
+    bool waterMirror = false;
     // seaLobe: the share of the sea's slope variance under a pixel's footprint (the waves it averages away) that its
     // GGX lobe takes as alpha^2 (docs/architecture.md §8.36): GGX's tails see steeper facets at grazing views than the
     // waves' Gaussian slopes do, so that the whole variance darkens the far sea, and a small share narrows the sun's
@@ -463,6 +467,7 @@ public:
     // groups besides the sun.
     bool UsesVolumeMarch() const { return mUsedVolumeMarch; }
     bool UsesCloudMarch() const { return mUsedCloudMarch; }
+    bool UsesMirrorSea() const { return mUsedMirrorSea; }
     // How the last traced frame rendered the scene's fog: "froxels", "tracked", "" (none), or "off: " and why.
     const char* GetFogMode() const { return mFogMode; }
     // Its froxels (zero: none) and the light groups they weighed.
@@ -496,7 +501,7 @@ private:
     void UpdateNeuralCoat(const renderer::GpuScene& scene);
     // Moves the ripples' clock and the gusts' patches on by the scene's time step (in real time; accumulating, the
     // water holds still).
-    void AdvanceRipples(const renderer::GpuScene& scene);
+    void AdvanceRipples(float timeStep, double heading, float speed);
 
     rhi::Device& mDevice;
     PathTracerSettings mSettings;
@@ -574,6 +579,7 @@ private:
     HybridStatus mHybridStatus;
     bool mUsedVolumeMarch = false;
     bool mUsedCloudMarch = false;
+    bool mUsedMirrorSea = false;
     bool mUsedReSTIRDI = false;
     bool mUsedReSTIRGI = false;
     bool mUsedNeuralKernels = false;

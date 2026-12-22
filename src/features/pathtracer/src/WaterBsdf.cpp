@@ -86,6 +86,11 @@ float WaterSidePdf(const WaterBsdf& water, const Direction& wo, const Direction&
     return water_shader::WaterSidePdf(ToShader(water), ToShader(wo), ToShader(wi), sameSide);
 }
 
+BsdfDraw SampleWaterMirror(const WaterBsdf& water, const Direction& wo, float uLobe, float u0, float u1)
+{
+    return ToDraw(water_shader::SampleWaterMirror(ToShader(water), ToShader(wo), uLobe, water_shader::float2(u0, u1)));
+}
+
 WaterFlight SampleWaterFlight(const Rgb& absorption, const Rgb& scattering, float tMax, float u)
 {
     water_shader::WaterMedium m;

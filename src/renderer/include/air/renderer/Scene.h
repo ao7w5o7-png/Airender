@@ -20,6 +20,7 @@
 #include "air/renderer/TerrainSettings.h"
 #include "air/renderer/UploadQueue.h"
 #include "air/renderer/Volume.h"
+#include "air/renderer/shader/CoastParameters.h"
 #include "air/renderer/shader/FogShared.h"
 #include "air/renderer/shader/SceneShared.h"
 #include "air/rhi/RHIDevice.h"
@@ -254,10 +255,25 @@ struct SceneDesc
     // clustered geometry.
     std::shared_ptr<const Terrain> terrain;
     u32 terrainMaterial = 0;
+    // At sea, let the first mover (a small motor launch, bow along -Z) leave a trail of disturbed water and foam.
+    bool firstMoverWake = false;
     // A sea to the horizon (OceanSettings.h, docs/architecture.md §8.36), after the terrain (InstanceData index and
     // TLAS instance ID the terrain's plus one, or its place without a terrain; its TLAS instance the last regular one),
     // its waves blown by `dynamics.wind`; over a terrain, shallow where the terrain's heights come near its level.
     OceanDesc sea;
+    // Optional analytic shelter, shore and local weather geometry, in absolute world metres.
+    coast::CoastParameters coast{};
+    // A contiguous batch of regular instances driven by Scene::SetMoverTransform. They cannot be lights, water
+    // surfaces or GPU-simulated bodies. The mesh, material assignment and instance indices stay fixed.
+    u32 firstMover = 0;
+    u32 moverCount = 0;
+
+    bool IsMover(size_t i) const { return i >= firstMover && i - firstMover < moverCount; }
+    bool IsDynamic(size_t i) const
+    {
+        return IsMover(i) || (i >= dynamics.firstLeaf && i - dynamics.firstLeaf < dynamics.leafCount) ||
+               (i >= dynamics.firstBall && i - dynamics.firstBall < dynamics.ballCount);
+    }
 };
 
 // Mesh builders. Quads are emitted so that cross(p1 - p0, p2 - p0) points along `normal`.
@@ -365,6 +381,7 @@ std::vector<gpu::LightGroup> BuildLightGroups(const std::vector<gpu::LightTriang
 // depth. Lights without power are left out; with none, the tree is one leaf without power.
 std::vector<gpu::LightTreeNode> BuildLightTree(std::vector<gpu::LightTriangle>& lights);
 gpu::InstanceData MakeInstanceData(const Instance& instance, u32 vertexBuffer, u32 indexBuffer);
+bool ValidInstanceTransform(const float transform[3][4]);
 float3 TransformPoint(const float transform[3][4], float3 p);
 
 // How clustered meshes are drawn and streamed (docs/architecture.md §8.22).
@@ -646,7 +663,7 @@ struct GpuScene
     u64 motionVersion = 0;
     // Bumped in frames the fluids stepped (FluidScene): an accumulated image starts again (nothing else depends on it).
     u64 fluidVersion = 0;
-    // Instances the dynamics move are in view: leaves, or a ball once thrown (a rasterized first surface's shadow maps
+    // Instances that move are in view: movers, leaves, sea or thrown balls (a rasterized first surface's shadow maps
     // leave them out and trace them instead; kFlagRasterMovers).
     bool movers = false;
     // The render origin (docs/architecture.md §8.29): the world position of the GPU's (0, 0, 0). Every position the
@@ -750,9 +767,16 @@ public:
 
     // The sea (SceneDesc::sea): how it is made from frame to frame, from the next frame (maxNodes only before the
     // first), and what the last frame made. It moves on by SetTimeStep's seconds a frame.
+    void SetCoast(const struct CoastalState& state);
     void SetOceanSettings(const OceanSettings& settings);
     const OceanSettings& GetOceanSettings() const { return mOceanSettings; }
     OceanStats GetOceanStats() const;
+
+    // A mover's object-to-world transform in the description's coordinates, before FollowCamera / Update. Only
+    // the last pose set between rendered frames contributes to motion. False for a bad index or invalid transform.
+    bool SetMoverTransform(u32 instance, const float (&transform)[3][4]);
+
+
 
     // The dynamics (SceneDesc::dynamics, docs/architecture.md §8.28), from the next frame on: the wind, the walker
     // under the camera (or under `eyes`, where its eyes are: a scripted walk), how many seconds the next frames advance

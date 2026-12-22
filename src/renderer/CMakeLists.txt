@@ -16,6 +16,7 @@ add_library(air_renderer
     src/FogScenes.cpp
     src/FluidScene.cpp
     src/FrameRunner.cpp
+    src/GpuParticles.cpp
     src/LightTree.cpp
     src/Mlp.cpp
     src/MlpCheck.cpp
@@ -107,10 +108,14 @@ air_compile_shaders(TARGET air_renderer NAME renderer
                             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/OceanSpectrum.hlsl
                             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/OceanFft.hlsl
                             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/OceanFoam.hlsl
+                            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/OceanWake.hlsl
                             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/OceanMips.hlsl
                             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/OceanVertices.hlsl
                             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/OceanDepth.hlsl
                             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/OceanCheck.hlsl
                             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/OceanCheckWater.hlsl
                             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/FluidStep.hlsl
+                            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/ParticleReset.hlsl
+                            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/ParticleSimulate.hlsl
+                            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/ParticleComposite.hlsl
                     INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/shaders ${AIR_NTC_SHADER_INCLUDE})

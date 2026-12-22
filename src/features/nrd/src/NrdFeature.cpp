@@ -187,8 +187,9 @@ public:
         {
             return {};
         }
-        return {slots::kDiffuseAlbedo, slots::kSpecularAlbedo, slots::kNormalRoughness, slots::kViewDepth,
-                slots::kMotionVectors, slots::kDiffuseSignal,  slots::kSpecularSignal,  slots::kSurfaceTransmittance};
+        return {slots::kDiffuseAlbedo, slots::kSpecularAlbedo, slots::kNormalRoughness,
+                slots::kViewDepth,     slots::kMotionVectors,  slots::kMotionDepth,
+                slots::kDiffuseSignal, slots::kSpecularSignal, slots::kSurfaceTransmittance};
     }
 
     json::Value GetStatus() const override
@@ -335,7 +336,8 @@ public:
         // The path tracer's motion: previous minus current position in pixels.
         common.motionVectorScale[0] = 1.0f / float(mWidth);
         common.motionVectorScale[1] = 1.0f / float(mHeight);
-        common.motionVectorScale[2] = 0.0f;
+        // With XY alone, NRD infers a static object when restoring view depth, even on a tracked hull.
+        common.motionVectorScale[2] = context.blackboard.GetValue(slots::kMotionDepth) != 0.0 ? 1.0f : 0.0f;
         // It samples pixel + 0.5 + jitter.
         const float jitter[2] = {float(context.blackboard.GetValue(slots::kJitterX)),
                                  float(context.blackboard.GetValue(slots::kJitterY))};
@@ -375,6 +377,11 @@ public:
         reblur.maxFastAccumulatedFrameNum = std::max(historyFrames / 5, 1u);
         reblur.enableAntiFirefly = mAntiFirefly;
         reblur.hitDistanceParameters = hitDistance;
+
+        // Keep the material boundary from Prepare in both spatial taps and history.
+        // NRD compares max(id, minimum), with the default minimum merging all IDs.
+        relax.minMaterialForDiffuse = relax.minMaterialForSpecular = 0.0f;
+        reblur.minMaterialForDiffuse = reblur.minMaterialForSpecular = 0.0f;
 
         graph.AddPass(
             "NRD.Denoise", rdg::PassFlags::Compute,

@@ -445,7 +445,7 @@ float3 OceanDebugValue(uint view, PathSample s)
             heights[c] = d / max(2.5f * OceanComponent(h.shallow.cascadeSigma, c), 1e-4f);
         }
         color = saturate(0.5f + 0.5f * float3(heights[0], heights[1], 0.5f * (heights[2] + heights[3])));
-        color = lerp(color, float3(1.0f, 1.0f, 1.0f), OceanShade(h, gLinearWrap, rest, 0.0f).foam);
+        color = lerp(color, float3(1.0f, 1.0f, 1.0f), OceanShade(h, gLinearWrap, rest, 0.0f).film.coverage);
     }
     return color * light;
 }
@@ -1031,9 +1031,9 @@ void TracePixel(uint2 pixel)
         RWTexture2D<float4> specularAlbedo = ResourceDescriptorHeap[g.specularAlbedo];
         RWTexture2D<float4> normalRoughness = ResourceDescriptorHeap[g.normalRoughness];
         RWTexture2D<float> viewDepth = ResourceDescriptorHeap[g.viewDepth];
-        RWTexture2D<float2> motionVectors = ResourceDescriptorHeap[g.motionVectors];
         bool lobeView = f.debugView == kDebugGiIrradiance || f.debugView == kDebugGiSpecular; // white, see above
-        diffuseAlbedo[pixel] = float4(lobeView ? float3(1.0f, 1.0f, 1.0f) : first.diffuseAlbedo, 1.0f);
+        float guideAlpha = 1.0f;
+        float sea = 0.0f;
         specularAlbedo[pixel] = float4(lobeView ? float3(1.0f, 1.0f, 1.0f) : first.specularAlbedo, 1.0f);
         normalRoughness[pixel] = float4(first.normal, first.material.roughness);
         if (g.emission != kInvalidIndex)
@@ -1042,7 +1042,9 @@ void TracePixel(uint2 pixel)
             emission[pixel] = float4(first.emission * f.exposure, 1.0f);
         }
         float3 direction = CameraRayDirection(f.camera, firstPixel, size);
-        viewDepth[pixel] = first.hit ? first.hitDistance * dot(direction, f.camera.forward.xyz) : 65504.0f;
+        float z = first.hit ? first.hitDistance * dot(direction, f.camera.forward.xyz) : 65504.0f;
+        viewDepth[pixel] = z;
+        bool moving = false;
         // Motion: the camera's, and a moving instance's own (a leaf in the wind: where its point was in the frame
         // before, InstanceData::previousToWorld). Misses reproject their direction.
         float3 previousPosition = first.position;
@@ -1055,17 +1057,38 @@ void TracePixel(uint2 pixel)
             InstanceData moved = LoadInstance(first.instance);
             if ((moved.flags & kInstanceMoving) != 0u)
             {
+                moving = true;
                 previousPosition = InstancePreviousPosition(moved, first.position);
             }
             else if ((moved.flags & kInstanceOcean) != 0u)
             {
                 // The sea's waves move its points (docs/architecture.md §8.36).
                 previousPosition = OceanHitPreviousPosition(moved, first.primitive, first.barycentrics, first.position);
+#if AIR_PT_WATER
+                // Both the refracted bed and the wave cover land as the sea advances.
+                // Keep the bed's lobes in NRD but distinguish them from exposed sand.
+                if ((f.flags & kFlagSeaResolve) != 0u && first.water && params.waterCamera == kInvalidIndex)
+                {
+                    if (f.waterMirror != 0u)
+                    {
+                        guideAlpha = -3.0f;
+                    }
+                    else
+                    {
+                        bool bed = WaterGuidesThrough(first);
+                        guideAlpha = bed ? 0.5f : -1.0f - first.surfaceFoam;
+                        sea = bed ? 3.0f : 2.0f;
+                    }
+                }
+#endif
             }
         }
         float2 previousPixel = first.hit ? CameraProject(f.previousCamera, previousPosition, 1.0f, size)
                                          : CameraProject(f.previousCamera, direction, 0.0f, size);
-        motionVectors[pixel] = previousPixel - firstPixel;
+        float priorZ = dot(previousPosition - f.previousCamera.position.xyz, f.previousCamera.forward.xyz);
+        StoreMotion(g.motionVectors, pixel, f.motionDepth, previousPixel - firstPixel, first.hit ? priorZ - z : 0.0f,
+                    moving, sea);
+        diffuseAlbedo[pixel] = float4(lobeView ? float3(1.0f, 1.0f, 1.0f) : first.diffuseAlbedo, guideAlpha);
     }
 }
 

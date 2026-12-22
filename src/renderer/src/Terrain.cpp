@@ -145,6 +145,7 @@ Terrain::Terrain(const Desc& desc, std::vector<u16> heights, std::vector<Terrain
                       layer.color[0].size() == size_t(layer.size) * layer.size,
                   "terrain layer '{}': a power-of-two square of colour and surface texels with their mips", layer.name);
     }
+    AIR_CHECK(desc.heightFocus <= kTerrainCoarseStart - kTerrainFineRange + 1u, "invalid terrain height focus");
     u16 lo = 0xFFFF;
     u16 hi = 0;
     for (const u16* h = mHeights.data(); h != mHeights.data() + mHeights.size(); ++h)
@@ -152,15 +153,15 @@ Terrain::Terrain(const Desc& desc, std::vector<u16> heights, std::vector<Terrain
         lo = std::min(lo, *h);
         hi = std::max(hi, *h);
     }
-    mMinHeight = desc.heightBase + float(lo) * desc.heightStep;
-    mMaxHeight = desc.heightBase + float(hi) * desc.heightStep;
+    mMinHeight = desc.heightBase + TerrainHeightValue(lo, desc.heightFocus) * desc.heightStep;
+    mMaxHeight = desc.heightBase + TerrainHeightValue(hi, desc.heightFocus) * desc.heightStep;
     ComputeNodes();
 }
 
 float3 Terrain::SamplePosition(u32 x, u32 z) const
 {
     return TerrainSamplePosition(mDesc.originX, mDesc.originZ, mDesc.spacing, mDesc.heightBase, mDesc.heightStep, x, z,
-                                 Sample(x, z));
+                                 Sample(x, z), mDesc.heightFocus);
 }
 
 void Terrain::FillPage(u32 mip, u32 px, u32 pz, u16* out) const
@@ -181,7 +182,7 @@ void Terrain::FillPage(u32 mip, u32 px, u32 pz, u16* out) const
             value = row[size_t(std::clamp(x0 + i, i64(0), last) << mip)];
             line[i] = value;
         }
-        line[kTerrainPageSide] = value;
+        line[kTerrainPageSide] = j == 0 ? u16(mDesc.heightFocus) : value;
     }
 }
 
@@ -194,8 +195,8 @@ float3 Terrain::SampleNormal(u32 mip, u32 x, u32 z) const
     const u32 z1 = std::min(z + step, mQuads);
     // Over two steps also where the heightfield ends (the pages' clamped apron): the GPU's formula.
     const float scale = mDesc.heightStep / (2.0f * float(step) * mDesc.spacing);
-    const float dx = (float(Sample(x1, z)) - float(Sample(x0, z))) * scale;
-    const float dz = (float(Sample(x, z1)) - float(Sample(x, z0))) * scale;
+    const float dx = (SampleValue(x1, z) - SampleValue(x0, z)) * scale;
+    const float dz = (SampleValue(x, z1) - SampleValue(x, z0)) * scale;
     return normalize(float3(-dx, 1.0f, -dz));
 }
 
@@ -215,11 +216,11 @@ i64 CeilDivide(i64 a, i64 b)
 
 // The largest distance of the heightfield's samples within the triangle (integer sample coordinates px, pz) from its
 // plane, in sample values: row by row, each row's samples within the triangle (its edges included) found exactly.
-float TriangleError(const u16* heights, u32 samples, const i64* px, const i64* pz)
+float TriangleError(const u16* heights, u32 samples, u32 focus, const i64* px, const i64* pz)
 {
-    const double h0 = heights[size_t(pz[0]) * samples + size_t(px[0])];
-    const double h1 = heights[size_t(pz[1]) * samples + size_t(px[1])];
-    const double h2 = heights[size_t(pz[2]) * samples + size_t(px[2])];
+    const double h0 = TerrainHeightValue(heights[size_t(pz[0]) * samples + size_t(px[0])], focus);
+    const double h1 = TerrainHeightValue(heights[size_t(pz[1]) * samples + size_t(px[1])], focus);
+    const double h2 = TerrainHeightValue(heights[size_t(pz[2]) * samples + size_t(px[2])], focus);
     const double area = double((px[1] - px[0]) * (pz[2] - pz[0]) - (px[2] - px[0]) * (pz[1] - pz[0]));
     const double gx = ((h1 - h0) * double(pz[2] - pz[0]) - (h2 - h0) * double(pz[1] - pz[0])) / area;
     const double gz = ((h2 - h0) * double(px[1] - px[0]) - (h1 - h0) * double(px[2] - px[0])) / area;
@@ -258,7 +259,7 @@ float TriangleError(const u16* heights, u32 samples, const i64* px, const i64* p
         double plane = h0 + gx * double(lo - px[0]) + gz * double(z - pz[0]);
         for (i64 x = lo; x <= hi; ++x)
         {
-            error = std::max(error, std::abs(double(row[x]) - plane));
+            error = std::max(error, std::abs(double(TerrainHeightValue(row[x], focus)) - plane));
             plane += gx;
         }
     }
@@ -311,8 +312,8 @@ void Terrain::ComputeNodes()
                                 hi = std::max(hi, line[k]);
                             }
                         }
-                        minY[size_t(row) * n + x] = mDesc.heightBase + float(lo) * step;
-                        maxY[size_t(row) * n + x] = mDesc.heightBase + float(hi) * step;
+                        minY[size_t(row) * n + x] = mDesc.heightBase + TerrainHeightValue(lo, mDesc.heightFocus) * step;
+                        maxY[size_t(row) * n + x] = mDesc.heightBase + TerrainHeightValue(hi, mDesc.heightFocus) * step;
                     }
                 },
                 4);
@@ -344,7 +345,7 @@ void Terrain::ComputeNodes()
                             px[c] = x0 + i64(triangles[t * 3 + c] % 9) * s;
                             pz[c] = z0 + i64(triangles[t * 3 + c] / 9) * s;
                         }
-                        error = std::max(error, TriangleError(heights, samples, px, pz));
+                        error = std::max(error, TriangleError(heights, samples, mDesc.heightFocus, px, pz));
                     }
                     partials[item] = error;
                 },
@@ -761,8 +762,8 @@ float3 TerrainFinePosition(const Terrain& terrain, u32 fx, u32 fz)
         uz = 1.0f;
     }
     const float value =
-        TerrainFineValue(float(terrain.Sample(qx, qz)), float(terrain.Sample(qx + 1, qz)),
-                         float(terrain.Sample(qx, qz + 1)), float(terrain.Sample(qx + 1, qz + 1)), ux, uz, qx, qz);
+        TerrainFineValue(terrain.SampleValue(qx, qz), terrain.SampleValue(qx + 1, qz), terrain.SampleValue(qx, qz + 1),
+                         terrain.SampleValue(qx + 1, qz + 1), ux, uz, qx, qz);
     const float fine = d.spacing / float(1u << kTerrainFineShift);
     return float3(d.originX + float(fx) * fine, d.heightBase + value * d.heightStep, d.originZ + float(fz) * fine);
 }

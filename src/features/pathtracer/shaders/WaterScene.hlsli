@@ -61,8 +61,9 @@ WaterHit LoadWaterHit(HitInfo hit, float3 direction, uint textureSets, float sea
         float3 normal;
         float slopes;
         float foam;
-        float albedo;
-        OceanMaterialSample(instance, rest, seaFootprint, normal, slopes, foam, albedo);
+        float3 albedo;
+        float3 displaced = v0.position * (1.0f - b1 - b2) + v1.position * b1 + v2.position * b2;
+        OceanMaterialSample(instance, rest, displaced, seaFootprint, normal, slopes, foam, m.waterAbsorption, albedo);
         w.foam = saturate(w.foam + foam);
     }
     else if (m.waterIor > 0.0f && m.foam > 0.0f && m.textureSet != kInvalidIndex && textureSets != kInvalidIndex)

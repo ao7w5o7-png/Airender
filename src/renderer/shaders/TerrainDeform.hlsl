@@ -56,9 +56,7 @@ bool GroundHeight(float2 p, out float height)
     float v[4];
     for (uint c = 0u; c < 4u; ++c)
     {
-        uint at = slot * kTerrainPageBytes + uint((l.y + int(c >> 1u) + 1) * int(kTerrainPagePitch) + l.x +
-                                                  int(c & 1u) + 1) * 2u;
-        v[c] = float((pages.Load(at & ~3u) >> ((at & 2u) * 8u)) & 0xFFFFu);
+        v[c] = TerrainPageValue(pages, slot, l.x + int(c & 1u), l.y + int(c >> 1u));
     }
     float2 f = s - float2(q);
     height = g.heightBase + TerrainFineValue(v[0], v[1], v[2], v[3], f.x, f.y, q.x, q.y) * g.heightStep;

@@ -84,7 +84,7 @@
 //                    --features pathtracer --set pathtracer.debugView=20 --output IMAGE.pfm
 //   aircli mlp-check [--backend d3d12] [--shaders DIR] [--samples N]   the GPU's neural network kernels
 //                    (float32 and linear algebra) against the CPU's (JSON; exit 1 when they disagree)
-//   aircli ocean-check [--backend d3d12] [--shaders DIR] [--frames N]   the sea's GPU fields and vertices against
+//   aircli ocean-check [--backend d3d12] [--shaders DIR] [--frames N] [--shelter]   the sea's GPU fields and vertices against
 //                    its CPU twin (JSON; exit 1 when they disagree)
 //   aircli ntc-check [--backend d3d12] [--shaders DIR] [--bpp B] [--steps N] [--ntc-cache DIR]   neural
 //                    texture decoding in the shader (as on sample) against LibNTC's on CUDA (JSON)
@@ -232,7 +232,7 @@ int Usage()
         "                 [--top N]   (the spots that flicker in the frames of render --output-frames N, JSON)\n"
         "  aircli triangle-sizes IMAGE.pfm   (a debugView=20 image's visible triangles, JSON)\n"
         "  aircli mlp-check [--backend d3d12] [--shaders DIR] [--samples N]\n"
-        "  aircli ocean-check [--backend d3d12] [--shaders DIR] [--frames N]\n"
+        "  aircli ocean-check [--backend d3d12] [--shaders DIR] [--frames N] [--shelter]\n"
         "  aircli ntc-check [--backend d3d12] [--shaders DIR] [--bpp B] [--steps N] [--ntc-cache DIR]\n"
         "  aircli coat-check [--scene NAME] [--directions N]\n"
         "  aircli subsurface-fit [--walks N] [--steps N] [--write SubsurfaceProfileNetwork.h]\n"
@@ -2091,6 +2091,7 @@ int CommandOceanCheck(Args& args)
     rhi::Backend backend = rhi::Backend::D3D12;
     std::filesystem::path shaderRoot = renderer::FrameRunnerDesc{}.shaderRoot;
     u32 frames = 30;
+    bool shelter = false;
     while (!args.Done())
     {
         const std::string_view arg = args.Take();
@@ -2102,6 +2103,10 @@ int CommandOceanCheck(Args& args)
         else if (arg == "--shaders")
         {
             shaderRoot = std::string(args.Next());
+        }
+        else if (arg == "--shelter")
+        {
+            shelter = true;
         }
         else if (arg == "--frames")
         {
@@ -2124,10 +2129,11 @@ int CommandOceanCheck(Args& args)
         return kExitUsage;
     }
     device->SetCrashContext("commandLine", gCommandLine);
-    const renderer::OceanCheckResult r = renderer::CheckOcean(*device, TaskSystem::Global(), shaderRoot, frames);
+    const renderer::OceanCheckResult r = renderer::CheckOcean(*device, TaskSystem::Global(), shaderRoot, frames, shelter);
     json::Value report = json::Value::MakeObject();
     report["adapter"] = device->GetCapabilities().adapterName;
     report["ran"] = r.ran;
+    report["shelter"] = shelter;
     if (!r.ran)
     {
         report["why"] = r.why;

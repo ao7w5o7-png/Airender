@@ -1,16 +1,18 @@
 #pragma once
 
 // The GPU side of a scene's dynamics (Dynamics.h, docs/architecture.md §8.28). Internal to the renderer: Scene owns
-// one when its description has leaves or balls, and makes it its frame passes (GpuScene::framePasses). Every frame:
+// one when its description has simulated bodies or CPU movers and makes it its frame passes (GpuScene::framePasses).
+// Every frame:
 //   1. Dynamics.Bodies (one group): the balls thrown since the last frame start, every ball takes its steps, the
 //      walker's feet step under the camera, and the colliders the leaves meet are written.
 //   2. Dynamics.Leaves (a thread per leaf): dropped leaves put on the ground, sleeping ones stirred by the air or a
 //      collider, awake ones stepped; the moved ones' InstanceData (the transform before kept for motion vectors) and
 //      TLAS instances written into the scene's buffers.
-//   3. The TLAS, from the regular instances so rewritten: built here for a scene without clustered meshes, else by
+//   3. UploadMovers: the small batch of CPU-driven poses, with motion from the last rendered poses.
+//   4. The TLAS, from the regular instances so rewritten: built here for a scene without clustered meshes, else by
 //      the ClusterScene, which takes them from here and builds its TLAS even in frames its cut is kept. A terrain's
 //      passes (TerrainScene) come between the steps and the TLAS, which is built again when they built its BLAS.
-//   4. Dynamics.Readback: the counters and the balls, read a few frames later (DynamicsStats).
+//   5. Dynamics.Readback: the counters and the balls, read a few frames later (DynamicsStats).
 // In a frame after the render origin moved, Dynamics.Shift first moves every body by the move (MoveOrigin).
 // The steps trace the scene (the ground, walls) as the frame before built it. Without ray tracing, or before a
 // clustered scene's coarsest geometry is in, nothing moves.
@@ -42,8 +44,8 @@ public:
     // `tlasRefits` times in a row, TlasRefits); `motionVersion`: GpuScene::motionVersion, bumped in frames things may
     // have moved.
     DynamicScene(rhi::Device& device, const SceneDesc& desc, std::span<const u8> regularDescs,
-                 rhi::BufferHandle instances, rhi::AccelStructHandle tlas, ClusterScene* clusters, u64* motionVersion,
-                 u32 tlasRefits);
+                 std::span<const gpu::InstanceData> initial, rhi::BufferHandle instances, rhi::AccelStructHandle tlas,
+                 ClusterScene* clusters, u64* motionVersion, u32 tlasRefits);
     ~DynamicScene() override;
     DynamicScene(const DynamicScene&) = delete;
     DynamicScene& operator=(const DynamicScene&) = delete;
@@ -55,6 +57,7 @@ public:
         mWalkerEyes = eyes;
     }
     void SetTimeStep(float seconds) { mTimeStep = seconds; }
+    void MarkMoversDirty() { mMoversDirty = true; }
     bool Throw(float3 position, float3 velocity, float radius);
     // The render origin moved by `shift` (Scene::MoveOrigin): the next frame moves every body, collider, the walker and
     // the detail grid by -shift on the GPU (Dynamics.Shift, whether or not the bodies step), and what waits here
@@ -80,6 +83,9 @@ public:
     void SetOcean(OceanScene* ocean) { mOcean = ocean; }
 
 private:
+    void CreateBuffers(const SceneDesc& desc, std::span<const u8> regularDescs, UploadQueue& uploads,
+                       std::vector<rhi::Barrier>& barriers);
+    void UploadMovers(FrameContext& context, rdg::BufferRef descs, rdg::BufferRef instances);
     void ReadStats(u64 frame);
 
     rhi::Device& mDevice;
@@ -122,6 +128,12 @@ private:
     std::vector<gpu::InstanceData> mRegularData; // MoveRegular's, until written
     std::vector<u8> mRegularMoves;
     std::vector<std::pair<u32, u32>> mRegularRanges;
+    // The CPU movers' last rendered records. Reuse their buffer indices, masks and BLAS addresses.
+    std::vector<gpu::InstanceData> mMoverData;
+    std::vector<u8> mMoverDescs;
+    WorldPosition mMoverOrigin;
+    bool mMoversDirty = false;
+    bool mMoversMovedLast = false;
     WorldPosition mMovedFrom; // and since the scene was made: the wind's field stays where it is in the world
     bool mPipelinesLoaded = false;
     bool mSimulated = false;

@@ -129,11 +129,14 @@ bool DynamicsWater(float3 p, float back, out float surface, out float3 flow, out
     // coordinates less its instance's translation then.
     float3 at = p + f.traceShift - f.seaTranslation;
     float3 moved;
-    float height = OceanSurfaceAt(h, gLinearWrap, at.xz, 0.05f, moved, normal);
+    OceanShallow shallow;
+    float2 depthSlope;
+    float height = OceanSurfaceAt(h, gLinearWrap, at.xz, 0.05f, moved, normal, shallow, depthSlope);
     float ahead = f.seaStep > 0.0f ? max(f.timeStep * float(f.substeps) - back, 0.0f) / f.seaStep : 0.0f;
-    surface = height + f.seaTranslation.y - f.traceShift.y + moved.y * ahead;
+    float advance = moved.y * ahead;
+    surface = height + f.seaTranslation.y - f.traceShift.y + advance;
     flow = f.seaStep > 0.0f ? moved / f.seaStep : flow;
-    return true;
+    return OceanBodyFlow(at.y, h.surface.seaLevel, height, advance, shallow.depth, depthSlope, shallow.known, flow);
 }
 
 #endif

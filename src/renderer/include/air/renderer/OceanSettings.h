@@ -53,17 +53,34 @@ struct OceanCascades
 // open water (roughness length 0.2 mm).
 float OceanWindAt10m(float speed, float height = 2.0f);
 
+// Optional ellipse of reduced wind chop around a sheltered anchorage.
+// The offshore vector has length 1/reach in metres. Alongshore reach is 2.78 times that.
+struct OceanBasin
+{
+    float x = 0, z = 0, offshoreX = 0, offshoreZ = 0;
+    bool operator==(const OceanBasin&) const = default;
+
+    hlsl::float4 Relative(double anchorX, double anchorZ) const
+    {
+        return {float(x - anchorX), float(z - anchorZ), offshoreX, offshoreZ};
+    }
+};
+
 // A scene's sea (SceneDesc::sea, docs/architecture.md §8.36): where its surface lies, its waves and how the cascades
 // sample them, what its surface is made of.
 struct OceanDesc
 {
+    // A pair of mesh intervals per 12.5 cm wake cell. Coarser levels still
+    // follow the projected displacement error and the fixed cluster budget.
+    static constexpr float kDefaultSpacing = 1.0f / 16.0f;
     bool enabled = false;
     float level = 0.0f; // the mean surface's height (metres)
     // The waves: the scene's wind (SceneDesc::dynamics.wind, at 2 m) sets their wind where it blows (OceanWindAt10m).
     OceanWaves waves;
     OceanCascades cascades;
-    u32 material = 0;      // SceneDesc::materials: the surface's
-    float spacing = 0.25f; // of the finest nodes' vertices (metres, a power of two)
+    u32 material = 0;                // SceneDesc::materials: the surface's
+    float spacing = kDefaultSpacing; // of the finest nodes' vertices (metres, a power of two)
+    OceanBasin basin;
     bool operator==(const OceanDesc&) const = default;
 };
 
@@ -81,6 +98,11 @@ struct OceanSettings
     // each spread of its cascade's Jacobian, Ocean::FoamGain, the Jacobian lies below the threshold).
     float foamLifetime = 2.0f;
     float foamRate = 12.0f;
+    // With SceneDesc::firstMoverWake enabled, select the hull by offset from firstMover.
+    // An offset outside moverCount disables its wake. Unpowered floats make pressure waves only.
+    u32 wakeMover = 0;
+    bool wakePropellers = true;
+    float wakeScale = 1.0f; // hull dimensions relative to the six-metre reference hull
     bool operator==(const OceanSettings&) const = default;
 };
 

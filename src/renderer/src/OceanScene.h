@@ -1,5 +1,7 @@
 #pragma once
 
+#include "air/renderer/CoastalState.h"
+
 // The GPU side of a scene's sea (Ocean.h, OceanSurface.h, docs/architecture.md §8.36). Internal to the renderer: Scene
 // owns one when its description has a sea (SceneDesc::sea).
 //
@@ -41,6 +43,7 @@
 #include "air/renderer/ShaderLoader.h"
 
 #include <algorithm>
+#include <array>
 #include <filesystem>
 #include <memory>
 #include <span>
@@ -135,9 +138,10 @@ public:
     const OceanDesc& Desc() const { return mDesc; }
     // The sea's time at the last frame (seconds), and the surface that frame made (its anchor and constants).
     double Time() const { return mTime; }
+    void SetCoast(const CoastalState& state) { mCoast = state; }
     const OceanSurface& Surface() const { return *mSurface; }
     // The header of the sea's info buffer as the last frame wrote it (OceanShared.h: the fields' bindless indices).
-    const gpu::OceanHeader& Header() const { return mHeader; }
+    const gpu::OceanHeader& Header() const { return mHeader.ocean; }
     rhi::BufferHandle Info() const { return mClusters->Info(); }
 
 private:
@@ -149,6 +153,7 @@ private:
         LazyComputePipeline mips;
         LazyComputePipeline vertices;
         LazyComputePipeline depth;
+        LazyComputePipeline wake;
         bool loaded = false;
     };
     void LoadPipelines(const std::filesystem::path& shaderRoot);
@@ -163,6 +168,12 @@ private:
     u32 PlanDepth(hlsl::float3 camera);
     void AddDepthPass(FrameContext& context, u32 levels, rdg::TextureRef depth);
     void WriteHeader();
+    struct WakeRefs
+    {
+        rdg::TextureRef field, air, detail;
+        float meshWeight = 0.f;
+    };
+    WakeRefs AddWake(FrameContext& context, float dt, hlsl::float3 camera);
 
     rhi::Device& mDevice;
     std::string mName;
@@ -179,6 +190,9 @@ private:
     u64* mMotionVersion = nullptr;
     Pipelines mPipelines;
     std::unique_ptr<Ocean> mOcean;
+    CoastalState mCoast;
+    coast::CoastParameters mCoastParameters{};
+    WorldPosition mCoastWorldOrigin;
     std::unique_ptr<OceanSurface> mSurface;
     QuadtreeCut mCut;
     std::unique_ptr<TemplateSurface> mClusters;
@@ -221,7 +235,20 @@ private:
     u64 mTextureBytes = 0;
     float mSignificantHeight = 0.0f;
 
-    gpu::OceanHeader mHeader{};
+    gpu::OceanSceneHeader mHeader{};
+    // A non-periodic patch in description space. Only the addressing of its history moves with the hull.
+    std::array<rhi::TextureHandle, 2> mWakeFields;
+    std::array<rhi::TextureHandle, 2> mWakeAir;
+    rhi::TextureHandle mWakeDetail;
+    bool mWakeDetailReady = false;
+    u32 mWakeIndex = 0;
+    u32 mWakeMover = ~0u;
+    hlsl::float2 mWakePosition{};
+    hlsl::float2 mWakeCentre{};
+    hlsl::float2 mWakeVelocity{};
+    float mWakeHeight = 0.0f;
+    float mWakeHull = 0.0f;
+    float mWakeRemaining = 0.0f;
     Fields mFields;
     bool mFieldsImported = false; // this frame (until its passes end)
     double mTime = 0.0;

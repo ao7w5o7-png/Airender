@@ -8,6 +8,7 @@ add_executable(air_tests
     CrashHandlerTests.cpp
     TaskSystemTests.cpp
     GpuMemoryTests.cpp
+    GpuParticleTests.cpp
     RenderGraphTests.cpp
     UploadTests.cpp
     RendererTests.cpp
@@ -36,7 +37,10 @@ add_executable(air_tests
     VolumeBricksTests.cpp
     MlpTests.cpp
     TerrainTests.cpp
+    MoverTests.cpp
     OceanTests.cpp
+    CoastStrandTests.cpp
+    CoastWhitecapTests.cpp
     RippleTests.cpp
     ${feature_tests}
 )
@@ -49,6 +53,20 @@ air_use_engine_allocator(air_tests)
 air_target_d3d12_runtime(air_tests)
 air_target_ntc_runtime(air_tests)
 add_test(NAME air_tests COMMAND air_tests)
+
+if(AIR_RHI_D3D12)
+    add_executable(air_coastcheck EXCLUDE_FROM_ALL CoastGpuCheck.cpp)
+    target_link_libraries(air_coastcheck PRIVATE air_builtin_features)
+    air_target_defaults(air_coastcheck)
+    air_use_engine_allocator(air_coastcheck)
+    air_target_d3d12_runtime(air_coastcheck)
+
+    add_executable(air_particlecheck EXCLUDE_FROM_ALL GpuParticleCheck.cpp)
+    target_link_libraries(air_particlecheck PRIVATE air_renderer)
+    air_target_defaults(air_particlecheck)
+    air_use_engine_allocator(air_particlecheck)
+    air_target_d3d12_runtime(air_particlecheck)
+endif()
 
 # A process that crashes on purpose, and a DLL that crashes in its loader notifications: CrashHandlerTests.cpp checks
 # the dumps the crash handler writes for them (docs/architecture.md §9.3).
