@@ -17,7 +17,8 @@
 // Its work follows the cells near the camera (their count is bounded by the load distances), never the world's size.
 
 #include "air/core/TaskSystem.h"
-#include "air/renderer/Scene.h"
+#include "air/renderer/GpuScene.h"
+#include "air/renderer/SceneDesc.h"
 #include "air/renderer/World.h"
 
 #include <memory>

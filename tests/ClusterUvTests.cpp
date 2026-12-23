@@ -8,6 +8,7 @@
 
 #include "air/renderer/ClusterGeometry.h"
 #include "air/renderer/SceneFiles.h"
+#include "air/scenes/Scenes.h"
 
 #include <array>
 #include <chrono>
@@ -479,7 +480,7 @@ TEST(Cluster_ImportKeepsTheCoordinatesOfTexturedParts)
         EXPECT(withUvs[0] > 0 && withUvs[1] > 0);
     }
     // A failed import (a cache it cannot write, after it made the materials) leaves the scene as it was.
-    renderer::SceneDesc failed = renderer::MakeCornellBox();
+    renderer::SceneDesc failed = scenes::MakeCornellBox();
     const size_t materials = failed.materials.size();
     const size_t textureSets = failed.textureSets.size();
     options.materialFor = nullptr;
@@ -494,7 +495,7 @@ TEST(Cluster_ImportKeepsTheCoordinatesOfTexturedParts)
 
 TEST(Cluster_SceneMeshesAreClusteredWithTheirTexturesHeadless)
 {
-    renderer::SceneDesc desc = *renderer::MakeBuiltinScene("textured");
+    renderer::SceneDesc desc = *scenes::MakeBuiltinScene("textured");
     for (renderer::Material& m : desc.materials)
     {
         m.alphaCutoff = m.name == "Bricks" ? 0.5f : m.alphaCutoff; // a cutout: non-opaque clusters, alpha-tested raster
@@ -517,7 +518,7 @@ TEST(Cluster_SceneMeshesAreClusteredWithTheirTexturesHeadless)
         }
     }
     // The cache holds them: the same scene loads them again.
-    renderer::SceneDesc again = *renderer::MakeBuiltinScene("textured");
+    renderer::SceneDesc again = *scenes::MakeBuiltinScene("textured");
     for (renderer::Material& m : again.materials)
     {
         m.alphaCutoff = m.name == "Bricks" ? 0.5f : m.alphaCutoff;

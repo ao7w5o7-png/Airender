@@ -2,14 +2,14 @@
 // textures, written to the GPU and built before the BLAS and CLAS that link them.
 
 #include "air/renderer/OpacityMicromaps.h"
+#include "air/renderer/Forest.h"
 
 #include "air/core/Assert.h"
 #include "air/core/Log.h"
 #include "air/renderer/ClusterGeometry.h"
 #include "air/renderer/PlantCards.h"
 #include "air/renderer/UploadQueue.h"
-
-#include "ParallelFor.h"
+#include "air/renderer/detail/ParallelFor.h"
 
 #include <algorithm>
 #include <bit>

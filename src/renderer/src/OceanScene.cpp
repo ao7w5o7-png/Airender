@@ -412,7 +412,7 @@ OceanScene::WakeRefs OceanScene::AddWake(FrameContext& context, float dt, float3
     mHeader.ocean.plainMaterial = {float(c * down - s * across), float(s * down + c * across), hull, 1.0f};
     // Keep both periods smooth across long sessions and moving origins. A breaking
     // front advances through the shallows faster than the sets feeding it.
-    constexpr double turn = 2.0 * std::numbers::pi;
+    const double turn = 2.0 * std::numbers::pi;
     mHeader.ocean.surface.breakerPhase = float(std::remainder(mTime * 1.09, turn));
     mHeader.ocean.surface.groupPhase = float(std::remainder(mTime * 0.37, turn));
     // WriteHeader cleared the wake. Keep the wind foam active even with no hull selected.
@@ -519,7 +519,7 @@ OceanScene::WakeRefs OceanScene::AddWake(FrameContext& context, float dt, float3
                     bake.outputField = ctx.UAV(detail);
                     ctx.cmd.SetPipeline(pipeline);
                     ctx.cmd.PushConstants(&bake, sizeof(bake));
-                    constexpr u32 groups = gpu::kWakeDetailSize / gpu::kWakeGroup;
+                    const u32 groups = gpu::kWakeDetailSize / gpu::kWakeGroup;
                     ctx.cmd.Dispatch(groups, groups, 1);
                 });
             mWakeDetailReady = true;
@@ -556,7 +556,7 @@ OceanScene::WakeRefs OceanScene::AddWake(FrameContext& context, float dt, float3
                     constants.airOutput = ctx.UAV(current.air);
                     ctx.cmd.SetPipeline(pipeline);
                     ctx.cmd.PushConstants(&constants, sizeof(constants));
-                    constexpr u32 groups = gpu::kWakeSize / gpu::kWakeGroup;
+                    const u32 groups = gpu::kWakeSize / gpu::kWakeGroup;
                     ctx.cmd.Dispatch(groups, groups, 1);
                 });
         }
@@ -975,7 +975,7 @@ rdg::BufferRef OceanScene::AddOceanPasses(FrameContext& context, const std::file
     }
     // The geomorph follows the camera: when it moves, every node with waves is made again (as when the sea moves).
     const gpu::OceanMorph morph = mSurface->Morph(camera, view.errorScale);
-    const bool morphMoved = std::memcmp(&morph, &mMorph, sizeof(morph)) != 0;
+    const bool morphMoved = !SameBits(morph, mMorph);
     mMorph = morph;
 
     // --- The cut: as many nodes as the slots hold, an eighth of them kept for the restriction's splits.
@@ -1081,7 +1081,7 @@ rdg::BufferRef OceanScene::AddOceanPasses(FrameContext& context, const std::file
         AddDepthPass(context, depthLevels, depth);
         written = true;
     }
-    const bool headerChanged = first || std::memcmp(&before, &mHeader, sizeof(mHeader)) != 0;
+    const bool headerChanged = first || !SameBits(before, mHeader);
     const size_t headerBytes = mHeader.ocean.shallow.depthTexel < 0.f ? sizeof(mHeader) : sizeof(mHeader.ocean);
     written =
         mClusters->AddUploads(graph, refs,

@@ -1,12 +1,10 @@
-// Clear coats (Bsdf.hlsli, docs/architecture.md §8.17): the random walk that is their reference, the
-// sampling that serves all three models, and the neural coat trained from the walk; on the shader
-// source itself.
+// Clear coats (Bsdf.hlsli, docs/architecture.md §8.17): the random walk that is their reference and the
+// sampling that serves both models, on the shader source itself.
 
 #include "TestFramework.h"
 #include "TestHelpers.h"
 
 #include "air/features/pathtracer/Bsdf.h"
-#include "air/features/pathtracer/NeuralCoat.h"
 
 #include <cmath>
 #include <cstdio>
@@ -186,34 +184,8 @@ TEST(Coat_SamplingMatchesUniformIntegration)
     }
 }
 
-// The network learns the walk: for the coated scene's materials, after a short training, its error
-// against many walks is a fraction of the approximation's, and the training is found again in the cache.
-TEST(NeuralCoat_LearnsTheRandomWalk)
-{
-    air::TaskSystem tasks;
-    const auto materials = air::pt::CollectCoatMaterials(airtest::BuiltinScene("coated"), 256);
-    EXPECT(materials.size() >= 4);
-    air::pt::NeuralCoatSettings settings;
-    settings.steps = 300;
-    settings.batch = 2048;
-    settings.cache = std::filesystem::temp_directory_path() / "airender-coat-tests";
-    std::error_code ignored;
-    std::filesystem::remove_all(settings.cache, ignored);
-    const air::pt::NeuralCoatResult trained = air::pt::TrainNeuralCoat(materials, settings, &tasks);
-    EXPECT(!trained.cached && trained.parameters.size() == 980);
-    air::json::Value check = air::pt::CheckNeuralCoat(materials, trained.parameters, 64, &tasks);
-    const double neural = check["neuralError"].AsNumber();
-    const double approximate = check["approximateError"].AsNumber();
-    std::printf("  neural %.3f, approximation %.3f\n", neural, approximate);
-    EXPECT(neural < 0.5 * approximate && neural < 0.08);
-    const air::pt::NeuralCoatResult again = air::pt::TrainNeuralCoat(materials, settings, &tasks);
-    EXPECT(again.cached && again.parameters == trained.parameters);
-    std::filesystem::remove_all(settings.cache, ignored);
-}
-
-// A scene with coated materials runs the trace's and ReSTIR's kernels with the coats (the neural
-// variants) and reports the network's training; a scene without runs the plain ones. Coat values out
-// of range do not validate.
+// A scene with coated materials runs the trace's and ReSTIR's kernels with the coats (the layered
+// variants); a scene without runs the plain ones. Coat values out of range do not validate.
 TEST(Coat_ScenesRunTheirKernels)
 {
     airtest::Headless h({"pathtracer", "tonemap"});
@@ -223,19 +195,19 @@ TEST(Coat_ScenesRunTheirKernels)
     EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
     air::renderer::FrameResult frame = h.Frame();
     EXPECT(frame.validationErrors.empty());
-    EXPECT(airtest::ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.TraceGiNeural'"));
-    EXPECT(airtest::ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.ReSTIRGI.SpatialNeural'"));
-    EXPECT(h.runner->DescribeFeatures().Dump(0).find("\"neuralCoatLoss\":0,") == std::string::npos);
+    EXPECT(airtest::ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.TraceGiLayered'"));
+    EXPECT(airtest::ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.ReSTIRGI.SpatialLayered'"));
     for (const char* model : {"1", "2"})
     {
         EXPECT(h.runner->SetParameter("pathtracer.coatModel", model));
         EXPECT(h.Frame().validationErrors.empty());
     }
+    EXPECT(!h.runner->SetParameter("pathtracer.coatModel", "0"));
     EXPECT(!h.runner->SetParameter("pathtracer.coatModel", "3"));
     h.device->WaitIdle();
     h.scene = std::make_unique<air::renderer::Scene>(*h.device, airtest::BuiltinScene("textured"));
     frame = h.Frame();
-    EXPECT(!airtest::ContainsLine(frame.commands, "Neural'"));
+    EXPECT(!airtest::ContainsLine(frame.commands, "Layered'"));
 
     air::renderer::SceneDesc bad = airtest::BuiltinScene("coated");
     bad.materials[0].coat = true;

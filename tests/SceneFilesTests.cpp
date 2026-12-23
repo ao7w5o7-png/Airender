@@ -7,6 +7,8 @@
 #include "air/renderer/Dynamics.h"
 #include "air/renderer/Glass.h"
 #include "air/renderer/SceneFiles.h"
+#include "air/scenes/LilyPads.h"
+#include "air/scenes/Scenes.h"
 
 #include <array>
 #include <cmath>
@@ -222,7 +224,7 @@ TEST(SceneFiles_ModelScene)
     std::ofstream(file) << json;
     EXPECT(renderer::IsModelFile(file.string()) && renderer::IsModelFile("A.GLB") && !renderer::IsModelFile("sponza"));
     std::string error;
-    const std::optional<renderer::SceneDesc> scene = renderer::MakeScene(file.string(), &error);
+    const std::optional<renderer::SceneDesc> scene = scenes::MakeScene(file.string(), &error);
     EXPECT(scene.has_value());
     if (!scene)
     {
@@ -311,21 +313,21 @@ TEST(SceneFiles_ImportsObj)
 // made by name but not listed; a file scene without its assets says how to fetch them.
 TEST(SceneFiles_NamesAndMissingAssets)
 {
-    const std::vector<std::string> names = renderer::SceneNames();
+    const std::vector<std::string> names = scenes::SceneNames();
     auto listed = [&](const char* name) { return std::find(names.begin(), names.end(), name) != names.end(); };
     for (const char* name : {"cornell_box", "cumulus_golden", "terrain_forest", "ocean", "coast", "prop_world",
                              "picapica", "sponza", "zorah", "zorah_courtyard"})
     {
         EXPECT(listed(name));
     }
-    EXPECT(names.size() == 17);
+    EXPECT(names.size() == 12);
     EXPECT(names.front() == "cornell_box" && names.back() == "zorah_courtyard"); // the built-in scenes first
-    EXPECT(!listed("coated") && renderer::MakeScene("coated").has_value());
-    EXPECT(renderer::MakeScene("cornell_box").has_value());
+    EXPECT(!listed("coated") && scenes::MakeScene("coated").has_value());
+    EXPECT(scenes::MakeScene("cornell_box").has_value());
     std::string error;
-    EXPECT(!renderer::MakeScene("no_such_scene", &error) && error.find("unknown scene") != std::string::npos);
+    EXPECT(!scenes::MakeScene("no_such_scene", &error) && error.find("unknown scene") != std::string::npos);
     const airtest::ScopedEnv noAssets("AIR_SCENE_ASSETS", TempDir("assets").string());
-    EXPECT(!renderer::MakeScene("picapica", &error) && error.find("fetch-scenes picapica") != std::string::npos);
+    EXPECT(!scenes::MakeScene("picapica", &error) && error.find("fetch-scenes picapica") != std::string::npos);
 }
 
 // Lily pads on a pond of 10 x 6 m at y 1 (AddLilyPads): every pad and flower on the water, above it by little, and
@@ -359,7 +361,7 @@ TEST(SceneFiles_LilyPadsFloatOnOpenWater)
                                          float3(0.0f, 1.0f, 6.0f)};
     renderer::SceneDesc scene = pond(false);
     const size_t before = scene.meshes.size();
-    const u32 pads = renderer::AddLilyPads(scene, water, 7);
+    const u32 pads = scenes::AddLilyPads(scene, water, 7);
     EXPECT(pads >= 20 && pads <= 150);
     // One mesh in one material, textured by the atlas the pond added.
     EXPECT(scene.meshes.size() == before + 1 && scene.instances.size() == scene.meshes.size());
@@ -389,7 +391,7 @@ TEST(SceneFiles_LilyPadsFloatOnOpenWater)
     // The same seed lays the same lilies, whatever stands high above the pond; a second pond shares the atlas and
     // the material.
     renderer::SceneDesc again = pond(true);
-    EXPECT(renderer::AddLilyPads(again, water, 7) == pads);
+    EXPECT(scenes::AddLilyPads(again, water, 7) == pads);
     const renderer::Mesh& same = again.meshes.back();
     EXPECT(same.vertices.size() == mesh.vertices.size() &&
            std::memcmp(same.vertices.data(), mesh.vertices.data(), mesh.vertices.size() * sizeof(gpu::Vertex)) == 0);
@@ -398,7 +400,7 @@ TEST(SceneFiles_LilyPadsFloatOnOpenWater)
     const std::array<float3, 4> second = {float3(0.0f, 1.0f, 10.0f), float3(10.0f, 1.0f, 10.0f),
                                           float3(10.0f, 1.0f, 16.0f), float3(0.0f, 1.0f, 16.0f)};
     const size_t materials = again.materials.size();
-    EXPECT(renderer::AddLilyPads(again, second, 8) > 0);
+    EXPECT(scenes::AddLilyPads(again, second, 8) > 0);
     EXPECT(again.textureSets.size() == 1 && again.materials.size() == materials &&
            again.instances.back().material == again.instances[again.instances.size() - 2].material);
 
@@ -406,7 +408,7 @@ TEST(SceneFiles_LilyPadsFloatOnOpenWater)
     renderer::SceneDesc narrow;
     const std::array<float3, 4> sliver = {float3(0.0f, 1.0f, 0.0f), float3(10.0f, 1.0f, 0.0f),
                                           float3(10.0f, 1.0f, 0.5f), float3(0.0f, 1.0f, 0.5f)};
-    EXPECT(renderer::AddLilyPads(narrow, sliver, 7) == 0 && narrow.meshes.empty());
+    EXPECT(scenes::AddLilyPads(narrow, sliver, 7) == 0 && narrow.meshes.empty());
 }
 
 // Lily pads from templates (AddLilyPads with models, as LoadLilyModels imports them): the same pads in the same
@@ -463,9 +465,9 @@ TEST(SceneFiles_LilyPadsFromTemplates)
     const std::array<float3, 4> water = {float3(0.0f, 1.0f, 0.0f), float3(10.0f, 1.0f, 0.0f), float3(10.0f, 1.0f, 6.0f),
                                          float3(0.0f, 1.0f, 6.0f)};
     renderer::SceneDesc made;
-    const u32 madePads = renderer::AddLilyPads(made, water, 7);
+    const u32 madePads = scenes::AddLilyPads(made, water, 7);
     renderer::SceneDesc scene;
-    const u32 pads = renderer::AddLilyPads(scene, water, 7, &models);
+    const u32 pads = scenes::AddLilyPads(scene, water, 7, &models);
     EXPECT(pads == madePads && pads > 0);
     EXPECT(scene.meshes.size() == models.meshes.size() && scene.materials.size() == models.materials.size() &&
            scene.textureSets.size() == models.textureSets.size());
@@ -506,21 +508,21 @@ TEST(SceneFiles_LilyPadsFromTemplates)
 
     // The same seed, the same instances; a second pond adds instances of what the first added.
     renderer::SceneDesc again;
-    EXPECT(renderer::AddLilyPads(again, water, 7, &models) == pads && again.instances.size() == scene.instances.size());
+    EXPECT(scenes::AddLilyPads(again, water, 7, &models) == pads && again.instances.size() == scene.instances.size());
     for (size_t i = 0; i < scene.instances.size(); ++i)
     {
         EXPECT(again.instances[i].mesh == scene.instances[i].mesh &&
-               std::memcmp(again.instances[i].transform, scene.instances[i].transform, sizeof(float) * 12) == 0);
+               SameBits(again.instances[i].transform, scene.instances[i].transform));
     }
     const std::array<float3, 4> second = {float3(0.0f, 1.0f, 10.0f), float3(10.0f, 1.0f, 10.0f),
                                           float3(10.0f, 1.0f, 16.0f), float3(0.0f, 1.0f, 16.0f)};
-    EXPECT(renderer::AddLilyPads(again, second, 8, &models) > 0);
+    EXPECT(scenes::AddLilyPads(again, second, 8, &models) > 0);
     EXPECT(again.meshes.size() == models.meshes.size() && again.materials.size() == models.materials.size() &&
            again.textureSets.size() == models.textureSets.size() && again.instances.size() > scene.instances.size());
 
     const airtest::ScopedEnv noLilies("AIR_SCENE_ASSETS", TempDir("no-lilies").string());
     std::string error;
-    EXPECT(!renderer::LoadLilyModels(&error) && error.find("fetch-scenes lilies") != std::string::npos);
+    EXPECT(!scenes::LoadLilyModels(&error) && error.find("fetch-scenes lilies") != std::string::npos);
 }
 
 // The fallen leaves' templates built in Blender from photos (LoadLeafTemplates, docs/architecture.md §8.28): the meshes
@@ -669,58 +671,31 @@ TEST(SceneFiles_ImportsThinGlassAndKeepsVolumesDistinct)
     }
 }
 
-TEST(SceneFiles_ThinGlassFixturesKeepGeometryAndThirtyUnobstructedWindows)
+TEST(SceneFiles_ThinGlassFixturesKeepGeometry)
 {
-    for (bool street : {false, true})
+    const auto live = airtest::BuiltinScene("glass");
+    const auto control = airtest::BuiltinScene("glass_opaque");
+    EXPECT(renderer::Validate(live).empty() && renderer::Validate(control).empty());
+    EXPECT(live.camera == control.camera && live.sky.physical);
+    EXPECT(live.textureSets.size() >= 2 && live.meshes.size() == control.meshes.size());
+    EXPECT(live.firstMover == control.firstMover && live.moverCount == control.moverCount);
+    EXPECT(live.instances.size() == control.instances.size() && live.materials.size() == control.materials.size());
+    if (live.instances.size() != control.instances.size() || live.materials.size() != control.materials.size())
+        return;
+    u32 panes = 0;
+    for (size_t i = 0; i < live.instances.size(); ++i)
     {
-        const auto live = airtest::BuiltinScene(street ? "glass_street" : "glass");
-        const auto control = airtest::BuiltinScene(street ? "glass_street_opaque" : "glass_opaque");
-        EXPECT(renderer::Validate(live).empty() && renderer::Validate(control).empty());
-        EXPECT(live.camera == control.camera && live.sky.physical);
-        EXPECT(live.textureSets.size() >= 2 && live.meshes.size() == control.meshes.size());
-        EXPECT(live.firstMover == control.firstMover && live.moverCount == control.moverCount);
-        EXPECT(live.instances.size() == control.instances.size() && live.materials.size() == control.materials.size());
-        if (live.instances.size() != control.instances.size() || live.materials.size() != control.materials.size())
-            return;
-        const float halfFov = std::tan(live.camera.verticalFov * 0.5f);
-        u32 panes = 0, windows = 0, vehicle = 0;
-        for (size_t i = 0; i < live.instances.size(); ++i)
-        {
-            const auto& a = live.instances[i];
-            const auto& b = control.instances[i];
-            EXPECT(a.mesh == b.mesh && a.material == b.material &&
-                   std::memcmp(a.transform, b.transform, sizeof(a.transform)) == 0);
-            const auto& material = live.materials[a.material];
-            EXPECT(!renderer::IsThinGlass(control.materials[b.material]));
-            if (!renderer::IsThinGlass(material))
-                continue;
-            ++panes;
-            EXPECT(!material.IsCutout() && material.ToGpu().waterAbsorption.x == 1.0f);
-            if (!street)
-                continue;
-            if (a.name != "Window")
-            {
-                ++vehicle;
-                continue;
-            }
-            // The entire opening, including the lower edge, must project inside the
-            // 16:9 camera above the roof of the near vehicle and clear of its silhouette.
-            bool inside = true;
-            for (const auto& vertex : live.meshes[a.mesh].vertices)
-            {
-                const auto world = renderer::TransformPoint(a.transform, vertex.position);
-                const auto delta = world - live.camera.position;
-                const float height = hlsl::dot(delta, live.camera.Forward()) * halfFov;
-                inside &= world.y > 1.53f && std::abs(hlsl::dot(delta, live.camera.Up())) < height &&
-                          std::abs(hlsl::dot(delta, live.camera.Right())) < height * 16.0f / 9.0f;
-            }
-            windows += inside ? 1u : 0u;
-        }
-        if (street)
-            EXPECT(windows >= 30 && vehicle >= 6);
-        else
-            EXPECT(panes == 3 && live.moverCount == 1 && !renderer::BuildLightTriangles(live).empty());
+        const auto& a = live.instances[i];
+        const auto& b = control.instances[i];
+        EXPECT(a.mesh == b.mesh && a.material == b.material && SameBits(a.transform, b.transform));
+        const auto& material = live.materials[a.material];
+        EXPECT(!renderer::IsThinGlass(control.materials[b.material]));
+        if (!renderer::IsThinGlass(material))
+            continue;
+        ++panes;
+        EXPECT(!material.IsCutout() && material.ToGpu().waterAbsorption.x == 1.0f);
     }
+    EXPECT(panes == 3 && live.moverCount == 1 && !renderer::BuildLightTriangles(live).empty());
 }
 
 TEST(SceneFiles_ThinGlassEditsPreserveTheAccelerationMask)

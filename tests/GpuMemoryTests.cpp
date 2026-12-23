@@ -118,7 +118,7 @@ TEST(Tlsf_AlignedNonOverlappingAndCoalesces)
 TEST(Tlsf_EmptyHeapBetweenSizeClasses)
 {
     // A budget-limited heap can end between two 128 KiB size classes.
-    constexpr u64 bytes = 17 * 64 * kKiB;
+    const u64 bytes = 17 * 64 * kKiB;
     TlsfAllocator tlsf(bytes);
     for (u64 alignment : {TlsfAllocator::kMinBlockSize, 64 * kKiB})
     {

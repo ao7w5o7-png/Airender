@@ -321,10 +321,10 @@ float FogSunScattering(float g, float cosine, float depth, float share, float vi
 float FogLayerOpticalDepth(FogMedium m, float y0, float dy, float length)
 {
     float h = m.center.y;
-    float H = m.edge;
+    float scaleHeight = m.edge;
     if (abs(dy) < 1e-6f)
     {
-        return length >= 1e29f ? 1e30f : m.density * min(1.0f, exp(-(y0 - h) / H)) * length;
+        return length >= 1e29f ? 1e30f : m.density * min(1.0f, exp(-(y0 - h) / scaleHeight)) * length;
     }
     float y1 = y0 + dy * min(length, 1e9f);
     float lo = min(y0, y1);
@@ -334,10 +334,10 @@ float FogLayerOpticalDepth(FogMedium m, float y0, float dy, float length)
     {
         return 1e30f;
     }
-    // Below h the density is constant, above it falls by e every H metres of height.
+    // Below h the density is constant, above it falls by e every scaleHeight metres.
     float below = max(min(hi, h) - lo, 0.0f) * perHeight;
     float a = max(lo, h);
-    float above = hi > a ? H * perHeight * (exp(-(a - h) / H) - exp(-(hi - h) / H)) : 0.0f;
+    float above = hi > a ? scaleHeight * perHeight * (exp(-(a - h) / scaleHeight) - exp(-(hi - h) / scaleHeight)) : 0.0f;
     return m.density * (below + above);
 }
 

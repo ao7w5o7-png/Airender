@@ -1,6 +1,6 @@
 #pragma once
 
-#include "air/renderer/Scene.h"
+#include "air/renderer/SceneDesc.h"
 
 #include <cmath>
 

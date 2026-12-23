@@ -1,10 +1,8 @@
-// GPU path tracer kernel: one pixel per thread, bindless resources. Compiled fourteen times:
+// GPU path tracer kernel: one pixel per thread, bindless resources. Compiled twelve times:
 // PathTracer.hlsl (DXR 1.1, SM 6.6, every RTX GPU), PathTracerSer.hlsl (AIR_PT_SER: DXR 1.2 shader
 // execution reordering, SM 6.9), PathTracerGi.hlsl (AIR_PT_RESTIR_GI: records ReSTIR GI's
-// candidates), PathTracerNeural.hlsl and PathTracerGiNeural.hlsl (AIR_PT_NEURAL: the first and the GI
-// kernel with clear coats and subsurface scattering), PathTracerNrc.hlsl and PathTracerNrcPortable.hlsl
-// (AIR_PT_NRC: paths end in the neural radiance cache, evaluated with Shader Model 6.10 linear algebra
-// or in float32),
+// candidates), PathTracerLayered.hlsl and PathTracerGiLayered.hlsl (AIR_PT_LAYERED: the first and the GI
+// kernel with clear coats and subsurface scattering),
 // PathTracerVolume.hlsl (AIR_PT_VOLUME: tracks the scene's volumes) and PathTracerVolumeShadows.hlsl
 // (AIR_PT_VOLUME_SHADOWS: lights through the volumes the ray march renders), PathTracerWater.hlsl and
 // PathTracerGiWater.hlsl (AIR_PT_WATER: the first and the GI kernel with water's interface and medium, for scenes
@@ -16,8 +14,7 @@
 // guides, debug views and, for ReSTIR, the primary hits and GI reservoirs.
 // The ray tracing variants run TracePixel from a ray generation shader; their miss and closest-hit
 // shaders only serve the SER variant's hit objects (the pipeline keeps them in every variant). With
-// AIR_PT_COMPUTE (the cache's variants, the reflection paths' pass) a compute shader runs it instead: its rays are
-// inline queries anyway, and drivers that run linear algebra in compute shaders may not in ray tracing pipelines.
+// AIR_PT_COMPUTE (the reflection paths' pass) a compute shader runs it instead: its rays are inline queries anyway.
 #ifndef AIR_PT_SER
 #define AIR_PT_SER 0
 #endif
@@ -209,65 +206,6 @@ float SunVisibility(float3 origin, float3 direction, float3 normal, uint bounce)
     return TraceVisible(origin, direction, 1e30f) ? 1.0f : 0.0f;
 }
 
-#if AIR_PT_NRC
-// --- Neural radiance cache hooks (NrcShared.h) ----------------------------------------------------
-
-static NrcData gNrc;   // this frame's, set by TracePixel
-static uint gNrcPath;  // the training path of the pixel's tile
-static uint gNrcPixel; // y * width + x
-
-float4 MlpLoadWeights4(uint index)
-{
-    ByteAddressBuffer parameters = ResourceDescriptorHeap[gNrc.network.parameters];
-    return asfloat(parameters.Load4(index * 4u));
-}
-
-float2 MlpLoadFeatures(uint index)
-{
-    ByteAddressBuffer parameters = ResourceDescriptorHeap[gNrc.network.parameters];
-    return asfloat(parameters.Load2(index * 4u));
-}
-
-#include "Nrc.hlsli"
-#if AIR_PT_NRC == 1
-#include "air/renderer/shader/MlpLinAlg.hlsli"
-#endif
-
-float3 NrcPredict(NrcQuery q)
-{
-    MlpVector x = NrcEncode(gNrc.grid, q);
-#if AIR_PT_NRC == 1
-    MlpLinAlgForward f = MlpLinAlgEvaluate(gNrc.network, MlpToHalf(x));
-    float3 output = float3(f.output[0], f.output[1], f.output[2]);
-#else
-    MlpForward f = MlpEvaluate(x);
-    float3 output = f.output.v[0].xyz;
-#endif
-    return NrcRadiance(q, output, gNrc.normalization);
-}
-
-NrcTrainingRecord NrcReadRecord(uint slot)
-{
-    RWStructuredBuffer<NrcTrainingRecord> records = ResourceDescriptorHeap[gNrc.trainingRecords];
-    return records[slot];
-}
-
-void NrcWriteRecord(uint slot, NrcTrainingRecord record)
-{
-    RWStructuredBuffer<NrcTrainingRecord> records = ResourceDescriptorHeap[gNrc.trainingRecords];
-    records[slot] = record;
-}
-
-void NrcDeferQuery(NrcQuery q, float3 throughput)
-{
-    RWStructuredBuffer<NrcPixelQuery> queries = ResourceDescriptorHeap[gNrc.pixelQueries];
-    NrcPixelQuery p;
-    p.query = q;
-    p.throughput = throughput;
-    p.pixel = gNrcPixel;
-    queries[gNrcPath] = p;
-}
-#endif
 
 #if AIR_PT_VOLUME_SHADOWS
 #include "VolumeShadowHooks.hlsli"
@@ -580,37 +518,6 @@ float3 DebugValue(uint view, PathSample s, float intersections, FrameData f)
     }
 }
 
-// kDebugNeuralCoat at the first surface s, seen along `direction`.
-float3 NeuralCoatView(PathSample s, float3 direction)
-{
-    float g = 0.05f + 0.25f * Luminance(s.material.baseColor);
-    float3 grey = float3(g, g, g);
-    if (!s.hit || s.material.coat == kCoatNone)
-    {
-        return grey;
-    }
-#if AIR_BSDF_COATS
-    if (s.material.coat != kCoatNeural)
-    {
-        return float3(0.45f, 0.1f, 0.6f);
-    }
-    Frame frame = MakeFrame(s.normal);
-    float3 wo = ToLocal(frame, -direction);
-    if (wo.z <= 0.0f)
-    {
-        return grey;
-    }
-    BsdfContext c = PrepareBsdf(s.material, wo);
-    float3 wi = float3(-wo.x, -wo.y, wo.z);
-    float network = Luminance(NeuralCoatInner(c, wi));
-    float approximation = Luminance(CoatInnerApproximate(c, wi));
-    float change = clamp(log2(max(network, 1e-12f) / max(approximation, 1e-12f)), -1.0f, 1.0f);
-    return float3(max(-change, 0.0f), max(change, 0.0f), 0.0f) + float3(0.0f, 0.15f, 0.55f) * (1.0f - abs(change));
-#else
-    return float3(0.45f, 0.1f, 0.6f); // a coat, but these kernels evaluate it as its base
-#endif
-}
-
 // The real-time clouds over a camera ray (kFlagCloudMaps): their layer at uv in front of what the ray
 // found, when that lies behind their front. Like the air in front (AddAerialPerspective) their light is
 // added to the sample and what they let through scales the denoiser's signals.
@@ -803,8 +710,6 @@ void TracePixel(uint2 pixel)
     gCameraForward = f.camera.forward.xyz;
 
     IntegratorParams params = FrameIntegratorParams(f);
-    params.nrcSpread = f.nrc.spread;
-    params.nrcRecords = f.nrc.recordsPerPath;
 #if AIR_PT_WATER
     params.waterCamera = WaterCameraMedium();
     // Under water every path walks the medium from its start: there 1 left still_sea's means of 31 frames 1.9 times the
@@ -812,27 +717,8 @@ void TracePixel(uint2 pixel)
     params.waterRoulette = params.waterCamera != kInvalidIndex ? max(f.waterRoulette, 4.0f) : f.waterRoulette;
     params.waterBody = f.waterBody;
 #endif
-    uint nrcFlags = 0u; // of the first sample: its pixel's training path, if it traces one
 #if AIR_PT_VOLUME_SHADOWS
     gVolumeShadows = f.volumeShadows;
-#endif
-#if AIR_PT_NRC
-    gNrc = f.nrc;
-    if ((f.flags & kFlagNrc) != 0u)
-    {
-        uint2 tile = pixel / f.nrc.tile;
-        gNrcPath = tile.y * f.nrc.tilesX + tile.x;
-        gNrcPixel = pixel.y * f.width + pixel.x;
-        if (tile.x < f.nrc.tilesX && tile.y < f.nrc.tilesY && pixel.x % f.nrc.tile == f.nrc.offsetX &&
-            pixel.y % f.nrc.tile == f.nrc.offsetY)
-        {
-            params.nrcSlot = gNrcPath * f.nrc.recordsPerPath;
-            bool unbiased = Pcg(gNrcPath ^ Pcg(f.nrc.frame)) % f.nrc.unbiasedPeriod == 0u;
-            nrcFlags = kFlagNrcTrain | (unbiased ? kFlagNrcUnbiased : 0u);
-            RWStructuredBuffer<NrcPixelQuery> queries = ResourceDescriptorHeap[f.nrc.pixelQueries];
-            queries[gNrcPath].pixel = kNrcNoPixel; // until the path makes its render query
-        }
-    }
 #endif
 
 #if AIR_PT_WATER_BRANCH
@@ -865,25 +751,14 @@ void TracePixel(uint2 pixel)
         float2 jitter = (f.flags & kFlagGlobalJitter) != 0u ? f.jitter + 0.5f : Rand2(seed);
         float2 pixelPos = float2(pixel) + jitter;
         float3 direction = CameraRayDirection(f.camera, pixelPos, size);
-        // ReSTIR GI and the cache's training take the first sample.
-        params.flags = i == 0u ? f.flags | kFlagRecordGi | nrcFlags : f.flags;
+        // ReSTIR GI takes the first sample.
+        params.flags = i == 0u ? f.flags | kFlagRecordGi : f.flags;
         PathSample s = TracePath(f.camera.position.xyz, direction, params, seed);
         airSum += AddAerialPerspective(params, f.camera.position.xyz, direction, s, seed);
         if ((f.flags & kFlagCloudMaps) != 0u)
         {
             AddCloudLayer(f, pixelPos / size, s);
         }
-#if AIR_PT_NRC
-        if ((params.flags & kFlagNrcTrain) != 0u && s.hit && params.sky.aerialDistance > 0.0f)
-        {
-            // The deferred render query's light crosses the same air as the rest of the sample.
-            RWStructuredBuffer<NrcPixelQuery> queries = ResourceDescriptorHeap[f.nrc.pixelQueries];
-            if (queries[gNrcPath].pixel != kNrcNoPixel)
-            {
-                queries[gNrcPath].throughput *= AerialPerspective(params.sky, direction, s.hitDistance).transmittance;
-            }
-        }
-#endif
         if (f.fireflyClamp > 0.0f)
         {
             ClampFireflies(f, s);
@@ -906,26 +781,6 @@ void TracePixel(uint2 pixel)
             intersections = float(CountAlphaTests(f.camera.position.xyz, direction, f.sky.sunDirection));
         }
         float3 value = f.debugView == kDebugNone ? s.radiance : DebugValue(f.debugView, s, intersections, f);
-        if (f.debugView == kDebugNeuralCoat)
-        {
-            value = NeuralCoatView(s, direction);
-        }
-#if AIR_PT_NRC
-        if (f.debugView == kDebugNrcCache)
-        {
-            // What the cache predicts the first surface reflects towards the camera (every thread
-            // predicts, like TracePath's lookups).
-            NrcQuery q;
-            q.position = s.position;
-            q.normal = NrcPackDirection(s.hit ? s.normal : float3(0.0f, 0.0f, 1.0f));
-            q.direction = NrcPackDirection(-direction);
-            q.roughness = NrcPackUnorm16x2(s.material.roughness, 0.0f);
-            q.diffuse = NrcPackColor(s.diffuseAlbedo);
-            q.specular = NrcPackColor(s.specularAlbedo);
-            float3 prediction = NrcPredict(q);
-            value = s.hit ? prediction : float3(0.0f, 0.0f, 0.0f);
-        }
-#endif
         sum += value;
         // In the views of the GI's lobes the signals carry that light as if the surfaces were white (divided by
         // the albedos here, the albedo guides 1): the denoiser shows it (slots::kSignalView) with nothing lost to

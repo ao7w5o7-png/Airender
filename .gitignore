@@ -9,3 +9,5 @@ out/
 compile_commands.json
 .deps/
 __pycache__/
+# The editor's window layout, written where it is started
+/imgui.ini

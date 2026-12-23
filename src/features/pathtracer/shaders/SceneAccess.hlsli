@@ -291,31 +291,16 @@ float MaterialNormalSpread(uint texture, float2 uv, float2 dx, float2 dy)
     return t.SampleGrad(gLinearWrap, uv, float2(axis, 0.0f), float2(0.0f, axis));
 }
 
-// The trace, hybrid surface and ReSTIR variants with AIR_PT_NEURAL evaluate
+// The trace, hybrid surface and ReSTIR variants with AIR_PT_LAYERED evaluate
 // clear coats (Bsdf.hlsli, AIR_BSDF_COATS) and subsurface scattering
 // (Subsurface.hlsli, AIR_PT_SUBSURFACE). The plain variants use the base
 // material under a coat and a dielectric for a subsurface material.
 // All variants sample the same material textures.
-#ifndef AIR_PT_NEURAL
-#define AIR_PT_NEURAL 0
+#ifndef AIR_PT_LAYERED
+#define AIR_PT_LAYERED 0
 #endif
-#define AIR_BSDF_COATS AIR_PT_NEURAL
-#define AIR_PT_SUBSURFACE AIR_PT_NEURAL
-
-// The neural coat's parameters (FrameData::neuralCoat, a constant buffer: every thread reads the
-// same weights), set by the kernel.
-static uint gNeuralCoat;
-
-struct NeuralCoatWeightTable
-{
-    float4 w[kNeuralCoatParameterVectors];
-};
-
-float4 NeuralCoatWeights4(uint index)
-{
-    ConstantBuffer<NeuralCoatWeightTable> table = ResourceDescriptorHeap[gNeuralCoat];
-    return table.w[index / 4u];
-}
+#define AIR_BSDF_COATS AIR_PT_LAYERED
+#define AIR_PT_SUBSURFACE AIR_PT_LAYERED
 
 LightTriangle LoadLight(uint light)
 {

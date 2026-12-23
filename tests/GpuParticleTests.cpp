@@ -79,8 +79,8 @@ TEST(GpuParticles_CapacityAndBounds)
     EXPECT(!batch.Add(e));
 
     // At 8K an indirect dispatch can require more than one row of groups.
-    constexpr u32 tiles = (7680 / gpu::kParticleTile) * (4320 / gpu::kParticleTile);
-    constexpr u32 capacity = gpu::kParticleEmitters * gpu::kParticleLanes;
+    const u32 tiles = (7680 / gpu::kParticleTile) * (4320 / gpu::kParticleTile);
+    const u32 capacity = gpu::kParticleEmitters * gpu::kParticleLanes;
     const u64 nodes = u64(capacity) * gpu::kParticleLinks;
     EXPECT(tiles > 65535 &&
            gpu::ParticleBytes(tiles, capacity) == 16 + tiles * 8 + capacity * sizeof(gpu::ParticleSplat) + nodes * 4);

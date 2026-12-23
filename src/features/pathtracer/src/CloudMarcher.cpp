@@ -311,7 +311,7 @@ void CloudMarcher::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& 
     rdg::TextureRef bounce;
     if (scene.clouds.cumulus != 0)
     {
-        constexpr u32 block = gpu::kCloudLightBlock;
+        const u32 block = gpu::kCloudLightBlock;
         static_assert(gpu::kCloudLightSize % block == 0 && gpu::kCloudLightSlices % block == 0);
         if (!mLightVolume.IsValid())
         {
@@ -431,7 +431,7 @@ void CloudMarcher::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& 
     {
         ++mShadowRenders;
         const rdg::TextureRef shadow = mShadowRef;
-        constexpr u32 size = gpu::kCloudShadowMapSize;
+        const u32 size = gpu::kCloudShadowMapSize;
         add("Clouds.Shadow", mShadowPipeline, size, size, size, size, {}, {shadow},
             [=](rdg::PassContext& ctx, gpu::CloudMarchConstants& c) { c.target = ctx.UAV(shadow); });
     }
@@ -440,7 +440,7 @@ void CloudMarcher::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& 
         mSkySteps = settings.skySteps;
         mSkyLightSamples = settings.skyLightSamples;
         const rdg::TextureRef sky = mSkyRef;
-        constexpr u32 size = gpu::kCloudSkyMapSize;
+        const u32 size = gpu::kCloudSkyMapSize;
         add("Clouds.Sky", mSkyPipeline, size, size, size, size, {mShadowRef, light, bounce}, {sky},
             [=, steps = settings.skySteps, lightSamples = settings.skyLightSamples](rdg::PassContext& ctx,
                                                                                     gpu::CloudMarchConstants& c)

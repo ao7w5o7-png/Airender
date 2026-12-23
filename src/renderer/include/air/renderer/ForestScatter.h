@@ -28,9 +28,10 @@
 // the same props, and any part of the ground can be made alone.
 
 #include "air/core/Types.h"
+#include "air/renderer/Forest.h"
 #include "air/renderer/ForestPack.h"
 #include "air/renderer/ForestPlacement.h"
-#include "air/renderer/Scene.h"
+#include "air/renderer/SceneDesc.h"
 
 #include <algorithm>
 #include <array>

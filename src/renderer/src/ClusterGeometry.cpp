@@ -6,9 +6,8 @@
 
 #include "air/core/Assert.h"
 #include "air/core/Log.h"
+#include "air/renderer/detail/ParallelFor.h"
 #include "air/rhi/RHIFileReads.h"
-
-#include "ParallelFor.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1488,7 +1487,8 @@ ClusteredMesh BuildClusteredMesh(std::string name, std::span<const ClusterMeshPa
                 uvArea += 0.5 * std::abs(double(d1.x) * d2.y - double(d1.y) * d2.x);
             }
             const float metres = uvArea > 0.0 && area > 0.0 ? float(std::sqrt(area / uvArea)) : 1.0f;
-            const float edge = area > 0.0 ? float(std::sqrt(area / double(indexCount / 3))) : 1.0f;
+            const size_t triangles = indexCount / 3;
+            const float edge = area > 0.0 ? float(std::sqrt(area / double(triangles))) : 1.0f;
             attributes.resize(uvs.size() * 2);
             for (size_t v = 0; v < uvs.size(); ++v)
             {

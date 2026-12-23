@@ -134,7 +134,7 @@ void FigureScene::CreatePart(u32 figure, u32 instance, u64& scratchSize)
     part.build = {.blas = mDevice.CreateBlas(blas), .scratchOffset = scratchSize};
     AIR_CHECK(part.build.blas.IsValid(), "failed to build figure '{}'", mesh.name);
     mStats.blasBytes += mDevice.GetAccelStructSize(part.build.blas);
-    constexpr u64 mask = rhi::kBlasScratchAlignment - 1;
+    const u64 mask = rhi::kBlasScratchAlignment - 1;
     scratchSize += (mDevice.GetAccelStructScratchSize(part.build.blas) + mask) & ~mask;
     mBuilds.push_back(part.build);
 }
@@ -381,7 +381,7 @@ void FigureScene::AddPasses(FrameContext& context, rdg::BufferRef token)
         part.history = input(part.previous);
     }
     // The token orders the writes after any rays into last frame's geometry, including on async compute.
-    constexpr auto flags = rdg::PassFlags::Compute | rdg::PassFlags::NeverCull;
+    const auto flags = rdg::PassFlags::Compute | rdg::PassFlags::NeverCull;
     graph.AddPass(
         "Figures.Skin", flags,
         [&](rdg::PassBuilder& b)

@@ -1,13 +1,9 @@
 // The profile half of subsurface scattering (Subsurface.hlsli, docs/architecture.md §8.20): the medium
 // beneath a subsurface material and the light leaving a flat half-space of it at a distance r from where
-// it entered, by Burley's normalized diffusion and by the neural profile. Needs only Bsdf.hlsli's LUT,
-// so the CPU's fit of the network (SubsurfaceFit.cpp) compiles it too. Shared by HLSL and C++.
+// it entered, by Burley's normalized diffusion. Needs only Bsdf.hlsli's LUT. Shared by HLSL and C++.
 #ifndef AIR_PT_SUBSURFACE_PROFILE_HLSLI
 #define AIR_PT_SUBSURFACE_PROFILE_HLSLI
 
-#include "SubsurfaceProfileNetwork.h"
-
-AIR_CONST uint kSubsurfaceNeural = 0u;
 AIR_CONST uint kSubsurfaceRandomWalk = 1u;
 AIR_CONST uint kSubsurfaceApproximate = 2u;
 AIR_CONST float kSubsurfaceMinRadius = 1e-5f; // metres: a channel without spread leaves at once
@@ -91,63 +87,10 @@ float SampleBurleyRadius(float d, float u)
     return -3.0f * d * log(1.0f - (u - 0.25f) * (4.0f / 3.0f));
 }
 
-// The network's correction of Burley's profile for one channel: z(log(r / d), A, g), |z| <= 4.
-float SubsurfaceProfileCorrection(float r, float d, float color, float g)
-{
-    float x[kSubsurfaceProfileInputs];
-    x[0] = log(max(r / d, 1e-4f)) * 0.25f;
-    x[1] = color * 2.0f - 1.0f;
-    x[2] = g * (2.0f / 0.9f) - 1.0f;
-    // Unrolled: the weights' indices are constants (immediates in the shader) and the activations stay
-    // in registers; looped, the arrays went to memory and the network cost 2.6 times the trace.
-    float h1[kSubsurfaceProfileHidden];
-    uint w = 0u;
-    AIR_UNROLL
-    for (uint i = 0u; i < kSubsurfaceProfileHidden; ++i)
-    {
-        float a = kSubsurfaceProfileWeights[w + kSubsurfaceProfileInputs];
-        AIR_UNROLL
-        for (uint k = 0u; k < kSubsurfaceProfileInputs; ++k)
-        {
-            a += kSubsurfaceProfileWeights[w + k] * x[k];
-        }
-        h1[i] = max(a, 0.0f);
-        w += kSubsurfaceProfileInputs + 1u;
-    }
-    float h2[kSubsurfaceProfileHidden];
-    AIR_UNROLL
-    for (uint i = 0u; i < kSubsurfaceProfileHidden; ++i)
-    {
-        float a = kSubsurfaceProfileWeights[w + kSubsurfaceProfileHidden];
-        AIR_UNROLL
-        for (uint k = 0u; k < kSubsurfaceProfileHidden; ++k)
-        {
-            a += kSubsurfaceProfileWeights[w + k] * h1[k];
-        }
-        h2[i] = max(a, 0.0f);
-        w += kSubsurfaceProfileHidden + 1u;
-    }
-    float z = kSubsurfaceProfileWeights[w + kSubsurfaceProfileHidden];
-    AIR_UNROLL
-    for (uint k = 0u; k < kSubsurfaceProfileHidden; ++k)
-    {
-        z += kSubsurfaceProfileWeights[w + k] * h2[k];
-    }
-    return clamp(z, -4.0f, 4.0f);
-}
-
 // R(r) of each channel: the light leaving per unit area at distance r per unit that entered.
-float3 SubsurfaceProfile(SubsurfaceMedium m, float r, uint model)
+float3 SubsurfaceProfile(SubsurfaceMedium m, float r)
 {
-    float3 profile = m.color * float3(BurleyProfile(r, m.radius.x), BurleyProfile(r, m.radius.y),
-                                      BurleyProfile(r, m.radius.z));
-    if (model == kSubsurfaceNeural)
-    {
-        profile *= float3(exp(SubsurfaceProfileCorrection(r, m.radius.x, m.color.x, m.g)),
-                          exp(SubsurfaceProfileCorrection(r, m.radius.y, m.color.y, m.g)),
-                          exp(SubsurfaceProfileCorrection(r, m.radius.z, m.color.z, m.g)));
-    }
-    return profile;
+    return m.color * float3(BurleyProfile(r, m.radius.x), BurleyProfile(r, m.radius.y), BurleyProfile(r, m.radius.z));
 }
 
 #endif

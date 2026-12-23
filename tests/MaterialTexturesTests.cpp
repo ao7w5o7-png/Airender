@@ -4,8 +4,9 @@
 #include "TestFramework.h"
 #include "TestHelpers.h"
 
-#include "air/renderer/Scene.h"
+#include "air/renderer/SceneDesc.h"
 #include "air/renderer/TextureSampling.h"
+#include "air/scenes/Scenes.h"
 
 #include <cmath>
 #include <utility>
@@ -106,7 +107,7 @@ TEST(MaterialTextures_ProceduralSets)
 
 TEST(MaterialTextures_ValidateChecksSetsAndReferences)
 {
-    renderer::SceneDesc scene = renderer::MakeCornellBox();
+    renderer::SceneDesc scene = scenes::MakeCornellBox();
     scene.materials[0].textures = 0;
     EXPECT(!renderer::Validate(scene).empty()); // no such set
     scene.textureSets.push_back(renderer::MakeTileTextures(16));

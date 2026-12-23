@@ -9,6 +9,7 @@
 // scalar arithmetic; no GPU resources or frame globals are needed.
 namespace air::hlsl
 {
+// NOLINTBEGIN(readability-identifier-naming): the intrinsics' own names
 inline float smoothstep(float lo, float hi, float value)
 {
     const float t = saturate((value - lo) / (hi - lo));
@@ -20,6 +21,7 @@ inline void sincos(float2 phase, float2& rise, float2& fall)
     rise = {sin(phase.x), sin(phase.y)};
     fall = {cos(phase.x), cos(phase.y)};
 }
+// NOLINTEND(readability-identifier-naming)
 
 using std::exp2;
 
@@ -60,7 +62,7 @@ TEST(Ocean_CoastParametersMoveWhitecapsWithTheHeightField)
     float worstHeight = 0.f, worstMask = 0.f;
     for (const float dy : {0.f, 16.f})
     {
-        constexpr float dx = 128.f, dz = -64.f;
+        const float dx = 128.f, dz = -64.f;
         const auto moved = coast::CoastParametersRelativeTo(model, -dx, -dy, -dz);
         auto otherPhase = model;
         otherPhase.waveOriginX += 7.f;
@@ -69,7 +71,8 @@ TEST(Ocean_CoastParametersMoveWhitecapsWithTheHeightField)
             for (const float time : {0.f, 3.f, 57.f})
                 for (int i = 0; i < 256; ++i)
                 {
-                    const float x = 700.f + float(i % 16) / 4.f, z = -200.f + float(i / 16) / 4.f;
+                    const int column = i % 16, row = i / 16;
+                    const float x = 700.f + float(column) / 4.f, z = -200.f + float(row) / 4.f;
                     const float height = coast::CoastHeight(model, x, z, time, wind);
                     const float translated = coast::CoastHeight(moved, x + dx, z + dz, time, wind);
                     worstHeight = max(worstHeight, abs(height - translated));

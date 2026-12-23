@@ -305,8 +305,7 @@ void Main(uint3 id : SV_DispatchThreadID)
     case kDebugGiSpecular:
     case kDebugHybridDirect:
     case kDebugHybridGi:
-    case kDebugHybridSpecular:
-    case kDebugNrcCache: value *= f.exposure; break; // radiance -> scene-linear
+    case kDebugHybridSpecular: value *= f.exposure; break; // radiance -> scene-linear
     case kDebugBaseColor:                                  // already linear reflectance
     case kDebugAlphaTests: break;                          // counts, to measure
     case kDebugIntersections:

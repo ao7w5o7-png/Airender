@@ -2,12 +2,11 @@
 // procedural textures that tile, each a height field first (blades, pebbles, ribs and joints, stones, drifts), its
 // normals, occlusion and colours derived from it, then every mip.
 
-#include "PortableMath.h"
-#include "TerrainNoise.h"
-
 #include "air/core/Assert.h"
 #include "air/core/TaskSystem.h"
 #include "air/renderer/Terrain.h"
+#include "air/renderer/detail/PortableMath.h"
+#include "air/renderer/detail/TerrainNoise.h"
 
 #include <array>
 #include <bit>
@@ -85,7 +84,7 @@ u32 SrgbByte(float c)
 
 u32 Byte(float v)
 {
-    return u32(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f);
+    return u32(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f));
 }
 
 u32 Pack(float r, float g, float b, float a)

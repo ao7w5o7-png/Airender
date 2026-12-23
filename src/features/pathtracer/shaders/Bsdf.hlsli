@@ -24,8 +24,6 @@
 //                     estimation to wi (the position-free layered BSDF of Guo et al. 2018 as pbrt-v4's
 //                     LayeredBxDF evaluates it): unbiased, noisy, the reference
 //   kCoatApproximate  a single bounce through a smooth interface with a multiple-bounce factor
-//   kCoatNeural       the approximation times a small MLP's correction learnt from the walk
-//                     (NeuralCoat.hlsli)
 // Coats are compiled with AIR_BSDF_COATS (their code costs kernels that do not need it, even unused);
 // without, a coated material is its base.
 // and the sampling picks the interface's reflection or the base's lobes (a proxy for the inner part:
@@ -59,9 +57,8 @@ AIR_CONST float kMinRoughness = 0.03f; // alpha >= 9e-4: keeps D finite in float
 
 // The clear coat (BsdfMaterial::coat): how its inner part is evaluated.
 AIR_CONST uint kCoatNone = 0u;
-AIR_CONST uint kCoatNeural = 1u;
-AIR_CONST uint kCoatRandomWalk = 2u;
-AIR_CONST uint kCoatApproximate = 3u;
+AIR_CONST uint kCoatRandomWalk = 1u;
+AIR_CONST uint kCoatApproximate = 2u;
 AIR_CONST float kCoatIor = 1.5f;
 // Scattering events of a walk inside the layer, at most: light the interface traps (total internal
 // reflection) keeps much of its weight for several round trips, which a short limit would cut off (10:
@@ -706,14 +703,8 @@ float CoatReflectionPdf(BsdfContext c, float3 wi)
 }
 
 #if AIR_BSDF_COATS
-#include "NeuralCoat.hlsli"
-
 float3 CoatInner(BsdfContext c, float3 wi)
 {
-    if (c.material.coat == kCoatNeural)
-    {
-        return NeuralCoatInner(c, wi);
-    }
     if (c.material.coat == kCoatRandomWalk)
     {
         uint seed = Pcg(c.material.coatSeed ^ Pcg(asuint(wi.x) ^ Pcg(asuint(wi.y))));

@@ -8,6 +8,7 @@
 #include "air/features/pathtracer/VirtualShadows.h"
 #include "air/renderer/ClusterGeometry.h"
 #include "air/renderer/Dynamics.h"
+#include "air/scenes/Scenes.h"
 
 #include <algorithm>
 #include <cmath>
@@ -592,7 +593,7 @@ TEST(VirtualShadow_PassesRunHeadless)
 // no passes (what they hide and uncover reads its neighbours' pages, or a coarser level's).
 TEST(VirtualShadow_StillCameraStaysIdleWhileMoversMoveHeadless)
 {
-    renderer::SceneDesc desc = renderer::MakeCornellBox();
+    renderer::SceneDesc desc = scenes::MakeCornellBox();
     const renderer::LeafKinds kinds = renderer::MakeLeafKinds(desc);
     renderer::ScatterLeaves(desc, kinds, {0.0f, 1.5f, 0.0f}, 0.8f, 100, 3);
     renderer::AddBalls(desc, 2);
@@ -667,7 +668,7 @@ TEST(VirtualShadow_CutoutsDrawWithTheirTestHeadless)
 
 TEST(VirtualShadow_ClustersCastAndInvalidateHeadless)
 {
-    renderer::SceneDesc desc = renderer::MakeCornellBox();
+    renderer::SceneDesc desc = scenes::MakeCornellBox();
     desc.clusterGeometry = ClusteredGrid(48);
     const u32 materialBase = u32(desc.materials.size());
     desc.materials.push_back({.name = "Clustered"});

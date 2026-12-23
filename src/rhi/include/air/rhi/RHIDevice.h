@@ -90,9 +90,6 @@ public:
     virtual void BuildPartitionedTlas(AccelStructHandle tlas, BufferSpan ops, BufferSpan opCount, BufferHandle scratch,
                                       bool initial) = 0;
 
-    // Copies matrices into other layouts / types (DeviceCaps::linearAlgebra; see MatrixConversion).
-    virtual void ConvertMatrices(std::span<const MatrixConversion> conversions) = 0;
-
     // Raster: binds `target` (in Access::RenderTarget) as the only render target with a full-size
     // viewport and scissor. clearColor == nullptr keeps the contents.
     virtual void BeginRenderPass(TextureHandle target, const float* clearColor) = 0;
@@ -181,11 +178,9 @@ struct DeviceDesc
     Backend backend = Backend::Null;
     bool enableValidation = true;     // D3D12 debug layer / Vulkan validation layers
     bool enableGpuValidation = false; // D3D12 GPU-based validation (slow, catches bindless misuse)
-    // D3D12 with the preview Agility SDK: enable experimental shader models (Shader Model 6.10 linear
-    // algebra) where Windows allows it (Developer Mode). Falls back to none if the device fails.
-    bool experimentalShaderModels = true;
-    // Clustered geometry (DeviceCaps::clusteredGeometry) where the device has it. Ray queries and ray
-    // tracing pipelines then allow clustered BLAS everywhere, which may cost a little traversal speed.
+    // Clustered geometry (DeviceCaps::clusteredGeometry) where the device has it (D3D12: with the preview Agility SDK,
+    // a preview feature Windows allows in Developer Mode only). Ray queries and ray tracing pipelines then allow
+    // clustered BLAS everywhere, which may cost a little traversal speed.
     bool clusteredGeometry = true;
     // Opacity micromaps (DeviceCaps::opacityMicromaps) where the device has them (DXR 1.2); false leaves them out
     // (aircli --no-opacity-micromaps), to compare.
@@ -400,11 +395,6 @@ public:
     virtual u64 GetGpuAddress(BufferHandle buffer) = 0;
     // A BLAS's, for TLAS instances the GPU writes (BuildTlasFromBuffer).
     virtual u64 GetGpuAddress(AccelStructHandle blas) = 0;
-
-    // Bytes a rows x columns matrix of `type` takes in `layout` (stride: bytes between the rows or
-    // columns of the row / column major layouts, 0 for the optimal ones). Without
-    // DeviceCaps::linearAlgebra every layout is reported as packed row major.
-    virtual u64 GetMatrixSize(u32 rows, u32 columns, MatrixType type, MatrixLayout layout, u32 stride = 0) = 0;
 
     // Pipelines
     virtual PipelineHandle CreateComputePipeline(const ComputePipelineDesc& desc) = 0;

@@ -8,10 +8,9 @@
 #include "air/renderer/ClusterGeometry.h"
 #include "air/renderer/SceneFiles.h"
 #include "air/renderer/Terrain.h"
-
-#include "ParallelFor.h"
-#include "PortableMath.h"
-#include "SceneBuilders.h"
+#include "air/renderer/detail/ParallelFor.h"
+#include "air/renderer/detail/PortableMath.h"
+#include "air/renderer/detail/SceneBuilders.h"
 
 #include <algorithm>
 #include <chrono>

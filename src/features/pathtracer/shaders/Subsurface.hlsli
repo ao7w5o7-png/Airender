@@ -16,8 +16,6 @@
 //                           disc around x_i (on the plane of the normal or of one of the tangents;
 //                           the profile is exact for a flat half-space only, and only exits that face
 //                           the way x_i does count: light through thin parts is the walk's)
-//   kSubsurfaceNeural       the same probe with the profile a small MLP has learnt from the half-space
-//                           walk: Burley's profile times exp(z(log(r / d), A, g))
 // Colour channels walk together: one channel, chosen at random, draws every distance of the walk, and
 // each channel's light is weighed by the balance heuristic over the three channels' pdfs of the whole
 // walk (one-sample MIS, as pbrt-v4 does with its wavelengths): the weight stays below 3 times the
@@ -172,7 +170,7 @@ bool SubsurfaceFacesAlong(HitInfo hit, float3 o, float3 d, float3 n)
 // A point where the light leaves, found by a probe ray through a disc around x_i (`p`, outward
 // geometric normal `n`) on the entering mesh (`instance`), weighed by the profile over the pdf of
 // finding it (every axis and channel that could have).
-SubsurfaceExit SubsurfaceProbe(SubsurfaceMedium m, float3 p, float3 n, uint instance, uint model, AIR_INOUT(uint) seed)
+SubsurfaceExit SubsurfaceProbe(SubsurfaceMedium m, float3 p, float3 n, uint instance, AIR_INOUT(uint) seed)
 {
     SubsurfaceExit e = NoSubsurfaceExit();
     float uAxis = Rand(seed);
@@ -222,7 +220,7 @@ SubsurfaceExit SubsurfaceProbe(SubsurfaceMedium m, float3 p, float3 n, uint inst
 
 // The probe's weight at the exit x_o (outward normal no): the profile at |x_o - x_i| times the hits
 // it chose among over the pdf of finding x_o, per unit area: every axis and channel.
-float3 SubsurfaceProbeWeight(SubsurfaceMedium m, float3 p, float3 n, float3 xo, float3 no, float count, uint model)
+float3 SubsurfaceProbeWeight(SubsurfaceMedium m, float3 p, float3 n, float3 xo, float3 no, float count)
 {
     Frame f = MakeFrame(n);
     float3 v = xo - p;
@@ -241,7 +239,7 @@ float3 SubsurfaceProbeWeight(SubsurfaceMedium m, float3 p, float3 n, float3 xo, 
     {
         return float3(0.0f, 0.0f, 0.0f);
     }
-    return SubsurfaceProfile(m, length(v), model) * (count / pdf);
+    return SubsurfaceProfile(m, length(v)) * (count / pdf);
 }
 
 #endif

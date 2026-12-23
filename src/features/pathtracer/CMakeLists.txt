@@ -7,15 +7,12 @@ air_add_feature(NAME pathtracer
         src/Grass.cpp
         src/HybridDirect.cpp
         src/PathTracer.cpp
-        src/NeuralCoat.cpp
         src/PathTracerFeature.cpp
         src/PrimaryRaster.cpp
-        src/RadianceCache.cpp
         src/RasterMeshlets.cpp
         src/ReferenceRenderer.cpp
         src/ReferenceScene.cpp
         src/ReSTIR.cpp
-        src/SubsurfaceFit.cpp
         src/VirtualShadowMaps.cpp
         src/VirtualShadowModel.cpp
         src/VolumeMarcher.cpp

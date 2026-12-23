@@ -21,23 +21,6 @@ WaterMedium MakeWaterMedium(WaterKind kind)
     return {};
 }
 
-bool WaterKindFromName(std::string_view name, WaterKind& kind)
-{
-    constexpr std::pair<std::string_view, WaterKind> kNames[] = {{"clear", WaterKind::Clear},
-                                                                 {"sea", WaterKind::Sea},
-                                                                 {"coastal", WaterKind::Coastal},
-                                                                 {"murky", WaterKind::Murky}};
-    for (const auto& [n, k] : kNames)
-    {
-        if (name == n)
-        {
-            kind = k;
-            return true;
-        }
-    }
-    return false;
-}
-
 namespace
 {
 

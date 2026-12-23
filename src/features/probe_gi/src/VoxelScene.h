@@ -7,7 +7,8 @@
 // and update the cache.
 
 #include "air/rdg/RenderGraph.h"
-#include "air/renderer/Scene.h"
+#include "air/renderer/GpuScene.h"
+#include "air/renderer/SceneDesc.h"
 #include "air/renderer/ShaderLoader.h"
 #include "air/rhi/RHIDevice.h"
 

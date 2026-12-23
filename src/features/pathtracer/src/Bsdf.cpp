@@ -1,6 +1,7 @@
 // Compiles shaders/Bsdf.hlsli as C++ and builds its lookup tables.
 
 #include "air/features/pathtracer/Bsdf.h"
+#include "air/renderer/SceneDesc.h"
 
 #include "air/renderer/shader/HlslCompat.h"
 
@@ -17,11 +18,8 @@ using namespace air::hlsl;
 
 // The table BsdfLutLoad() reads. Points at the finished LUT, or at the partial one while it is built.
 thread_local const float* tLut = nullptr;
-// The neural coat's parameters (BindNeuralCoat); null: none, the network outputs no correction.
-thread_local const float* tNeuralCoat = nullptr;
 
 float BsdfLutLoad(uint index);
-float4 NeuralCoatWeights4(uint index);
 
 #define AIR_BSDF_COATS 1
 #include "Bsdf.hlsli"
@@ -29,12 +27,6 @@ float4 NeuralCoatWeights4(uint index);
 float BsdfLutLoad(uint index)
 {
     return tLut[index];
-}
-
-float4 NeuralCoatWeights4(uint index)
-{
-    const float* p = tNeuralCoat;
-    return p ? float4(p[index], p[index + 1], p[index + 2], p[index + 3]) : float4(0.0f, 0.0f, 0.0f, 0.0f);
 }
 
 } // namespace shader
@@ -185,7 +177,7 @@ void BindLut()
     shader::tLut = Lut().data();
 }
 
-static_assert(u32(CoatModel::Neural) == shader::kCoatNeural && u32(CoatModel::RandomWalk) == shader::kCoatRandomWalk &&
+static_assert(u32(CoatModel::RandomWalk) == shader::kCoatRandomWalk &&
               u32(CoatModel::Approximate) == shader::kCoatApproximate);
 
 shader::BsdfMaterial ToShader(const Material& m)
@@ -222,11 +214,6 @@ Rgb ToRgb(float3 v)
 std::span<const float> GetBsdfLut()
 {
     return Lut();
-}
-
-void BindNeuralCoat(std::span<const float> parameters)
-{
-    shader::tNeuralCoat = parameters.empty() ? nullptr : parameters.data();
 }
 
 BsdfValue EvaluateBsdf(const Material& material, const Direction& wo, const Direction& wi)

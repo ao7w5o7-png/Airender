@@ -278,7 +278,7 @@ std::string DescribeFrame(void* address)
 #else
     char** symbols = backtrace_symbols(&address, 1);
     std::string out = symbols && symbols[0] ? symbols[0] : std::format("{}", address);
-    std::free(symbols);
+    std::free(static_cast<void*>(symbols));
     return out;
 #endif
 }

@@ -37,9 +37,11 @@
 
 #include "TemplateSurface.h"
 #include "air/rdg/RenderGraph.h"
+#include "air/renderer/ClusterSettings.h"
+#include "air/renderer/GpuScene.h"
 #include "air/renderer/Ocean.h"
 #include "air/renderer/OceanSurface.h"
-#include "air/renderer/Scene.h"
+#include "air/renderer/SceneDesc.h"
 #include "air/renderer/ShaderLoader.h"
 
 #include <algorithm>

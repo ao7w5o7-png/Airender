@@ -27,7 +27,7 @@
 
 #include "air/features/pathtracer/HybridIndirectSettings.h"
 #include "air/rdg/RenderGraph.h"
-#include "air/renderer/Scene.h"
+#include "air/renderer/Camera.h"
 #include "air/renderer/ShaderLoader.h"
 #include "air/rhi/RHIDevice.h"
 

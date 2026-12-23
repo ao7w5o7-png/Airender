@@ -7,7 +7,7 @@
 // functions). The plants' forms come from the vegetation assets (python3 tools/air.py fetch-scenes vegetation: oaks
 // and hazels made from photos in Blender, tools/blender/trees), as meshes or clustered meshes (ClusterVegetation).
 
-#include "air/renderer/Scene.h"
+#include "air/renderer/SceneDesc.h"
 #include "air/renderer/World.h"
 
 #include <filesystem>

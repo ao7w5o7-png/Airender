@@ -18,9 +18,8 @@
 
 #include "air/renderer/Clouds.h"
 
-#include "ParallelFor.h"
-
 #include "air/core/Assert.h"
+#include "air/renderer/detail/ParallelFor.h"
 
 #include <algorithm>
 #include <cmath>
@@ -571,13 +570,14 @@ static_assert(kGridXZ % kRimGrid == 0);
 
 std::vector<u8> BakeCloudRim(u32 seed)
 {
-    constexpr u32 n = kRimGrid;
+    const u32 n = kRimGrid;
     std::vector<u8> rim(n * n * n);
     ParallelFor(int(n * n),
                 [&](int row)
                 {
-                    const float v = (float(u32(row) / n) + 0.5f) / float(n);
-                    const float w = (float(u32(row) % n) + 0.5f) / float(n);
+                    const u32 iv = u32(row) / n, iw = u32(row) % n;
+                    const float v = (float(iv) + 0.5f) / float(n);
+                    const float w = (float(iw) + 0.5f) / float(n);
                     for (u32 x = 0; x < n; ++x)
                     {
                         const float u = (float(x) + 0.5f) / float(n);
@@ -733,7 +733,7 @@ float CloudStreet(float u, float w, float windU, float windW, u32 seed, int peri
 // rearranges the breaks without inadvertently turning an overcast day into a clear one.
 std::vector<float> MarineDeck(u32 seed, float coverage, float windU, float windW)
 {
-    constexpr u32 n = kGridXZ;
+    const u32 n = kGridXZ;
     std::vector<float> moisture(size_t(n) * n);
     ParallelFor(int(n),
                 [&](int z)
@@ -770,8 +770,8 @@ std::vector<float> MarineDeck(u32 seed, float coverage, float windU, float windW
 // The broken deck uses the same turbulent erosion but grows out of a moisture field, with no towers.
 void ShapeClouds(CloudVolume& volume, const Clouds& clouds, float windU, float windW, const std::vector<u32>& tops)
 {
-    constexpr u32 n = kGridXZ;
-    constexpr size_t stride = size_t(n) * n;
+    const u32 n = kGridXZ;
+    const size_t stride = size_t(n) * n;
     const u32 seed = clouds.seed + 4801u;
     const bool deck = clouds.profile == CloudProfile::Stratocumulus;
     const bool marine = clouds.profile == CloudProfile::Maritime;
@@ -952,13 +952,13 @@ float CirrusThreshold(float coverage)
 {
     // The normal quantile by Acklam's rational approximation (relative error below 1.2e-9).
     const double p = std::clamp(1.0 - double(coverage), 1e-6, 1.0 - 1e-6);
-    constexpr double a[] = {-3.969683028665376e+01, 2.209460984245205e+02,  -2.759285104469687e+02,
-                            1.383577518672690e+02,  -3.066479806614716e+01, 2.506628277459239e+00};
-    constexpr double b[] = {-5.447609879822406e+01, 1.615858368580409e+02, -1.556989798598866e+02,
-                            6.680131188771972e+01, -1.328068155288572e+01};
-    constexpr double c[] = {-7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e+00,
-                            -2.549732539343734e+00, 4.374664141464968e+00,  2.938163982698783e+00};
-    constexpr double d[] = {7.784695709041462e-03, 3.224671290700398e-01, 2.445134137142996e+00, 3.754408661907416e+00};
+    const double a[] = {-3.969683028665376e+01, 2.209460984245205e+02,  -2.759285104469687e+02,
+                        1.383577518672690e+02,  -3.066479806614716e+01, 2.506628277459239e+00};
+    const double b[] = {-5.447609879822406e+01, 1.615858368580409e+02, -1.556989798598866e+02, 6.680131188771972e+01,
+                        -1.328068155288572e+01};
+    const double c[] = {-7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e+00,
+                        -2.549732539343734e+00, 4.374664141464968e+00,  2.938163982698783e+00};
+    const double d[] = {7.784695709041462e-03, 3.224671290700398e-01, 2.445134137142996e+00, 3.754408661907416e+00};
     double z = 0.0;
     if (p < 0.02425)
     {
@@ -1782,11 +1782,11 @@ void BakeCloudClearance(CloudVolume& volume)
 // are already in the source, and the final brick may be partially filled.
 void PackCloudBase(CloudVolume& volume)
 {
-    constexpr u32 side = gpu::kCloudBrickSide;
-    constexpr u32 pitch = gpu::kCloudBrickPitch;
-    constexpr u32 across = gpu::kCloudAtlasSide;
-    constexpr u32 width = across * pitch;
-    constexpr u32 pages = kGridXZ / side;
+    const u32 side = gpu::kCloudBrickSide;
+    const u32 pitch = gpu::kCloudBrickPitch;
+    const u32 across = gpu::kCloudAtlasSide;
+    const u32 width = across * pitch;
+    const u32 pages = kGridXZ / side;
     static_assert(kGridXZ % side == 0);
     const u32 height = volume.data.gridY + 2;
     const u32 layers = (height - 1 + side - 1) / side;
@@ -1800,7 +1800,7 @@ void PackCloudBase(CloudVolume& volume)
                 {
                     const u32 z = u32(row) % pages * side;
                     const u32 y = u32(row) / pages * side;
-                    constexpr u8 zero[side] = {};
+                    const u8 zero[side] = {};
                     for (u32 bx = 0; bx < pages; ++bx)
                     {
                         const u32 x = bx * side;
@@ -1810,7 +1810,7 @@ void PackCloudBase(CloudVolume& volume)
                             for (u32 dz = 0; dz < pitch; ++dz)
                             {
                                 const u8* src = source(x, z + dz, y + dy);
-                                if (std::memcmp(src, zero, side) || *source((x + side) % kGridXZ, z + dz, y + dy))
+                                if (std::memcmp(src, zero, side) != 0 || *source((x + side) % kGridXZ, z + dz, y + dy))
                                 {
                                     occupied = true;
                                     break;

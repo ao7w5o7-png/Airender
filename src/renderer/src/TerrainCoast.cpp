@@ -9,9 +9,8 @@
 // over its last 1.6 km, scaled: their ridges and valleys run on to the sea.
 
 #include "air/renderer/TerrainCoast.h"
-
-#include "PortableMath.h"
-#include "TerrainNoise.h"
+#include "air/renderer/detail/PortableMath.h"
+#include "air/renderer/detail/TerrainNoise.h"
 
 #include <algorithm>
 #include <cmath>

@@ -3,6 +3,7 @@
 #include "TestFramework.h"
 
 #include "air/features/pathtracer/Bsdf.h"
+#include "air/renderer/SceneDesc.h"
 
 #include <algorithm>
 #include <cmath>

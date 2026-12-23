@@ -18,8 +18,8 @@
 // operations.
 
 #include "air/core/Types.h"
+#include "air/renderer/Forest.h"
 #include "air/renderer/ForestPack.h"
-#include "air/renderer/Scene.h"
 
 #include <array>
 #include <functional>

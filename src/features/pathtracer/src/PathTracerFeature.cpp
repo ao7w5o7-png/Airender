@@ -3,6 +3,7 @@
 #include "air/features/pathtracer/PathTracer.h"
 #include "air/renderer/CoastalState.h"
 #include "air/renderer/RenderFeature.h"
+#include "air/renderer/SceneDesc.h"
 #include "air/renderer/ShaderLoader.h"
 
 #include "CoastShared.h"
@@ -123,7 +124,8 @@ public:
         constants.right = {r.x, r.y, r.z, float(context.blackboard.GetValue(renderer::slots::kJitterX))};
         constants.up = {u.x, u.y, u.z, float(context.blackboard.GetValue(renderer::slots::kJitterY))};
         // Keep the mirror flag and the daytime sun direction in the same packed representation.
-        const auto sunComponent = [](float n) { return u32(std::clamp(n * .5f + .5f, 0.f, 1.f) * 32767.f + .5f); };
+        const auto sunComponent = [](float n)
+        { return u32(std::lround(std::clamp(n * .5f + .5f, 0.f, 1.f) * 32767.f)); };
         constants.mirror =
             mirror ? 1u | (sunComponent(sky.sunDirection.x) << 1u) | (sunComponent(sky.sunDirection.z) << 16u) : 0u;
         constants.air = {coast.air[0], coast.air[1], coast.air[2], coast.air[3]};
@@ -434,32 +436,11 @@ public:
         mParameters.Add("indirectCacheYoung", &hybrid.cacheOwnSamples,
                         "Hybrid GI cache: a cell with fewer samples than this in its slow mean traces its own rays",
                         0.0f, 512.0f);
-        mParameters.Group("Neural radiance cache");
-        mParameters.Add("nrc", &mSettings.nrc.mode,
-                        "Neural radiance cache: paths end where their footprint has spread and take the reflected "
-                        "light from a network trained every frame; replaces ReSTIR GI (0 off, 1 when not "
-                        "accumulating, 2 always)",
-                        0, kNrcAlways);
-        mParameters.Add("nrcSpread", &mSettings.nrc.spread,
-                        "Radiance cache: a path ends where its spread exceeds this times the primary vertex's", 1e-5f,
-                        100.0f);
-        mParameters.Add("nrcTrainingPaths", &mSettings.nrc.trainingPaths,
-                        "Radiance cache: training paths per frame (one per tile of pixels)", 64, 1u << 20);
-        mParameters.Add("nrcSteps", &mSettings.nrc.steps, "Radiance cache: optimizer steps per frame", 1, 16);
-        mParameters.Add("nrcLearningRate", &mSettings.nrc.learningRate, "Radiance cache: Adam's learning rate", 1e-5f,
-                        1.0f);
-        mParameters.Add("nrcUnbiased", &mSettings.nrc.unbiasedPeriod,
-                        "Radiance cache: 1 in this many training paths is never ended by the cache", 1, 1024);
-        mParameters.Add("nrcTableLog2", &mSettings.nrc.tableLog2,
-                        "Radiance cache: hash grid entries per level, log2 (a change starts a new network)", 10, 22);
-        mParameters.Add("nrcLinearAlgebra", &mSettings.nrc.linearAlgebra,
-                        "Radiance cache on the GPU's matrix units (Shader Model 6.10 linear algebra) where available; "
-                        "off: float32 kernels");
         mParameters.Group("Materials");
         mParameters.Add("subsurfaceModel", &mSettings.subsurfaceModel,
-                        "Subsurface scattering: where the light beneath leaves (0 the neural profile, 1 the "
-                        "random walk, the reference, 2 Burley's profile)",
-                        0, 2);
+                        "Subsurface scattering: where the light beneath leaves (1 the random walk, the "
+                        "reference, 2 Burley's profile)",
+                        1, 2);
         mParameters.Add("waterSplit", &mSettings.waterSplit,
                         "Water: the camera's water surface seen from the air leaves its reflection to a second path "
                         "and the first goes across, against the noise of choosing one by its Fresnel reflectance (0 "
@@ -509,9 +490,8 @@ public:
                         "clear water, which PathTracer.WaterRefract shades with the world radiance cache (needs "
                         "waterBranchPass and waterShadows)");
         mParameters.Add("coatModel", &mSettings.coatModel,
-                        "Clear coats: 0 neural (an MLP trained for the scene's coated materials), 1 random walk "
-                        "(the reference, noisy), 2 analytic approximation",
-                        0, kCoatModelApproximate);
+                        "Clear coats: 1 random walk (the reference, noisy), 2 analytic approximation",
+                        kCoatModelRandomWalk, kCoatModelApproximate);
         mParameters.Group("Clouds");
         mParameters.Add("cloudEvents", &mSettings.cloudEvents,
                         "Scattering events a path may take in the clouds before its light is given up", 0, 1u << 16);
@@ -647,9 +627,8 @@ public:
         mParameters.Add("debugView", &mSettings.debugView,
                         "0 lit, 1 normals, 2 base color, 3 roughness, 4 metallic, 5 depth, 6 intersection heatmap, "
                         "7 bounce heatmap, 8 direct light, 9 indirect light (GI; noisy: nrd.view=1 shows it denoised), "
-                        "10 radiance cache at the first hit, 11 volume march steps, 12 its lighting rate, "
-                        "13 volumes per ray, 14 neural coat (blue: the network shades the clear coat; green / "
-                        "red: it brightens / darkens the approximation), 15 the light an external GI adds (the "
+                        "11 volume march steps, 12 its lighting rate, "
+                        "13 volumes per ray, 15 the light an external GI adds (the "
                         "first surface's reflection of the sky and of other surfaces' light; probe_gi's reference), "
                         "16 / 17 that light's diffuse irradiance / pi and specular light, as if the surfaces were "
                         "white (probe_gi.view=2 / 3's references), 18 clustered meshes' clusters, 19 their level of "
@@ -680,7 +659,6 @@ public:
         const float ratio = float(context.width) / float(std::max(context.renderWidth, 1u));
         mSettings.jitterPhases = std::max(32u, u32(std::ceil(8.0f * ratio * ratio)));
         mTracer = std::make_unique<PathTracer>(context.device, mSettings);
-        mTracer->SetTaskSystem(&context.tasks);
         return mTracer->Initialize(context.shaderDir);
     }
 
@@ -751,12 +729,10 @@ public:
         status["ser"] = mTracer && mTracer->UsesShaderExecutionReordering();
         status["restirDi"] = mTracer && mTracer->UsesReSTIRDI();
         status["restirGi"] = mTracer && mTracer->UsesReSTIRGI();
-        status["neuralKernels"] = mTracer && mTracer->UsesNeuralKernels(); // AIR_PT_NEURAL
-        status["waterKernels"] = mTracer && mTracer->UsesWaterKernels();   // AIR_PT_WATER
+        status["layeredKernels"] = mTracer && mTracer->UsesLayeredKernels(); // AIR_PT_LAYERED
+        status["waterKernels"] = mTracer && mTracer->UsesWaterKernels();     // AIR_PT_WATER
         status["waterRefract"] = mTracer && mTracer->UsesWaterRefract();
         status["sunAlone"] = mTracer && mTracer->UsesSunAlone();
-        status["neuralCoatLoss"] = mTracer ? mTracer->GetNeuralCoatLoss() : 0.0f;
-        status["nrc"] = mTracer && mTracer->UsesRadianceCache();
         status["cloudMarch"] = mTracer && mTracer->UsesCloudMarch();
         status["cloudNeuralSegments"] = mTracer && mTracer->UsesCloudNeuralSegments();
         status["mirrorSea"] = mTracer && mTracer->UsesMirrorSea();
@@ -768,8 +744,6 @@ public:
         // starts with it where it can).
         const char* unsupported = mTracer ? mTracer->GetHybridUnsupportedReason() : "no path tracer";
         status["hybridSupport"] = unsupported[0] == 0 ? std::string("yes") : std::string("no: ") + unsupported;
-        status["nrcLinearAlgebra"] = mTracer && mTracer->RadianceCacheUsesLinearAlgebra();
-        status["nrcSteps"] = mTracer ? mTracer->GetRadianceCacheSteps() : 0u;
         status["volumeMarch"] = mTracer && mTracer->UsesVolumeMarch();
         status["volumeMarchLights"] = mTracer ? mTracer->GetVolumeMarchLights() : 0u;
         if (mTracer && mTracer->GetFogMode()[0] != 0)

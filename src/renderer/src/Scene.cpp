@@ -7,6 +7,7 @@
 #include "air/renderer/OpacityMicromaps.h"
 #include "air/renderer/PlantCards.h"
 #include "air/renderer/World.h"
+#include "air/renderer/detail/ParallelFor.h"
 #include "air/renderer/shader/ForestShared.h"
 #include "air/renderer/shader/GlassShared.h"
 
@@ -16,7 +17,6 @@
 #include "FluidScene.h"
 #include "ForestScene.h"
 #include "OceanScene.h"
-#include "ParallelFor.h"
 #include "TerrainScene.h"
 #include "WorldStreamer.h"
 
@@ -981,7 +981,7 @@ void Scene::Upload()
         mWorld->Attach(mClusters.get(), mGpu.framePasses);
         mGpu.framePasses = mWorld.get(); // it hands its cells' instances over before those passes
     }
-    if (mForest) // (alone: SceneLibrary's Validate keeps dynamics, seas, worlds and clustered meshes out of a forest)
+    if (mForest) // (alone: SceneDesc's Validate keeps dynamics, seas, worlds and clustered meshes out of a forest)
     {
         mGpu.framePasses = mForest.get();
     }
@@ -1072,7 +1072,7 @@ bool Scene::SetMoverTransform(u32 instance, const float (&transform)[3][4])
         return false;
     }
     auto& current = mDesc.instances[instance].transform;
-    if (std::memcmp(current, transform, sizeof(current)) != 0)
+    if (!SameBits(current, transform))
     {
         std::memcpy(current, transform, sizeof(current));
         if (mFigures)
@@ -1443,15 +1443,6 @@ void Scene::SetClusterSettings(const ClusterSettings& settings)
     }
 }
 
-void Scene::SetTerrainSettings(const TerrainSettings& settings)
-{
-    mTerrainSettings = settings;
-    if (mTerrain)
-    {
-        mTerrain->SetSettings(settings, mClusterSettings);
-    }
-}
-
 TerrainStats Scene::GetTerrainStats() const
 {
     return mTerrain ? mTerrain->GetStats() : TerrainStats{};
@@ -1675,6 +1666,11 @@ void Scene::WaitForRebuilds()
     mVolumeRebuild.task.Wait();
 }
 
+float3 GpuScene::DescriptionToGpu() const
+{
+    return desc ? (desc->origin - origin).ToFloat() : float3(0.0f, 0.0f, 0.0f);
+}
+
 void Scene::Update()
 {
     // Staging memory goes once the streaming is over (a loaded scene keeps none).
@@ -1841,6 +1837,7 @@ void Scene::WriteDynamicData()
         // An atlas saves memory, but costs a dependent lookup per density tap.
         // Decide only at a bake, never in response to frame-to-frame fluctuations.
         bool sparse = !mDevice.GetVideoMemoryBudget().Pressure().IsRelaxed();
+        // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing in the engine writes the environment
         if (const char* mode = std::getenv("AIR_CLOUD_STORAGE"))
         {
             if (std::strcmp(mode, "sparse") == 0 || std::strcmp(mode, "dense") == 0)

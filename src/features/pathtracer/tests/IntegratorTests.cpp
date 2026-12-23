@@ -5,6 +5,7 @@
 
 #include "air/features/pathtracer/ReferenceRenderer.h"
 #include "air/renderer/Glass.h"
+#include "air/scenes/Scenes.h"
 
 #include <algorithm>
 #include <cmath>
@@ -135,7 +136,7 @@ TEST(Integrator_NeeAndBsdfSamplingAgree)
 TEST(Integrator_WhiteFurnaceSpheresMatchEnvironment)
 {
     TaskSystem tasks(4);
-    renderer::SceneDesc scene = renderer::MakeFurnaceScene();
+    renderer::SceneDesc scene = scenes::MakeFurnaceScene();
     for (renderer::Mesh& mesh : scene.meshes)
     {
         mesh = renderer::MakeSphere(mesh.name, 0.2f, 24); // fewer triangles keep the test fast

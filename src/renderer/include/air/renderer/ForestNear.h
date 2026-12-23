@@ -11,7 +11,7 @@
 // given up takes other plants once the GPU has none of its own at a level any more (TakeBack).
 
 #include "air/core/TaskSystem.h"
-#include "air/renderer/Scene.h"
+#include "air/renderer/Forest.h"
 
 #include <functional>
 #include <span>

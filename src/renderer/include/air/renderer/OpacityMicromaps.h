@@ -9,7 +9,7 @@
 // and identical micromaps are stored once.
 
 #include "air/core/Types.h"
-#include "air/renderer/Scene.h"
+#include "air/renderer/SceneDesc.h"
 #include "air/rhi/RHIDevice.h"
 
 #include <array>

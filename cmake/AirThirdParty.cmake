@@ -6,9 +6,8 @@
 #
 #   SDK                         Version         Override               Used by
 #   DirectX 12 Agility SDK      1.620.1         AIR_AGILITY_SDK_DIR    D3D12 backend (headers + D3D12Core.dll)
-#     preview (AIR_D3D12_PREVIEW) 1.722.0-preview                      the same, with SM 6.10 linear algebra
+#     preview (AIR_D3D12_PREVIEW) 1.722.0-preview                      the same, with DXR clustered geometry
 #   DirectX Shader Compiler     1.9.2609.5      AIR_DXC_EXECUTABLE     HLSL -> DXIL / SPIR-V at build time
-#     preview (AIR_D3D12_PREVIEW) 1.10.2605.37-preview AIR_DXC_PREVIEW_EXECUTABLE  cs_6_10 shaders only
 #   Dear ImGui (docking)        1.93.0          AIR_IMGUI_DIR          editor
 #   NVIDIA DLSS SDK             310.9.1         AIR_DLSS_SDK_DIR       dlss feature (Ray Reconstruction)
 #   NVIDIA NRD (+ ShaderMake, MathLib) 4.18.0   AIR_NRD_DIR            nrd feature (denoisers), built from source
@@ -43,12 +42,9 @@ set(AIR_AGILITY_SDK_VERSION 1.620.1)
 set(AIR_AGILITY_SDK_SHA256 a8a494c3e5f687d9be0a465ec8248da70781ab689d888db8806b600422722be6)
 set(AIR_DXC_VERSION 1.9.2609.5)
 set(AIR_DXC_SHA256 73cfa082245918c2cc1ec6740250eb7377e83a757b3b3a3e16e0d71535bfbfc3)
-# Shader Model 6.10 (dx/linalg.h) is preview only: the preview runtime, an experimental feature that
-# needs Windows Developer Mode, and the preview compiler for the shaders that use it.
+# DXR clustered geometry is preview only: the preview runtime and a feature that needs Windows Developer Mode.
 set(AIR_AGILITY_SDK_PREVIEW_VERSION 1.722.0-preview)
 set(AIR_AGILITY_SDK_PREVIEW_SHA256 bf9915dbb39f7c97018d42b36e65469f11c864b805e3bc9a773eba364208cdc3)
-set(AIR_DXC_PREVIEW_VERSION 1.10.2605.37-preview)
-set(AIR_DXC_PREVIEW_SHA256 8cf5ec1a8abb832de43251bae1ffcec89b22240677c599c38d30a18dee2f4de6)
 set(AIR_IMGUI_TAG v1.93.0-docking)
 set(AIR_DLSS_TAG v310.9.1)
 set(AIR_NRD_TAG v4.18.0)
@@ -261,24 +257,6 @@ if(AIR_DXC_EXECUTABLE)
     message(STATUS "Airender: shaders compiled with ${AIR_DXC_EXECUTABLE}")
 else()
     message(STATUS "Airender: dxc not found, shaders are not compiled (the Null backend does not need them)")
-endif()
-
-# The preview compiler, for the shaders that target Shader Model 6.10 (`// air-shader-target: cs_6_10`);
-# without it they are not built and the features that use them fall back to their portable kernels.
-set(AIR_DXC_PREVIEW_EXECUTABLE "" CACHE FILEPATH "dxc for Shader Model 6.10 shaders (empty: download with AIR_D3D12_PREVIEW)")
-set(AIR_DXC_PREVIEW_INCLUDE "" CACHE PATH "Directory holding dx/linalg.h for the preview dxc")
-if(AIR_D3D12_PREVIEW AND NOT AIR_DXC_PREVIEW_EXECUTABLE AND CMAKE_HOST_WIN32)
-    air_fetch_nuget(Microsoft.Direct3D.DXC ${AIR_DXC_PREVIEW_VERSION} ${AIR_DXC_PREVIEW_SHA256} dxcPreviewDir)
-    if(dxcPreviewDir)
-        set(AIR_DXC_PREVIEW_EXECUTABLE "${dxcPreviewDir}/build/native/bin/x64/dxc.exe" CACHE FILEPATH "" FORCE)
-        set(AIR_DXC_PREVIEW_INCLUDE "${dxcPreviewDir}/build/native/include/hlsl" CACHE PATH "" FORCE)
-    endif()
-endif()
-if(NOT AIR_D3D12_PREVIEW OR NOT AIR_RHI_D3D12)
-    set(AIR_DXC_PREVIEW_EXECUTABLE "") # the shaders it compiles need the preview runtime
-endif()
-if(AIR_DXC_PREVIEW_EXECUTABLE)
-    message(STATUS "Airender: Shader Model 6.10 shaders compiled with ${AIR_DXC_PREVIEW_EXECUTABLE}")
 endif()
 
 # ---------------------------------------------------------------------------

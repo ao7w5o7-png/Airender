@@ -3,9 +3,9 @@
 
 #include "air/renderer/Animation.h"
 
-#include "PortableMath.h"
 #include "air/core/Assert.h"
-#include "air/renderer/Scene.h"
+#include "air/renderer/SceneDesc.h"
+#include "air/renderer/detail/PortableMath.h"
 #include "air/renderer/shader/Skinning.hlsli"
 
 #include <algorithm>

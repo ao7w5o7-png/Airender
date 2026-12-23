@@ -10,7 +10,7 @@
 
 #include "air/features/pathtracer/PathTracer.h"
 #include "air/rdg/RenderGraph.h"
-#include "air/renderer/Scene.h"
+#include "air/renderer/GpuScene.h"
 #include "air/renderer/ShaderLoader.h"
 #include "air/rhi/RHIDevice.h"
 

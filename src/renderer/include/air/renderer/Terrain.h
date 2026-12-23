@@ -19,7 +19,7 @@
 
 #include "air/core/Types.h"
 #include "air/renderer/QuadtreeCut.h"
-#include "air/renderer/Scene.h"
+#include "air/renderer/SceneDesc.h"
 #include "air/renderer/TerrainCoast.h"
 #include "air/renderer/TerrainSettings.h"
 #include "air/renderer/shader/ClusterShared.h"

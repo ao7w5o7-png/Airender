@@ -16,10 +16,9 @@
 
 #include "air/renderer/Sky.h"
 
-#include "ParallelFor.h"
-
 #include "air/core/Assert.h"
 #include "air/renderer/Transfer.h"
+#include "air/renderer/detail/ParallelFor.h"
 
 #include <algorithm>
 #include <array>
@@ -602,8 +601,8 @@ SkyTable BuildSkyTable(const Sky& sky, float3 uniform)
     const double sunElevation = double(sky.sunElevation) * kPi / 180.0;
     const double sunY = std::sin(sunElevation);
     const double sunZ = std::cos(sunElevation);
-    constexpr size_t groundTexels = size_t(kSkyWidth) * kSkyHeight;
-    constexpr size_t layerTexels = size_t(gpu::kCameraSkyWidth) * gpu::kCameraSkyHeight;
+    const size_t groundTexels = size_t(kSkyWidth) * kSkyHeight;
+    const size_t layerTexels = size_t(gpu::kCameraSkyWidth) * gpu::kCameraSkyHeight;
     table.radiance.resize((groundTexels + layerTexels * gpu::kCameraSkyLayers) * 3);
     const auto fillSky = [&](u32 width, u32 height, size_t offset)
     {

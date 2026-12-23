@@ -368,7 +368,7 @@ def compile_shaders(preset: str, name_filter: str | None) -> bool:
             continue
         compiled += 1
         output = scratch / name.replace("/", "_")
-        compiler = shader.get("compiler") or manifest["compiler"]  # Shader Model 6.10: the preview dxc
+        compiler = shader.get("compiler") or manifest["compiler"]
         command = [compiler, *shader["args"], shader["source"], "-Fo", str(output)]
         if not run_step(f"shader {name}", command, tail=40):
             failed += 1

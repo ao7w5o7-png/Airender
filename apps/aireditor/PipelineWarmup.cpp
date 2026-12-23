@@ -54,23 +54,19 @@ std::vector<std::string> Inventory(const fs::path& root)
 bool GameLibrary(std::string_view stem)
 {
     // Startup, optional reordering, and the two interactive water paths. The reference
-    // renderer, volume and neural material libraries are included in the full batch.
+    // renderer, volume and layered material libraries are included in the full batch.
     return stem == "PathTracer.lib" || stem == "PathTracerGi.lib" || stem == "PathTracerSer.lib" ||
            stem == "PathTracerWaterDefer.lib" || stem == "PathTracerGiWaterDefer.lib";
 }
 
 bool ReferenceLibrary(std::string_view stem)
 {
-    return stem == "PathTracerGiNeural.lib" || stem == "PathTracerGiWater.lib" || stem == "PathTracerNeural.lib" ||
+    return stem == "PathTracerGiLayered.lib" || stem == "PathTracerGiWater.lib" || stem == "PathTracerLayered.lib" ||
            stem == "PathTracerVolume.lib" || stem == "PathTracerVolumeShadows.lib" || stem == "PathTracerWater.lib";
 }
 
 bool Supported(const rhi::DeviceCaps& caps, std::string_view stem)
 {
-    if (stem == "MlpCheck.cs" || stem == "NrcTrain.cs" || stem == "NrcResolve.cs" || stem == "PathTracerNrc.cs")
-    {
-        return caps.linearAlgebra;
-    }
     if (stem.ends_with(".lib"))
     {
         return caps.rayTracing && (stem != "PathTracerSer.lib" || caps.shaderExecutionReordering);

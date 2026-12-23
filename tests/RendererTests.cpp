@@ -1,6 +1,7 @@
 #include "TestHelpers.h"
 
 #include "air/renderer/Parameters.h"
+#include "air/scenes/Scenes.h"
 
 using namespace air;
 using namespace airtest;
@@ -110,7 +111,7 @@ TEST(FrameRunner_ReleasesAllMemoryOnShutdown)
         TaskSystem tasks(2);
         renderer::FeatureRegistry registry;
         renderer::RegisterBuiltinFeatures(registry);
-        renderer::Scene scene(*device, renderer::MakeCornellBox());
+        renderer::Scene scene(*device, scenes::MakeCornellBox());
         renderer::FrameRunner runner(*device, tasks, {.width = 32, .height = 32});
         runner.AddFeature("pathtracer", registry.Create("pathtracer"));
         runner.AddFeature("example", registry.Create("example"));
@@ -135,7 +136,7 @@ TEST(FrameRunner_RenderScaleUpscalesBeforePostFeatures)
         TaskSystem tasks(2);
         renderer::FeatureRegistry registry;
         renderer::RegisterBuiltinFeatures(registry);
-        renderer::Scene scene(*device, renderer::MakeCornellBox());
+        renderer::Scene scene(*device, scenes::MakeCornellBox());
         renderer::FrameRunner runner(*device, tasks,
                                      {.width = 64, .height = 36, .renderScale = 0.5f, .captureGraph = true});
         EXPECT(runner.GetRenderWidth() == 32 && runner.GetRenderHeight() == 18);
@@ -162,7 +163,7 @@ TEST(FrameRunner_NativeResolutionHasNoUpscale)
     TaskSystem tasks(2);
     renderer::FeatureRegistry registry;
     renderer::RegisterBuiltinFeatures(registry);
-    renderer::Scene scene(*device, renderer::MakeCornellBox());
+    renderer::Scene scene(*device, scenes::MakeCornellBox());
     renderer::FrameRunner runner(*device, tasks, {.width = 32, .height = 32, .captureGraph = true});
     EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
     const renderer::FrameResult result = runner.RenderFrame(scene.Get(), scene.Desc().camera);
@@ -209,7 +210,7 @@ TEST(FrameRunner_GuidesOnlyForConsumers)
     TaskSystem tasks(2);
     renderer::FeatureRegistry registry;
     renderer::RegisterBuiltinFeatures(registry);
-    renderer::Scene scene(*device, renderer::MakeCornellBox());
+    renderer::Scene scene(*device, scenes::MakeCornellBox());
     {
         renderer::FrameRunner runner(*device, tasks, {.width = 32, .height = 18, .captureGraph = true});
         EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
@@ -237,7 +238,7 @@ TEST(FrameRunner_SpecularHitDistanceOnlyForConsumers)
     TaskSystem tasks(2);
     renderer::FeatureRegistry registry;
     renderer::RegisterBuiltinFeatures(registry);
-    renderer::Scene scene(*device, renderer::MakeCornellBox());
+    renderer::Scene scene(*device, scenes::MakeCornellBox());
     {
         renderer::FrameRunner runner(*device, tasks, {.width = 32, .height = 18, .captureGraph = true});
         EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));

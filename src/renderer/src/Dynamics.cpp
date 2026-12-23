@@ -9,12 +9,11 @@
 
 #include "air/core/Assert.h"
 #include "air/core/Log.h"
-#include "air/renderer/Scene.h"
+#include "air/renderer/SceneDesc.h"
 #include "air/renderer/SceneFiles.h"
+#include "air/renderer/detail/ParallelFor.h"
+#include "air/renderer/detail/SceneBuilders.h"
 #include "air/renderer/shader/ClusterShared.h"
-
-#include "ParallelFor.h"
-#include "SceneBuilders.h"
 
 #include <algorithm>
 #include <array>
@@ -598,21 +597,22 @@ Mesh MakeLeafMesh(u32 kind)
     const float twist = random.Range(-0.1f, 0.1f);
     const float crinkle = random.Range(0.02f, 0.06f);
     const float lift = random.Range(0.0f, f.form == LeafForm::Maple ? 0.25f : 0.1f);
-    const float R = f.extent;
+    const float extent = f.extent;
     auto height = [&](float x, float z, float rho)
     {
-        const float u = x / R;
-        const float w = z / R;
-        return R * (cup * w * w + bow * u * u + fold * std::abs(w) + twist * u * w + lift * rho * rho * rho +
-                    crinkle * (Fbm(x / 0.02f, z / 0.02f, seed + 61u, 3) - 0.5f));
+        const float u = x / extent;
+        const float w = z / extent;
+        return extent * (cup * w * w + bow * u * u + fold * std::abs(w) + twist * u * w + lift * rho * rho * rho +
+                         crinkle * (Fbm(x / 0.02f, z / 0.02f, seed + 61u, 3) - 0.5f));
     };
     const float tileSize = float(kLeafTile) / float(kLeafAtlas);
-    const float u0 = float(kind % kLeafTiles) * tileSize;
-    const float v0 = float(kind / kLeafTiles) * tileSize;
+    const u32 tileColumn = kind % kLeafTiles, tileRow = kind / kLeafTiles;
+    const float u0 = float(tileColumn) * tileSize;
+    const float v0 = float(tileRow) * tileSize;
     auto vertex = [&](float x, float y, float z)
     {
-        return gpu::Vertex{float3(x, y, z), u0 + (x / R * 0.5f + 0.5f) * tileSize, float3(0.0f, 1.0f, 0.0f),
-                           v0 + (z / R * 0.5f + 0.5f) * tileSize};
+        return gpu::Vertex{float3(x, y, z), u0 + (x / extent * 0.5f + 0.5f) * tileSize, float3(0.0f, 1.0f, 0.0f),
+                           v0 + (z / extent * 0.5f + 0.5f) * tileSize};
     };
 
     Mesh mesh;

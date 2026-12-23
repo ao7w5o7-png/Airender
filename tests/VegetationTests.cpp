@@ -11,6 +11,7 @@
 #include "air/renderer/Terrain.h"
 #include "air/renderer/Vegetation.h"
 #include "air/renderer/World.h"
+#include "air/scenes/Scenes.h"
 
 #include <algorithm>
 #include <cmath>
@@ -109,7 +110,7 @@ bool SameInstances(const std::vector<renderer::ClusterInstance>& a, const std::v
                               [](const renderer::ClusterInstance& x, const renderer::ClusterInstance& y)
                               {
                                   return x.name == y.name && x.mesh == y.mesh && x.materialBase == y.materialBase &&
-                                         std::memcmp(x.transform, y.transform, sizeof(x.transform)) == 0;
+                                         SameBits(x.transform, y.transform);
                               });
 }
 
@@ -434,15 +435,15 @@ TEST(Vegetation_CellSourceSplitsThePlacementByLevel)
 
 TEST(Vegetation_ForestSceneRenders)
 {
-    const std::optional<renderer::SceneDesc> forest = renderer::MakeBuiltinScene("forest");
+    const std::optional<renderer::SceneDesc> forest = scenes::MakeBuiltinScene("forest");
     EXPECT(forest && renderer::Validate(*forest).empty());
     EXPECT(forest->sky.physical && forest->sky.sunElevation > 0.0f);
-    // The forest and its views over the terrain are listed (Scene.h); its plain-instance twin is a test scene.
-    for (const char* name : {"forest", "terrain_forest", "terrain_forest_edge", "terrain_forest_vista"})
+    // The forest and the one on the terrain are listed (Scene.h); its plain-instance twin is a test scene.
+    for (const char* name : {"forest", "terrain_forest"})
     {
-        EXPECT(!renderer::IsTestScene(name));
+        EXPECT(!scenes::IsTestScene(name));
     }
-    EXPECT(renderer::IsTestScene("forest_mesh"));
+    EXPECT(scenes::IsTestScene("forest_mesh"));
     // With the assets (fetch-scenes vegetation) every plant is a clustered instance of its form (forest_mesh: its
     // parts instances of the forms' meshes); without them, the meadow alone.
     renderer::VegetationLibrary library;
@@ -453,7 +454,7 @@ TEST(Vegetation_ForestSceneRenders)
         EXPECT(library.Find("Oak") && library.Find("Oak")->forms.size() == 3);
         EXPECT(library.Find("Hazel") && library.Find("Hazel")->forms.size() == 2);
         EXPECT(library.groundMaterial != ~0u && library.groundExtent > 0.1f);
-        const std::optional<renderer::SceneDesc> meshes = renderer::MakeBuiltinScene("forest_mesh");
+        const std::optional<renderer::SceneDesc> meshes = scenes::MakeBuiltinScene("forest_mesh");
         EXPECT(meshes && renderer::Validate(*meshes).empty() && meshes->instances.size() > 100 &&
                meshes->clusterInstances.empty());
     }

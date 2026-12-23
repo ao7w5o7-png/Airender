@@ -16,7 +16,7 @@ def target(source, text):
     explicit = re.findall(r"^\s*//\s*air-shader-target\s*:\s*([^\r\n]*)", text, re.MULTILINE)
     if explicit:
         profile = explicit[0].strip()
-        if len(explicit) != 1 or not re.fullmatch(r"(lib|cs|vs|ps|ms|as)_6_(?:\d|1\d)", profile):
+        if len(explicit) != 1 or not re.fullmatch(r"(lib|cs|vs|ps|ms|as)_6_\d", profile):
             raise ValueError(f"{source}: expected one valid air-shader-target, got {explicit}")
         return profile
     code = re.sub(r"//[^\n]*|/\*.*?\*/", "", text, flags=re.DOTALL)
@@ -46,29 +46,21 @@ def variants(table, root, group, source, text, watch):
     if not re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]*", source.stem):
         raise ValueError(f"{source}: invalid filename for a packed shader")
     profile = target(source, text)
-    stage, _, minor = profile.split("_")
-    preview = int(minor) >= 10
-    compiler = profiles.get("previewCompiler") if preview else table["compiler"]
-    if not compiler:
-        return  # The preview kernels have portable fallbacks in this configuration.
+    stage = profile.split("_")[0]
     args = ["-T", profile]
     if stage != "lib":
         args.extend(["-E", "Main"])
     elif profile == "lib_6_6":
         args.append("-enable-payload-qualifiers")
     args.extend(profiles.get("common", ["-HV", "2021", "-WX", "-Wno-ignored-attributes", "-Zpr"]))
-    if preview:
-        args.extend(profiles["preview"])
-        watch = watch + headers([profiles["previewInclude"]])
     for directory in [*group["includeDirs"], source.parent.as_posix()]:
         args.extend(["-I", directory])
     stem = f"{source.stem}.{stage}"
     folder = root / group["name"]
-    base = dict(name=group["name"], source=source.as_posix(), compiler=compiler,
+    base = dict(name=group["name"], source=source.as_posix(), compiler=table["compiler"],
                 watch=list(dict.fromkeys([source.as_posix(), *watch])))
-    flags = profiles.get("previewDxil" if preview else "dxil", [])
-    yield dict(base, output=(folder / (stem + ".dxil")).as_posix(), format="dxil", args=args + flags)
-    if (profiles.get("spirv") and stage in ("cs", "lib") and not preview
+    yield dict(base, output=(folder / (stem + ".dxil")).as_posix(), format="dxil", args=args + profiles.get("dxil", []))
+    if (profiles.get("spirv") and stage in ("cs", "lib")
             and not re.search(r"^\s*//\s*air-shader-dxil-only\b", text, re.MULTILINE)):
         yield dict(base, output=(folder / (stem + ".spv")).as_posix(), format="spirv",
                    args=args + profiles["spirv"])

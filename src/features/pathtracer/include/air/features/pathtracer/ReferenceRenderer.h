@@ -7,7 +7,7 @@
 #include "air/core/Image.h"
 #include "air/core/TaskSystem.h"
 #include "air/features/pathtracer/PathTracer.h"
-#include "air/renderer/Scene.h"
+#include "air/renderer/SceneDesc.h"
 
 #include <memory>
 
@@ -24,8 +24,8 @@ struct ReferenceSettings
     u32 lightTreeBounces = 0;    // as pathtracer.lightTreeBounces
     u32 cloudEvents = 256;       // as pathtracer.cloudEvents
     u32 volumeEvents = 256;      // as pathtracer.volumeEvents
-    u32 coatModel = 1;           // Bsdf.hlsli kCoat* (1 neural, 2 random walk, 3 approximate): pathtracer.coatModel + 1
-    u32 subsurfaceModel = 1;     // Subsurface.hlsli kSubsurface* (0 neural, 1 random walk, 2 approximate)
+    u32 coatModel = 2;           // as pathtracer.coatModel (Bsdf.hlsli kCoat*: 1 random walk, 2 approximate)
+    u32 subsurfaceModel = 1;     // Subsurface.hlsli kSubsurface* (1 random walk, 2 approximate)
     float regularization = 0.0f; // as pathtracer.regularizeShare under regularize=2; 0: none
     bool waterShadows = true;    // as pathtracer.waterShadows: false, water surfaces block shadow rays (§8.37)
     bool airShadows = true;      // as pathtracer.airShadows: the air's light only where the air is lit (§8.9)

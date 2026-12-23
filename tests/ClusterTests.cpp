@@ -14,6 +14,7 @@
 #include "air/renderer/Dynamics.h"
 #include "air/renderer/TlasPartitions.h"
 #include "air/rhi/RHIFileReads.h"
+#include "air/scenes/Scenes.h"
 
 #include <algorithm>
 #include <array>
@@ -436,7 +437,7 @@ float NearestTriangle(float3 p, std::span<const float3> corners)
 renderer::SceneDesc ClusteredCornellBox(std::shared_ptr<const renderer::ClusterGeometry> geometry = nullptr)
 {
     std::vector<std::vector<TestMesh>> meshes = {{MakeGrid(64)}, {MakeSphere(4)}};
-    renderer::SceneDesc desc = renderer::MakeCornellBox();
+    renderer::SceneDesc desc = scenes::MakeCornellBox();
     desc.clusterGeometry = geometry ? std::move(geometry) : Build(meshes);
     const u32 materialBase = u32(desc.materials.size());
     desc.materials.push_back({.name = "Clustered"});
@@ -998,7 +999,7 @@ TEST(Cluster_BlasBlocksFollowTheCounts)
 TEST(Cluster_SceneValidatesItsInstances)
 {
     std::vector<std::vector<TestMesh>> meshes = {{MakeGrid(16)}};
-    renderer::SceneDesc desc = renderer::MakeCornellBox();
+    renderer::SceneDesc desc = scenes::MakeCornellBox();
     desc.clusterGeometry = Build(meshes);
     desc.clusterInstances.push_back({.name = "Grid", .mesh = 0, .materialBase = 0});
     EXPECT(renderer::Validate(desc).empty());
@@ -1351,8 +1352,9 @@ TEST(Cluster_PartitionsHoldEveryInstance)
     std::vector<u8> global;
     for (u32 i = 0; i < 1000; ++i) // a 40 x 25 grid of boxes half a metre wide
     {
-        const float x = float(i % 40);
-        const float z = float(i / 40);
+        const u32 column = i % 40, row = i / 40;
+        const float x = float(column);
+        const float z = float(row);
         bounds.push_back({{x, 0.0f, z}, {x + 0.5f, 1.0f, z + 0.5f}});
         global.push_back(i % 100 == 7 ? 1 : 0);
     }

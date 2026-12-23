@@ -466,7 +466,7 @@ TEST(Hybrid_HistoryFollowsTheRenderOriginHeadless)
 
 TEST(Hybrid_SurfacePassVariantsHeadless)
 {
-    // Clear coats and subsurface scattering: the neural variant (AIR_PT_NEURAL), as the paths' kernels.
+    // Clear coats and subsurface scattering: the layered variant (AIR_PT_LAYERED), as the paths' kernels.
     {
         Headless h({"pathtracer", "tonemap"});
         renderer::SceneDesc desc = BuiltinScene("coated");
@@ -475,7 +475,7 @@ TEST(Hybrid_SurfacePassVariantsHeadless)
         UseScene(h, std::move(desc));
         const renderer::FrameResult frame = h.Frame();
         EXPECT(Valid(frame) && HasHybridPasses(frame));
-        EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.HybridSurfacesNeural'"));
+        EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.HybridSurfacesLayered'"));
     }
     // Real-time volumes: the sun reaches the surfaces through their shadow maps (AIR_PT_VOLUME_SHADOWS), and the
     // samples carry their first hit's distance to the march.

@@ -2,10 +2,11 @@
 
 #include "air/core/Log.h"
 #include "air/core/TaskSystem.h"
+#include "air/renderer/GpuScene.h"
 #include "air/renderer/Ocean.h"
 #include "air/renderer/OceanSurface.h"
 #include "air/renderer/RenderFeature.h"
-#include "air/renderer/Scene.h"
+#include "air/renderer/SceneDesc.h"
 #include "air/renderer/ShaderLoader.h"
 #include "air/renderer/Transfer.h"
 #include "air/renderer/shader/DynamicsShared.h"
@@ -24,8 +25,8 @@ using hlsl::float3;
 using hlsl::float4;
 using rhi::Access;
 
-OceanCheckResult CheckOcean(rhi::Device& device, TaskSystem& tasks, const std::filesystem::path& shaderRoot, u32 frames,
-                            bool shelter)
+OceanCheckResult CheckOcean(rhi::Device& device, TaskSystem& tasks, const std::filesystem::path& shaderRoot,
+                            SceneDesc desc, u32 frames, bool shelter)
 {
     OceanCheckResult result;
     if (device.GetBackend() == rhi::Backend::Null)
@@ -38,15 +39,14 @@ OceanCheckResult CheckOcean(rhi::Device& device, TaskSystem& tasks, const std::f
         result.why = "the sea's surface needs DeviceCaps::clusteredGeometry";
         return result;
     }
-    std::optional<SceneDesc> desc = MakeBuiltinScene("ocean");
-    AIR_CHECK(desc.has_value(), "no ocean scene");
+    AIR_CHECK(desc.sea.enabled, "CheckOcean: '{}' has no sea", desc.name);
     // A rotated basin crosses part of the 8 x 8 sample grid, including its edge
     // and open water. The sea and the camera retain separate render origins.
     if (shelter)
-        desc->sea.basin = {desc->camera.position.x + 7.0f, desc->camera.position.z - 8.0f, 0.015f, 0.020f};
+        desc.sea.basin = {desc.camera.position.x + 7.0f, desc.camera.position.z - 8.0f, 0.015f, 0.020f};
     u64 geometryVersion = 0;
     u64 motionVersion = 0;
-    OceanScene ocean(device, *desc, {}, {}, 0, &geometryVersion, &motionVersion);
+    OceanScene ocean(device, desc, {}, {}, 0, &geometryVersion, &motionVersion);
     ocean.SetTimeStep(1.0f / 60.0f);
     // The render origin away from the surface's anchor (which stays at the scene's zero, a grid step from it): the
     // sea's instance lies at the anchor less the origin, and what samples it in the GPU's coordinates takes that off.
@@ -74,7 +74,7 @@ OceanCheckResult CheckOcean(rhi::Device& device, TaskSystem& tasks, const std::f
     const rhi::PipelineHandle pipeline = read.Get(device);
     const rhi::PipelineHandle waterPipeline = water.Get(device);
 
-    Ocean twin(ocean.Waves(), desc->sea.cascades);
+    Ocean twin(ocean.Waves(), desc.sea.cascades);
     const u32 n = twin.Resolution();
     const u32 cascades = twin.CascadeCount();
     const u32 mips = twin.Mips();
@@ -94,15 +94,16 @@ OceanCheckResult CheckOcean(rhi::Device& device, TaskSystem& tasks, const std::f
     const OceanSettings settings;
     const float frameStep = 1.0f / 60.0f;
 
-    Camera camera = desc->camera;
+    Camera camera = desc.camera;
     camera.position = camera.position - origin.ToFloat(); // in the GPU's coordinates
     // The points the bodies' surface is read at: 8 x 8 within 40 m of the camera, in the GPU's coordinates.
     constexpr u32 kWaterPoints = 64;
     float4 points[kWaterPoints];
     for (u32 i = 0; i < kWaterPoints; ++i)
     {
-        points[i] = float4(camera.position.x + (float(i % 8) - 3.5f) * 11.3f, 0.0f,
-                           camera.position.z + (float(i / 8) - 3.5f) * 9.7f, 0.0f);
+        const u32 column = i % 8, row = i / 8;
+        points[i] = float4(camera.position.x + (float(column) - 3.5f) * 11.3f, 0.0f,
+                           camera.position.z + (float(row) - 3.5f) * 9.7f, 0.0f);
     }
     const rhi::BufferHandle waterOutput = CreateBufferWithData(
         device,
@@ -114,7 +115,7 @@ OceanCheckResult CheckOcean(rhi::Device& device, TaskSystem& tasks, const std::f
         Blackboard blackboard;
         // The sea reads the scene's wake settings even in this standalone pass.
         // Use the same description as OceanScene so the foam matches the CPU twin.
-        const GpuScene scene{.desc = &*desc};
+        const GpuScene scene{.desc = &desc};
         FrameContext context{.device = device,
                              .tasks = tasks,
                              .graph = graph,
@@ -215,7 +216,7 @@ OceanCheckResult CheckOcean(rhi::Device& device, TaskSystem& tasks, const std::f
             const double z = surface.AnchorZ() + double(points[i].z - t.z);
             // Resolve the reference in scene space without borrowing the GPU header or its anchor.
             ::air::gpu::OceanShallowConstants waterColumn{};
-            waterColumn.shelter = desc->sea.basin.Relative(x, z);
+            waterColumn.shelter = desc.sea.basin.Relative(x, z);
             float4 gain, horizontal;
             float surf;
             ::air::gpu::OceanLocalFactors(waterColumn, cascades, 0, 0, 0, 0, gain, horizontal, surf);

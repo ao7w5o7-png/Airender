@@ -21,8 +21,8 @@
 // does nothing with both parts off.
 
 #include "air/core/Log.h"
+#include "air/renderer/Camera.h"
 #include "air/renderer/RenderFeature.h"
-#include "air/renderer/Scene.h"
 #include "air/renderer/ShaderLoader.h"
 #include "air/renderer/Transfer.h"
 

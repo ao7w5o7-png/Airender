@@ -18,6 +18,8 @@ debuggability and AI friendliness**.
       │
  features/<name>        rendering feature plugins: pathtracer (GPU path tracing), example (template) ...
       │                 independent of each other, discovered by CMake, registered by name
+ scenes                 the scenes the engine is shown and tested with, for the tools and the tests (beside the features)
+      │
  renderer               extension point: RenderFeature, FeatureRegistry, ParameterSet, FrameRunner, GpuScene
       │
  rdg (RenderGraph)      declarative passes: culling, automatic barriers, transient memory aliasing, parallel recording
@@ -29,7 +31,9 @@ debuggability and AI friendliness**.
 
 Dependencies point strictly downwards: a layer only depends on the layers below it, `core` knows
 no graphics API, and features never depend on each other. `python3 tools/air.py layers` checks
-every `#include "air/..."` against this rule and runs in CI.
+every `#include "air/..."` against this rule and runs in CI. `physics` and `audio` stand beside the
+renderer: each depends on `core` alone, and nothing of the renderer includes them. `scenes` stands on the renderer;
+nothing of the engine includes it, so a game that brings its own scenes does not build it.
 
 | Module | Directory | Contents |
 |---|---|---|
@@ -39,7 +43,10 @@ every `#include "air/..."` against this rule and runs in CI.
 | GPU memory | `src/rhi/GpuMemoryAllocator` | TLSF pools per memory type, growing blocks, small-allocation pools, dedicated heaps (§4) |
 | Render graph | `src/rdg` | `RenderGraph`, barriers, transient allocator |
 | Feature framework | `src/renderer` | `RenderFeature` plugins, `FrameRunner` |
+| Built-in scenes | `src/scenes` | The scenes of the tools and tests, by name (`air/scenes/Scenes.h`): test scenes, showcases, scenes of downloaded models |
 | Path tracer | `src/features/pathtracer` | Progressive hardware ray traced path tracer |
+| Physics | `src/physics` | Rigid-body world, queries, characters, and the dynamics of vehicles, hulls and wings |
+| Audio | `src/audio` | Mixer, WAV files, XAudio2 output |
 
 ---
 
@@ -253,7 +260,7 @@ Files: `src/rhi/include/air/rhi/`
 | Backend | Status | Notes |
 |---|---|---|
 | Null | ✅ working | No GPU; real memory bookkeeping, command capture and barrier validation. Used by unit tests, CI and GPU-less debugging |
-| D3D12 | ✅ working | Agility SDK 1.722 preview (1.620 retail without `AIR_D3D12_PREVIEW`), SM 6.6 bindless, DXR 1.1 pipelines (1.2 shader execution reordering when available), Shader Model 6.10 linear algebra (§3.4), graphics + async compute queues, per-queue GPU timestamps, debug layer and DRED with `enableValidation`, GPU crash dumps (DirectX dump files, §9.3) |
+| D3D12 | ✅ working | Agility SDK 1.722 preview (1.620 retail without `AIR_D3D12_PREVIEW`), SM 6.6 bindless, DXR 1.1 pipelines (1.2 shader execution reordering when available), DXR clustered geometry (§8.22), graphics + async compute queues, per-queue GPU timestamps, debug layer and DRED with `enableValidation`, GPU crash dumps (DirectX dump files, §9.3) |
 | Vulkan | 🚧 stub | Plan: Vulkan 1.3 (dynamic rendering, sync2, timeline semaphores), KHR ray tracing pipeline + ray query |
 
 ### 3.3 Queues
@@ -293,51 +300,19 @@ Copy (§4.6).
   Per-frame data that is not fenced on its own (timestamp heaps, TLAS instance rings, the scene's
   host-visible rings) is sized from it; the swapchain has 3 buffers.
 
-### 3.4 Linear algebra (Shader Model 6.10)
-
-Small neural networks (§8.11) multiply on the GPU's matrix units through Shader Model 6.10's
-thread-scope matrices (`dx/linalg.h`, the successor of cooperative vectors): each thread multiplies
-its own vector by a matrix in memory, and the hardware gathers a wave's.
-
-- **Toolchain** (`AIR_D3D12_PREVIEW`, on by default): the preview Agility SDK (its runtime goes to
-  `.\D3D12\`, and the executable exports `D3D12_PREVIEW_SDK_VERSION`) and the preview DXC, which
-  compiles only the shaders marked `// air-shader-target: cs_6_10` (with 16-bit types, DXIL only;
-  the manifest records each shader's compiler for hot reload and `air.py shaders`). Without it
-  those shaders are not built and their features fall back to float32 kernels.
-- **Device**: `DeviceDesc::experimentalShaderModels` enables D3D12's experimental shader models
-  before the device exists (Windows Developer Mode only; a device that fails with them is created
-  again without). `DeviceCaps::linearAlgebra` reports linear algebra tier 1 with what the networks
-  use: float16 matrix x vector products, transposed too, float16 outer products accumulated into
-  float32 matrices in a buffer. The Null device pretends, so the passes run headless.
-- **Layouts**: the optimal layouts (`MatrixLayout::MulOptimal`, `OuterProductOptimal`) are the
-  device's own; `Device::GetMatrixSize` gives their sizes and `CommandList::ConvertMatrices` copies
-  matrices between layouts and types (source in `SRVCompute`, destination in `UAVCompute`, offsets
-  128-byte aligned).
-- **What this driver does** (RTX 5070, driver 617.42, Agility SDK 1.721.3-preview), measured with
-  standalone probes and `aircli mlp-check`:
-  - a ray tracing pipeline whose ray generation shader multiplies crashed when created; the same code
-    in a compute shader runs (the cache's trace kernels are compute shaders with inline ray queries);
-  - multiplications made only by the threads that took a branch after a loop with breaks returned
-    NaN for about 1% of threads, although simple divergence (a branch, an early return, loops of
-    different lengths) was exact: the kernels call them with every thread of the wave;
-  - float16 x float16 products are summed in float16 blocks (about 7e-4 relative error per output,
-    against 1.4e-4 for a single rounding);
-  - the debug layer does not validate Shader Model 6.10 shaders (it says so once per pipeline).
-
 ### 3.5 Shader language: HLSL, not Slang
 
 Every shader is HLSL compiled by DXC. Slang (a shading language with automatic differentiation,
-modules and generics, the language of NVIDIA's neural shading samples) was assessed for the neural
-work (§8.11, §8.17) and is not needed:
+modules and generics, the language of NVIDIA's neural shading samples) was assessed for neural
+networks in shaders and is not needed:
 
-- **What neural rendering needs from the language**: matrix x vector products on the matrix units
-  (DXC's `dx/linalg.h`, §3.4), and gradients for training. The networks are small and of one shape
-  (`MlpShared.h`), so their backward pass is written by hand once (`MlpGradients.hlsli`) and checked
-  against the CPU twin (`aircli mlp-check`); automatic differentiation would save that one file.
+- **What neural rendering needs from the language**: matrix x vector products and gradients for
+  training. The engine's networks (the clouds' light, §8.19) are trained offline and only evaluated
+  in shaders.
 - **Third-party code**: NRD and DLSS ship HLSL or binaries.
-- **What Slang would cost**: a second compiler beside DXC (which the preview linear algebra needs
-  anyway) in the build, hot reload and `air.py shaders`; and the CPU twins compile the integrator's
-  `.hlsli` as C++ (`HlslCompat.h`), which Slang's generics and interfaces would not.
+- **What Slang would cost**: a second compiler beside DXC in the build, hot reload and `air.py
+  shaders`; and the CPU twins compile the integrator's `.hlsli` as C++ (`HlslCompat.h`), which
+  Slang's generics and interfaces would not.
 - **When to revisit**: networks of many shapes whose gradients are a burden to write and check by
   hand, or a backend DXC does not reach (Metal). Slang reads HLSL, so `.slang` files could be added
   through a second compiler entry in `AirShaders.cmake` without porting the existing shaders.
@@ -666,8 +641,8 @@ it. Measured on an RTX 5070 (release, no debug layer), the CPU time to load the 
 | terrain | 56 MiB | 70 ms | 60 ms |
 
 None of them waited for staging memory: the copy queue kept up with the CPU. The synchronous helpers
-of `Transfer.h` (`CreateBufferWithData`, `CreateTextureWithData`, readbacks) stay for one-off data
-such as a feature's tables at initialization.
+of `Transfer.h` (`CreateBufferWithData`, readbacks) stay for one-off data such as a feature's tables
+at initialization.
 
 ### 4.7 CPU memory
 
@@ -919,7 +894,6 @@ right and, if not, what is wrong, without a GPU and without looking at a screen.
 | Snapshots | `tests/golden/*.txt` + `air.py golden-update` | Render graph and command stream of reference scenarios; any behaviour change is a reviewable text diff |
 | Image comparison | `aircli compare ref.pfm test.pfm --diff d.ppm` | rmse / psnr / max error / differing pixel fraction (JSON) and a diff heatmap |
 | Flicker | `aircli flicker image.ppm --map m.ppm` | Of the frames `render --output-frames N` wrote: the pixels and spots that change from frame to frame or slowly, the strongest spots' boxes (JSON) and a map |
-| Neural network kernels | `aircli mlp-check --backend d3d12` | The GPU's float32 and linear algebra network kernels against the CPU's: outputs, input and weight gradients (JSON, exit 1 when they disagree; §8.11) |
 | Scaffolding | `air.py new-feature <name>` | New feature skeleton |
 | Conventions | `air.py format` / `tidy` / `layers` | Formatting, static analysis (naming + bug patterns), module layering |
 
@@ -966,7 +940,7 @@ unseen: 30 spots where there were 325).
 Files: `src/features/pathtracer/` (shaders in `shaders/`, tests in `tests/`). Registered as the
 `pathtracer` feature with parameters `spp`, `maxBounces`, `targetSamples`, `accumulate`, `guides`,
 `nee`, `lightTreeBounces`, `cloudEvents` (§8.10), `volumeEvents` (§8.12), `volumeMarch` and the other
-`volume*` (§8.13), `restir*` (§8.7), `nrc*` (§8.11), `furnace`, `debugView`, `ser` and `debugScale`.
+`volume*` (§8.13), `restir*` (§8.7), `furnace`, `debugView`, `ser` and `debugScale`.
 
 ### 8.1 Units and scene
 
@@ -986,8 +960,7 @@ Files: `src/features/pathtracer/` (shaders in `shaders/`, tests in `tests/`). Re
 - Built-in scenes (`MakeBuiltinScene`, `--scene NAME`), all procedural and deterministic (fixed-seed PCG, no
   assets). The scene lists (`SceneNames`: the editor's, `aircli scenes`) offer `cornell_box` of them and the
   showcases of the large worlds and the sea: `prop_world` (§8.29), `terrain_vista` (§8.30), `forest`,
-  `terrain_forest`, `terrain_forest_edge`, `terrain_forest_vista` (§8.31), `ocean`, `ocean_vista`, `coast`,
-  `coast_cliff`, `coast_vista` (§8.36); the others are test scenes (`IsTestScene`), the fixtures of tests and
+  `terrain_forest` (§8.31), `ocean`, `coast` (§8.36); the others are test scenes (`IsTestScene`), the fixtures of tests and
   checks, loaded by name only:
 
   | Scene | Content | What it tests |
@@ -1001,9 +974,9 @@ Files: `src/features/pathtracer/` (shaders in `shaders/`, tests in `tests/`). Re
   | `smoke` | smoke rising from a brazier in a walled yard, the low sun behind it | volumes (§8.12): scattering, NEE in a medium, its shadow |
   | `braziers` | three overlapping plumes over braziers at dusk, a lantern among them | several volumes and light groups near them (§8.13) |
   | `textured` | a courtyard corner of tiles, bricks and riveted metal plates in the afternoon sun | material textures and normal maps (§8.15) |
-  | `coated` | the courtyard with clear coats: red car paint, blue lacquer, amber-lacquered tiles, coated plates | clear coats and their network (§8.17) |
+  | `coated` | the courtyard with clear coats: red car paint, blue lacquer, amber-lacquered tiles, coated plates | clear coats (§8.17) |
   | `subsurface` | marble, jade, skin and wax balls and a thin jade slab against a low sun behind them | subsurface scattering: light carried beneath surfaces, through thin parts and from lit backs (§8.20) |
-  | `terrain`, `terrain_ridge`, `terrain_vista` | an 8 x 8 km procedural world, a mountain range eroded by rivers with plains and a wide valley around it, in the afternoon sun: seen from a slope across the valley, from a ridge east of it and from high above the plains | terrain from heightfields (§8.30): clusters made at run time, height pages streamed, the virtual texture |
+  | `terrain`, `terrain_vista` | an 8 x 8 km procedural world, a mountain range eroded by rivers with plains and a wide valley around it, in the afternoon sun: seen from a slope across the valley and from high above the plains | terrain from heightfields (§8.30): clusters made at run time, height pages streamed, the virtual texture |
   | `terrain_patch`, `terrain_patch_mesh` | 512 x 512 m of that world, plain grey, as terrain and as a plain mesh of the same samples | the terrain's surface against a plain mesh (§8.30) |
 
   Daylight scenes use the physical sky (§8.9), whose sun has the real angular radius and
@@ -1089,9 +1062,7 @@ differ.
   by hit instance, the hit is read from the object without a closest-hit call; `pathtracer.ser=1` on
   GPUs that reorder, `DeviceCaps::shaderExecutionReordering`) and `PathTracerGi.hlsl`
   (`AIR_PT_RESTIR_GI`: records ReSTIR GI's candidates, §8.8; compiled apart because that state
-  halves the plain kernel's speed). `PathTracerNrc.hlsl` and `PathTracerNrcPortable.hlsl` (§8.11)
-  end paths in the neural radiance cache; they are compute shaders (`AIR_PT_COMPUTE`) that run the
-  same `TracePixel` with inline ray queries. `PathTracerVolume.hlsl` (`AIR_PT_VOLUME`) tracks the
+  halves the plain kernel's speed). `PathTracerVolume.hlsl` (`AIR_PT_VOLUME`) tracks the
   scene's volume (§8.12) and runs instead of the plain kernel while there is one;
   `PathTracerVolumeShadows.hlsl` (`AIR_PT_VOLUME_SHADOWS`) lights surfaces through the real-time
   volumes' moment shadow maps instead, when they are marched (§8.13).
@@ -1148,12 +1119,8 @@ differ.
 `pathtracer.debugView` selects what `Resolve` writes: 0 lit, 1 normals, 2 base color,
 3 roughness, 4 metallic, 5 first-hit distance, 6 intersection count heatmap (Turbo colormap),
 7 path length heatmap, 8 direct light only, 9 indirect light only (the global illumination, before
-denoising; `nrd.view=1` shows it denoised, §8.14), 10 what the neural radiance cache predicts the
-first surface reflects (§8.11), for the real-time volumes (§8.13) 11 their march's steps, 12 its
-adaptive sampling rate, 13 the volumes per ray, and 14 the neural coat (§8.17): blue where the
-clear coats' network shades the first surface, green / red where it brightens / darkens the
-analytic approximation towards the mirror direction (full at 2x / 0.5x), purple for a coat another
-model evaluates, grey elsewhere, and 15 the light `probe_gi` must add to a frame whose GI it renders (the
+denoising; `nrd.view=1` shows it denoised, §8.14), for the real-time volumes (§8.13) 11 their march's steps, 12 its
+adaptive sampling rate and 13 the volumes per ray (10 and 14 are unused), and 15 the light `probe_gi` must add to a frame whose GI it renders (the
 radiance less the first surface's direct light and emission, plus the sky the first bounce sees: its
 reference, §8.21). 16 and 17 split that light by the first surface's lobes as if they were white, without
 the air in front: 16 the diffuse lobe's light divided by the diffuse albedo (the irradiance / pi; 0
@@ -1169,15 +1136,15 @@ without the frames' sub-pixel jitter: DLSS and TAA let such views pass, and jitt
 cluster and triangle views changed 8-14% of their pixels from frame to frame with the camera still, none
 since). The path splits what it found beyond the first vertex
 by the share of the BSDF sample's weight its diffuse lobe gave (as the denoisers' signals do), less what
-that sample reached directly of the emitters and the sun; ReSTIR and the radiance cache, which do not
-split by lobe, stay off in both views. In the white furnace both are 0.18 (cornell_box: medians 0.177,
+that sample reached directly of the emitters and the sun; ReSTIR, which does not
+split by lobe, stays off in both views. In the white furnace both are 0.18 (cornell_box: medians 0.177,
 like view 15's). In real time with a denoiser of the signals (nrd) the views are denoised: the signals then
 carry these two lights instead of the lit view's, the path tracer sets `slots::kSignalView` (1 diffuse, 2
 specular) and NRD's composite shows that signal alone, denoised, before its albedo (`NRD.Composite`'s
 views 2 / 3); accumulating, they converge to the reference themselves. The editor lists the views in two
 menus: those of the surfaces and volumes any renderer could show (normals, base color, roughness, metallic,
 depth, the volume march's) and the path tracer's own (intersections, bounces, direct / indirect light, the
-radiance cache, the external GI and its lobes). `debugScale` scales the distance and heatmap views. `furnace=1` turns every
+external GI and its lobes). `debugScale` scales the distance and heatmap views. `furnace=1` turns every
 material white and every emitter off with a uniform environment, so any visible structure is an
 energy error.
 
@@ -1804,97 +1771,6 @@ Validation:
 - Not modelled: the scene's own geometry lighting the clouds, the clouds' shadows in the air between
   them and the viewer; a ray ends 100 km out. The wind (§8.19) only moves them in real time.
 
-### 8.11 Neural radiance cache
-
-`pathtracer.nrc` (0 off, 1 when not accumulating, 2 always; off by default) ends paths in a neural
-radiance cache (Mueller et al. 2021, "Real-time Neural Radiance Caching for Path Tracing"): a small
-network, trained every frame on a few longer paths, predicts the light a path vertex reflects. A
-path ends at the first vertex where its footprint has spread past `nrcSpread` (0.01) times the
-primary vertex's (as if the camera emitted uniformly; usually the first diffuse bounce, while
-mirror-like chains go on), or at its last vertex, and adds the cache's prediction there instead of
-its continuation: far less noise from long paths and fewer rays, for some bias. While the cache
-runs it replaces ReSTIR GI (§8.8); ReSTIR DI keeps the first surface's direct light.
-
-- **Network** (`renderer/shader/MlpShared.h`, `renderer/NeuralNetwork.h`): 64 inputs, two hidden
-  layers of 64 ReLU neurons, 3 outputs (16 rows, the rest zero), no biases (an input held at 1).
-  The inputs are a multiresolution hash grid of the position (Mueller et al. 2022: 16 levels of 2
-  features from 16 to 512 cells across the scene's box, 2^`nrcTableLog2` (16) entries per level),
-  spherical harmonics up to degree 3 of the direction the light leaves in, the shading normal, the
-  roughness and both albedos. The outputs are reflected radiance times the camera's exposure (O(1)
-  values, safe in float16; when the exposure changes the output layer is rescaled) divided by the
-  albedo sum (the network learns the light, not the materials).
-- **Training paths** (`shaders/NrcShared.h`): one pixel per tile of pixels (`nrcTrainingPaths`,
-  32768 per frame; tiles of 2 x 2 at 480 x 270, 8 x 8 at 1080p) traces a training path, at a pixel
-  that moves every frame. Its own render query is deferred to `NRC.Resolve`, so that every thread of
-  the trace makes exactly one cache lookup; the path goes on for a suffix that ends in the cache in
-  turn (self-training: the cache learns infinite bounces from its own predictions), except 1 in
-  `nrcUnbiased` (16) paths, which go on until Russian roulette or their last vertex. Every vertex of
-  a training path (at most 6; not the first with ReSTIR DI, whose direct light is not in the path)
-  becomes a record: its inputs and the light the rest of the path found it reflect per unit of
-  throughput up to it, the tail's prediction included.
-- **Optimizer**: `nrcSteps` (4) steps per frame, each on a scattered quarter of the training paths
-  (a multiplicative permutation of the path indices); the relative L2 loss of the luminance
-  (prediction error over the prediction's squared luminance plus 0.01, which trains dark and bright
-  regions alike); Adam at `nrcLearningRate` (0.01, beta 0.9 / 0.99), L2 regularization 1e-6 of the
-  MLP's weights, sparse updates of the hash grid (entries no sample touched keep their moments).
-  Loss gradients are clamped only far out (65536 per output): a cache learns the mean of its noisy
-  targets, which their rare bright samples carry, and clamping them at 64 made `door` 28% dark.
-- **Kernels**: on the matrix units (`nrcLinearAlgebra`, §3.4) the weights are float16 MulOptimal
-  matrices: forward passes multiply, backpropagation multiplies by the same matrices loaded as
-  MulOptimalTranspose, and every weight gradient is an outer product accumulated atomically into
-  float32 OuterProductOptimal matrices, converted to row major for the optimizer, which writes new
-  float16 weights that are converted back. Backpropagated gradients are scaled by 1/64 for float16
-  range (the optimizer divides it out). Without linear algebra the float32 kernels run
-  `renderer/shader/Mlp.hlsli`, the code the CPU twin (`renderer/Mlp.h`) runs, summing weight
-  gradients over each wave before 64-bit fixed point atomics. Hash grid gradients are 64-bit fixed
-  point atomics in both (exact and order independent). The float32 master parameters, Adam's
-  moments and the gradients live in `renderer::NeuralNetwork`, whose passes any feature can use.
-- **Passes**: `PathTracer.Trace` (the cache's kernel variant, a compute shader: every thread
-  predicts at the end of its path, those without a query on a dummy one), `NRC.Resolve` (the
-  training paths' render queries into the accumulation), then per step `NRC.Train[i]`,
-  `NRC.Mlp.ConvertGradients`, `NRC.Mlp.Optimize`, `NRC.Mlp.ConvertWeights`. A new scene starts a
-  new network. The cache's pipelines are created the first time it runs
-  (`renderer::LazyComputePipeline`): the driver takes 0.7 s to compile them.
-- `debugView=10` shows what the cache predicts the first surface reflects.
-
-Validation:
-
-- `tests/MlpTests.cpp`: backpropagation agrees with finite differences for 400 weights, all 64
-  inputs and the hash grid's entries at all 16 levels; the spherical harmonics are orthonormal
-  (4e-5); Adam fits a function of position and direction from 0.87 to 0.033 mean relative error
-  in 400 steps; the GPU network's passes on the Null device. `PathTracer_RadianceCacheTrainsEveryFrame`
-  checks the cache's passes, the float32 kernels and the views.
-- `aircli mlp-check --backend d3d12` runs the GPU's network kernels on 1024 random inputs and loss
-  gradients against the CPU: the float32 kernels agree to 2e-7 (relative RMS); the linear algebra
-  ones to 7e-4 for the outputs, 1.4% for the weight gradients and 2.7% for the input gradients
-  (float16 sums, and the ReLUs float16 rounding switches near zero); one transposed load made
-  untransposed shows as 143%.
-- White furnace (`furnace=1`): the `furnace` scene's spheres vanish (accumulated, -0.01%). Inside
-  the Cornell box, where albedo 1 keeps nearly all light and a self-trained cache feeds on its own
-  predictions, it reads +1.4% (1 in 1 paths unbiased) to +2.6% (1 in 16) over the true 0.18, which
-  8 bounces of plain path tracing (then the default) miss by 14%.
-- Against a same-jitter reference (2048 spp), 480 x 270, 4 spp per frame after 62 frames, relative
-  MSE (bias of the mean):
-
-  | Scene | Plain paths | ReSTIR DI + GI | ReSTIR DI + cache |
-  |---|---|---|---|
-  | cornell_box | 0.052 | 0.0092 | 0.0127 (-1.4%) |
-  | door | 11.4 | 0.84 | 0.98 (+2.7%) |
-  | terrain | 0.0076 | 0.0082 | 0.0075 (-0.02%) |
-  | sunset | 0.135 | 0.190 | 0.057 (-0.16%) |
-  | sphere_field | 0.231 | 0.432 | 0.062 (+0.10%) |
-
-  The cache's mean moves by about 0.5% from frame to frame as it trains. In closed rooms whose
-  light arrives through few paths (the box's ceiling, the door) the first bounce's sampling
-  dominates the noise, and ReSTIR GI's reuse across pixels wins there.
-- Cost (RTX 5070, cornell_box, 960 x 540, 1 spp, ReSTIR DI off): trace 0.99 ms (0.49 ms without the
-  cache), `NRC.Resolve` 0.04 ms, 4 steps of training 4 x 0.28 ms and optimizer 4 x 0.05 ms: about
-  2.4 ms. The float32 kernels take 15 ms (trace 4.1 ms, training 9.7 ms): the matrix units are 4.2
-  times faster at inference and 8.4 at training.
-- Not done yet: ReSTIR GI's candidates ending in the cache (the reuse of the first bounce together
-  with the cache's tail); averaging the weights over steps for inference (steadier predictions);
-  scenes that move (the network restarts with the scene).
-
 ### 8.12 Volumes: smoke and OpenVDB grids
 
 `SceneDesc::volumes` (`renderer/Volume.h`, up to 16) put boxes of voxels among the surfaces that
@@ -1946,7 +1822,7 @@ the path traced surfaces by default instead of tracked (§8.13).
   bounces: a path takes up to `pathtracer.volumeEvents` (256) of them on top of its `maxBounces`
   surfaces, and Russian roulette ends a walk only once its throughput has fallen below 0.25 (as the
   clouds' walks do), so walks through a bright medium are not cut short by chance. ReSTIR DI and GI
-  and the radiance cache stay off while the scene has a volume: they do not model media.
+  stay off while the scene has a volume: they do not model media.
 - At a collision on the first segment the guides and debug views show the medium: its albedo, a
   normal facing the camera, the collision's distance.
 
@@ -2404,64 +2280,41 @@ the mesh's texture coordinates times `Material::uvScale`.
   mirror of §8.2) and gains nothing. GPU against the CPU reference on `textured`: +0.05%.
   `Integrator_CutoutsLetLightThrough` (a half-transparent panel before an emitting wall).
 
-### 8.17 Neural shading: clear coats
+### 8.17 Clear coats
 
 A material may wear a clear coat (`Material::coat`, `coatRoughness`, `coatColor`): a rough
 dielectric interface (index 1.5, GGX) over a layer that absorbs (`coatColor` is what it lets through
 at normal incidence, one way) over the material itself. The light the interface reflects has a
 closed form; the light that enters, bounces between the base and the underside of the interface and
-leaves again (the inner part) has none. Layered materials like this are where neural materials pay
-off (Zeltner et al., *Real-Time Neural Appearance Models*, 2024): a small network stands in for an
-evaluation that is otherwise a stochastic simulation. `pathtracer.coatModel` chooses how the inner
-part is evaluated (`Bsdf.hlsli`):
+leaves again (the inner part) has none. `pathtracer.coatModel` chooses how the inner part is evaluated
+(`Bsdf.hlsli`):
 
 | Model | What it is |
 |---|---|
-| 0 neural (default) | the approximation times `exp(z)`, z from an MLP trained for the scene's coated materials: noise free |
 | 1 random walk | the reference: one walk between the interface and the base per evaluation, with next event estimation to wi from both ends weighed by the power heuristic (position-free layered BSDF, Guo et al. 2018, as pbrt-v4's `LayeredBxDF` evaluates it); unbiased and noisy |
-| 2 approximate | one bounce off the base through a smooth interface, `(1 - F(wo)) (1 - F(wi)) f_base(wo', wi') T(wo') T(wi') / eta^2`, times `1 / (1 - albedo * 0.596)` for the diffuse light the interface sends back down |
+| 2 approximate (default) | one bounce off the base through a smooth interface, `(1 - F(wo)) (1 - F(wi)) f_base(wo', wi') T(wo') T(wi') / eta^2`, times `1 / (1 - albedo * 0.596)` for the diffuse light the interface sends back down |
 
 - **The interface**: pbrt-v4's rough dielectric (reflection and refraction, either side, radiance and
   importance transport, visible normal sampling restricted to a lobe), the Fresnel term exact.
-- **Sampling** serves all three models: the interface's reflection with probability
+- **Sampling** serves both models: the interface's reflection with probability
   `F(wo) / (F(wo) + (1 - F(wo)) * luminance(base * coat^2))` (clamped to [0.1, 0.9]), else the base's
   lobes; the inner part evaluated at what was drawn is weighed by that mixture's pdf, so every model
   is unbiased with respect to its own BSDF and MIS works as for any material. The walk evaluates from
   a seed hashed from the hit, the frame and wi: the same direction gets the same estimate wherever a
   frame evaluates it.
-- **The network** (`NeuralCoat.hlsli`, shared by HLSL and C++): 32 inputs (the directions outside and
-  refracted into the layer, their half vectors, azimuth, how far the base's lobe peaks there, sines
-  and cosines of those angles, the material), two hidden layers of 16 ReLUs, three outputs, 852
-  parameters. It corrects the approximation multiplicatively (`|z| <= 6`), so the analytic part keeps
-  the peaks and the colour and the network learns a smooth factor.
-- **Training** (`NeuralCoat.cpp`, on the CPU): `CollectCoatMaterials` samples the scene's coated
-  materials, a textured one by its texels; every step draws 4096 samples (a material, wo from grazing
-  to normal incidence, wi half from the sampling above and half uniform), each with the mean of four
-  walks as its target, and takes an Adam step on the relative L2 error of the inner part (unbiased in
-  the targets' noise: the gradient is linear in them). 1500 steps take about 2.5 s on 23 threads,
-  deterministic (chunks summed in order); results are cached by the materials and settings
-  (`<temp>/airender-neural-coat`; the version in its key goes up when the coat's code changes). The
-  path tracer trains when the coated materials change: at once without a network, else once the scene
-  has been unchanged for 30 frames (an editor slider keeps the last network meanwhile); the CPU
-  reference trains (or finds) the same network. Its weights reach the shaders as a constant buffer
-  (`Device::GetBindlessCBV`): every thread reads the same weights.
-- **Kernels**: coats are compiled only into the kernels with the neural parts (`AIR_PT_NEURAL`:
-  `PathTracerNeural.hlsl`, `PathTracerGiNeural.hlsl` and `ReSTIR*Neural.hlsl`, used while the scene
+- **Kernels**: coats are compiled only into the layered kernels (`AIR_PT_LAYERED`:
+  `PathTracerLayered.hlsl`, `PathTracerGiLayered.hlsl` and `ReSTIR*Layered.hlsl`, used while the scene
   has coated or subsurface materials). Elsewhere a coated material is its base. Compiled into
   every kernel, even unused, the coat cost `cornell_box` 8.0 -> 24.3 ms a frame (the walk's loop inlined
-  into ReSTIR's resampling loops: 47x in `ReSTIRDI.Initial`), its approximation alone 8%. The volume and
-  radiance cache kernels render coated materials without their coats.
-- **Measured** (`coated`, RTX 5070): the network's inner part against 256 walks per direction, over
-  the scene's material samples: 2.2% relative RMS error (the approximation 12%; much of the 2.2% is the
-  reference's own noise); directional albedos within about 1% of the walk's. Images accumulated over
-  2048 frames at 320 x 180 against the walk: network +0.01% (blocks of 8 x 8 pixels: median +0.01%,
-  5th-95th percentile -0.2% to +0.5%), approximation -0.71%; the CPU reference with the same network
-  agrees with the GPU's (block median +0.02%). White furnace (the bases white, the layers clear): the
-  walk 0.940 (a rough interface at grazing angles loses some light to its single scattering) to 1.008
+  into ReSTIR's resampling loops: 47x in `ReSTIRDI.Initial`), its approximation alone 8%. The volume
+  kernels render coated materials without their coats.
+- **Measured** (`coated`, RTX 5070): the approximation's inner part against 256 walks per direction, over
+  the scene's material samples: 12% relative RMS error. Images accumulated over 2048 frames at 320 x 180
+  against the walk: -0.71%. White furnace (the bases white, the layers clear): the walk 0.940 (a rough
+  interface at grazing angles loses some light to its single scattering) to 1.008
   (`Coat_WhiteFurnaceRandomWalk`); with the scene's own shapes (64 bounces) the image means are walk
-  -0.13%, network -1.5% (white bases are outside what it trained on), approximation -4.1%. Cost at
-  1920 x 1080 in real time (frame / `Trace`): the approximation 11.4 / 5.0 ms, the network 16.7 / 6.3
-  ms, the walk 22.6 / 6.1 ms (and noisy).
+  -0.13%, approximation -4.1%. Cost at 1920 x 1080 in real time (frame / `Trace`): the approximation
+  11.4 / 5.0 ms, the walk 22.6 / 6.1 ms (and noisy).
   A walk limited to 10 events (pbrt's default) lost 8% of a white coated base: light the interface
   traps by total internal reflection keeps much of its weight for several round trips, so the limit is
   64 and Russian roulette ends walks early.
@@ -2472,22 +2325,17 @@ part is evaluated (`Bsdf.hlsli`):
   by the share), the approximation takes it too, and from the outside the base's samples draw the
   flakes' GGX lobe about the mirror direction in that share (`BsdfContext::flakeProbability`), so
   sampling, evaluation and MIS agree. A coloured layer over them (`coatColor`) tints the flakes'
-  light as a candy paint's does. The network's inputs grew from 32 to 40: the flakes' share,
-  roughness and colour, and how far their lobe peaks at the refracted half vector; without flakes
-  they are 0, and the first layer's other weights are drawn as before, so a coat over a plain base
-  trains exactly the network it did (980 parameters). On `car_paint` (accumulated, 640 x 360, 256
-  frames): the network against the walk -0.02% (16 x 16 blocks within -0.4% .. +0.2%), the
-  approximation -0.31% (5th percentile -6.1%). Not modelled: the sparkle of single flakes (glints).
-- **Validation**: `aircli coat-check [--scene NAME]` (the network and the approximation against the
-  walk: errors, albedos), `Coat_*` (white furnace, absorption, reciprocity of the walk, sampling against
+  light as a candy paint's does. On `car_paint` (accumulated, 640 x 360, 256 frames) the approximation
+  against the walk is -0.31% (5th percentile of its 16 x 16 blocks -6.1%). Not modelled: the sparkle of
+  single flakes (glints).
+- **Validation**: `Coat_*` (white furnace, absorption, reciprocity of the walk, sampling against
   uniform integration for the walk and the approximation, with flakes too, kernels on the Null device),
   `Coat_FlakesConserveEnergy` (white flakes in a white pigment reflect all the light; gold flakes in a
-  blue pigment reflect gold towards the mirror direction and blue elsewhere),
-  `NeuralCoat_LearnsTheRandomWalk`.
+  blue pigment reflect gold towards the mirror direction and blue elsewhere).
 
 ### 8.18 Scenes from model files
 
-`renderer/SceneFiles.h` reads model files into a `SceneDesc` and composes the file scenes of §8.1 from
+`renderer/SceneFiles.h` reads model files into a `SceneDesc`; `air_scenes` composes the file scenes of §8.1 from
 them. Their assets are never committed: `python3 tools/air.py fetch-scenes [NAMES]` downloads them
 from pinned commits into `.deps/scenes/<scene>/` (`AIR_SCENE_ASSETS` elsewhere; the renderer looks
 there too), each with its license:
@@ -2753,7 +2601,8 @@ reads with `kFlagCloudMaps` (`CloudMaps.hlsli`):
   light from above scattered as much as the sheet dims, through the air in front of it. Each occupied
   step traces sunlight through the sheet from its scattering point. Using the layer entry would apply
   the cirrus shadow at the camera to the entire bank when flying inside it. Shadow map lookups also
-  evaluate the sheet separately because it has its own wind. The sun's term grows by `1 + 0.6 tau / muV`
+  evaluate the sheet separately because it has its own wind. `tools/clouds/check_cirrus.py` measures
+  that shadow along a flight and the order of the two layers from above and below. The sun's term grows by `1 + 0.6 tau / muV`
   for the light the sheet scatters on forwards more than once. Matched to the path traced sheet
   (`cumulus` without its layer, `--clouds 0.00001`): +0.4% (the upper sky 0.0%), +0.1% with the sun
   at 25 degrees, azimuth 160.
@@ -2891,13 +2740,12 @@ the plain dielectric again, exactly. (`Subsurface.hlsli`, `SubsurfaceProfile.hls
   look it up per shading point). Its extinction is `1 / (radius s(A) (1 - g))`, Chiang et al. 2016's
   scale `s = 1.9 - A + 3.5 (A - 0.8)^2` with the anisotropy's similarity scaling: the light spreads
   about `radius` whatever g (without it g = 0.9 spread ten times as far, past any profile's reach).
-- **Three models** (`pathtracer.subsurfaceModel`, `aircli reference --subsurface-model`):
+- **Two models** (`pathtracer.subsurfaceModel`, `aircli reference --subsurface-model`):
 
   | Model | What finds x_o |
   |---|---|
   | 1 random walk (default) | the medium inside the mesh itself: free flights against rays of the scene, Henyey-Greenstein scattering, out where a ray reaches a surface first. Unbiased for any shape: light through thin parts, from a lit back, around corners |
   | 2 Burley | a profile R(r) of the distance from x_i, Burley's normalized diffusion (Christensen and Burley 2015), the exit found by a probe ray through a disc around x_i (on the plane of the normal half of the time, of either tangent a quarter; one of up to 4 hits on the entering mesh, every axis and channel in its pdf) |
-  | 0 neural profile | the same probe, R(r) Burley's times `exp(z(log(r/d), A, g))` from a 3-16-16-1 MLP fit to the half-space walk |
 
 - **Colour channels** walk together: one channel, at random, draws every distance of a walk, and each
   channel's light is weighed by the balance heuristic over the three channels' pdfs of the whole
@@ -2911,21 +2759,12 @@ the plain dielectric again, exactly. (`Subsurface.hlsli`, `SubsurfaceProfile.hls
   lobe, its normals outwards. ReSTIR DI and GI see the specular lobes at the first surface; a path
   that went beneath there gathers its own light (NEE at x_o included) and records no GI candidate, and
   the GI candidate's pdf includes the lobe's probability. The denoisers' guides take the base colour
-  for the diffuse albedo, and the light from beneath is the diffuse signal. Compiled into the kernels
-  with the neural parts (`AIR_PT_SUBSURFACE` with `AIR_PT_NEURAL`, chosen while the scene has
-  subsurface materials); elsewhere (volumes, the radiance cache) the material is the plain
+  for the diffuse albedo, and the light from beneath is the diffuse signal. Compiled into the layered
+  kernels (`AIR_PT_SUBSURFACE` with `AIR_PT_LAYERED`, chosen while the scene has
+  subsurface materials); elsewhere (volumes) the material is the plain
   dielectric. Meshes must be closed with their triangles winding outwards (the probe's exits must
   face the way x_i does: counting the back of a thin slab as a half-space created 50% more light there
   in the white furnace).
-- **The neural profile** (`SubsurfaceFit.cpp`, `aircli subsurface-fit [--write FILE]`): the half-space
-  walk at 22 colours (0.05 - 0.99) and 7 anisotropies (0 - 0.9), 200000 walks each (16 s on 24
-  threads), histogrammed in 50 bins of log(r / d) from -6 to 4; the MLP (353 parameters, compiled into
-  the shaders as constants, `SubsurfaceProfileNetwork.h`) fit to `log(walk / Burley)` per bin, weighed
-  by the bin's share of the light, by Adam (6000 steps, 2.4 s). Its profile follows the walk's with a
-  relative RMS of 0.056 against Burley's 0.196 (the light-weighted error per colour and g, averaged),
-  the light in all within 1.4% (Burley 1.0%); worst near colour 0.99, whose tails pass the last bin.
-  Evaluated with its loops unrolled (immediate weights, activations in registers): looped, the
-  network made the trace 2.6 times slower.
 - **The probe's budget**: up to 12 rays along the chord, of which only hits on the entering mesh count
   towards its 4: a budget of all hits lost the light where the chord ran through the neighbouring balls
   first, a dark cross on each.
@@ -2933,22 +2772,19 @@ the plain dielectric again, exactly. (`Subsurface.hlsli`, `SubsurfaceProfile.hls
 Validation (`tests/SubsurfaceTests.cpp`, scene `subsurface`):
 
 - The half-space walk reflects the colour it was given (6 colours and anisotropies, 40000 walks:
-  within 1% plus the walk's noise); the shaders' network equals the CPU's; the compiled network follows
-  the walk at least twice as closely as Burley with its energy within 3%.
-- White furnace (the furnace scene's spheres, radius 5 / 2 / 1 cm): walk 0.1797, Burley 0.1793, network
-  0.1766 (a white furnace's colour 1 lies past the fit's 0.99); on the GPU over `subsurface`, the
-  objects -0.2% with the walk (the plain dielectric's own -0.05%), the profiles -2.5% (the balls'
-  curvature).
-- A thick slab under a uniform sky reflects as the plain dielectric of its colour: all three models
+  within 1% plus the walk's noise).
+- White furnace (the furnace scene's spheres, radius 5 / 2 / 1 cm): walk 0.1797, Burley 0.1793; on
+  the GPU over `subsurface`, the objects -0.2% with the walk (the plain dielectric's own -0.05%), the
+  profile -2.5% (the balls' curvature).
+- A thick slab under a uniform sky reflects as the plain dielectric of its colour: both models
   within 0.3%.
 - GPU against the CPU reference (`subsurface`, the walk, 320 x 180): the means agree to 0.0003%, 20 x 20
   blocks within the CPU's noise.
-- `subsurface` lit from behind (accumulated, 320 x 180): against the walk, the profiles' median 8 x 8
+- `subsurface` lit from behind (accumulated, 320 x 180): against the walk, the profile's median 8 x 8
   block -2.3%, the balls 15-44% dark (the walk carries the light of their lit backs through them; jade
-  spreads 8 cm in a ball 44 cm across), the slab 70% dark (the sun through it). Neural and Burley differ
-  little there: the profile's shape matters less than what a profile cannot do.
-- Cost at 1920 x 1080 in real time (`PathTracer.Trace`): walk 6.4 ms, Burley 5.8, network 6.25; the noise
-  of a frame on the balls alike for the three (relative deviation 1.0-1.5). The walk, exact and no
+  spreads 8 cm in a ball 44 cm across), the slab 70% dark (the sun through it).
+- Cost at 1920 x 1080 in real time (`PathTracer.Trace`): walk 6.4 ms, Burley 5.8; the noise
+  of a frame on the balls alike for both (relative deviation 1.0-1.5). The walk, exact and little
   dearer here, is the default.
 - Not modelled: refraction at the boundary (the exit lobe is the dielectric's diffuse one), single
   scattering's glints, a medium that varies inside (textured colours set the medium at x_i).
@@ -2959,8 +2795,7 @@ Validation (`tests/SubsurfaceTests.cpp`, scene `subsurface`):
 without ray tracing hardware: its rays march a voxelized copy of the scene and the screen's depth. The
 path tracer still renders the first surface: its direct light (NEE / ReSTIR DI, the sun) and emission.
 When probe_gi consumes `slots::kExternalGi` the path tracer stops after that surface's BSDF sample and
-leaves the sky the first bounce sees to it (`kFlagExternalGi`; ReSTIR GI and the neural radiance cache
-are off); `pathtracer.debugView=15` is the reference of what probe_gi must add (§8.4). Chains:
+leaves the sky the first bounce sees to it (`kFlagExternalGi`; ReSTIR GI is off); `pathtracer.debugView=15` is the reference of what probe_gi must add (§8.4). Chains:
 `pathtracer,probe_gi,taa,tonemap`, or with `nrd` before `taa`. (`src/features/probe_gi`,
 `shaders/ProbeGiShared.h`.) Under nrd the GI joins the denoiser's signals (`GiComposite.hlsl` adds
 each lobe's light to `kDiffuseSignal` / `kSpecularSignal`, §8.14), so NRD filters it with the rest:
@@ -3618,7 +3453,9 @@ level of detail picks, kept from frame to frame and built again when the instanc
 cluster's triangles in shaders).
 
 - **Device**: D3D12 with the preview Agility SDK (`AIR_D3D12_PREVIEW`, 1.722.0-preview), whose
-  experimental `D3D12RaytracingPreview` feature the device enables beside the shader models
+  experimental `D3D12RaytracingPreview` feature the device enables (Windows Developer Mode only), and
+  `D3D12ExperimentalShaderModels` with it: without that the runtime reports clustered geometry but refuses
+  ray tracing pipelines that allow it
   (`DeviceDesc::clusteredGeometry`, on unless `--no-clustered-geometry`); `DeviceCaps::clusteredGeometry`
   is `ClustersAndPTLASSupported` (an RTX 5070 with driver 621.01 has it). The RHI's
   `ExecuteClusterOperations` runs the operations (`ClusterOpType`: build CLAS, measure their sizes,
@@ -4045,7 +3882,7 @@ cluster's triangles in shaders).
   bowls rest. `MakeZorahScene` replaces each box by its top face, an ordinary quad of that water marked as
   a mirror (`Material::mirror`): the mirror feature reads ordinary meshes only, so the clustered fountain
   water is no mirror and keeps the path tracer's reflection. The demo's ponds hold water lilies, which the export
-  leaves out: `AddLilyPads` (SceneFiles.h, LilyPads.cpp) lays pads on each pond. It keeps clear of what crosses
+  leaves out: `AddLilyPads` (`air/scenes/LilyPads.h`) lays pads on each pond. It keeps clear of what crosses
   the water's level by its bounds (the paving laid over the boxes' margins, the floating bowls), gathers the pads
   in patches along the open water's edges (one per 16 m2 of it, 8 - 19 pads 0.24 - 0.6 m wide) with a few alone,
   and leaves the middle open for the reflections: 234 pads on the long pool and the side ponds. The sunken pond
@@ -4638,10 +4475,10 @@ A world larger than what is loaded at once: its clustered instances are split in
 made (generated or read) on background tasks when the camera comes near a cell and dropped once it is far, so that
 what a frame holds, and what its CPU and GPU work cost, follow what is near the camera rather than the world's size.
 The GPU sees everything relative to a render origin near the camera, so that a world tens of kilometres across keeps
-the precision of one near its zero. Files: `renderer/World.h` (the description, the prop world),
+the precision of one near its zero. Files: `renderer/World.h` (the description), `air/scenes/PropWorld.h` (the prop world),
 `src/renderer/src/World.cpp`, `WorldStreamer.*` (the cells around the camera), `WorldHlod.cpp` (the cells' HLODs),
 `ClusterSceneStreaming.cpp` (the instance slots and the origin's moves), `PropWorld.cpp`, `shader/WorldShared.h`,
-`shaders/ClusterInstanceUpdate.hlsl`; the render origin in `Scene.h` (`SceneDesc::origin`, `GpuScene::origin`,
+`shaders/ClusterInstanceUpdate.hlsl`; the render origin in `Camera.h`, `SceneDesc.h` and `GpuScene.h` (`SceneDesc::origin`, `GpuScene::origin`,
 `Scene::FollowCamera`, `FollowOrigin`), the dynamics' share of it in `shaders/DynamicsShift.hlsl`.
 
 - **Description** (`SceneDesc::world`, `WorldDesc`, `ValidateWorld`): level 0's cells are `cellSize` metres a side,
@@ -5034,10 +4871,10 @@ passes), `TerrainScenes.cpp`, `shaders/TerrainVertices.hlsl`, `TerrainBake.hlsl`
   - *Shading* (`TerrainSample.hlsli`): the normal bent by the deformation's slope (central differences a fine unit
     apart), the pressed ground darker (snow packed: x 0.88, smoother; soil and mud x 0.62, water pooling on the
     print's floor, not its walls).
-  - Scenes `terrain_snow` (winter: snow down to the valley) and `terrain_mud` (after rain), both on the valley's flat
-    floor looking down at the ground ahead: `--walker-path 94.34,29.83,2.06,101.38,29.83,5.86,1.4,10` walks across the
-    view (a still camera watches the prints made), `--walker` with `--camera-motion` walks the camera itself (both
-    scenes start with the walker on: in the editor its feet step under a camera moving within 2.5 m of the ground), `--balls N
+  - Scene `terrain_snow` (winter: snow down to the valley), on the valley's flat floor looking
+    down at the ground ahead: `--walker-path 94.34,29.83,2.06,101.38,29.83,5.86,1.4,10` walks across the
+    view (a still camera watches the prints made), `--walker` with `--camera-motion` walks the camera itself (the
+    scene starts with the walker on: in the editor its feet step under a camera moving within 2.5 m of the ground), `--balls N
     --throw ...` dents it. Report: `terrain.deformation` (detail nodes, tiles pressed and cleared, nodes made again,
     cells deformed, the deepest). Tests: `Terrain_DetailLevelsNestAndFollowTheDeformation`,
     `Terrain_DetailCutsAreRestrictedAndWatertight`, `Terrain_DeformationPyramidUpdatesInPlace`,
@@ -5075,7 +4912,7 @@ passes), `TerrainScenes.cpp`, `shaders/TerrainVertices.hlsl`, `TerrainBake.hlsl`
 - **CPU queries** (`Terrain`, thread-safe, for placing things on the ground): `HeightAt(x, z)` (on the finest level's
   triangles), `NormalAt(x, z)` (smooth, interpolated between the samples'), `Drop(p, lift)` (p moved onto the ground,
   `lift` above it), `Contains`, `MinHeight` / `MaxHeight`.
-- **The procedural world** (`MakeProceduralTerrain`, the scenes `terrain`, `terrain_ridge`, `terrain_vista`,
+- **The procedural world** (`MakeProceduralTerrain`, the scenes `terrain`, `terrain_vista`,
   `terrain_boulders`): 8 x 8 km at 1 m (67 million samples), the same everywhere, made in about 2 s (24 threads): a
   mountain range with plains and a wide valley around it, lower towards the world's border; 26 - 1120 m, snow from
   880 m. Layered noise makes the large shapes (warped ridged octaves for the ranges), then an erosion shapes them as rivers and
@@ -5091,7 +4928,7 @@ passes), `TerrainScenes.cpp`, `shaders/TerrainVertices.hlsl`, `TerrainBake.hlsl`
   made once), so a window of it (`windowX`, `windowZ`, `windowQuads`) has the same heights. The sky's viewer stands at
   the camera's height above sea level (`Sky::altitude`), so that the air in front of the distant slopes below the
   horizon is right.
-  Every platform makes the same bits (built-in scenes must give the same images, `Scene.h`): the world and its layers
+  Every platform makes the same bits (built-in scenes must give the same images, `air/scenes/Scenes.h`): the world and its layers
   use float arithmetic, `sqrt`, `floor` and their own powers, logarithms, sines and cosines (`PortableMath.h`: series
   in double made of + - * / and exact scaling, where the C library's `pow`, `log`, `sin` and `cos` may round
   differently between compilers), never a library's, and no multiply-adds the compiler fuses (`-ffp-contract=off` on
@@ -5275,7 +5112,7 @@ micromaps on their cut out clusters) and stream with a world's cells (§8.29) ov
   `spp=1` stay softer than still ones.
 - **Opacity micromaps** (DXR 1.2; `renderer/OpacityMicromaps.h`, `rhi::OpacityMicromapArrayDesc`; on where
   `DeviceCaps::opacityMicromaps`, `aircli --no-opacity-micromaps` turns them off): per triangle of a mesh whose
-  instances all cut out alike (one texture set, cutoff and `uvScale`; plain textures, not neural ones), the opacity of
+  instances all cut out alike (one texture set, cutoff and `uvScale`; plain textures), the opacity of
   its 4^level micro-triangles in four states, baked on the CPU at load from the alpha the test reads (mip 0, bilinear,
   repeating): opaque where every texel the filter can blend there (0.05 texel wider) reaches the cutoff, transparent
   where none does, unknown between. A micro-triangle spans some 2 texels (level 8 at most, every level lowered until
@@ -5343,9 +5180,8 @@ micromaps on their cut out clusters) and stream with a world's cells (§8.29) ov
   from 10.4 to 7.3 ms with traced camera rays and from 12.6 to 8.1 with `raster=1`; in the terrain forest's wood
   (`raster=1`, 1280 x 720) the frame from 44.0 to 36.7 ms, its trace pass from 18.1 to 12.5, its alpha tests from
   1.98 to 0.075 per pixel. Of the wide view's 921600 base colour pixels (4 frames) 9 changed.
-- **A forest on the terrain** (`terrain_forest`, `terrain_forest_edge`, `terrain_forest_vista`; by name, left out of
-  the scene lists): the terrain's world (§8.30) with oaks in woods over its valleys and lower slopes and hazels in
-  their understorey and along their edges (`TerrainForestRules`: oak stands in patches of 420 m over 62% of the land,
+- **A forest on the terrain** (`terrain_forest`): the terrain's world (§8.30) with oaks in woods over its valleys
+  and lower slopes and hazels in their understorey and along their edges (`TerrainForestRules`: oak stands in patches of 420 m over 62% of the land,
   below 24 degrees of slope, thinning out over the 140 m below the tree line's approach; hazels in patches of 90 m,
   3.5 m off the oaks). The plants are a world of cells (§8.29) whose `WorldCellSource` is a `VegetationCellSource`
   on a `TerrainGround`: level 0's cells (256 m) hold the hazels, loaded within 600 m, level 1's (512 m) the oaks,
@@ -5373,8 +5209,8 @@ micromaps on their cut out clusters) and stream with a world's cells (§8.29) ov
   | walking | 36.8 (38.8) | 9.4 | 0.47 | 12.5 | 9.6 | 2.3 | 39.1, 11.8 |
   | flying over the canopy | 34.1 (40.1) | 10.5 | 0.55 | 8.6 | 6.4 | 2.3 | |
   | through a 20 degree lens | 36.1 (37.0) | 10.6 | 0.07 | 13.3 | 9.4 | 2.3 | 36.9, 10.9 |
-  | `terrain_forest_edge` | 25.2 (25.7) | 9.6 | 0.15 | 7.1 | 5.8 | 2.3 | 28.9, 12.9 |
-  | `terrain_forest_vista` | 13.7 (14.2) | 2.4 | 0.03 | 4.1 | 4.7 | 2.3 | 14.1, 2.6 |
+  | at the wood's edge (`--camera -800,111.54,500,-799.81,111.38,499.03,60`) | 25.2 (25.7) | 9.6 | 0.15 | 7.1 | 5.8 | 2.3 | 28.9, 12.9 |
+  | from the range's slope (`--camera -450,582.98,1350,-449.64,582.80,1349.08,60`) | 13.7 (14.2) | 2.4 | 0.03 | 4.1 | 4.7 | 2.3 | 14.1, 2.6 |
   | `forest`, still | 23.5 (24.0) | 6.9 | 0.16 | 8.0 | 5.9 | 2.3 | 25.0, 8.4 |
   | walking | 25.3 (26.5) | 6.7 | 0.29 | 8.5 | 6.2 | 2.3 | |
   | `terrain_forest` at 2576 x 1683, scale 0.5 | 39.9 (40.6) | 11.2 | 0.14 | 14.3 | 11.0 | 3.0 | |
@@ -5685,7 +5521,7 @@ Files: `rhi/RHIFileReads.h` (the reader and the codec), `src/rhi/src/d3d12/D3D12
 first surface's direct light from the path tracer's next event estimation and computes it over the rasterized
 surfaces instead, deferred: the sun analytic over its disc, without noise, times its visibility, which rays across
 the disc measure and filters denoise as visibility; the emissive triangles' light stays ReSTIR DI's (§8.7). The
-indirect light stays the paths' (ReSTIR GI, the radiance cache) unless `hybridIndirect` (§8.35) takes it: the kernel
+indirect light stays the paths' (ReSTIR GI) unless `hybridIndirect` (§8.35) takes it: the kernel
 then computes the first surface's emission and triangles' light alone, this the sun's over it, and §8.35's passes the
 indirect light, each part once. `pathtracer.hybrid` is the preset, the editor's default where the device can run it: in
 real time `raster`, `hybridDirect` and `hybridIndirect` on (§8.35's mode B, a frame of the hybrid's own), whatever they
@@ -5695,7 +5531,7 @@ shaders, which rasterize clustered meshes, terrain and the sea, and the passes' 
 starts with the paths and its Hybrid switch says why, as it says why a frame fell back. aircli and the parameters'
 defaults leave it off: tests, golden snapshots and the reference comparisons rely on them. Files:
 `src/features/pathtracer/src/HybridDirect.*` (the passes and their history), `shaders/HybridSurfaces.hlsli` (with
-`HybridSurfaces.hlsl` and its variants `HybridSurfacesNeural.hlsl`, coats and subsurface materials, and
+`HybridSurfaces.hlsl` and its variants `HybridSurfacesLayered.hlsl`, coats and subsurface materials, and
 `HybridSurfacesVolume.hlsl`, real-time volumes' shadow maps), `HybridSunRays.hlsl`, `HybridShadowTemporal.hlsl`,
 `HybridShadowFilter.hlsl`, `HybridAirRays.hlsl`, `HybridAirTemporal.hlsl`, `HybridCompose.hlsl`, `HybridShared.h`, and
 `RasterHit.hlsli` (the camera ray's hit from the visibility buffer: one copy for the kernel and these passes).
@@ -5959,8 +5795,7 @@ emission and direct light alone, as under an external GI (§8.21, `kFlagExternal
 surface ends at its hit, where it only adds the emitters' and the sun's light under MIS; where nothing emits it is
 not traced at all from surfaces whose lobes are broader than the sun's disc, below), and stores every pixel's
 first surface (`PrimaryHit`, `kFlagPrimaryHits`); the passes (`TracedIndirect.h`) add the diffuse GI and the specular
-light and their lobes to the denoisers' signals. Real-time ReSTIR GI and the neural radiance cache stand aside under
-it. Paths spend the frame where it shows least: every pixel's bounces after the first, whose noise the reuse then
+light and their lobes to the denoisers' signals. Real-time ReSTIR GI stands aside under it. Paths spend the frame where it shows least: every pixel's bounces after the first, whose noise the reuse then
 fights. Here one ray per pixel carries the GI, its hit is shaded once (its own direct light, and a world-space
 radiance cache for the light beyond it), and the reflections of smooth surfaces come from the frame itself where the
 screen shows what they reflect. Under DLSS Ray Reconstruction no reservoir reuse (ReSTIR GI, §8.8): on terrain_forest
@@ -6453,7 +6288,7 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
   without its own specular part (a mirror in a mirror shows the second without its reflection); grass blades are not in
   the TLAS (§8.31): rays see the ground's proxy material under them. Where rays cross canopies the GI at rate 1 costs
   more than its budget; the automatic rate follows the camera's motion, not the frame's cost. The passes are built
-  without the neural kernels' code (`AIR_PT_NEURAL`): a coat is its base (§8.17) and a subsurface material the plain
+  without the layered kernels' code (`AIR_PT_LAYERED`): a coat is its base (§8.17) and a subsurface material the plain
   dielectric (§8.20), at the first surface and at the hits alike; `coated` keeps its means (the GI 1.002, the specular
   light 1.009) but its coated objects' 8 x 8 blocks are 12% off, and `subsurface` loses light (the GI 0.74, the specular
   light 0.87, the lit frame 0.975 of the reference's). In mode B without ReSTIR DI the diffuse light of a small emitter
@@ -6493,7 +6328,7 @@ slots, CLAS, BLAS, draw list and TLAS shared with the terrain), `OceanScene.*` (
   supplies the place; the renderer supplies the wave, breaker, wetting and weather models. Value initialization
   disables this model, independently of `sea.enabled`. `Scene::SetCoast(CoastalState)` supplies simulation time
   and weather strength; it only activates the analytic model when `coast.enabled` is positive. The built-in
-  `ocean*` and `coast*` scenes use the spectral sea and terrain-derived shallows above, publish no coastal state,
+  `ocean` and `coast` scenes use the spectral sea and terrain-derived shallows above, publish no coastal state,
   and leave these optional parameters disabled. They carry their sea and terrain settings in `OceanScenes.cpp`.
 
   | Parameters | Meaning |
@@ -6782,7 +6617,7 @@ slots, CLAS, BLAS, draw list and TLAS shared with the terrain), `OceanScene.*` (
   diffusely (`Water.hlsli`), and the straight shadow rays that cross the sea pass 1 - its coverage (`LoadWaterHit` reads
   the sea's foam). Where the water kernels do not run (`pathtracer.water=0`, tracked volumes) and for the rays of the
   other passes (the hybrid's GI and reflections), the sea is water's stand-in (`WaterBodyColor` of its medium), its foam
-  mixed in as a rough layer of that albedo; the radiance cache does not run with it (as with any water).
+  mixed in as a rough layer of that albedo.
 - **Performance** (RTX 5070; `coast`, 1920 x 1080 output at `--render-scale 0.667`, `raster=1`, `spp=1`, DLSS, mode B
   (§8.35), `--profile`, the means of 200 frames after 100; `--sea off` for the difference): the sea adds 1.38 ms to the
   GPU's frame, 5.78 against 4.39 ms: the water kernel's paths on its pixels 0.55 ms (`PathTracer.Trace`), their
@@ -6790,21 +6625,23 @@ slots, CLAS, BLAS, draw list and TLAS shared with the terrain), `OceanScene.*` (
   FFTs 0.08, `Ocean.Clas` 0.05, the rest 0.05), `Clusters.BuildTlas` 0.06 ms (the sea moves: the TLAS was built every
   frame, 0.25 ms; refit since, §8.22, 0.07 ms still and 0.08 moving, in 117 of 120 frames a refit) and 0.06 ms of the
   hybrid's sun rays, less the hybrid's reflections of the pixels the water kernel takes (0.11 ms). The water's paths
-  cost by the pixels that see the sea close by: a sea over half the image adds 5.1 ms, `coast_vista` (all of its sea
-  beyond 25 m) 2.3 ms, and under the sea, where every pixel is the water kernel's, `coast` takes 20.6 ms (the paths
-  16.5; a known limit, §8.37). Real time's levers: `pathtracer.waterRoulette` 1 (§8.37; 0.32 ms less on `coast` than 4,
-  1.4 ms on `coast_vista`), the body's term beyond 25 m (`pathtracer.waterBody`, §8.37: 0.82 ms less on `coast`), the
+  cost by the pixels that see the sea close by: a sea over half the image adds 5.1 ms, the view from 250 m above
+  the sea (below; all of its sea beyond 25 m) 2.3 ms, and under the sea, where every
+  pixel is the water kernel's, `coast` takes 20.6 ms (the paths 16.5; a known limit, §8.37). Real time's levers: `pathtracer.waterRoulette` 1 (§8.37; 0.32 ms less on `coast` than 4,
+  1.4 ms from 250 m up), the body's term beyond 25 m (`pathtracer.waterBody`, §8.37: 0.82 ms less on `coast`), the
   sun at one event of a walk in water (`pathtracer.waterSunOnce`, §8.37: 4.3 ms less under the sea) and no split under
-  it (2.6 ms; before them the sea added 2.45 ms to `coast`, 6.2 to `coast_vista` and under the sea took 27.3 - 28.5 ms).
+  it (2.6 ms; before them the sea added 2.45 ms to `coast`, 6.2 from 250 m up and under the sea took 27.3 - 28.5 ms).
   The simulation (0.12 ms: the spectrum, the FFTs, the mips) stays on the graphics queue: the same frame's vertices,
   CLAS and BLAS need it before anything is traced, so on the compute queue it would overlap only the frame's start. On
   the CPU its work (the report's `ocean.cpuMs`: the cut, the slots, the jobs) takes 0.55 ms a frame, the frame thread's
   1.0 ms more than without it. The columns' FFT groups of four columns took `Ocean.FftColumns` from 0.137 to 0.044 ms on
   `ocean` (`aircli ocean-check`: every texel within 2e-6 of its field's largest value of the CPU's).
-- **Scenes** (test scenes): `ocean` (the open sea at Beaufort 5 under a low sun, 2.5 m above the water), `ocean_vista`
-  (120 m up), `coast` (on a beach of the island world, the terrain's forest behind it), `coast_cliff` (on the edge of a
-  high cliff whose camera sees the sea over it, looking down at the water 150 m out), `coast_vista` (250 m above the
-  sea, looking back at the island). `--sea LEVEL[,FETCH_KM[,CHOPPINESS [,DEPTH]]]` gives any scene a sea (`--sea off`
+- **Scenes** (test scenes): `ocean` (the open sea at Beaufort 5 under a low sun, 2.5 m above the water), `coast` (on
+  a beach of the island world, the terrain's forest behind it). Other views: `ocean` from 120 m up, `--camera
+  0,120,0,-0.5234,119.8436,-0.8376,51.57`; `coast` from a cliff's edge, `--camera
+  1078,58.53,-1867.15,1078.7254,58.364,-1867.8192,51.57`, and from 250 m above the sea looking back at the island,
+  `--camera -861.256,278,-861.256,-860.5565,277.855,-860.5564,51.57`.
+  `--sea LEVEL[,FETCH_KM[,CHOPPINESS [,DEPTH]]]` gives any scene a sea (`--sea off`
   takes a scene's away), `--swell HEIGHT,PERIOD[,HEADING[,SPREAD]]` a swell; `aircli reference` refuses a sea.
 
 ### 8.37 Water: a rough interface over an absorbing, scattering medium
@@ -6846,8 +6683,8 @@ material hook in `LoadSurface` (and `LoadWaterHit` for the shadow rays that cros
   describe, the flight is drawn first and the ray traced only that far (the same flights and hits, shorter rays). After
   a scattering event Russian roulette keeps a path with probability min(1, `pathtracer.waterRoulette` times its
   throughput's largest component): 4 accumulating, 1 in real time (deep water's long walks end sooner; the sea's frame
-  on `coast` 0.32 ms shorter in mode B, `coast_vista`'s 1.4 ms, its frames under DLSS flickering within 6% as much), 4
-  again with the camera under water (1.5 ms more on `coast`), where every path walks the medium from its start (there 1
+  on `coast` 0.32 ms shorter in mode B, 1.4 ms from 250 m above it, those frames under DLSS flickering within 6%
+  as much), 4 again with the camera under water (1.5 ms more on `coast`), where every path walks the medium from its start (there 1
   left `still_sea`'s means of 31 frames 1.9 times the image's mean from 4's per pixel).
 - **The camera's water**: `PathTracer.WaterCamera`, one thread before the trace while the scene has water, traces a ray
   up from the camera among the water surfaces alone: hit from behind, the camera is under water
@@ -6873,8 +6710,8 @@ material hook in `LoadSurface` (and `LoadWaterHit` for the shadow rays that cros
   that the far side's vertex then left out (a ball of clear water under a lamp came 1 - 8% off its paths' estimate
   from 256 to 32768 samples a pixel; `WaterRender_ClosedWaterTakesNoStraightLines`).
 - **Kernels**: `PathTracerWater.lib` and `PathTracerGiWater.lib` (ReSTIR GI's recording), used while the scene has water
-  materials (`GpuScene::waterMaterials`), over the neural kernels (coats then approximated); not with tracked volumes
-  nor the radiance cache, which draw water as its still water, as `pathtracer.water=0` does for comparison: a smooth
+  materials (`GpuScene::waterMaterials`), over the layered kernels (coats then approximated); not with tracked volumes,
+  which draw water as its still water, as `pathtracer.water=0` does for comparison: a smooth
   surface over `baseColor`, what the water body sends back up (`WaterBodyColor`: a deep body's, or a shallow one's over
   its floor, Maritorena et al. 1994, as the pool's tiles through its steps' depths). Scenes without water run unchanged
   kernels: their DXIL differs only by `MaterialData`'s stride and the new root constant (sponza's trace pass 5.30 ms
@@ -7134,9 +6971,8 @@ a table of `gpu::FogMedium` (96 bytes, `FogShared.h`, at most `kMaxFogMedia` 24:
 fluids, which name their density's 3D texture), relative to the render origin (`GpuScene::fogTable`; a move of the
 origin rewrites it). `aircli render`: `--fog DENSITY[,HEIGHT[,FALLOFF[,ALBEDO[,ANISOTROPY[,NOISE]]]]]` (`--fog off`),
 `--fog-volume X,Y,Z,SX,SY,SZ[,DENSITY[,EDGE[,box|ellipsoid[,YAW]]]]`, repeated; the editor's Fog section edits all of
-it. Test scenes `forest_fog` (morning mist in the forest, the sun low behind an oak: shafts through the canopy),
-`fog_lamps` (the braziers' yard after sunset, a thin fog and a denser bank, two lanterns' light in it) and `fog_fluid`
-(§8.39).
+it. Test scenes `forest_fog` (morning mist in the forest, the sun low behind an oak: shafts through the canopy)
+and `fog_fluid` (§8.39).
 
 `pathtracer.fog` chooses how the path tracer renders it: `1` (the default) tracks it while accumulating and lights it in
 froxels in real time, `2` froxels always, `3` tracked always, `0` off. The status' `fog` says which ran (`mode`, or why
@@ -7320,7 +7156,7 @@ The sun term uses a filtered ray at disc centre alongside ordinary blocker visib
 Direct emitter samples, GI hits, continuations and cache lookups carry a filter on the segment from their
 receiver. Incident light in the shared cache stays at the hit. Applying the receiver filter before storing
 that light would darken it even when read from the same side of the glass. Reuse can shift a ray across a
-pane edge without recomputing its tint. The street uses the hybrid single-emitter pass to filter direct
+pane edge without recomputing its tint. The hybrid single-emitter pass is used to filter direct
 samples. Optional ReSTIR DI does not recompute coloured transmission for reused lights.
 
 `PathTracer.GlassLayer` runs after `HybridCompose`, before fog and reconstruction. The same jittered ray
@@ -7402,7 +7238,7 @@ rasterizes them (the visibility buffer's and the shadow maps' cutout pixel shade
 mesh's corner order), the table's copy of the micromaps decides (`Cutout.hlsli`), and so on the CPU (`aircli
 reference`, the same code through `PlantCardLoad`).
 
-A forest (`SceneDesc::forest`, `Forest` in `Scene.h`) holds many plants of a few models: per model its levels of
+A forest (`SceneDesc::forest`, `Forest` in `Forest.h`) holds many plants of a few models: per model its levels of
 detail (its full detail first, the others each from a distance, its bounds cards marked), the radius it is drawn
 within and its height, per level its parts (a mesh, a material and where it rests in the plant), per plant its place
 and model. A plant's level for a camera is `ChooseForestLevel`: its model's last level whose distance, times the
@@ -7718,8 +7554,7 @@ F11, writes the next frame's capture to `out/captures/<scene>-<N>.wpix` without 
 (`rhi::Device::CaptureGpuFrames`, `PIXGpuCaptureNextFrames`: a frame ends at a present, so only the
 editor captures this way). Command lists' events are `PIXBeginEvent`s named after the render graph's
 passes, one colour per feature (the name up to its first '.'), and also mark CPU time in PIX's timing
-captures. Under the capturer Shader Model 6.10 is unavailable (the log shows linear algebra no), so
-the network kernels run in float32. `pixtool attach` refuses such a process (it attaches only to
+captures. `pixtool attach` refuses such a process (it attaches only to
 processes it launched); `pixtool open-capture X.wpix save-event-list events.csv` reads a capture.
 Use a Release editor (no debug layer by default) for captures.
 
@@ -7782,7 +7617,7 @@ one compute/library key, e.g. `pathtracer/PathTracerWaterDefer.lib.dxil`. Use
 
 - The all preset covers the configured compute shaders and graphics recipes,
   startup ray tracing, deferred and reference water,
-  volume and neural-material variants. The individual presets are `compute`, `graphics`,
+  volume and layered-material variants. The individual presets are `compute`, `graphics`,
   `raytracing` and `nrd`. The last prepares both denoisers using the feature itself, also
   included in all when configured. Unsupported hardware features are reported separately.
 - D3D12 applications automatically record successful file-backed compute,
@@ -7819,8 +7654,7 @@ line (hot reload, `air.py shaders`) from overwriting a PDB another binary refers
 `<build>/shaders/pdb` to PIX's shader PDB search paths (Settings) for source-level shader debugging.
 `embed` (`-Zi -Qembed_debug`) puts the debug information in the DXIL instead: the driver's DXIL
 verifier then prints, at every pipeline creation, the scopes DXC misplaces for loops in inlined
-functions (such as the ray queries' candidate loops of alpha cutouts), and the preview compiler's
-Shader Model 6.10 shaders build without it; `off` has none. `-DAIR_SHADER_OPTIMIZE=OFF` adds `-Od`, so
+functions (such as the ray queries' candidate loops of alpha cutouts); `off` has none. `-DAIR_SHADER_OPTIMIZE=OFF` adds `-Od`, so
 that every variable stays visible when stepping (slower shaders).
 
 ### 9.2 Profile report (HTML)
@@ -7954,10 +7788,10 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug && cmake --build build && 
 | Option | Default | Description |
 |---|---|---|
 | `AIR_RHI_D3D12` | ON on Windows | D3D12 backend (Agility SDK and DXC are downloaded) |
-| `AIR_RHI_VULKAN` | OFF | Vulkan backend (requires the Vulkan SDK) |
+| `AIR_RHI_VULKAN` | OFF | The Vulkan backend's stub, which creates no device yet (§3.2; requires the Vulkan SDK) |
 | `AIR_BUILD_EDITOR` | ON | Editor UI library and tests everywhere, `aireditor.exe` with D3D12 |
 | `AIR_WITH_DLSS` | ON with D3D12 | `dlss` feature; the SDK is downloaded or taken from `AIR_DLSS_SDK_DIR` |
-| `AIR_D3D12_PREVIEW` | ON with D3D12 | Preview Agility SDK and DXC for Shader Model 6.10 linear algebra (§3.4); off: the retail SDK and float32 network kernels |
+| `AIR_D3D12_PREVIEW` | ON with D3D12 | Preview Agility SDK, for DXR clustered geometry (§8.22); off: the retail SDK, without it |
 | `AIR_BUILD_TESTS` | ON | Unit tests |
 | `AIR_ENABLE_ASAN` / `AIR_ENABLE_TSAN` | OFF | Address / thread sanitizers |
 
@@ -7969,7 +7803,6 @@ executables.
 ## 11. Next Steps
 
 1. Vulkan backend (ray tracing pipeline, bindless descriptor buffers).
-2. Textures and glTF scene loading; environment map importance sampling.
+2. Environment map importance sampling.
 3. Low-discrepancy sampling (Sobol / blue noise) and adaptive sampling.
 4. Offline mode: batched dispatches, tiling for huge resolutions, image sequence output.
-5. Shader hot reload in the editor.

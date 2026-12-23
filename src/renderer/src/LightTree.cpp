@@ -3,7 +3,7 @@
 // with Adaptive Tree Splitting", 2018, in the form of Physically Based Rendering, 4th edition): a
 // split is cheap when each side has little power, a small box and a narrow cone of normals.
 
-#include "air/renderer/Scene.h"
+#include "air/renderer/SceneDesc.h"
 
 #include "air/core/Assert.h"
 

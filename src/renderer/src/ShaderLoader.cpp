@@ -155,7 +155,7 @@ struct ShaderPack
     }
 };
 
-bool ReadShader(const fs::path& path, std::vector<u8>* bytes)
+bool ReadShader(const fs::path& path, std::vector<u8>& bytes)
 {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     if (file)
@@ -165,15 +165,11 @@ bool ReadShader(const fs::path& path, std::vector<u8>* bytes)
         {
             return false;
         }
-        if (!bytes)
-        {
-            return true;
-        }
-        bytes->resize(size_t(length));
+        bytes.resize(size_t(length));
         file.seekg(0);
-        if (!ReadBytes(file, *bytes))
+        if (!ReadBytes(file, bytes))
         {
-            bytes->clear();
+            bytes.clear();
             return false;
         }
         return true;
@@ -193,7 +189,7 @@ bool ReadShader(const fs::path& path, std::vector<u8>* bytes)
     }
     const auto key = (feature.filename() / path.filename()).generic_string();
     const auto shader = std::ranges::lower_bound(pack.entries, std::string_view(key), {}, &PackedShader::key);
-    return shader != pack.entries.end() && shader->key == key && (!bytes || pack.Read(*shader, *bytes));
+    return shader != pack.entries.end() && shader->key == key && pack.Read(*shader, bytes);
 }
 
 fs::path ShaderPath(const rhi::Device& device, const fs::path& dir, const std::string& stem)
@@ -208,7 +204,7 @@ rhi::ShaderBlob LoadBlob(const rhi::Device& device, const fs::path& dir, const s
     blob.entryPoint = std::move(entryPoint);
     const fs::path path = ShaderPath(device, dir, stem);
     blob.assetKey = (path.parent_path().filename() / path.filename()).generic_string();
-    if (!ReadShader(path, &blob.bytecode) && required && device.GetBackend() != rhi::Backend::Null)
+    if (!ReadShader(path, blob.bytecode) && required && device.GetBackend() != rhi::Backend::Null)
     {
         AIR_LOG(Error, "Shader", "missing or unreadable compiled shader {}", path.string());
     }
@@ -235,11 +231,6 @@ std::vector<std::string> ListPackedShaders(const fs::path& root)
         keys.emplace_back(shader.key);
     }
     return keys;
-}
-
-bool ShaderExists(const rhi::Device& device, const fs::path& dir, const std::string& stem)
-{
-    return ReadShader(ShaderPath(device, dir, stem), nullptr);
 }
 
 rhi::ShaderBlob LoadShader(const rhi::Device& device, const std::filesystem::path& dir, const std::string& stem,
@@ -280,7 +271,7 @@ bool LazyComputePipeline::Refresh(rhi::Device& device)
     }
     mSceneRevision = revision;
     std::vector<u8> bytes;
-    if (!ReadShader(mScenePath, &bytes))
+    if (!ReadShader(mScenePath, bytes))
     {
         if (device.GetBackend() != rhi::Backend::Null)
         {

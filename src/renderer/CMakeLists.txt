@@ -15,25 +15,19 @@ add_library(air_renderer
     src/DynamicScene.cpp
     src/FeatureRegistry.cpp
     src/Fog.cpp
-    src/FogScenes.cpp
     src/ForestLayout.cpp
     src/ForestNear.cpp
     src/ForestPack.cpp
     src/ForestPlacement.cpp
     src/ForestScatter.cpp
     src/ForestScene.cpp
-    src/ForestScenes.cpp
     src/FluidScene.cpp
     src/FrameRunner.cpp
     src/GpuParticles.cpp
     src/LightTree.cpp
-    src/Mlp.cpp
-    src/MlpCheck.cpp
-    src/NeuralNetwork.cpp
     src/Ocean.cpp
     src/OceanCheck.cpp
     src/OceanScene.cpp
-    src/OceanScenes.cpp
     src/OceanSurface.cpp
     src/OpacityMicromaps.cpp
     src/Parameters.cpp
@@ -46,11 +40,8 @@ add_library(air_renderer
     src/UploadQueue.cpp
     src/Scene.cpp
     src/SceneFiles.cpp
-    src/FileScenes.cpp
-    src/LilyPads.cpp
-    src/SceneLibrary.cpp
+    src/SceneDesc.cpp
     src/Sky.cpp
-    src/TestScenes.cpp
     src/TemplateSurface.cpp
     src/Terrain.cpp
     src/TerrainCoast.cpp
@@ -58,22 +49,18 @@ add_library(air_renderer
     src/TerrainGenerate.cpp
     src/TerrainLayers.cpp
     src/TerrainScene.cpp
-    src/TerrainScenes.cpp
     src/TlasPartitions.cpp
     src/TextureSampling.cpp
     src/MaterialTextures.cpp
-    src/PropWorld.cpp
     src/Vdb.cpp
     src/Volume.cpp
     src/VolumeBricks.cpp
     src/Water.cpp
-    src/WaterScenes.cpp
     src/Wind.cpp
     src/World.cpp
     src/WorldHlod.cpp
     src/WorldStreamer.cpp
     src/Vegetation.cpp
-    src/VegetationScene.cpp
     src/ShaderHotReload.cpp
     src/ShaderLoader.cpp
 )

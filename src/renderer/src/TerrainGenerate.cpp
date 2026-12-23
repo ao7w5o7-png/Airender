@@ -10,14 +10,13 @@
 // ones before them slope and on the rivers' floors. A coast (TerrainCoast.h) shapes the last pass's heights: its shape
 // computed on the first pass's grid, interpolated for every sample.
 
-#include "PortableMath.h"
-#include "TerrainNoise.h"
-
 #include "air/core/Assert.h"
 #include "air/core/TaskSystem.h"
 #include "air/renderer/Terrain.h"
 #include "air/renderer/TerrainCoast.h"
 #include "air/renderer/TerrainErosion.h"
+#include "air/renderer/detail/PortableMath.h"
+#include "air/renderer/detail/TerrainNoise.h"
 
 #include <cmath>
 #include <cstring>
@@ -263,10 +262,11 @@ std::shared_ptr<const ErodedWorld> MakeErodedWorld(i32 worldQuads, float spacing
     {
         const float rise = std::clamp((heights[p] - 100.0f) / (0.75f * kMountainHeight - 100.0f), 0.0f, 1.0f);
         uplift[p] = kErosionUplift * rise;
-        const float wx = float(p % side) * float(kErosionStride) * spacing;
-        const float wz = float(p / side) * float(kErosionStride) * spacing;
+        const size_t column = p % side, row = p / side;
+        const float wx = float(column) * float(kErosionStride) * spacing;
+        const float wz = float(row) * float(kErosionStride) * spacing;
         start[p] = heights[p] + 12.0f * detail::Fbm(wx / 300.0f, wz / 300.0f, seed + 73u, 2) +
-                   3.0f * (detail::NoiseUnit(detail::NoiseHash(i32(p % side), i32(p / side), seed + 71u)) - 0.5f);
+                   3.0f * (detail::NoiseUnit(detail::NoiseHash(i32(column), i32(row), seed + 71u)) - 0.5f);
         // Harder and softer ground: slopes standing between 30 and 38 degrees low down.
         talus[p] = 0.68f + 0.12f * detail::Fbm(wx / 450.0f + 1.7f, wz / 450.0f, seed + 79u, 2);
     }
@@ -506,7 +506,7 @@ std::shared_ptr<const Terrain> Generate(const ProceduralTerrain& desc)
     if (desc.coast.enabled)
     {
         const float start =
-            std::floor(desc.coast.seaLevel / terrainDesc.heightStep + 0.5f) - float(gpu::kTerrainFineRange / 2u);
+            std::floor(desc.coast.seaLevel / terrainDesc.heightStep + 0.5f) - 0.5f * float(gpu::kTerrainFineRange);
         if (start >= 0.0f && start <= float(gpu::kTerrainCoarseStart - gpu::kTerrainFineRange))
             terrainDesc.heightFocus = u32(start) + 1u;
     }

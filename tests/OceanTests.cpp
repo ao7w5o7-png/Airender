@@ -266,7 +266,7 @@ TEST(Ocean_CrossingWindWavesConserveEachBand)
         const auto at = [&](double theta)
         { return spectrum.Density(k * std::cos(heading + theta), k * std::sin(heading + theta)); };
         double integral = 0;
-        constexpr int steps = 2048;
+        const int steps = 2048;
         // Resolve the sharp upwind cusp of the very broad high-frequency
         // background. The substitution theta = pi sin(phi) packs samples
         // near both ends without evaluating the singular endpoint itself.
@@ -504,7 +504,7 @@ TEST(Ocean_AmplitudesAreTheSameEverywhere)
                 const float4 a = ocean.Amplitudes()[c * 64 * 64 + u32((sz + 64) % 64) * 64 + u32((sx + 64) % 64)];
                 const float4 b =
                     finer.Amplitudes()[c * 128 * 128 + u32((sz + 128) % 128) * 128 + u32((sx + 128) % 128)];
-                EXPECT(std::memcmp(&a, &b, sizeof(a)) == 0);
+                EXPECT(SameBits(a, b));
                 compared += a.x != 0.0f ? 1u : 0u;
             }
         }
@@ -743,7 +743,7 @@ TEST(Ocean_FilmWhiteAndSubmergedFractions)
     EXPECT(foam.x == foam.y && foam.y == foam.z && std::abs(foam.x - 0.55f) < 1e-6f);
 
     // Bubbles below the interface only return light through the open area. The
-    // same entrained air should look bluer offshore and greener in the harbour.
+    // same entrained air should look bluer offshore and greener in coastal water.
     const auto plume = gpu::OceanMixFilm(0, 0, 0, 0, 0.5f);
     const auto open = gpu::OceanFilmColor(plume, sea);
     const auto clear = gpu::OceanFilmColor(plume, MakeWaterMedium(WaterKind::Clear).absorption);
@@ -753,7 +753,7 @@ TEST(Ocean_FilmWhiteAndSubmergedFractions)
     EXPECT(open.z > open.y && open.y > open.x && clear.z > open.z);
     EXPECT(coastal.y > coastal.z && coastal.z > coastal.x && murky.z < coastal.z);
 
-    constexpr float fractions[] = {0, 0.01f, 0.2f, 0.5f, 0.85f, 1};
+    const float fractions[] = {0, 0.01f, 0.2f, 0.5f, 0.85f, 1};
     for (const float wind : fractions)
         for (const float wake : fractions)
         {
@@ -1014,6 +1014,12 @@ TEST(Ocean_CutChangesDoNotMoveTheSurface)
             points.push_back(float2(45.0f + 15.0f * float(i) + 0.37f * float(j), -14.0f + 4.0f * float(j)));
         }
     }
+    // A node's vertex on its grid of 9 x 9.
+    const auto corner = [](u32 vertex)
+    {
+        const u32 column = vertex % 9, row = vertex / 9;
+        return float2(float(column), float(row));
+    };
     // The point's place on the triangle of node n (vertices `vertices`) over it.
     const auto onTriangles = [&](const renderer::QuadtreeNode& n, const std::vector<float3>& vertices, float2 p)
     {
@@ -1023,9 +1029,9 @@ TEST(Ocean_CutChangesDoNotMoveTheSurface)
         const std::vector<u8>& t = templates[n.mask];
         for (size_t k = 0; k + 2 < t.size(); k += 3)
         {
-            const float2 a(float(t[k] % 9), float(t[k] / 9));
-            const float2 b(float(t[k + 1] % 9), float(t[k + 1] / 9));
-            const float2 c(float(t[k + 2] % 9), float(t[k + 2] / 9));
+            const float2 a = corner(t[k]);
+            const float2 b = corner(t[k + 1]);
+            const float2 c = corner(t[k + 2]);
             const float area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
             const float wb = ((u - a.x) * (c.y - a.y) - (c.x - a.x) * (v - a.y)) / area;
             const float wc = ((b.x - a.x) * (v - a.y) - (u - a.x) * (b.y - a.y)) / area;
@@ -1154,7 +1160,7 @@ TEST(Ocean_NearFieldUsesTheFineGrid)
     const auto view = View({0.1f, 2.f, 0.2f}, {1.f, -0.25f, 0.f}, 1.5f);
     renderer::QuadtreeCut cut;
     cut.Select(surface, view, [](const renderer::QuadtreeNode&, bool) { return true; });
-    constexpr u32 centre = 1u << (renderer::OceanSurface::kLevels - 1);
+    const u32 centre = 1u << (renderer::OceanSurface::kLevels - 1);
     const auto pitch = [&](const renderer::OceanSurface& sea, float metres)
     {
         const u32 x = centre + u32(metres / sea.NodeSide(0));
@@ -1221,8 +1227,9 @@ TEST(Ocean_SurfaceVerticesAreTheQueriesSurfaceAnywhere)
             surface.MakeVertices(ocean, job, positions.data(), normals.data());
             for (u32 v = 0; v < gpu::kTerrainNodeVertices; ++v)
             {
-                const float gx = job.originX + float(v % 9) * surface.Spacing(level);
-                const float gz = job.originZ + float(v / 9) * surface.Spacing(level);
+                const u32 column = v % 9, row = v / 9;
+                const float gx = job.originX + float(column) * surface.Spacing(level);
+                const float gz = job.originZ + float(row) * surface.Spacing(level);
                 const float3 d = ocean.DisplacementAt(ax + double(gx), az + double(gz));
                 const float3 expected(gx + d.x, -1.5f + d.y, gz + d.z);
                 worst = std::max(worst, length(positions[v] - expected));
@@ -1288,6 +1295,7 @@ TEST(Ocean_SurfaceTrianglesWindTowardsTheAir)
 namespace facets
 {
 #include "air/renderer/shader/OceanFacets.hlsli"
+#include "air/scenes/Scenes.h"
 } // namespace facets
 
 TEST(Ocean_SeaFacetsWeighTheirVisibleShare)
@@ -1434,8 +1442,8 @@ TEST(Ocean_BodySamplesTheDepthPatchAcrossTheMovingShore)
 {
     // A sloping, twisted patch. Depth increases towards +x and -z. At (1/4, 3/4) the bed is
     // 5/256 m above mean sea level. Distinct slopes catch swapped axes and either sign error.
-    constexpr float a = 0.f, b = 0.0625f, c = -0.0625f, d = 0.0625f;
-    constexpr float u = 0.25f, v = 0.75f;
+    const float a = 0.f, b = 0.0625f, c = -0.0625f, d = 0.0625f;
+    const float u = 0.25f, v = 0.75f;
     const float depth = gpu::OceanBilerp(a, b, c, d, u, v);
     const float2 slope = gpu::OceanDepthGradient(a, b, c, d, u, v, 2.f);
     EXPECT(depth == -0.01953125f);
@@ -1443,7 +1451,7 @@ TEST(Ocean_BodySamplesTheDepthPatchAcrossTheMovingShore)
     const float2 coarse = gpu::OceanDepthGradient(a, b, c, d, u, v, 2.f * gpu::kOceanDepthRatio);
     EXPECT(coarse * gpu::kOceanDepthRatio == slope);
 
-    constexpr float level = 27.f;
+    const float level = 27.f;
     const float bed = level - depth;
     const float3 rising(0.f, 0.125f, 0.f);
     float3 flow = rising;
@@ -1610,8 +1618,9 @@ TEST(Ocean_ShallowWaterCalmsAndSteepensTheWaves)
     ExpectClosed(evaluated, surface, cut, shared, mixed,
                  [&](const gpu::OceanVertexJob& job, u32 v, float3 p, float3 n)
                  {
-                     const float x = job.originX + float(v % 9) * surface.Spacing(job.level);
-                     const float z = job.originZ + float(v / 9) * surface.Spacing(job.level);
+                     const u32 column = v % 9, row = v / 9;
+                     const float x = job.originX + float(column) * surface.Spacing(job.level);
+                     const float z = job.originZ + float(row) * surface.Spacing(job.level);
                      EXPECT(std::isfinite(p.y) && n.y > 0.0f);
                      moved = std::max(moved, length(p - float3(x, 0.0f, z)));
                      if (bed(x) < -0.30f && std::abs(x) < half0 && std::abs(z) < half0)
@@ -1692,7 +1701,7 @@ std::string SeaPassBlock(const std::string& graph, std::string_view name)
 // The open sea (the `ocean` scene), its cascades small.
 renderer::SceneDesc SmallSea()
 {
-    renderer::SceneDesc desc = *renderer::MakeBuiltinScene("ocean");
+    renderer::SceneDesc desc = *scenes::MakeBuiltinScene("ocean");
     desc.sea.cascades.resolution = 32;
     return desc;
 }
@@ -1700,7 +1709,7 @@ renderer::SceneDesc SmallSea()
 // The terrain's validation patch with a sea over its lower half: a seabed for the depth map.
 renderer::SceneDesc SeaOverThePatch()
 {
-    renderer::SceneDesc desc = *renderer::MakeBuiltinScene("terrain_patch");
+    renderer::SceneDesc desc = *scenes::MakeBuiltinScene("terrain_patch");
     const renderer::Terrain& terrain = *desc.terrain;
     const float3 middle(terrain.GetDesc().originX + 0.5f * terrain.Size(), 0.0f,
                         terrain.GetDesc().originZ + 0.5f * terrain.Size());
@@ -2062,7 +2071,7 @@ TEST(Ocean_WakeSeparatesWaveLengths)
 TEST(Ocean_WakeTravelsAndDecays)
 {
     // Use the actual kernel's integrator at its largest allowed time step.
-    constexpr int n = 41;
+    const int n = 41;
     std::vector<float4> a(n * n), b(n * n);
     std::vector<float2> rows(n * n);
     std::vector<float> pressure(n * n);
@@ -2076,7 +2085,7 @@ TEST(Ocean_WakeTravelsAndDecays)
     for (int step = 0; step < 320; ++step)
     {
         // Match the two group-memory passes with zero outside the patch.
-        constexpr int radius = int(gpu::kWakeRadius);
+        const int radius = int(gpu::kWakeRadius);
         for (int y = 0; y < n; ++y)
             for (int x = 0; x < n; ++x)
             {
@@ -2138,7 +2147,7 @@ TEST(Ocean_WakeTracksContactsAndSleepsOnNull)
         bakes += SeaHasPass(result.graphText, "Ocean.WakeBake") ? 1 : 0;
         return SeaHasPass(result.graphText, "Ocean.Wake");
     };
-    constexpr float tick = 1.f / 60.f;
+    const float tick = 1.f / 60.f;
     EXPECT(!frame(0, tick));
     EXPECT(!frame(0, tick));
     EXPECT(bakes == 0);
@@ -2243,7 +2252,7 @@ TEST(Ocean_CoastParametersMoveWithTheSceneAndDefaultToDisabled)
     EXPECT(coast::CoastOffshore(none, 500.f, -320.f, 1.f) == 0.f);
     const auto model = CoastFixture();
     auto moved = model;
-    constexpr float dx = 2048.f, dz = -4096.f;
+    const float dx = 2048.f, dz = -4096.f;
     moved.shoreX += dx;
     moved.shoreZ += dz;
     moved.waveOriginX += dx;
@@ -2272,7 +2281,7 @@ TEST(Ocean_CoastParametersRebaseBeforeNarrowingCoordinates)
 {
     const auto model = CoastFixture();
     auto placed = model;
-    constexpr float dx = 4096.f, dz = -8192.f;
+    const float dx = 4096.f, dz = -8192.f;
     for (float* x : {&placed.shoreX, &placed.waveOriginX, &placed.offshoreStart, &placed.shelterAlongStart,
                      &placed.exposureStartX, &placed.crossingStart, &placed.strikeX, &placed.spoutX})
         *x += dx;
@@ -2280,7 +2289,7 @@ TEST(Ocean_CoastParametersRebaseBeforeNarrowingCoordinates)
                      &placed.strikeZ, &placed.spoutZ})
         *z += dz;
     const auto local = coast::CoastParametersRelativeTo(placed, dx, 0., dz);
-    EXPECT(std::memcmp(&local, &model, sizeof(model)) == 0);
+    EXPECT(SameBits(local, model));
     const auto lowered = coast::CoastParametersRelativeTo(model, 0., 16., 0.);
     EXPECT(std::abs(lowered.seaLevel + 16.f - model.seaLevel) < 1e-6f);
     EXPECT(lowered.meterY == model.meterY - 16.f);
@@ -2330,9 +2339,9 @@ TEST(Ocean_CoastParametersValidateAndRemainOptionalOnNull)
             EXPECT(SeaHasPass(r.graphText, "PathTracer.CoastComposite") == enabled);
         }
     }
-    for (const char* name : {"ocean", "ocean_vista", "coast", "coast_cliff", "coast_vista"})
+    for (const char* name : {"ocean", "coast"})
     {
-        const auto builtin = renderer::MakeBuiltinScene(name);
+        const auto builtin = scenes::MakeBuiltinScene(name);
         EXPECT(builtin.has_value() && builtin->coast.enabled == 0.f);
     }
 }

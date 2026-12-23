@@ -252,10 +252,14 @@ ClusterScene::ClusterScene(rhi::Device& device, const SceneDesc& desc, const Clu
         {
             mReader.reset(); // the Null backend's reads nothing: tests ask for it
         }
-        else if (mReader && (mReaderFile = mReader->OpenFile(mGeometry->cachePath, &problem)) == ~0u)
+        else if (mReader)
         {
-            AIR_LOG(Warning, "Clusters", "{}; tasks read the groups", problem);
-            mReader.reset();
+            mReaderFile = mReader->OpenFile(mGeometry->cachePath, &problem);
+            if (mReaderFile == ~0u)
+            {
+                AIR_LOG(Warning, "Clusters", "{}; tasks read the groups", problem);
+                mReader.reset();
+            }
         }
         if (mReader)
         {
@@ -2085,8 +2089,9 @@ void ClusterScene::AddFramePasses(FrameContext& context, const std::filesystem::
             waiting.push_back(g); // a later frame
             continue;
         }
-        if (!MakeRoom(0, r.clasBytes, 0, frame) ||
-            (r.clasOffset = mClasAllocator.Allocate(r.clasBytes, rhi::kClasAlignment)) == kNoOffset)
+        r.clasOffset =
+            MakeRoom(0, r.clasBytes, 0, frame) ? mClasAllocator.Allocate(r.clasBytes, rhi::kClasAlignment) : kNoOffset;
+        if (r.clasOffset == kNoOffset)
         {
             ReleaseLoad(g); // no room: it streams in again when needed
             continue;
@@ -2750,7 +2755,7 @@ void ClusterScene::AddFramePasses(FrameContext& context, const std::filesystem::
     gpu::ClusterTraversalConstants cutView = view;
     cutView.frame = 0;
     const bool keepBuild = mBuilt && mRecordCount == 0 && !sceneInstances.IsValid() && !buildCoarse && !buildShared &&
-                           !mSettings.validate && std::memcmp(&cutView, &mBuiltView, sizeof(cutView)) == 0 &&
+                           !mSettings.validate && SameBits(cutView, mBuiltView) &&
                            dynamic.detailVersion == mBuiltDetailVersion;
     mStats.builtThisFrame = !keepBuild;
     mStats.tlasRefit = false;

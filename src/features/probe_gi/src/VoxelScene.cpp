@@ -18,6 +18,7 @@ namespace
 {
 
 constexpr int kResolution = int(gpu::kVoxelResolution);
+constexpr int kHalfResolution = kResolution / 2;
 // A cascade follows the camera closely: 24 voxels of slack left a camera moving ahead with 40 of the finest
 // cascade's voxels before it instead of 64, its probes' rays went on in the coarser (darker) cascade sooner, and
 // the frame was 3% darker than a still camera's there (sponza moving 3.6 cm a frame; the cost of the twice as
@@ -41,18 +42,18 @@ constexpr u32 kMaxWorkCapacity = 1u << 25;
 
 enum Resource : u32
 {
-    kSdf,
-    kBricks,
-    kVoxelIndex,
-    kVoxels,
-    kCounters,
-    kFreeSlots,
-    kCacheRadiance,
-    kCacheDistance,
-    kCacheIrradiance,
-    kFresh,
-    kGeometry,
-    kOccupancy,
+    Sdf,
+    Bricks,
+    VoxelIndex,
+    Voxels,
+    Counters,
+    FreeSlots,
+    CacheRadiance,
+    CacheDistance,
+    CacheIrradiance,
+    Fresh,
+    Geometry,
+    Occupancy,
 };
 
 u64 Hash(u64 h, const void* data, size_t size)
@@ -356,8 +357,8 @@ void VoxelScene::CreatePool(Cascade& c, u32 capacity)
                                         .stride = sizeof(u32),
                                         .usage = rhi::BufferUsage::UnorderedAccess | rhi::BufferUsage::ShaderResource,
                                         .debugName = "ProbeGi.FreeSlots"});
-    c.access[kVoxels] = Access::None;
-    c.access[kFreeSlots] = Access::None;
+    c.access[Resource::Voxels] = Access::None;
+    c.access[Resource::FreeSlots] = Access::None;
     c.checkFrom = ~0ull;
 }
 
@@ -452,7 +453,7 @@ std::vector<std::array<u32, gpu::kCounterBytes / 4>> VoxelScene::ReadCounters() 
         std::array<u32, gpu::kCounterBytes / 4> values{};
         if (c.built)
         {
-            const std::vector<u8> bytes = renderer::ReadbackBuffer(mDevice, c.counters, c.access[kCounters]);
+            const std::vector<u8> bytes = renderer::ReadbackBuffer(mDevice, c.counters, c.access[Resource::Counters]);
             if (bytes.size() >= sizeof(values))
             {
                 std::memcpy(values.data(), bytes.data(), sizeof(values));
@@ -477,7 +478,8 @@ void VoxelScene::UpdateSceneData(const renderer::GpuScene& scene)
     }
     // What the voxels hold: the instances (their meshes and places), the materials and the texture sets.
     u64 key = 0xcbf29ce484222325ull;
-    key = Hash(key, &desc, sizeof(desc));
+    const auto address = reinterpret_cast<std::uintptr_t>(desc); // another description is another scene
+    key = Hash(key, &address, sizeof(address));
     for (const renderer::Instance& instance : desc->instances)
     {
         // Keep the instance order in the key (voxel ranges index the scene), but a figure moving must
@@ -687,8 +689,8 @@ void VoxelScene::BeginFrame(const renderer::GpuScene& scene, const renderer::Cam
         for (int a = 0; a < 3; ++a)
         {
             const float v = position[a] / c.voxelSize;
-            desired[a] = FloorDiv(v - float(kResolution / 2), kCascadeSnap);
-            far = far || std::abs(v - float(c.builtOrigin[a] + kResolution / 2)) > float(kCascadeSlack);
+            desired[a] = FloorDiv(v - float(kHalfResolution), kCascadeSnap);
+            far = far || std::abs(v - float(c.builtOrigin[a] + kHalfResolution)) > float(kCascadeSlack);
         }
         if (!c.built || far)
         {
@@ -1429,20 +1431,20 @@ void VoxelScene::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
             c.access[r] = Access::SRVCompute;
             return ref;
         };
-        mImported.sdf.push_back(importTexture(c.sdf, kSdf));
-        mImported.bricks.push_back(importTexture(c.bricks, kBricks));
-        mImported.voxelIndex.push_back(importTexture(c.voxelIndex, kVoxelIndex));
-        mImported.voxels.push_back(importBuffer(c.voxels, kVoxels));
-        mImported.counters.push_back(importBuffer(c.counters, kCounters));
-        mImported.freeSlots.push_back(importBuffer(c.freeSlots, kFreeSlots));
-        mImported.cacheRadiance.push_back(importTexture(c.cacheRadiance, kCacheRadiance));
-        mImported.cacheDistance.push_back(importTexture(c.cacheDistance, kCacheDistance));
-        mImported.cacheIrradiance.push_back(importBuffer(c.cacheIrradiance, kCacheIrradiance));
-        mImported.fresh.push_back(importBuffer(c.fresh, kFresh));
+        mImported.sdf.push_back(importTexture(c.sdf, Resource::Sdf));
+        mImported.bricks.push_back(importTexture(c.bricks, Resource::Bricks));
+        mImported.voxelIndex.push_back(importTexture(c.voxelIndex, Resource::VoxelIndex));
+        mImported.voxels.push_back(importBuffer(c.voxels, Resource::Voxels));
+        mImported.counters.push_back(importBuffer(c.counters, Resource::Counters));
+        mImported.freeSlots.push_back(importBuffer(c.freeSlots, Resource::FreeSlots));
+        mImported.cacheRadiance.push_back(importTexture(c.cacheRadiance, Resource::CacheRadiance));
+        mImported.cacheDistance.push_back(importTexture(c.cacheDistance, Resource::CacheDistance));
+        mImported.cacheIrradiance.push_back(importBuffer(c.cacheIrradiance, Resource::CacheIrradiance));
+        mImported.fresh.push_back(importBuffer(c.fresh, Resource::Fresh));
         if (depth)
         {
-            mGeometry.push_back(importTexture(c.geometry, kGeometry));
-            mOccupancy.push_back(importTexture(c.occupancy, kOccupancy));
+            mGeometry.push_back(importTexture(c.geometry, Resource::Geometry));
+            mOccupancy.push_back(importTexture(c.occupancy, Resource::Occupancy));
         }
     }
 

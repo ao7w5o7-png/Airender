@@ -236,7 +236,6 @@ public:
                                std::function<void(std::vector<std::string>&)>& atSubmit);
     void BuildPartitionedTlas(AccelStructHandle tlas, BufferSpan ops, BufferSpan opCount, BufferHandle scratch,
                               bool initial) override;
-    void ConvertMatrices(std::span<const MatrixConversion> conversions) override;
     void BeginRenderPass(TextureHandle target, const float* clearColor) override;
     void EndRenderPass() override
     {
@@ -335,8 +334,7 @@ public:
     explicit NullDevice(const DeviceDesc& desc) : mDesc(desc), mAllocator(mHeapProvider)
     {
         mHeapProvider.budget = [this] { return GetVideoMemoryBudget(); };
-        mCaps.rayTracing = true;    // pretend, so ray tracing code paths can be exercised headless
-        mCaps.linearAlgebra = true; // likewise for the matrix conversions of neural network passes
+        mCaps.rayTracing = true; // pretend, so ray tracing code paths can be exercised headless
         mCaps.clusteredGeometry = desc.clusteredGeometry; // and the cluster operations' arguments and states
         mCaps.opacityMicromaps = desc.opacityMicromaps;   // and the micromaps' inputs and links
         mCaps.meshShaders = desc.meshShaders;             // and raster passes of mesh pipelines
@@ -878,10 +876,6 @@ public:
                 }
                 mAccelStructs.Free(handle);
             });
-    }
-    u64 GetMatrixSize(u32 rows, u32 columns, MatrixType type, MatrixLayout layout, u32 stride) override
-    {
-        return PackedMatrixSize(rows, columns, type, layout, stride);
     }
     // Sizes of the order a driver reports (64 bytes per triangle, a little per cluster).
     ClusterOpSizes GetClusterOperationSizes(const ClusterOpLimits& l) override
@@ -2449,19 +2443,6 @@ void NullCommandList::ExecuteClusterOperations(std::span<const ClusterOperation>
             AIR_LOG(Error, "NullRHI", "{}", message);
             Record(message);
         }
-    }
-}
-
-void NullCommandList::ConvertMatrices(std::span<const MatrixConversion> conversions)
-{
-    for (const MatrixConversion& c : conversions)
-    {
-        AIR_CHECK(mDevice.IsValid(c.src) && mDevice.IsValid(c.dst), "ConvertMatrices: invalid buffer");
-        AIR_CHECK(c.srcOffset % 128 == 0 && c.dstOffset % 128 == 0,
-                  "ConvertMatrices: offsets must be 128-byte aligned");
-        Record(std::format("ConvertMatrix {}x{} {}+{} {} <- {}+{} {}", c.rows, c.columns, mDevice.Describe(c.dst),
-                           c.dstOffset, ToString(c.dstLayout), mDevice.Describe(c.src), c.srcOffset,
-                           ToString(c.srcLayout)));
     }
 }
 

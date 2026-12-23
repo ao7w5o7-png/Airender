@@ -10,6 +10,8 @@
 #include "air/renderer/ClusterGeometry.h"
 #include "air/renderer/Dynamics.h"
 #include "air/renderer/World.h"
+#include "air/scenes/PropWorld.h"
+#include "air/scenes/Scenes.h"
 
 #include <algorithm>
 #include <cmath>
@@ -78,7 +80,7 @@ private:
 // metres, `perCell` boxes each; `capacity` slots (0: the bound).
 renderer::SceneDesc BoxWorld(double cellSize, float load0, float load1, u32 perCell, u32 capacity = 0)
 {
-    renderer::SceneDesc desc = renderer::MakeCornellBox();
+    renderer::SceneDesc desc = scenes::MakeCornellBox();
     const BoxMesh small = MakeBox(0.05f);
     const BoxMesh large = MakeBox(0.1f);
     desc.clusterGeometry = renderer::BuildClusterGeometry(
@@ -150,7 +152,7 @@ BoxMesh MakeSphere(float radius, u32 levels)
 renderer::SceneDesc SphereWorld(float hlodError, const std::filesystem::path& cache, float dropPixels = 1.0f,
                                 u32 perCell = 6)
 {
-    renderer::SceneDesc desc = renderer::MakeCornellBox();
+    renderer::SceneDesc desc = scenes::MakeCornellBox();
     const BoxMesh box = MakeBox(0.05f);
     const BoxMesh sphere = MakeSphere(1.0f, 5);
     auto geometry = renderer::BuildClusterGeometry(
@@ -390,9 +392,9 @@ TEST(World_ValidateNamesTheProblem)
 // World_HlodsMergeTheCellsCoarseLevels on a world of spheres, Scene_BuiltinScenesValidateAndRender on the prop world.)
 TEST(World_PropWorldIsTheSameEveryTime)
 {
-    const renderer::PropWorldOptions options{.sizeKm = 2.0f, .detail = 0.2f, .hlod = false};
-    const renderer::SceneDesc a = renderer::MakePropWorld(options);
-    const renderer::SceneDesc b = renderer::MakePropWorld(options);
+    const scenes::PropWorldOptions options{.sizeKm = 2.0f, .detail = 0.2f, .hlod = false};
+    const renderer::SceneDesc a = scenes::MakePropWorld(options);
+    const renderer::SceneDesc b = scenes::MakePropWorld(options);
     EXPECT(renderer::Validate(a).empty());
     EXPECT(a.world && renderer::ValidateWorld(*a.world, a).empty());
     EXPECT(a.clusterGeometry->meshes.size() == b.clusterGeometry->meshes.size());
@@ -420,8 +422,7 @@ TEST(World_PropWorldIsTheSameEveryTime)
             EXPECT(first.size() == second.size() && first.size() <= world.levels[level].maxInstancesPerCell);
             for (size_t i = 0; i < std::min(first.size(), second.size()); ++i)
             {
-                EXPECT(first[i].mesh == second[i].mesh &&
-                       std::memcmp(first[i].transform, second[i].transform, sizeof(first[i].transform)) == 0);
+                EXPECT(first[i].mesh == second[i].mesh && SameBits(first[i].transform, second[i].transform));
                 EXPECT(first[i].mesh < world.materialBase.size());
             }
             instances += u32(first.size());
@@ -429,7 +430,7 @@ TEST(World_PropWorldIsTheSameEveryTime)
     }
     EXPECT(instances > 100);
     // The camera stands in a village: houses within 60 m of it.
-    renderer::SceneDesc flat = renderer::MakePropWorld(options);
+    renderer::SceneDesc flat = scenes::MakePropWorld(options);
     renderer::FlattenWorld(flat, camera);
     EXPECT(!flat.world && renderer::Validate(flat).empty());
     EXPECT(flat.clusterInstances.size() == instances);

@@ -26,8 +26,9 @@ bool Check(rhi::Device& device, const std::filesystem::path& root)
             const u32 groups = trial == 0 ? gpu::kParticleEmitters : 1u;
             for (u32 i = 0; i < groups; ++i)
             {
-                const float x = trial == 0 ? float(16 * (i % 16) + 8) : 192.f;
-                const float y = trial == 0 ? float(8 * (i / 16) + 4) : 64.f;
+                const u32 column = i % 16, row = i / 16;
+                const float x = trial == 0 ? float(16 * column + 8) : 192.f;
+                const float y = trial == 0 ? float(8 * row + 4) : 64.f;
                 gpu::ParticleEmitter e{};
                 e.origin = camera.position + camera.Forward() * (trial == 2 ? -2.f : 2.f) +
                            camera.Right() * ((x - 128.f) * 2.f / focal) + camera.Up() * ((64.f - y) * 2.f / focal);
@@ -126,8 +127,9 @@ bool Check(rhi::Device& device, const std::filesystem::path& root)
         for (u32 y = 0; y < kHeight; ++y)
             for (u32 x = 0; x < kWidth; ++x)
             {
-                const float dx = float(x) - (trial == 0 ? float(16 * (x / 16) + 8) : 192.f);
-                const float dy = float(y) - (trial == 0 ? float(8 * (y / 8) + 4) : 64.f);
+                const u32 column = x / 16, row = y / 8;
+                const float dx = float(x) - (trial == 0 ? float(16 * column + 8) : 192.f);
+                const float dy = float(y) - (trial == 0 ? float(8 * row + 4) : 64.f);
                 const float r2 = trial == 0 ? 1.6f * 1.6f : 64.f * 64.f;
                 const float filtered = std::min(64.f * 64.f, r2 + 1.1f);
                 const float w = std::max(0.f, 1.f - (dx * dx + dy * dy) / filtered);

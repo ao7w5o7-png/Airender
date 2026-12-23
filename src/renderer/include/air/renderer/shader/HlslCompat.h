@@ -161,10 +161,6 @@ inline float frac(float v)
 {
     return v - std::floor(v);
 }
-inline bool isfinite(float v)
-{
-    return std::isfinite(v);
-}
 using std::abs;
 using std::acos;
 using std::asin;
@@ -173,6 +169,7 @@ using std::ceil;
 using std::cos;
 using std::exp;
 using std::floor;
+using std::isfinite;
 using std::log;
 using std::log2;
 using std::max;

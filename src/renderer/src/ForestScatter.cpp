@@ -1,4 +1,5 @@
 #include "air/renderer/ForestScatter.h"
+#include "air/core/Assert.h"
 
 #include "air/core/Json.h"
 #include "air/core/Log.h"

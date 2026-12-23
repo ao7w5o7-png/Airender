@@ -5,8 +5,10 @@
 
 #include "air/renderer/SceneFiles.h"
 
+// NOLINTBEGIN(readability-identifier-naming): the library's own names
 struct cgltf_data;
 struct cgltf_mesh;
+// NOLINTEND(readability-identifier-naming)
 
 namespace air::renderer::detail
 {

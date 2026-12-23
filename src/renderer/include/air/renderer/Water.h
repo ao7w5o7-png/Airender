@@ -12,10 +12,9 @@
 // blue travels tens of metres. Henyey-Greenstein's g matches the scattering's backscattered share (Mobley 1994):
 // particles scatter strongly forwards (g about 0.92), molecules evenly.
 
-#include "air/renderer/Scene.h"
+#include "air/renderer/SceneDesc.h"
 
 #include <string>
-#include <string_view>
 
 namespace air::renderer
 {
@@ -36,8 +35,6 @@ enum class WaterKind
 };
 
 WaterMedium MakeWaterMedium(WaterKind kind);
-// The kinds by name (clear, sea, coastal, murky); false: none of them.
-bool WaterKindFromName(std::string_view name, WaterKind& kind);
 
 // The colour the kernels without water draw a water surface with (Material::baseColor): what a deep body of this water
 // sends back up through its surface of light arriving evenly from above. The deep water's reflectance below the

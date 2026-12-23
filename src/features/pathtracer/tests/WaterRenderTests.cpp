@@ -9,6 +9,7 @@
 #include "air/features/pathtracer/ReferenceRenderer.h"
 #include "air/renderer/Ocean.h"
 #include "air/renderer/Water.h"
+#include "air/scenes/Scenes.h"
 
 #include <algorithm>
 #include <cmath>
@@ -260,7 +261,7 @@ TEST(WaterRender_SnellsWindowFromBelow)
 TEST(WaterRender_WhiteFurnaceAboveAndBelow)
 {
     TaskSystem tasks(4);
-    renderer::SceneDesc scene = renderer::MakeFurnaceScene();
+    renderer::SceneDesc scene = scenes::MakeFurnaceScene();
     scene.meshes = {renderer::MakeSphere("Ball", 0.6f, 48)};
     scene.materials = {
         renderer::MakeWaterMaterial("Water", renderer::MakeWaterMedium(renderer::WaterKind::Murky), 0.1f, 0.3f)};
@@ -401,7 +402,9 @@ TEST(WaterRender_HybridSunLeavesWaterPixelsToThePaths)
         {
             for (u32 x = 0; x < a.width; ++x)
             {
-                differ += std::memcmp(a.At(x, y), b.At(x, y), 3 * sizeof(float)) != 0 ? 1u : 0u;
+                const float* left = a.At(x, y);
+                const float* right = b.At(x, y);
+                differ += std::equal(left, left + 3, right, air::SameBits<float>) ? 0u : 1u;
             }
         }
         if (differ != 0u)
@@ -470,12 +473,6 @@ TEST(WaterRender_ScenesRunTheirKernels)
     EXPECT(h.runner->SetParameter("pathtracer.debugView", "0"));
     EXPECT(h.runner->SetParameter("pathtracer.waterShadows", "0"));
     EXPECT(h.Frame().validationErrors.empty());
-    // The radiance cache does not model water: off while there is some.
-    EXPECT(h.runner->SetParameter("pathtracer.nrc", "1"));
-    const renderer::FrameResult cache = h.Frame();
-    EXPECT(cache.validationErrors.empty());
-    EXPECT(airtest::CountLines(cache.commands, "BeginEvent 'NRC.") == 0);
-    EXPECT(h.runner->SetParameter("pathtracer.nrc", "0"));
     // water=0: the plain kernels draw it as still water, and nothing looks for the camera's water.
     EXPECT(h.runner->SetParameter("pathtracer.water", "0"));
     const renderer::FrameResult still = h.Frame();
@@ -517,7 +514,7 @@ TEST(WaterRender_ScenesRunTheirKernels)
 TEST(WaterRender_MirrorSeaAfterTemporalFiltering)
 {
     airtest::Headless h({"pathtracer", "taa"});
-    renderer::SceneDesc scene = renderer::MakeCornellBox();
+    renderer::SceneDesc scene = scenes::MakeCornellBox();
     renderer::OceanDesc sea;
     sea.cascades.resolution = 32;
     renderer::AddSea(scene, sea);
@@ -575,7 +572,7 @@ TEST(WaterRender_MirrorSeaAfterTemporalFiltering)
     check(true);
 
     h.device->WaitIdle();
-    h.scene = std::make_unique<renderer::Scene>(*h.device, renderer::MakeCornellBox());
+    h.scene = std::make_unique<renderer::Scene>(*h.device, scenes::MakeCornellBox());
     h.camera = h.scene->Desc().camera;
     check(false);
 }

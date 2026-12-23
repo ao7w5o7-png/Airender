@@ -6,8 +6,8 @@
 
 #include "TestFramework.h"
 
+#include "air/renderer/ClusterSettings.h"
 #include "air/renderer/Dynamics.h"
-#include "air/renderer/Scene.h"
 #include "air/renderer/Transfer.h"
 #include "air/renderer/shader/ClusterShared.h"
 

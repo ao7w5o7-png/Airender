@@ -7,7 +7,6 @@
 //                       buffer, plus first-hit guide textures for denoisers
 //   PathTracer.ReSTIR*  Compute, with restir.di / restir.gi: the direct / indirect light at the
 //                       first surface by ReSTIR DI / GI (src/ReSTIR.h), added to the accumulation
-//   NRC.*               Compute, with nrc: the neural radiance cache's training (src/RadianceCache.h)
 //   VolumeMarch.*       Compute, with volumeMarch: the volumes ray marched over the surfaces
 //                       (src/VolumeMarcher.h)
 //   PathTracer.Resolve  Compute: average * exposure (or a debug view) into the frame output
@@ -18,8 +17,8 @@
 #include "air/features/pathtracer/HybridIndirectSettings.h"
 #include "air/features/pathtracer/VirtualShadows.h"
 #include "air/rdg/RenderGraph.h"
+#include "air/renderer/GpuScene.h"
 #include "air/renderer/RenderFeature.h"
-#include "air/renderer/Scene.h"
 #include "air/renderer/ShaderLoader.h"
 #include "air/rhi/RHIDevice.h"
 
@@ -58,31 +57,6 @@ struct ReSTIRSettings
     bool unbiased = true;
 
     bool operator==(const ReSTIRSettings&) const = default;
-};
-
-// Neural radiance cache (docs/architecture.md §8.11; Mueller et al. 2021): paths end where their
-// footprint has spread enough, usually at the first diffuse bounce, and take the light reflected
-// there from a small network trained every frame on a few longer paths. Far less noise and fewer
-// rays per pixel than following the path, at some bias; it replaces ReSTIR GI while on.
-inline constexpr u32 kNrcOff = 0;
-inline constexpr u32 kNrcRealTime = 1; // only with accumulate=false
-inline constexpr u32 kNrcAlways = 2;   // also when accumulating (e.g. to measure its bias)
-
-struct RadianceCacheSettings
-{
-    u32 mode = kNrcOff;
-    // A path ends where its footprint's spread exceeds this times the primary vertex's (paper: 0.01).
-    float spread = 0.01f;
-    u32 trainingPaths = 1u << 15; // per frame, one per tile of pixels
-    u32 steps = 4;                // optimizer steps per frame, over the training paths
-    float learningRate = 1e-2f;
-    u32 unbiasedPeriod = 16; // 1 in this many training paths is never ended by the cache
-    u32 tableLog2 = 16;      // hash grid entries per level, log2 (a change starts a new network)
-    // On the GPU's matrix units (Shader Model 6.10 linear algebra) where the device has them; off:
-    // the float32 kernels everywhere.
-    bool linearAlgebra = true;
-
-    bool operator==(const RadianceCacheSettings&) const = default;
 };
 
 // Real-time volumes (docs/architecture.md §8.13): the scene's volumes ray marched over the surfaces
@@ -178,7 +152,6 @@ struct FogSettings
 
 // Clear coats (docs/architecture.md §8.17): how coated materials evaluate the light their coat lets in
 // and out again.
-inline constexpr u32 kCoatModelNeural = 0;      // an MLP trained for the scene's coated materials
 inline constexpr u32 kCoatModelRandomWalk = 1;  // the reference: a random walk per evaluation (noisy)
 inline constexpr u32 kCoatModelApproximate = 2; // one bounce through a smooth coat, analytic
 
@@ -297,7 +270,7 @@ struct PathTracerSettings
     // The camera's first surface reads its textures filtered over the pixel's footprint, the normal map's spread
     // within it as roughness (kFlagTextureFilter); kReSTIR* values. Accumulating, the samples filter them.
     u32 textureFilter = kReSTIRRealTime;
-    float regularizeShare = 0.25f; // 0.5 lost 6% of the light on harbor's water, 0.25 none measurable
+    float regularizeShare = 0.25f; // 0.5 lost 6% of a calm water's light, 0.25 none measurable
     bool transparencyGuides = false;
     // Set by the feature from what other features consume (not parameters): another feature adds the
     // first surface's indirect light (slots::kExternalGi), so paths end at the first surface's BSDF sample
@@ -344,7 +317,6 @@ struct PathTracerSettings
     // before its light is given up. A bright medium (albedo near 1) needs hundreds.
     u32 volumeEvents = 256;
     ReSTIRSettings restir;
-    RadianceCacheSettings nrc;
     HybridIndirectSettings hybridIndirect; // the hybrid's GI and reflections (HybridIndirectSettings.h)
     VolumeMarchSettings volumeMarch;
     CloudMarchSettings cloudMarch;
@@ -360,10 +332,10 @@ struct PathTracerSettings
     // DXR 1.2 shader execution reordering when the device actually reorders. Off by default: with
     // this kernel's cheap shading the reorder costs more than it saves (docs/architecture.md §8.2).
     bool shaderExecutionReordering = false;
-    u32 coatModel = kCoatModelNeural;
+    u32 coatModel = kCoatModelApproximate;
     // Subsurface scattering (docs/architecture.md §8.20): how the light beneath a subsurface material
-    // finds where it leaves (Subsurface.hlsli kSubsurface*: 0 the neural profile, 1 the random walk,
-    // 2 Burley's profile). The walk is exact for any shape and cost about as much as the profiles.
+    // finds where it leaves (Subsurface.hlsli kSubsurface*: 1 the random walk, 2 Burley's
+    // profile). The walk is exact for any shape and cost about as much as the profile.
     u32 subsurfaceModel = 1;
     // Water (docs/architecture.md §8.37): the camera's water surface seen from the air leaves its reflection to a
     // second path and the first goes across it (kFlagWaterSplit; kReSTIR* values: off, when not accumulating, always),
@@ -384,10 +356,10 @@ struct PathTracerSettings
     // waterRoulette: in real time, after a scattering event in water a path goes on with probability min(1, this times
     // its throughput's largest component): unbiased, lower ends deep water's long walks sooner but is noisier
     // (accumulating and with the camera under water: 4). 1 rather than 4 took 0.32 ms off coast's frame in mode B
-    // and 1.4 ms off coast_vista's, and its frames under DLSS flickered within 6% as much. waterBody (metres, real
-    // time; 0: off; accumulating: off): where the camera's ray meets water farther than this, the light the water sends
-    // back up is the body's term instead of the paths through it, the sea's biased term (coast's sea beyond 25 m 0.5 -
-    // 1.3% darker by rows, for 0.82 ms less; docs/architecture.md §8.37).
+    // and 1.4 ms off a view from 250 m above it, whose frames under DLSS flickered within 6% as much. waterBody
+    // (metres, real time; 0: off; accumulating: off): where the camera's ray meets water farther than this, the light
+    // the water sends back up is the body's term instead of the paths through it, the sea's biased term (coast's sea
+    // beyond 25 m 0.5 - 1.3% darker by rows, for 0.82 ms less; docs/architecture.md §8.37).
     float waterRoulette = 1.0f;
     float waterBody = 25.0f;
     // In real time, reflect the camera's ray about the wave normal on split water surfaces. Foam stays diffuse.
@@ -413,7 +385,6 @@ struct PathTracerSettings
 };
 
 class ReSTIR;
-class RadianceCache;
 class TracedIndirect;
 class VolumeMarcher;
 class WaterRefract;
@@ -449,12 +420,6 @@ public:
     // Unlike ResetAccumulation(), this selects the random seed and real-time jitter sequence.
     void ResetSampling(u32 firstFrameIndex = 0);
     u32 GetNextSamplingFrameIndex() const { return mSamplingFrameIndex; }
-    // Where the neural coat trains (TrainNeuralCoat) when a scene's coated materials change; null: on
-    // the frame thread alone.
-    void SetTaskSystem(TaskSystem* tasks) { mTasks = tasks; }
-    // The neural coat of the scene's coated materials: its training loss (0: none), and whether it came
-    // from the cache.
-    float GetNeuralCoatLoss() const { return mNeuralCoatLoss; }
 
     // Adds this frame's passes. `output` must allow UnorderedAccess and be RGBA16F/RGBA32F.
     // Restarts accumulation by itself when the camera, scene or an image-affecting setting changed.
@@ -467,14 +432,14 @@ public:
     bool UsesShaderExecutionReordering() const
     {
         return mSettings.shaderExecutionReordering && mTracePipelineSer.IsValid() && !mUsedReSTIRGI &&
-               !mUsedNeuralKernels && !mUsedWaterKernels;
+               !mUsedLayeredKernels && !mUsedWaterKernels;
     }
     bool IsConverged() const { return mSettings.accumulate && mAccumulatedSamples >= mSettings.targetSamples; }
     // Whether the last traced frame's direct / indirect light came from ReSTIR DI / GI.
     bool UsesReSTIRDI() const { return mUsedReSTIRDI; }
     bool UsesReSTIRGI() const { return mUsedReSTIRGI; }
     // Whether the last traced frame used the kernels for coats and subsurface scattering.
-    bool UsesNeuralKernels() const { return mUsedNeuralKernels; }
+    bool UsesLayeredKernels() const { return mUsedLayeredKernels; }
     // Whether the last traced frame ran the water kernels (AIR_PT_WATER: the scene has water materials).
     bool UsesWaterKernels() const { return mUsedWaterKernels; }
     // Whether the last traced frame's first vertices in clear water were PathTracer.WaterRefract's
@@ -483,9 +448,6 @@ public:
     // Whether the last traced frame's first vertices took the sun alone (PathTracerSettings::sunAlone: an external GI,
     // nothing emitting).
     bool UsesSunAlone() const { return mUsedSunAlone; }
-    // Whether the last traced frame's paths ended in the neural radiance cache, and whether it ran
-    // on the matrix units (Shader Model 6.10 linear algebra).
-    bool UsesRadianceCache() const { return mUsedNrc; }
     // Whether the last traced frame's volumes were ray marched (not tracked), and with how many light
     // groups besides the sun.
     bool UsesVolumeMarch() const { return mUsedVolumeMarch; }
@@ -509,8 +471,6 @@ public:
     u32 GetVolumeMarchLights() const;
     // The sun's virtual shadow maps' pages (VirtualShadowStats::active: the last frame used them).
     VirtualShadowStats GetVirtualShadowStats() const;
-    bool RadianceCacheUsesLinearAlgebra() const;
-    u32 GetRadianceCacheSteps() const;
     const HybridStatus& GetHybridStatus() const { return mHybridStatus; }
     // Why this device cannot run the hybrid frame (pathtracer.hybrid: the first surface rasterized, clustered meshes,
     // terrain and the sea with mesh shaders, its direct light and the traced GI and reflections; docs/architecture.md
@@ -521,8 +481,6 @@ public:
     PathTracerSettings& MutableSettings() { return mSettings; }
 
 private:
-    // Trains (or finds) the neural coat when the scene's coated materials changed.
-    void UpdateNeuralCoat(const renderer::GpuScene& scene);
     // Moves the ripples' clock and the gusts' patches on by the scene's time step (in real time; accumulating, the
     // water holds still).
     void AdvanceRipples(float timeStep, double heading, float speed);
@@ -547,14 +505,10 @@ private:
     rhi::RayTracingPipelineDesc mTraceVolumeShadowsDesc;
     rhi::PipelineHandle mTracePipelineVolumeShadows;
     // Create the trace variants for coats and subsurface scattering on first use.
-    rhi::RayTracingPipelineDesc mTraceNeuralDesc;
-    rhi::RayTracingPipelineDesc mTraceGiNeuralDesc;
-    rhi::PipelineHandle mTracePipelineNeural;
-    rhi::PipelineHandle mTracePipelineGiNeural;
-    // PathTracerNrc.cs (paths end in the cache, linear algebra) and PathTracerNrcPortable.cs (float32),
-    // created the first time the cache runs.
-    renderer::LazyComputePipeline mTraceNrc;
-    renderer::LazyComputePipeline mTraceNrcPortable;
+    rhi::RayTracingPipelineDesc mTraceLayeredDesc;
+    rhi::RayTracingPipelineDesc mTraceGiLayeredDesc;
+    rhi::PipelineHandle mTracePipelineLayered;
+    rhi::PipelineHandle mTracePipelineGiLayered;
     // The water kernels (AIR_PT_WATER: PathTracerWater.lib, PathTracerGiWater.lib), created the first time a scene
     // has water materials, and the pass that finds the water the camera is in for them (WaterCamera.cs).
     rhi::RayTracingPipelineDesc mTraceWaterDesc;
@@ -572,21 +526,12 @@ private:
     rhi::PipelineHandle mTracePipelineGiWaterDefer;
     renderer::LazyComputePipeline mWaterBranch;
     rhi::PipelineHandle mResolvePipeline;
-    // The neural coat: its parameters (ByteAddressBuffer) for the coated materials it was trained on.
-    TaskSystem* mTasks = nullptr;
-    rhi::BufferHandle mNeuralCoat;
-    u64 mNeuralCoatKey = 0;
-    float mNeuralCoatLoss = 0.0f;
-    static constexpr u32 kNeuralCoatSettleFrames = 30; // unchanged frames before a new network trains
-    bool mNeuralCoatPending = true;
-    u32 mNeuralCoatStableFrames = 0;
     rhi::TextureHandle mAccumulation;
     rhi::Access mAccumulationAccess = rhi::Access::None;
     rhi::BufferHandle mBsdfLut;
     rhi::BufferHandle mFrameRing; // StructuredBuffer<FrameData>, framesInFlight + 1 elements
     u32 mFrameRingSize = 0;
     std::unique_ptr<ReSTIR> mReSTIR;
-    std::unique_ptr<RadianceCache> mRadianceCache;
     std::unique_ptr<TracedIndirect> mTracedIndirect;
     std::unique_ptr<WaterRefract> mWaterRefract;
     std::unique_ptr<VolumeMarcher> mVolumeMarcher;
@@ -605,11 +550,10 @@ private:
     bool mUsedMirrorSea = false;
     bool mUsedReSTIRDI = false;
     bool mUsedReSTIRGI = false;
-    bool mUsedNeuralKernels = false;
+    bool mUsedLayeredKernels = false;
     bool mUsedWaterKernels = false;
     bool mUsedWaterRefract = false;
     bool mUsedSunAlone = false;
-    bool mUsedNrc = false;
     bool mUsedHybridIndirect = false;
     const char* mHybridIndirectReason = "";
 

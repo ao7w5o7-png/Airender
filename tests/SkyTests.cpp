@@ -4,7 +4,7 @@
 
 #include "TestFramework.h"
 
-#include "air/renderer/Scene.h"
+#include "air/renderer/Camera.h"
 #include "air/renderer/Sky.h"
 #include "air/renderer/TextureSampling.h"
 #include "air/renderer/shader/SkyShared.h"

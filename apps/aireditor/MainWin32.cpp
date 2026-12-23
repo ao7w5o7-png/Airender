@@ -57,6 +57,7 @@
 #include <system_error>
 #include <vector>
 
+// NOLINTNEXTLINE(readability-identifier-naming): the library's own name
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
 namespace
@@ -262,7 +263,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
                 if (i + 1 == argc || !argv[i + 1][0] || std::wstring_view(argv[i + 1]).starts_with(L"--"))
                 {
                     AIR_LOG(Error, "Warmup", "--recipes needs a file path");
-                    LocalFree(argv);
+                    LocalFree(static_cast<HLOCAL>(argv));
                     CoUninitialize();
                     return 1;
                 }
@@ -292,7 +293,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
                 if (!warmupPart || warmupPart > warmupParts || warmupParts > 64)
                 {
                     AIR_LOG(Error, "Warmup", "--warmup-batch needs a part and total (1 <= part <= total <= 64)");
-                    LocalFree(argv);
+                    LocalFree(static_cast<HLOCAL>(argv));
                     CoUninitialize();
                     return 1;
                 }
@@ -416,7 +417,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
                 }
             }
         }
-        LocalFree(argv);
+        LocalFree(static_cast<HLOCAL>(argv));
     }
     // Profile reports open in the default browser.
     options.openFile = [](const std::filesystem::path& path)

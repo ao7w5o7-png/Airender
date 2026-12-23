@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <type_traits>
 
 namespace air
@@ -21,6 +22,13 @@ constexpr u64 AlignUp(u64 value, u64 alignment)
 constexpr bool IsPow2(u64 value)
 {
     return value != 0 && (value & (value - 1)) == 0;
+}
+
+// Whether two values hold the same bits, padding included: 0 and -0 differ, a NaN is the same as itself.
+template <typename T> bool SameBits(const T& a, const T& b)
+{
+    static_assert(std::is_trivially_copyable_v<T>);
+    return std::memcmp(static_cast<const void*>(&a), static_cast<const void*>(&b), sizeof(T)) == 0;
 }
 
 // Enables bitwise operators on an enum class used as a flag set.

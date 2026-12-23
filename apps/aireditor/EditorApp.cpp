@@ -9,6 +9,7 @@
 #include "air/renderer/SceneFiles.h"
 #include "air/renderer/ShaderLoader.h"
 #include "air/renderer/Transfer.h"
+#include "air/scenes/Scenes.h"
 
 #include <imgui.h>
 #include <imgui_internal.h> // DockBuilder
@@ -158,7 +159,7 @@ EditorApp::~EditorApp()
 bool EditorApp::LoadScene(const std::string& name)
 {
     std::string problem;
-    std::optional<renderer::SceneDesc> desc = renderer::MakeScene(name, &problem);
+    std::optional<renderer::SceneDesc> desc = scenes::MakeScene(name, &problem);
     if (!desc)
     {
         AIR_LOG(Error, "Editor", "{}", problem);
@@ -1074,7 +1075,7 @@ void EditorApp::BuildMenuBar()
     }
     if (ImGui::BeginMenu("Scene"))
     {
-        for (const std::string& name : renderer::SceneNames())
+        for (const std::string& name : scenes::SceneNames())
         {
             if (ImGui::MenuItem(name.c_str(), nullptr, name == mSceneName))
             {
@@ -1340,7 +1341,7 @@ void EditorApp::BuildScenePanel()
     }
     if (ImGui::BeginCombo("Scene", mSceneName.c_str()))
     {
-        for (const std::string& name : renderer::SceneNames())
+        for (const std::string& name : scenes::SceneNames())
         {
             if (ImGui::Selectable(name.c_str(), name == mSceneName))
             {
@@ -1409,8 +1410,8 @@ void EditorApp::BuildScenePanel()
     }
 
     ImGui::SeparatorText("Weather");
-    constexpr const char* presets[] = {"Scene default", "Clear",           "Fair weather", "Coastal breeze",
-                                       "Overcast",      "Towering clouds", "Sunset",       "Custom"};
+    const char* const presets[] = {"Scene default", "Clear",           "Fair weather", "Coastal breeze",
+                                   "Overcast",      "Towering clouds", "Sunset",       "Custom"};
     if (ImGui::BeginCombo("Weather preset", presets[int(mWeather)]))
     {
         for (int i = 0; i < int(WeatherPreset::Custom); ++i)
@@ -1422,7 +1423,7 @@ void EditorApp::BuildScenePanel()
     }
     ImGui::SetItemTooltip("Changes sunlight, haze, cloud cover and wind. Scene default restores the original sky.");
     const auto& c = mScene->Desc().clouds;
-    constexpr const char* layers[] = {"Cumulus", "Maritime cumulus", "Stratocumulus", "High cirrus only"};
+    const char* const layers[] = {"Cumulus", "Maritime cumulus", "Stratocumulus", "High cirrus only"};
     const bool highOnly = c.coverage == 0.0f && c.cirrus > 0.0f;
     const int layer = highOnly ? int(CloudLayer::Cirrus) : int(c.profile);
     if (ImGui::BeginCombo("Cloud layer", c.enabled ? layers[layer] : "Off"))
@@ -1668,39 +1669,6 @@ void EditorApp::BuildScenePanel()
         mVolumesEdit = volumes;
     }
 
-    // Whether the clear coats' network runs, and on what: it shades coated materials only.
-    {
-        u32 coated = 0;
-        for (const renderer::Material& m : mScene->Desc().materials)
-        {
-            coated += m.coat ? 1u : 0u;
-        }
-        ImGui::SeparatorText("Neural shading");
-        if (coated == 0)
-        {
-            ImGui::TextWrapped("No material wears a clear coat, so the coats' network does not run. Tick "
-                               "\"Clear coat\" on a material below, or load the scene 'coated'.");
-        }
-        else if (renderer::RenderFeature* pt = mRunner->FindFeature("pathtracer"))
-        {
-            const json::Value status = pt->GetStatus();
-            const json::Value* kernels = status.Find("neuralKernels");
-            const json::Value* loss = status.Find("neuralCoatLoss");
-            const std::string model = GetParameter("pathtracer", "coatModel");
-            ImGui::Text("%u coated material%s; coatModel %s (0 = network)", coated, coated == 1 ? "" : "s",
-                        model.c_str());
-            ImGui::Text("Network: %s, training loss %.4f", kernels && kernels->AsBool() ? "running" : "not running",
-                        loss ? loss->AsNumber() : 0.0);
-            const bool showing = GetParameter("pathtracer", "debugView") == "14";
-            if (ImGui::Button(showing ? "Show the lit image" : "Show where the network shades"))
-            {
-                SetParameter("pathtracer.debugView", showing ? "0" : "14");
-            }
-            ImGui::SetItemTooltip("Debug view 14: blue where the network shades the clear coat; green / red where\n"
-                                  "it brightens / darkens the analytic approximation it corrects.");
-        }
-    }
-
     ImGui::SeparatorText("Materials");
     const auto& materials = mScene->Desc().materials;
     for (u32 i = 0; i < materials.size(); ++i)
@@ -1722,8 +1690,7 @@ void EditorApp::BuildScenePanel()
         changed |= ImGui::Checkbox("Clear coat", &m.coat);
         ImGui::SetItemTooltip("A clear coat over the material: a rough dielectric over a layer that absorbs.\n"
                               "pathtracer.coatModel chooses how the light it lets in and out is evaluated:\n"
-                              "a small network trained for the scene's coats (retrained a moment after they\n"
-                              "change), the random walk it learns from, or an approximation.");
+                              "1 a random walk (the reference, noisy), 2 an analytic approximation (the default).");
         if (m.coat)
         {
             changed |= ImGui::SliderFloat("Coat roughness", &m.coatRoughness, 0.0f, 1.0f);
@@ -1751,7 +1718,7 @@ void EditorApp::BuildScenePanel()
             ImGui::SetItemTooltip("Subsurface scattering: how far light spreads beneath the surface per channel\n"
                                   "(0: none). The base colour stays what the material reflects in all.\n"
                                   "pathtracer.subsurfaceModel: 1 a random walk inside the mesh (exact, the\n"
-                                  "default), 0 the neural profile, 2 Burley's profile.");
+                                  "default), 2 Burley's profile.");
             if (m.subsurfaceRadius != renderer::float3(0.0f))
             {
                 changed |= ImGui::SliderFloat("Subsurface anisotropy", &m.subsurfaceAnisotropy, 0.0f, 0.9f);
@@ -2254,7 +2221,7 @@ void EditorApp::BuildDebugPanel()
     {
         // pathtracer.debugView values, in two lists: what any renderer could show of the surfaces and volumes,
         // and what only the path tracer has (its light by path, its acceleration structure, its GI's
-        // references). The neural coat's view (14) is a checkbox of the coat panel.
+        // references).
         struct ViewEntry
         {
             const char* name;
@@ -2277,7 +2244,6 @@ void EditorApp::BuildDebugPanel()
             {"Bounces", 7, "Path length / max bounces (heatmap)."},
             {"Direct light", 8, "Paths of at most one bounce: emission and direct light."},
             {"Indirect light", 9, "The rest: the global illumination (noisy; Denoiser > GI only shows it denoised)."},
-            {"Radiance cache", 10, "What the neural radiance cache predicts at the first hit."},
             {"External GI", 15, "The light an external GI (probe_gi) adds: its reference."},
             {"GI irradiance", 16,
              "That light's diffuse irradiance / pi, as if the surfaces were white (probe_gi view 2's reference).\n"

@@ -8,6 +8,7 @@
 #include "air/rdg/UploadAllocator.h"
 #include "air/renderer/Scene.h"
 #include "air/renderer/UploadQueue.h"
+#include "air/scenes/Scenes.h"
 
 #include <algorithm>
 #include <array>
@@ -458,7 +459,7 @@ TEST(UploadQueue_SceneStreamsOnTheCopyQueue)
 {
     Fixture f;
     {
-        renderer::Scene scene(*f.device, renderer::MakeCornellBox());
+        renderer::Scene scene(*f.device, scenes::MakeCornellBox());
         scene.Update();
     }
     const auto commands = f.device->TakeCapturedCommands();

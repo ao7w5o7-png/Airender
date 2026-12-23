@@ -54,9 +54,12 @@
 // cost as much again). The plants stand where they grow, and the render origin with them (Scene::CanMoveOrigin).
 
 #include "air/rdg/RenderGraph.h"
+#include "air/renderer/Forest.h"
 #include "air/renderer/ForestNear.h"
-#include "air/renderer/Scene.h"
+#include "air/renderer/GpuScene.h"
+#include "air/renderer/SceneDesc.h"
 #include "air/renderer/ShaderLoader.h"
+#include "air/renderer/UploadQueue.h"
 #include "air/renderer/Wind.h"
 
 #include <algorithm>

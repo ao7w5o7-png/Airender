@@ -39,7 +39,6 @@ add_executable(air_tests
     VdbTests.cpp
     MomentTests.cpp
     VolumeBricksTests.cpp
-    MlpTests.cpp
     TerrainTests.cpp
     OceanTests.cpp
     CoastStrandTests.cpp
@@ -50,7 +49,7 @@ add_executable(air_tests
 target_include_directories(air_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(air_tests PRIVATE AIR_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
                                              AIR_BUILD_SHADER_DIR="${AIR_SHADER_OUTPUT_DIR}")
-target_link_libraries(air_tests PRIVATE air_builtin_features)
+target_link_libraries(air_tests PRIVATE air_builtin_features air_scenes)
 air_target_defaults(air_tests)
 air_use_engine_allocator(air_tests)
 air_target_d3d12_runtime(air_tests)
@@ -58,7 +57,7 @@ add_test(NAME air_tests COMMAND air_tests)
 
 if(AIR_RHI_D3D12)
     add_executable(air_coastcheck EXCLUDE_FROM_ALL CoastGpuCheck.cpp)
-    target_link_libraries(air_coastcheck PRIVATE air_builtin_features)
+    target_link_libraries(air_coastcheck PRIVATE air_builtin_features air_scenes)
     air_target_defaults(air_coastcheck)
     air_use_engine_allocator(air_coastcheck)
     air_target_d3d12_runtime(air_coastcheck)

@@ -119,7 +119,7 @@ bool D3D12Device::CreateAccelStructStorage(D3D12AccelStruct& as, u64 size, const
     size = AlignUp(size, 256);
     if (ShouldPackAccelStruct(size))
     {
-        auto packed = AllocatePacked(kPackedAccelStruct, size, 0, name);
+        auto packed = AllocatePacked(PackedAccelStruct, size, 0, name);
         if (!packed)
         {
             AIR_LOG(Error, "D3D12", "out of video memory for {} '{}'", kind, name);
@@ -832,13 +832,15 @@ public:
     {
         // Keep the value naturally aligned and zero the padding up to the next pointer boundary.
         static_assert(alignof(T) <= alignof(void*));
-        constexpr auto tag = Type;
-        constexpr size_t valueOffset = AlignUp(sizeof(tag), alignof(T));
-        constexpr size_t size = AlignUp(valueOffset + sizeof(T), alignof(void*));
+        const auto tag = Type;
+        const size_t valueOffset = AlignUp(sizeof(tag), alignof(T));
+        // NOLINTBEGIN(bugprone-sizeof-expression): a root signature's value is its pointer
+        const size_t size = AlignUp(valueOffset + sizeof(T), alignof(void*));
         const size_t offset = mBytes.size();
         mBytes.resize(offset + size);
         std::memcpy(mBytes.data() + offset, &tag, sizeof(tag));
-        std::memcpy(mBytes.data() + offset + valueOffset, &value, sizeof(T));
+        std::memcpy(mBytes.data() + offset + valueOffset, static_cast<const void*>(&value), sizeof(T));
+        // NOLINTEND(bugprone-sizeof-expression)
     }
     D3D12_PIPELINE_STATE_STREAM_DESC Desc() { return {mBytes.size(), mBytes.data()}; }
 

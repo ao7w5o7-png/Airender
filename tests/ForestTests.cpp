@@ -15,6 +15,7 @@
 #include "air/renderer/SceneFiles.h"
 #include "air/renderer/Terrain.h"
 #include "air/renderer/shader/ForestShared.h"
+#include "air/scenes/Scenes.h"
 
 #include <algorithm>
 #include <array>
@@ -37,13 +38,6 @@ using namespace airtest;
 
 namespace
 {
-
-// Of values without padding.
-template <typename T> bool SameBits(const T& a, const T& b)
-{
-    using Words = std::array<u32, sizeof(T) / sizeof(u32)>;
-    return std::bit_cast<Words>(a) == std::bit_cast<Words>(b);
-}
 
 void SortPlants(std::vector<renderer::ForestPlant>& plants)
 {
@@ -2467,7 +2461,7 @@ TEST(Forest_WithoutPartitionedTlasDrawsTheCamerasLevels)
 // A forest on a terrain: the forest runs the terrain's passes, then builds the TLAS (the terrain's instance in it).
 TEST(Forest_OnTerrainRunsTheTerrainsPasses)
 {
-    renderer::SceneDesc desc = *renderer::MakeBuiltinScene("terrain_patch");
+    renderer::SceneDesc desc = *scenes::MakeBuiltinScene("terrain_patch");
     renderer::SceneDesc trees = ForestScene();
     const u32 meshBase = u32(desc.meshes.size());
     const u32 materialBase = u32(desc.materials.size());

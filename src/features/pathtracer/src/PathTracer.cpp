@@ -4,7 +4,6 @@
 #include "air/core/Assert.h"
 #include "air/core/Log.h"
 #include "air/features/pathtracer/Bsdf.h"
-#include "air/features/pathtracer/NeuralCoat.h"
 #include "air/renderer/Glass.h"
 #include "air/renderer/ShaderLoader.h"
 #include "air/renderer/Transfer.h"
@@ -17,7 +16,6 @@
 #include "HybridDirect.h"
 #include "PathTracerShared.h"
 #include "PrimaryRaster.h"
-#include "RadianceCache.h"
 #include "ReSTIR.h"
 #include "ReSTIRShared.h"
 #include "TracedIndirect.h"
@@ -75,7 +73,7 @@ bool SameImage(const PathTracerSettings& a, const PathTracerSettings& b)
     return a.maxBounces == b.maxBounces && a.accumulate == b.accumulate &&
            a.nextEventEstimation == b.nextEventEstimation && a.lightTreeBounces == b.lightTreeBounces &&
            a.cloudEvents == b.cloudEvents && a.volumeEvents == b.volumeEvents && a.restir == b.restir &&
-           a.nrc == b.nrc && a.volumeMarch == b.volumeMarch && cloudMarch == b.cloudMarch && a.furnace == b.furnace &&
+           a.volumeMarch == b.volumeMarch && cloudMarch == b.cloudMarch && a.furnace == b.furnace &&
            a.debugView == b.debugView && a.debugScale == b.debugScale && a.coatModel == b.coatModel &&
            a.subsurfaceModel == b.subsurfaceModel && a.denoiseDirect == b.denoiseDirect &&
            a.externalGi == b.externalGi && a.fireflyClamp == b.fireflyClamp && a.raster == b.raster &&
@@ -128,8 +126,7 @@ bool IsDisplayDebugView(u32 view)
 {
     return view != gpu::kDebugNone && view != gpu::kDebugDirect && view != gpu::kDebugIndirect &&
            view != gpu::kDebugExternalGi && view != gpu::kDebugGiIrradiance && view != gpu::kDebugGiSpecular &&
-           view != gpu::kDebugNrcCache && view != gpu::kDebugHybridDirect && view != gpu::kDebugHybridGi &&
-           view != gpu::kDebugHybridSpecular;
+           view != gpu::kDebugHybridDirect && view != gpu::kDebugHybridGi && view != gpu::kDebugHybridSpecular;
 }
 
 } // namespace
@@ -148,21 +145,19 @@ PathTracer::~PathTracer()
             mDevice.DestroyTexture(texture);
         }
     }
-    for (rhi::BufferHandle buffer : {mBsdfLut, mFrameRing, mNeuralCoat})
+    for (rhi::BufferHandle buffer : {mBsdfLut, mFrameRing})
     {
         if (buffer.IsValid())
         {
             mDevice.DestroyBuffer(buffer);
         }
     }
-    mTraceNrc.Destroy(mDevice);
-    mTraceNrcPortable.Destroy(mDevice);
     mGlassLayer.Destroy(mDevice);
     mWaterCamera.Destroy(mDevice);
     mWaterBranch.Destroy(mDevice);
     for (rhi::PipelineHandle pipeline :
          {mTracePipeline, mTracePipelineSer, mTracePipelineGi, mTracePipelineVolume, mTracePipelineVolumeShadows,
-          mTracePipelineNeural, mTracePipelineGiNeural, mTracePipelineWater, mTracePipelineGiWater,
+          mTracePipelineLayered, mTracePipelineGiLayered, mTracePipelineWater, mTracePipelineGiWater,
           mTracePipelineWaterDefer, mTracePipelineGiWaterDefer, mResolvePipeline})
     {
         if (pipeline.IsValid())
@@ -232,17 +227,18 @@ bool PathTracer::Initialize(const std::filesystem::path& shaderDir)
         AIR_LOG(Info, "PathTracer", "shader execution reordering {}",
                 mTracePipelineSer.IsValid() ? "available" : "unavailable (PathTracerSer.lib missing)");
     }
-    // The plain kernel with the neural parts (AIR_PT_NEURAL), created the first time a scene needs them.
-    mTraceNeuralDesc = trace;
-    mTraceNeuralDesc.library = renderer::LoadShader(mDevice, shaderDir, "PathTracerNeural.lib", "");
-    mTraceNeuralDesc.debugName = "PathTracer.TraceNeural";
-    // The kernel that records ReSTIR GI's candidates (AIR_PT_RESTIR_GI), and its twin with AIR_PT_NEURAL.
+    // The plain kernel with coats and subsurface scattering (AIR_PT_LAYERED), created the first time a scene needs
+    // them.
+    mTraceLayeredDesc = trace;
+    mTraceLayeredDesc.library = renderer::LoadShader(mDevice, shaderDir, "PathTracerLayered.lib", "");
+    mTraceLayeredDesc.debugName = "PathTracer.TraceLayered";
+    // The kernel that records ReSTIR GI's candidates (AIR_PT_RESTIR_GI), and its twin with AIR_PT_LAYERED.
     trace.library = renderer::LoadShader(mDevice, shaderDir, "PathTracerGi.lib", "");
     trace.debugName = "PathTracer.TraceGi";
     mTracePipelineGi = mDevice.CreateRayTracingPipeline(trace);
-    mTraceGiNeuralDesc = trace;
-    mTraceGiNeuralDesc.library = renderer::LoadShader(mDevice, shaderDir, "PathTracerGiNeural.lib", "");
-    mTraceGiNeuralDesc.debugName = "PathTracer.TraceGiNeural";
+    mTraceGiLayeredDesc = trace;
+    mTraceGiLayeredDesc.library = renderer::LoadShader(mDevice, shaderDir, "PathTracerGiLayered.lib", "");
+    mTraceGiLayeredDesc.debugName = "PathTracer.TraceGiLayered";
     // The kernel that tracks the scene's volume (AIR_PT_VOLUME), created the first time a scene has one.
     mTraceVolumeDesc = trace;
     mTraceVolumeDesc.library = renderer::LoadShader(mDevice, shaderDir, "PathTracerVolume.lib", "");
@@ -270,14 +266,6 @@ bool PathTracer::Initialize(const std::filesystem::path& shaderDir)
     mTraceGiWaterDeferDesc.debugName = "PathTracer.TraceGiWaterDefer";
     mWaterBranch.Load(mDevice, shaderDir, "PathTracerWaterBranch.cs", "PathTracer.WaterBranch",
                       sizeof(gpu::TraceConstants));
-    // The kernels whose paths end in the neural radiance cache, compute shaders with inline ray
-    // queries: on the matrix units (Shader Model 6.10, built with the preview compiler) and in float32.
-    if (mDevice.GetCapabilities().linearAlgebra)
-    {
-        mTraceNrc.Load(mDevice, shaderDir, "PathTracerNrc.cs", "PathTracer.TraceNrc", sizeof(gpu::TraceConstants));
-    }
-    mTraceNrcPortable.Load(mDevice, shaderDir, "PathTracerNrcPortable.cs", "PathTracer.TraceNrcPortable",
-                           sizeof(gpu::TraceConstants));
 
     rhi::ComputePipelineDesc resolve;
     resolve.shader = renderer::LoadShader(mDevice, shaderDir, "Resolve.cs", "Main");
@@ -302,8 +290,6 @@ bool PathTracer::Initialize(const std::filesystem::path& shaderDir)
     // Optional: without their shaders the path tracer estimates all the light itself.
     mReSTIR = std::make_unique<ReSTIR>(mDevice);
     mReSTIR->Initialize(shaderDir);
-    mRadianceCache = std::make_unique<RadianceCache>(mDevice);
-    mRadianceCache->Initialize(shaderDir);
     mVolumeMarcher = std::make_unique<VolumeMarcher>(mDevice);
     mVolumeMarcher->Initialize(shaderDir);
     mCloudMarcher = std::make_unique<CloudMarcher>(mDevice);
@@ -350,16 +336,6 @@ void PathTracer::AdvanceRipples(float timeStep, double heading, float speed)
         std::fmod(mRippleDriftZ + carried * std::sin(heading), double(gpu::RippleConstants::kRippleDriftWrap));
 }
 
-bool PathTracer::RadianceCacheUsesLinearAlgebra() const
-{
-    return mUsedNrc && mRadianceCache->UsesLinearAlgebra();
-}
-
-u32 PathTracer::GetRadianceCacheSteps() const
-{
-    return mRadianceCache ? mRadianceCache->GetStep() : 0;
-}
-
 u32 PathTracer::GetHybridIndirectRate() const
 {
     return mTracedIndirect ? mTracedIndirect->GetRate() : 0u;
@@ -393,46 +369,6 @@ u32 PathTracer::GetVolumeMarchLights() const
 VirtualShadowStats PathTracer::GetVirtualShadowStats() const
 {
     return mRaster ? mRaster->GetVirtualShadowStats() : VirtualShadowStats{};
-}
-
-void PathTracer::UpdateNeuralCoat(const renderer::GpuScene& scene)
-{
-    const std::vector<CoatMaterialSample> materials =
-        scene.desc ? CollectCoatMaterials(*scene.desc) : std::vector<CoatMaterialSample>{};
-    u64 key = 0xcbf29ce484222325ull;
-    const auto* bytes = reinterpret_cast<const u8*>(materials.data());
-    for (size_t i = 0; i < materials.size() * sizeof(CoatMaterialSample); ++i)
-    {
-        key = (key ^ bytes[i]) * 0x100000001b3ull;
-    }
-    if (key == mNeuralCoatKey && (materials.empty() || mNeuralCoat.IsValid()))
-    {
-        return;
-    }
-    mNeuralCoatKey = key;
-    if (mNeuralCoat.IsValid())
-    {
-        mDevice.WaitIdle(); // frames in flight may still read the old network
-        mDevice.DestroyBuffer(mNeuralCoat);
-        mNeuralCoat = {};
-    }
-    mNeuralCoatLoss = 0.0f;
-    if (materials.empty())
-    {
-        return;
-    }
-    const auto start = std::chrono::steady_clock::now();
-    const NeuralCoatResult coat = TrainNeuralCoat(materials, {}, mTasks);
-    mNeuralCoatLoss = coat.loss;
-    std::vector<float> padded = coat.parameters; // a constant buffer: 256-byte multiples
-    padded.resize((padded.size() + 63) / 64 * 64, 0.0f);
-    static_assert(gpu::kNeuralCoatParameterVectors * 4 == 980, "PathTracerShared.h: kNeuralCoatParameters / 4");
-    mNeuralCoat = renderer::CreateBufferWithData(
-        mDevice, {.usage = rhi::BufferUsage::Constant, .debugName = "PathTracer.NeuralCoat"}, padded.data(),
-        padded.size() * sizeof(float));
-    AIR_LOG(Info, "PathTracer", "neural coat for {} coated material samples: loss {:.4f}, {} ({:.1f} s)",
-            materials.size(), coat.loss, coat.cached ? "cached" : "trained",
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
 }
 
 const char* PathTracer::GetHybridUnsupportedReason() const
@@ -493,22 +429,6 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     }
     const renderer::Camera previousCamera = mLastCamera.value_or(camera);
     mLastCamera = camera;
-    // The neural coat follows the coated materials: at once when there is none yet, else once the scene
-    // has stopped changing for a while (an editor dragging a slider keeps the last network until then).
-    if (scene.version != mLastSceneVersion)
-    {
-        mNeuralCoatPending = true;
-        mNeuralCoatStableFrames = 0;
-    }
-    else
-    {
-        ++mNeuralCoatStableFrames;
-    }
-    if (mNeuralCoatPending && (!mNeuralCoat.IsValid() || mNeuralCoatStableFrames >= kNeuralCoatSettleFrames))
-    {
-        mNeuralCoatPending = false;
-        UpdateNeuralCoat(scene);
-    }
     mLastSceneVersion = scene.version;
     mLastSettings = mSettings;
     blackboard.SetValue(slots::kHistoryReset, historyInvalid ? 1.0 : 0.0);
@@ -529,12 +449,11 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     const bool lightView = view == gpu::kDebugNone || view == gpu::kDebugDirect || view == gpu::kDebugIndirect ||
                            view == gpu::kDebugExternalGi || indirectView;
     // Another feature adds the first surface's indirect light: the paths stop at the first surface's
-    // BSDF sample, and neither ReSTIR GI nor the radiance cache runs.
+    // BSDF sample, and ReSTIR GI does not run.
     const bool externalGi = mSettings.externalGi;
     blackboard.SetValue(slots::kExternalGi, externalGi ? 1.0 : 0.0);
     // Volumes in the scene: ray marched over the surfaces (real-time volumes), or tracked by a kernel of
-    // their own. Either way paths do all the work (ReSTIR's first surface and the cache's queries do not
-    // know about media).
+    // their own. Either way paths do all the work (ReSTIR's first surface does not know media).
     auto on = [&](u32 mode) { return mode == kReSTIRAlways || (mode == kReSTIRRealTime && !mSettings.accumulate); };
     const bool gridVolumes = !scene.volumes.empty();
     const bool marchOn = gridVolumes && on(mSettings.volumeMarch.mode) && mVolumeMarcher->IsAvailable();
@@ -583,7 +502,7 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
         mTracePipelineVolume = mDevice.CreateRayTracingPipeline(mTraceVolumeDesc);
         AIR_CHECK(mTracePipelineVolume.IsValid(), "PathTracer: the volume kernel did not compile");
     }
-    const bool neural = (scene.coatedMaterials || scene.subsurfaceMaterials) && !volume;
+    const bool layered = (scene.coatedMaterials || scene.subsurfaceMaterials) && !volume;
     // A DXR state object can take many seconds to build. Choose the kernel by library availability before
     // creating anything. Null records the same dispatches without reading the shader libraries.
     const auto available = [&](const rhi::RayTracingPipelineDesc& desc)
@@ -639,21 +558,7 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     const bool diWanted = on(mSettings.restir.di) && mSettings.nextEventEstimation && !mSettings.furnace &&
                           scene.lightCount > 0 && (lightView || (hybridOwn && view == gpu::kDebugHybridDirect)) &&
                           !volume && mReSTIR->IsDiAvailable();
-    // The neural radiance cache: its own kernel variant, which leaves the indirect light to the cache
-    // (no ReSTIR GI). On the matrix units when asked for and available, else in float32.
-    const bool nrcView = lightView || view == gpu::kDebugNrcCache;
-    const bool nrcOn =
-        mSettings.nrc.mode == kNrcAlways || (mSettings.nrc.mode == kNrcRealTime && !mSettings.accumulate);
-    const bool nrcLinearAlgebra =
-        mSettings.nrc.linearAlgebra && mTraceNrc.IsAvailable() && mRadianceCache->IsAvailable(true);
-    // The trace kernel is created the first time the cache runs.
-    const rhi::PipelineHandle nrcPipeline =
-        !nrcOn || !nrcView || volume || externalGi || waterWanted || hybridOwn || hybridIndirect ? rhi::PipelineHandle{}
-        : nrcLinearAlgebra                   ? mTraceNrc.Get(mDevice)
-        : mRadianceCache->IsAvailable(false) ? mTraceNrcPortable.Get(mDevice)
-                                             : rhi::PipelineHandle{};
-    const bool nrcWanted = nrcPipeline.IsValid();
-    const bool giWanted = on(mSettings.restir.gi) && lightView && !nrcWanted && !volume && !externalGi && !hybridOwn &&
+    const bool giWanted = on(mSettings.restir.gi) && lightView && !volume && !externalGi && !hybridOwn &&
                           !hybridIndirect && mReSTIR->IsGiAvailable() && mTracePipelineGi.IsValid();
     const bool restirDi = diWanted && spp > 0;
     // Mode B's lit frame without ReSTIR DI: the emissive triangles' light sample is the indirect light's
@@ -665,7 +570,6 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     const bool hybridLightSample = hybridOwn && !restirDi && !indirectLight && mSettings.nextEventEstimation &&
                                    !mSettings.furnace && scene.lightCount > 0;
     const bool restirGi = giWanted && spp > 0;
-    const bool nrc = nrcWanted && spp > 0;
     AIR_CHECK(!restirDi || scene.lightCount <= gpu::kReSTIRMaxLight,
               "ReSTIR DI: {} lights exceed the reservoirs' 24 bits", scene.lightCount);
     if (!diWanted && !giWanted)
@@ -682,18 +586,17 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
         mUsedCloudMarch = cloudMarch;
         mUsedReSTIRDI = restirDi;
         mUsedReSTIRGI = restirGi;
-        mUsedNrc = nrc;
         mUsedHybridIndirect = hybridIndirect;
         mUsedVolumeMarch = march;
-        mUsedWaterKernels = waterWanted && !nrc && available(restirGi ? mTraceGiWaterDesc : mTraceWaterDesc);
-        mUsedNeuralKernels = neural && !nrc && !mUsedWaterKernels;
-        if (mUsedNeuralKernels)
+        mUsedWaterKernels = waterWanted && available(restirGi ? mTraceGiWaterDesc : mTraceWaterDesc);
+        mUsedLayeredKernels = layered && !mUsedWaterKernels;
+        if (mUsedLayeredKernels)
         {
             // The auxiliary view always traces without GI.
-            traceKernel(mTracePipelineNeural, mTraceNeuralDesc);
+            traceKernel(mTracePipelineLayered, mTraceLayeredDesc);
             if (restirGi)
             {
-                traceKernel(mTracePipelineGiNeural, mTraceGiNeuralDesc);
+                traceKernel(mTracePipelineGiLayered, mTraceGiLayeredDesc);
             }
         }
         mHybridStatus.direct = hybrid;
@@ -824,12 +727,8 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
         frame.fogDrift = {wrap(scene.origin.x - mFogTravelX), wrap(scene.origin.y), wrap(scene.origin.z - mFogTravelZ)};
     }
     frame.textureSets = mDevice.GetBindlessSRV(scene.textureSetTable);
-    // Bsdf.hlsli kCoat* (the setting + 1); without a network the neural coat is the approximation.
-    frame.coatModel = mSettings.coatModel == kCoatModelNeural && !mNeuralCoat.IsValid()
-                          ? kCoatModelApproximate + 1
-                          : std::min(mSettings.coatModel, kCoatModelApproximate) + 1;
-    frame.neuralCoat = mNeuralCoat.IsValid() ? mDevice.GetBindlessCBV(mNeuralCoat) : 0u;
-    frame.subsurfaceModel = std::min(mSettings.subsurfaceModel, 2u);
+    frame.coatModel = std::clamp(mSettings.coatModel, kCoatModelRandomWalk, kCoatModelApproximate); // Bsdf.hlsli kCoat*
+    frame.subsurfaceModel = std::clamp(mSettings.subsurfaceModel, 1u, 2u);
     // The rasterized first surface (pathtracer.raster): where the device and the scene allow it.
     const bool raster = mSettings.raster.enabled && spp > 0 && mRaster->IsAvailable(scene);
     if (!mSettings.accumulate && IsDisplayDebugView(mSettings.debugView))
@@ -875,8 +774,8 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
         (mResetPending ? gpu::kFlagReset : 0u) | (mSettings.furnace ? gpu::kFlagFurnace : 0u) |
         (mSettings.accumulate ? 0u : gpu::kFlagGlobalJitter) | (mSettings.guides ? gpu::kFlagGuides : 0u) |
         (mSettings.nextEventEstimation ? 0u : gpu::kFlagNoNee) | (restirDi ? gpu::kFlagReSTIR : 0u) |
-        (restirGi ? gpu::kFlagReSTIRGI : 0u) | (nrc ? gpu::kFlagNrc : 0u) |
-        (march ? gpu::kFlagVolumeMarch | gpu::kFlagGlobalJitter : 0u) | (signals ? gpu::kFlagSignals : 0u) |
+        (restirGi ? gpu::kFlagReSTIRGI : 0u) | (march ? gpu::kFlagVolumeMarch | gpu::kFlagGlobalJitter : 0u) |
+        (signals ? gpu::kFlagSignals : 0u) |
         (signals && mSettings.denoiseDirect && !lobeView ? gpu::kFlagDirectSignals : 0u) |
         (cloudMarch ? gpu::kFlagCloudMaps : 0u) | (externalGi || hybridIndirect ? gpu::kFlagExternalGi : 0u) |
         (hybridIndirect ? gpu::kFlagPrimaryHits : 0u) | (mSettings.mirrorElsewhere ? gpu::kFlagMirrorElsewhere : 0u) |
@@ -895,7 +794,7 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
         frame.flags |= gpu::kFlagSeaResolve;
     }
     const bool panes = mSettings.accumulate && scene.desc && !mUsedWaterKernels && !volume && !march && !raster &&
-                       !restirGi && !restirDi && !nrc && !hybrid && !externalGi && !hybridIndirect &&
+                       !restirGi && !restirDi && !hybrid && !externalGi && !hybridIndirect &&
                        std::ranges::any_of(scene.desc->materials, renderer::IsThinGlass);
     const bool glassWanted = hybridOwn && hybridIndirect && view == gpu::kDebugNone && mSettings.guides && !march &&
                              !volume && scene.desc && mGlassLayer.IsAvailable() &&
@@ -949,11 +848,6 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     frame.rippleDrift = {float(mRippleDriftX), float(mRippleDriftZ)};
     frame.rippleGusts = std::clamp(wind.gustiness, 0.0f, 1.0f);
     frame.rippleScale = std::max(mSettings.ripples, 0.0f);
-    if (nrc)
-    {
-        mRadianceCache->BeginFrame(graph, scene, mSettings.nrc, nrcLinearAlgebra, mSettings.width, mSettings.height,
-                                   exposure, frame.frameIndex, frame.nrc);
-    }
     if (march && spp > 0)
     {
         mVolumeMarcher->SetTlasBuilt(blackboard.FindBuffer(slots::kSceneTlasBuilt));
@@ -1149,13 +1043,12 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
         // the tables).
         const rdg::TextureRef kernelAirLight = hybridOwn ? rdg::TextureRef{} : airLight;
 
-        rhi::PipelineHandle pipeline = panes      ? (mUsedNeuralKernels ? mTracePipelineNeural : mTracePipeline)
-                                       : nrc      ? nrcPipeline
-                                       : restirGi ? (mUsedNeuralKernels ? mTracePipelineGiNeural : mTracePipelineGi)
+        rhi::PipelineHandle pipeline = panes      ? (mUsedLayeredKernels ? mTracePipelineLayered : mTracePipeline)
+                                       : restirGi ? (mUsedLayeredKernels ? mTracePipelineGiLayered : mTracePipelineGi)
                                        : march    ? mTracePipelineVolumeShadows
                                        : volume && mTracePipelineVolume.IsValid()
                                            ? mTracePipelineVolume
-                                           : (mUsedNeuralKernels                ? mTracePipelineNeural
+                                           : (mUsedLayeredKernels               ? mTracePipelineLayered
                                               : UsesShaderExecutionReordering() ? mTracePipelineSer
                                                                                 : mTracePipeline);
         // The water kernels, and the water the camera is in for them: one thread before the trace (WaterCamera.hlsl).
@@ -1232,7 +1125,6 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
                     ctx.cmd.Dispatch(1, 1, 1);
                 });
         }
-        RadianceCache* cache = nrc ? mRadianceCache.get() : nullptr;
         // Under real-time volumes the trace writes the frame's samples here, and the march accumulates.
         rdg::TextureRef target = accumulation;
         if (march)
@@ -1272,7 +1164,7 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
             hybridFrame.ownFrame = hybridOwn;
             hybridFrame.lightSample = hybridLightSample;
             hybridFrame.march = march;
-            hybridFrame.neural = neural;
+            hybridFrame.layered = layered;
             hybridFrame.volumeShadows = march;
             hybridFrame.historyValid = !historyInvalid;
             // A cut that streamed in (geometryVersion) ends the rest as a move would: a still camera's histories kept
@@ -1315,8 +1207,7 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
         // the water pixels' in mode B (whose light, guides and first surfaces, invalid, the water kernel writes over
         // the hybrid's: theirs is the paths' alone).
         AddPassUnless(
-            hybridOwn && !waterOnly, graph, "PathTracer.Trace",
-            nrc ? rdg::PassFlags::Compute : rdg::PassFlags::RayTracing,
+            hybridOwn && !waterOnly, graph, "PathTracer.Trace", rdg::PassFlags::RayTracing,
             [&](rdg::PassBuilder& b)
             {
                 b.Write(target, Access::UAVCompute);
@@ -1343,10 +1234,6 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
                     {
                         b.Write(t, Access::UAVCompute);
                     }
-                }
-                if (cache)
-                {
-                    cache->DeclareTrace(b);
                 }
                 if (raster)
                 {
@@ -1418,14 +1305,7 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
                 }
                 ctx.cmd.SetPipeline(pipeline);
                 ctx.cmd.PushConstants(&constants, sizeof(constants));
-                if (cache)
-                {
-                    ctx.cmd.Dispatch((width + 7) / 8, (height + 7) / 8, 1);
-                }
-                else
-                {
-                    ctx.cmd.DispatchRays(width, height, 1);
-                }
+                ctx.cmd.DispatchRays(width, height, 1);
             });
         if (waterBranches.IsValid())
         {
@@ -1634,7 +1514,7 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
             const rdg::TextureRef auxMotion = make(rhi::Format::RG16_FLOAT, "PathTracer.Aux.MotionVectors");
             gpu::TraceConstants auxConstants = constants;
             auxConstants.frameSlot = auxSlot;
-            const rhi::PipelineHandle auxPipeline = mUsedNeuralKernels ? mTracePipelineNeural : mTracePipeline;
+            const rhi::PipelineHandle auxPipeline = mUsedLayeredKernels ? mTracePipelineLayered : mTracePipeline;
             graph.AddPass(
                 "PathTracer.AuxView", rdg::PassFlags::RayTracing,
                 [&](rdg::PassBuilder& b)
@@ -1724,7 +1604,7 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
             restirScene.skyTable = constants.skyTable;
             mReSTIR->AddPasses(graph, mSettings.restir, restirScene, accumulation, diffuseSignal, specularSignal,
                                view != gpu::kDebugIndirect && view != gpu::kDebugExternalGi, view != gpu::kDebugDirect,
-                               neural, signals && mSettings.denoiseDirect);
+                               layered, signals && mSettings.denoiseDirect);
         }
         if (hybridIndirect && !hybridOwn)
         {
@@ -1781,13 +1661,6 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
                     ctx.cmd.PushConstants(&glass, sizeof(glass));
                     ctx.cmd.Dispatch((width + 7) / 8, (height + 7) / 8, 1);
                 });
-        }
-        if (nrc)
-        {
-            // The training paths' pixels get their cache lookups in the views that show indirect light.
-            mRadianceCache->AddPasses(graph, constants.frameData, constants.frameSlot, accumulation,
-                                      view == gpu::kDebugNone || view == gpu::kDebugIndirect ||
-                                          view == gpu::kDebugExternalGi);
         }
         if (fogFroxels)
         {

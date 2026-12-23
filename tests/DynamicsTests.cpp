@@ -178,6 +178,7 @@ bool DynamicsWater(float3 p, float back, float& surface, float3& flow, float3& n
 }
 
 #include "air/renderer/shader/DynamicsStep.hlsli"
+#include "air/scenes/Scenes.h"
 
 } // namespace dynamics_cpu
 
@@ -194,7 +195,7 @@ World Floor(float size = 1.0f)
     return w;
 }
 
-// The Cornell box's floor, walls and ceiling, its tall box and its sphere (renderer::MakeCornellBox).
+// The Cornell box's floor, walls and ceiling, its tall box and its sphere (scenes::MakeCornellBox).
 World CornellWorld()
 {
     World w = Floor();
@@ -478,7 +479,7 @@ TEST(Dynamics_DroppedLeavesComeToRestOnWhatTheyMeet)
 {
     // Dropped onto the Cornell box's floor, its tall box and its sphere: those on the sphere's flanks slide off, and
     // after a few seconds every leaf sleeps on something (none hovers under the sphere's overhang).
-    renderer::SceneDesc desc = renderer::MakeCornellBox();
+    renderer::SceneDesc desc = scenes::MakeCornellBox();
     const renderer::LeafKinds kinds = renderer::MakeLeafKinds(desc);
     renderer::ScatterLeaves(desc, kinds, {0.0f, 1.5f, 0.2f}, 0.85f, 150, 1);
     LeafRun run;
@@ -1096,7 +1097,7 @@ TEST(Dynamics_PassesRecordOnTheNullDevice)
 {
     auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
     TaskSystem tasks(2);
-    renderer::SceneDesc desc = renderer::MakeCornellBox();
+    renderer::SceneDesc desc = scenes::MakeCornellBox();
     const renderer::LeafKinds kinds = renderer::MakeLeafKinds(desc);
     renderer::ScatterLeaves(desc, kinds, {0.0f, 1.5f, 0.0f}, 0.8f, 100, 3);
     renderer::AddBalls(desc, 2);
@@ -1150,7 +1151,7 @@ TEST(Dynamics_MovingBodiesRefitTheTlasOnNull)
 {
     auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
     TaskSystem tasks(2);
-    renderer::SceneDesc desc = renderer::MakeCornellBox();
+    renderer::SceneDesc desc = scenes::MakeCornellBox();
     const renderer::LeafKinds kinds = renderer::MakeLeafKinds(desc);
     renderer::ScatterLeaves(desc, kinds, {0.0f, 1.5f, 0.0f}, 0.8f, 100, 3);
     renderer::AddBalls(desc, 2);
@@ -1187,7 +1188,7 @@ TEST(Dynamics_MovingBodiesRefitTheTlasOnNull)
 
 TEST(Scene_ValidatesItsDynamics)
 {
-    renderer::SceneDesc good = renderer::MakeCornellBox();
+    renderer::SceneDesc good = scenes::MakeCornellBox();
     const renderer::LeafKinds kinds = renderer::MakeLeafKinds(good);
     renderer::ScatterLeaves(good, kinds, {0.0f, 1.0f, 0.0f}, 0.5f, 10, 1);
     renderer::AddBalls(good, 1);

@@ -3,8 +3,7 @@
 #include "air/core/Log.h"
 #include "air/renderer/Transfer.h"
 #include "air/renderer/Vdb.h"
-
-#include "ParallelFor.h"
+#include "air/renderer/detail/ParallelFor.h"
 
 #include <algorithm>
 #include <cmath>

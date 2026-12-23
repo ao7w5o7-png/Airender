@@ -185,6 +185,7 @@ public:
     // The standard's allocator interface names these.
     T* allocate(size_t count) // NOLINT(readability-identifier-naming)
     {
+        // NOLINTNEXTLINE(bugprone-sizeof-expression): T may be a pointer, and that is the size meant
         return static_cast<T*>(mArena->Allocate(sizeof(T) * count, alignof(T)));
     }
     void deallocate(T*, size_t) noexcept {} // NOLINT(readability-identifier-naming): freed with the arena

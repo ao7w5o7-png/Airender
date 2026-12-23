@@ -71,8 +71,8 @@ private:
     void Release(History& history);
 
     rhi::Device& mDevice;
-    // The passes' pipelines: [0] the plain ones, [1] with the clear coats' random walk and network
-    // (ReSTIR*Neural.hlsl, AIR_PT_NEURAL: what the trace's neural kernels shade coated materials with),
+    // The passes' pipelines: [0] the plain ones, [1] with the clear coats
+    // (ReSTIR*Layered.hlsl, AIR_PT_LAYERED: what the trace's layered kernels shade coated materials with),
     // created the first time a scene with coated materials comes.
     struct Pipelines
     {

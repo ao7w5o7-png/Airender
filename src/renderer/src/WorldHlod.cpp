@@ -5,8 +5,7 @@
 #include "air/core/Log.h"
 #include "air/renderer/ClusterGeometry.h"
 #include "air/renderer/World.h"
-
-#include "ParallelFor.h"
+#include "air/renderer/detail/ParallelFor.h"
 
 #include <algorithm>
 #include <cfloat>

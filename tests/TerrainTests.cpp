@@ -12,6 +12,7 @@
 #include "air/renderer/Terrain.h"
 #include "air/renderer/TerrainErosion.h"
 #include "air/rhi/RHIDevice.h"
+#include "air/scenes/Scenes.h"
 
 #include <algorithm>
 #include <array>
@@ -707,7 +708,7 @@ TEST(Terrain_ScenePassesOnNull)
     for (int variant = 0; variant < 3; ++variant)
     {
         Headless h({"pathtracer"}, 320, 180);
-        renderer::SceneDesc desc = *renderer::MakeBuiltinScene("terrain_patch");
+        renderer::SceneDesc desc = *scenes::MakeBuiltinScene("terrain_patch");
         renderer::TerrainSettings settings;
         if (variant == 1)
         {
@@ -772,7 +773,7 @@ TEST(Terrain_ScenePassesOnNull)
 TEST(Terrain_StillCameraKeepsItsCut)
 {
     Headless h({"pathtracer"}, 320, 180);
-    h.scene = std::make_unique<renderer::Scene>(*h.device, *renderer::MakeBuiltinScene("terrain_patch"),
+    h.scene = std::make_unique<renderer::Scene>(*h.device, *scenes::MakeBuiltinScene("terrain_patch"),
                                                 renderer::ClusterSettings{}, renderer::TerrainSettings{});
     h.camera = h.scene->Desc().camera;
     renderer::TerrainStats still{};
@@ -816,7 +817,7 @@ TEST(Terrain_SlotsRestBeforeAnotherNodeTakesThem)
         Headless h({"pathtracer"}, 320, 180);
         renderer::TerrainSettings settings;
         settings.maxNodes = maxNodes;
-        h.scene = std::make_unique<renderer::Scene>(*h.device, *renderer::MakeBuiltinScene("terrain_patch"),
+        h.scene = std::make_unique<renderer::Scene>(*h.device, *scenes::MakeBuiltinScene("terrain_patch"),
                                                     renderer::ClusterSettings{}, settings);
         h.camera = h.scene->Desc().camera;
         u64 left = 0;
@@ -866,7 +867,7 @@ bool TerrainHasPass(const std::string& graph, std::string_view name)
 // The validation patch with its materials: the same window of the world, its layers small (fast to make).
 renderer::SceneDesc TexturedPatch()
 {
-    renderer::SceneDesc desc = *renderer::MakeBuiltinScene("terrain_patch");
+    renderer::SceneDesc desc = *scenes::MakeBuiltinScene("terrain_patch");
     renderer::ProceduralTerrain world;
     world.windowX = 3072;
     world.windowZ = 5056;
@@ -1050,8 +1051,9 @@ float Jitter(u32 x, u32 z, u32 seed)
 std::vector<float> ErosionStart(u32 side)
 {
     std::vector<float> h(size_t(side) * side);
-    const float bx = float(side / 2 + 5);
-    const float bz = float(side / 2 - 7);
+    const u32 middle = side / 2;
+    const float bx = float(middle + 5);
+    const float bz = float(middle - 7);
     for (u32 z = 0; z < side; ++z)
     {
         for (u32 x = 0; x < side; ++x)
@@ -1327,7 +1329,7 @@ void AddPlates(renderer::SceneDesc& desc)
 TEST(Terrain_SharesTheMemoryScaleWithClusteredMeshes)
 {
     Headless h({"pathtracer"}, 320, 180);
-    renderer::SceneDesc desc = *renderer::MakeBuiltinScene("terrain_patch");
+    renderer::SceneDesc desc = *scenes::MakeBuiltinScene("terrain_patch");
     AddPlates(desc);
     renderer::TerrainSettings settings;
     settings.maxNodes = 64; // fewer than the patch's cut needs
@@ -1367,7 +1369,7 @@ TEST(Terrain_CutCompletesUnderItsFrameBudget)
         renderer::ClusterSettings lod;
         lod.lodPixels = 0.04f;
         h.scene =
-            std::make_unique<renderer::Scene>(*h.device, *renderer::MakeBuiltinScene("terrain_patch"), lod, settings);
+            std::make_unique<renderer::Scene>(*h.device, *scenes::MakeBuiltinScene("terrain_patch"), lod, settings);
         const renderer::Camera close = h.scene->Desc().camera;
         h.camera = close;
         h.camera.position.y += 3000.0f;
@@ -1647,7 +1649,7 @@ TEST(Terrain_DetailLevelsNestAndFollowTheDeformation)
         const float3 a = renderer::TerrainFinePosition(t, sx << gpu::kTerrainFineShift, sz << gpu::kTerrainFineShift);
         const float3 b = gpu::TerrainSamplePosition(desc.originX, desc.originZ, desc.spacing, desc.heightBase,
                                                     desc.heightStep, sx, sz, t.Sample(sx, sz));
-        EXPECT(std::memcmp(&a, &b, sizeof(a)) == 0);
+        EXPECT(SameBits(a, b));
     }
 
     const TestDeformation d = MakeTestDeformation(40, 52);

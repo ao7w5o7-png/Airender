@@ -48,11 +48,10 @@ class RegistryFixture(unittest.TestCase):
 
 
 class RegistryTests(RegistryFixture):
-    def test_stages_preview_and_backend_rules(self):
+    def test_stages_and_backend_rules(self):
         self.sources.mkdir()
         self.table["profiles"] = dict(
-            common=["-HV", "2021"], dxil=["-Zi"], spirv=["-spirv"], previewCompiler="preview",
-            preview=["-enable-16bit-types"], previewDxil=["-Od"], previewInclude=str(self.root / "inc"))
+            common=["-HV", "2021"], dxil=["-Zi"], spirv=["-spirv"])
         for stem, body in {
             "Ray": '[shader("raygeneration")]',
             "Mesh": '[outputtopology("triangle")] [numthreads(1,1,1)]',
@@ -61,28 +60,19 @@ class RegistryTests(RegistryFixture):
             "Pixel": PIXEL,
             "Vertex": "// air-shader-target: vs_6_6",
             "Task": "// air-shader-target: as_6_6",
-            "Tensor": "// air-shader-target: cs_6_10",
         }.items():
             (self.sources / f"{stem}.hlsl").write_text(body)
 
-        def discover():
-            return {shader_id(e): e for e in Registration(self.table, self.out).discover()}
-
-        entries = discover()
-        self.assertEqual(len(entries), 10)
+        entries = {shader_id(e): e for e in Registration(self.table, self.out).discover()}
+        self.assertEqual(len(entries), 9)
         self.assertCountEqual([key for key in entries if key.endswith(".spv")],
                               ["demo/Compute.cs.spv", "demo/Ray.lib.spv"])
         self.assertEqual(entries["demo/Compute.cs.spv"]["args"][-1], "-spirv")
         self.assertIn("-enable-payload-qualifiers", entries["demo/Ray.lib.dxil"]["args"])
         self.assertNotIn("-E", entries["demo/Ray.lib.dxil"]["args"])
-        preview = entries["demo/Tensor.cs.dxil"]
-        self.assertEqual(preview["compiler"], "preview")
-        self.assertIn("-enable-16bit-types", preview["args"])
-        self.assertEqual(preview["args"][-1], "-Od")
-        del self.table["profiles"]["previewCompiler"]
-        self.assertNotIn("demo/Tensor.cs.dxil", discover())
         self.assertEqual(target("stage", "[ outputtopology ( foo ) ] [numthreads(1,1,1)]"), "ms_6_6")
-        for bad in ("// air-shader-target: xx_6_6\n" + COMPUTE, PIXEL + PIXEL, "// [numthreads(1,1,1)]"):
+        for bad in ("// air-shader-target: xx_6_6\n" + COMPUTE, "// air-shader-target: cs_6_10\n" + COMPUTE,
+                    PIXEL + PIXEL, "// [numthreads(1,1,1)]"):
             with self.assertRaises(ValueError):
                 target("invalid.hlsl", bad)
 

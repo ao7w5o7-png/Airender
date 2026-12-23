@@ -25,9 +25,6 @@ std::vector<u8> ReadbackBuffer(rhi::Device& device, rhi::BufferHandle buffer, rh
 // (Access::SRVCompute).
 rhi::BufferHandle CreateBufferWithData(rhi::Device& device, rhi::BufferDesc desc, const void* data, u64 size);
 
-// Creates a texture (2D or 3D, one mip) holding `texels`, tightly packed rows of desc.width texels
-// (x fastest, then y, then the slices of a 3D texture), ready for shader reads (Access::SRVCompute).
-rhi::TextureHandle CreateTextureWithData(rhi::Device& device, rhi::TextureDesc desc, const void* texels);
 // Creates a 2D texture (array) with all its mips from tightly packed subresources, layer by layer, each
 // layer's mips in order (subresources[layer * desc.mipLevels + mip]), ready for shader reads.
 rhi::TextureHandle CreateTextureWithSubresources(rhi::Device& device, rhi::TextureDesc desc,

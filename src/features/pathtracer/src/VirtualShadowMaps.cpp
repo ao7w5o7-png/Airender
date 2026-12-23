@@ -150,7 +150,7 @@ void PlaceVirtualShadowLevels(double x, double y, u32 levels, gpu::VirtualShadow
     for (u32 k = 0; k < levels; ++k)
     {
         const double page = double(gpu::kVsmFinestTexel) * double(1u << k) * gpu::kVsmPageTexels;
-        const double half = gpu::kVsmLevelPages / 2;
+        const double half = 0.5 * gpu::kVsmLevelPages;
         gpu::VirtualShadowLevel& level = out[k];
         level.originX = int(std::floor(x / page) - half);
         level.originY = int(std::floor(y / page) - half);

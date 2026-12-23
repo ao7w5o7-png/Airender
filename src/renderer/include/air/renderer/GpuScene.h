@@ -1,0 +1,130 @@
+#pragma once
+
+// A scene as features read it on the GPU: the acceleration structure, the tables and textures Scene (Scene.h) keeps
+// current. The description behind it is GpuScene::desc: a feature that reads it includes SceneDesc.h.
+
+#include "air/renderer/Camera.h"
+#include "air/renderer/shader/CloudShared.h"
+#include "air/renderer/shader/FogShared.h"
+#include "air/renderer/shader/SceneShared.h"
+#include "air/renderer/shader/SkyShared.h"
+#include "air/renderer/shader/VolumeBricksShared.h"
+#include "air/renderer/shader/VolumeShared.h"
+#include "air/rhi/RHITypes.h"
+
+#include <filesystem>
+#include <vector>
+
+namespace air::renderer
+{
+
+struct FrameContext; // RenderFeature.h
+struct SceneDesc;    // SceneDesc.h
+
+// Work a scene does on the GPU every frame before the features: clustered meshes stream, pick their
+// level of detail and build this frame's TLAS (ClusterScene). FrameRunner calls it.
+class SceneFramePasses
+{
+public:
+    virtual ~SceneFramePasses() = default;
+    virtual void AddFramePasses(FrameContext& context, const std::filesystem::path& shaderRoot) = 0;
+};
+
+struct GpuScene
+{
+    // Set by a scene whose TLAS is built on the GPU: anew every frame with clustered meshes (`clustered`), in the
+    // frames things move with dynamics (SceneDesc::dynamics).
+    SceneFramePasses* framePasses = nullptr;
+    bool clustered = false;
+    rhi::AccelStructHandle tlas;
+    rhi::BufferHandle instances; // StructuredBuffer<gpu::InstanceData>, indexed by InstanceID()
+    rhi::BufferHandle materials; // StructuredBuffer<gpu::MaterialData>
+    // StructuredBuffer<gpu::TextureSetData> of bindless colour, surface and normal spread indices.
+    // One per SceneDesc::textureSets entry, at least one element.
+    rhi::BufferHandle textureSetTable;
+    bool coatedMaterials = false;     // some material wears a clear coat (Material::coat)
+    bool mirrorMaterials = false;     // some material is a mirror (Material::mirror)
+    bool subsurfaceMaterials = false; // some material scatters beneath its surface (Material::subsurfaceRadius)
+    bool waterMaterials = false;      // some material is water (Material::water)
+    bool emissiveMaterials = false;   // some material emits (Material::emissionNits), in the light list or not
+    // The description the scene was made from, kept current by its edits: for features that need the
+    // materials on the CPU.
+    const SceneDesc* desc = nullptr;
+    // Seconds the frame advances the scene's motion (Scene::SetTimeStep): its dynamics, the raster grass's wind.
+    float timeStep = 0.0f;
+    rhi::BufferHandle lights;    // StructuredBuffer<gpu::LightTriangle>, at least one element
+    rhi::BufferHandle lightTree; // StructuredBuffer<gpu::LightTreeNode> over `lights`, at least one node
+    // StructuredBuffer<uint> per instance: its first entry in `lights`, gpu::kInvalidIndex if it does
+    // not emit. Written together with `materials` and `lights`, so the three always agree.
+    rhi::BufferHandle instanceLights;
+    u32 lightCount = 0;
+    float lightPower = 0.0f; // total emitted power of lightCount triangles (watts-like, luminance * area * pi)
+    // StructuredBuffer<gpu::LightGroup>, one per emissive instance (at least one element), written with
+    // `lights`; `lightGroups` is the same on the CPU (empty without emitters), and `lightTriangles`
+    // the triangles of `lights`.
+    rhi::BufferHandle lightGroupTable;
+    std::vector<gpu::LightGroup> lightGroups;
+    std::vector<gpu::LightTriangle> lightTriangles;
+    float3 boundsMin{}; // the box around the geometry (SceneBounds)
+    float3 boundsMax{};
+    gpu::SkyData sky{};         // the sun and how to read skyTable (uniform radiance when width == 0)
+    rhi::BufferHandle skyTable; // StructuredBuffer<float>: 3 per texel, at least 3
+    // The aerial perspective tables (RGBA16F Texture3D, SkyShared.h; none without a physical sky).
+    // Their bindless indices in `sky` are left to the features.
+    rhi::TextureHandle aerialInscatter;
+    rhi::TextureHandle aerialTransmittance;
+    rhi::TextureHandle aerialMultiple;
+    // The cloud layer (enabled == 0: none, and no resources). Its bindless indices are left to the
+    // features: they read the base and detail textures (R8_UNORM Texture3D) and the majorants
+    // (StructuredBuffer<float>) laid out as CloudShared.h describes.
+    gpu::CloudData clouds{};
+    rhi::TextureHandle cloudBase;
+    rhi::TextureHandle cloudDetail;
+    rhi::BufferHandle cloudMajorants;
+    // The volumes that are enabled and loaded, in the order of SceneDesc::volumes, with the bindless
+    // indices of their density (R16_FLOAT Texture3D) and majorants (StructuredBuffer<float>) filled
+    // in, as VolumeShared.h lays them out; `volumeTable` holds the same on the GPU
+    // (StructuredBuffer<gpu::VolumeData>; none without volumes).
+    std::vector<gpu::VolumeData> volumes;
+    rhi::BufferHandle volumeTable;
+    // Their real-time view (VolumeBricksShared.h), in the same order and with the bindless indices of
+    // the bricks and the occlusion texture filled in: a gpu::VolumeMarchData per volume in
+    // `volumeMarchTable` and its kVolumeLevels gpu::VolumeBrickLevel in `volumeLevelTable`
+    // (StructuredBuffers; none without volumes).
+    std::vector<gpu::VolumeMarchData> volumeMarch;
+    std::vector<gpu::VolumeBrickLevel> volumeLevels;
+    rhi::BufferHandle volumeMarchTable;
+    rhi::BufferHandle volumeLevelTable;
+    // The fog's media (SceneDesc::fog; shader/FogShared.h, docs/architecture.md §8.38), relative to the render origin:
+    // the layer, the fog volumes, the fluids (whose densities FluidScene moves on the GPU every frame: kFogGrid, their
+    // textures' bindless indices filled in), and the same on the GPU (StructuredBuffer<gpu::FogMedium>; none without
+    // fog). Their noise drifts at `fogWind` (m/s: the dynamics' wind times Fog::drift).
+    std::vector<gpu::FogMedium> fog;
+    rhi::BufferHandle fogTable;
+    float3 fogWind{};
+    u64 version = 0; // bumped whenever anything that changes the image changes
+    // Bumped when clustered meshes' groups stream in or out (their level of detail changed): what is
+    // rendered from the geometry itself starts again (accumulated images, shadow maps), but not the reuse
+    // of earlier frames (ReSTIR, denoisers, radiance caches), whose per-pixel checks take a level of detail
+    // changing under them like any other motion. (As part of `version` it reset all of them in every frame a
+    // moving camera streamed: no temporal reuse at all, the image shimmering and a frame 14 ms slower.)
+    u64 geometryVersion = 0;
+    // Bumped in frames the scene's dynamics (Dynamics.h) may have moved instances (InstanceData::flags &
+    // kInstanceMoving, whose previousToWorld give their motion): an accumulated image starts again, while the reuse of
+    // earlier frames follows them through their motion vectors.
+    u64 motionVersion = 0;
+    // Bumped in frames the fluids stepped (FluidScene): an accumulated image starts again (nothing else depends on it).
+    u64 fluidVersion = 0;
+    // Instances that move are in view: movers, leaves, sea or thrown balls (a rasterized first surface's shadow maps
+    // leave them out and trace them instead; kFlagRasterMovers).
+    bool movers = false;
+    // The render origin (docs/architecture.md §8.29): the world position of the GPU's (0, 0, 0). Every position the
+    // GPU sees, the camera's included, is relative to it; a scene with a world moves it after the camera in steps
+    // (Scene::FollowCamera). Features that keep positions from frame to frame (a previous camera) move them by the old
+    // origin minus the new one (FollowOrigin).
+    WorldPosition origin;
+    // What a position of the description (`desc`: its instances' transforms, its bounds) adds to be the GPU's.
+    float3 DescriptionToGpu() const;
+};
+
+} // namespace air::renderer

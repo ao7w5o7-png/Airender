@@ -105,7 +105,7 @@ Image RenderReference(const renderer::SceneDesc& scene, const renderer::Camera& 
     const std::string problem = renderer::Validate(scene);
     AIR_CHECK(problem.empty(), "reference renderer: {}", problem);
 
-    const SceneTables tables = BuildSceneTables(scene, settings.tasks);
+    const SceneTables tables = BuildSceneTables(scene);
     const ReferenceLighting lighting = LightingFor(tables, camera, settings);
     Kernel::IntegratorParams params = MakeParams<Kernel::IntegratorParams>(tables, settings, lighting.sky, 0u);
     params.waterCamera = Kernel{{tables}}.WaterMediumAt(camera.position); // as PathTracer.WaterCamera

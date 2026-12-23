@@ -17,6 +17,7 @@
 #include "air/renderer/FrameRunner.h"
 #include "air/renderer/Scene.h"
 #include "air/renderer/ShaderHotReload.h"
+#include "air/scenes/Scenes.h"
 
 #include <chrono>
 #include <deque>
@@ -138,7 +139,7 @@ public:
     void FocusWindow(std::string name) { mFocusWindow = std::move(name); }
     // Applies a resolution change now (the UI otherwise waits until the viewport stops resizing).
     void Resize(u32 width, u32 height);
-    // A scene by name (renderer::MakeScene: a built-in scene or a model file's path), or one made elsewhere under a
+    // A scene by name (scenes::MakeScene: a built-in scene or a model file's path), or one made elsewhere under a
     // name (a test's); false, and the scene kept, where it cannot be loaded.
     bool LoadScene(const std::string& name);
     bool LoadScene(const std::string& name, renderer::SceneDesc desc);

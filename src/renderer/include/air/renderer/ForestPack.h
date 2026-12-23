@@ -11,7 +11,7 @@
 #include "air/core/Json.h"
 #include "air/renderer/PlantLod.h"
 #include "air/renderer/PlantModel.h"
-#include "air/renderer/Scene.h"
+#include "air/renderer/SceneDesc.h"
 
 #include <array>
 #include <filesystem>

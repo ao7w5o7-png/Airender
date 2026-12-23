@@ -7,8 +7,7 @@
 
 #include "air/core/Assert.h"
 #include "air/core/Log.h"
-
-#include "ParallelFor.h"
+#include "air/renderer/detail/ParallelFor.h"
 
 #include <chrono>
 #include <cmath>

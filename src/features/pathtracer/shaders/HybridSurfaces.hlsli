@@ -3,7 +3,7 @@
 // so it is the surface the kernel shades. For the passes after it this writes the sun's light were nothing in its way
 // (over the whole disc; HybridSunRays traces what is in its way), where the sun's shadow rays start and the visibility
 // filters' guides; in a frame of its own (kHybridOwnFrame) also what the kernel's first vertex writes and the frame's
-// samples without the sun's light. Compiled as HybridSurfaces.hlsl, HybridSurfacesNeural.hlsl (AIR_PT_NEURAL: coats,
+// samples without the sun's light. Compiled as HybridSurfaces.hlsl, HybridSurfacesLayered.hlsl (AIR_PT_LAYERED: coats,
 // subsurface scattering) and HybridSurfacesVolume.hlsl
 // (AIR_PT_VOLUME_SHADOWS: the sun through the real-time volumes' moment shadow maps).
 

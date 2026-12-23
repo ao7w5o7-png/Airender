@@ -7,9 +7,11 @@
 
 #include "air/core/Assert.h"
 #include "air/core/TaskSystem.h"
+#include "air/renderer/Forest.h"
 #include "air/renderer/FrameRunner.h"
 #include "air/renderer/RenderFeature.h"
 #include "air/renderer/Scene.h"
+#include "air/scenes/Scenes.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -56,6 +58,7 @@ class ScopedEnv
 public:
     ScopedEnv(const char* name, const std::string& value) : mName(name)
     {
+        // NOLINTNEXTLINE(concurrency-mt-unsafe): tests run one after another
         const char* own = std::getenv(name);
         mOwn = own ? own : "";
         Set(value);
@@ -70,6 +73,7 @@ private:
 #ifdef _WIN32
         _putenv_s(mName, value.c_str());
 #else
+        // NOLINTBEGIN(concurrency-mt-unsafe): tests run one after another
         if (value.empty())
         {
             unsetenv(mName);
@@ -78,6 +82,7 @@ private:
         {
             setenv(mName, value.c_str(), 1);
         }
+        // NOLINTEND(concurrency-mt-unsafe)
 #endif
     }
 
@@ -88,7 +93,7 @@ private:
 // A built-in scene the test names: it must exist.
 inline air::renderer::SceneDesc BuiltinScene(std::string_view name)
 {
-    std::optional<air::renderer::SceneDesc> scene = air::renderer::MakeBuiltinScene(name);
+    std::optional<air::renderer::SceneDesc> scene = air::scenes::MakeBuiltinScene(name);
     AIR_CHECK(scene.has_value(), "no built-in scene '{}'", name);
     return std::move(*scene);
 }
@@ -159,7 +164,7 @@ public:
     {
         air::renderer::FeatureRegistry registry;
         air::renderer::RegisterBuiltinFeatures(registry);
-        scene = std::make_unique<air::renderer::Scene>(*device, air::renderer::MakeCornellBox());
+        scene = std::make_unique<air::renderer::Scene>(*device, air::scenes::MakeCornellBox());
         camera = scene->Desc().camera;
         runner = std::make_unique<air::renderer::FrameRunner>(
             *device, tasks,

@@ -432,13 +432,12 @@ bool D3D12Device::Initialize()
     }
 
     AIR_LOG(Info, "D3D12",
-            "device '{}' ({} MiB VRAM, SM {}.{}, ray tracing tier {}.{}, SER {}, linear algebra {}, clustered "
+            "device '{}' ({} MiB VRAM, SM {}.{}, ray tracing tier {}.{}, SER {}, clustered "
             "geometry {}, opacity micromaps {}, GPU upload heap {}, tight alignment {})",
             mCaps.adapterName, mCaps.dedicatedVideoMemory >> 20, mCaps.shaderModel >> 4, mCaps.shaderModel & 0xF,
             mCaps.rayTracingTier / 10, mCaps.rayTracingTier % 10, mCaps.shaderExecutionReordering ? "yes" : "no",
-            mCaps.linearAlgebra ? "yes" : "no", mCaps.clusteredGeometry ? "yes" : "no",
-            mCaps.opacityMicromaps ? "yes" : "no", mGpuUploadHeap ? "yes" : "no",
-            mTightAlignment ? "yes" : "no (small buffers packed)");
+            mCaps.clusteredGeometry ? "yes" : "no", mCaps.opacityMicromaps ? "yes" : "no",
+            mGpuUploadHeap ? "yes" : "no", mTightAlignment ? "yes" : "no (small buffers packed)");
     if (!mCaps.crashDumps)
     {
         AIR_LOG(Info, "D3D12",
@@ -559,34 +558,25 @@ bool D3D12Device::CreateDeviceAndQueues()
             }
         }
     };
-#if AIR_D3D12_LINEAR_ALGEBRA
-    // Shader Model 6.10 (linear algebra) is an experimental shader model: it must be enabled before the
-    // device is created, which Windows allows only in Developer Mode.
-    bool experimental = false;
-    if (mDesc.experimentalShaderModels)
-    {
 #if AIR_D3D12_CLUSTERS
-        // DXR clustered geometry is a preview feature of its own; a runtime without it takes the shader
-        // models alone.
-        if (mDesc.clusteredGeometry)
-        {
-            UUID withClusters[] = {D3D12ExperimentalShaderModels, D3D12RaytracingPreview};
-            experimental = SUCCEEDED(D3D12EnableExperimentalFeatures(2, withClusters, nullptr, nullptr));
-        }
-#endif
-        UUID features[] = {D3D12ExperimentalShaderModels};
-        experimental = experimental || SUCCEEDED(D3D12EnableExperimentalFeatures(1, features, nullptr, nullptr));
-        if (!experimental)
+    // DXR clustered geometry is a preview feature: it must be enabled before the device is created, which Windows
+    // allows only in Developer Mode. The experimental shader models go with it: without them the runtime reports
+    // clustered geometry but refuses ray tracing pipelines that allow it.
+    bool preview = false;
+    if (mDesc.clusteredGeometry)
+    {
+        UUID features[] = {D3D12ExperimentalShaderModels, D3D12RaytracingPreview};
+        preview = SUCCEEDED(D3D12EnableExperimentalFeatures(2, features, nullptr, nullptr));
+        if (!preview)
         {
             AIR_LOG(Info, "D3D12",
-                    "experimental shader models unavailable (Windows Developer Mode is off): no "
-                    "Shader Model 6.10 linear algebra");
+                    "preview features unavailable (Windows Developer Mode is off): no clustered geometry");
         }
     }
     createDevice();
-    if (!mDevice && experimental)
+    if (!mDevice && preview)
     {
-        AIR_LOG(Warning, "D3D12", "no device with experimental shader models; retrying without them");
+        AIR_LOG(Warning, "D3D12", "no device with preview features; retrying without them");
         D3D12EnableExperimentalFeatures(0, nullptr, nullptr, nullptr);
         createDevice();
     }
@@ -775,42 +765,6 @@ void D3D12Device::QueryCapabilities()
                              options22.ShaderExecutionReorderingActuallyReorders;
     mCaps.shaderExecutionReordering = mCaps.shaderModel >= u32(D3D_SHADER_MODEL_6_9) &&
                                       mCaps.rayTracingTier >= u32(D3D12_RAYTRACING_TIER_1_2) && serReorders;
-#if AIR_D3D12_LINEAR_ALGEBRA
-    // Thread-scope linear algebra as the neural network passes use it: float16 matrix x vector (also
-    // transposed), float16 outer products accumulated into float32 matrices in a buffer.
-    D3D12_FEATURE_DATA_LINEAR_ALGEBRA_SUPPORT linearAlgebra = {};
-    if (mCaps.shaderModel >= u32(D3D_SHADER_MODEL_6_10) &&
-        SUCCEEDED(CheckFeature(D3D12_FEATURE_LINEAR_ALGEBRA_SUPPORT, &linearAlgebra, sizeof(linearAlgebra))) &&
-        linearAlgebra.LinearAlgebraTier >= D3D12_LINEAR_ALGEBRA_TIER_1_0 && SUCCEEDED(mDevice.As(&mDevicePreview)))
-    {
-        auto query = [&](D3D12_FEATURE_DATA_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT& op)
-        { return SUCCEEDED(CheckFeature(D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT, &op, sizeof(op))); };
-        D3D12_FEATURE_DATA_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT multiply = {};
-        multiply.OperationType = D3D12_LINEAR_ALGEBRA_OPERATION_TYPE_THREAD_VECTOR_MATRIX_MULTIPLY;
-        multiply.ThreadVectorMatrixMultiply.VectorInputType = D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT16;
-        multiply.ThreadVectorMatrixMultiply.MatrixInputType = D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT16;
-        multiply.ThreadVectorMatrixMultiply.BiasInputType = D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT16;
-        multiply.ThreadVectorMatrixMultiply.VectorResultType = D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT16;
-        const D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAGS needed =
-            D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_SUPPORTED |
-            D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_TRANSPOSE;
-        D3D12_FEATURE_DATA_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT outer = {};
-        outer.OperationType = D3D12_LINEAR_ALGEBRA_OPERATION_TYPE_THREAD_OUTER_PRODUCT;
-        outer.ThreadOuterProductSupport.InputComponentType = D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT16;
-        outer.ThreadOuterProductSupport.ResultComponentType = D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT32;
-        D3D12_FEATURE_DATA_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT accumulate = {};
-        accumulate.OperationType = D3D12_LINEAR_ALGEBRA_OPERATION_TYPE_ATOMIC_ACCUMULATE_STORE;
-        accumulate.AccumulateStore.ComponentType = D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT32;
-        mCaps.linearAlgebra = query(multiply) &&
-                              (multiply.ThreadVectorMatrixMultiply.SupportFlags & needed) == needed && query(outer) &&
-                              outer.ThreadOuterProductSupport.Supported && query(accumulate) &&
-                              accumulate.AccumulateStore.RWByteAddressBufferSupported;
-    }
-    if (!mCaps.linearAlgebra)
-    {
-        mDevicePreview.Reset();
-    }
-#endif
 #if AIR_D3D12_CLUSTERS
     D3D12_FEATURE_DATA_D3D12_OPTIONS_RAYTRACING2 raytracing2 = {};
     mCaps.clusteredGeometry =
@@ -976,12 +930,12 @@ std::optional<D3D12Device::PackedPoolKind> D3D12Device::PackedKind(const BufferD
     }
     switch (desc.memory)
     {
-    case MemoryLocation::Upload: return kPackedUpload;
-    case MemoryLocation::Readback: return kPackedReadback;
-    case MemoryLocation::DeviceLocalHost: return kPackedDeviceLocalHost;
+    case MemoryLocation::Upload: return PackedUpload;
+    case MemoryLocation::Readback: return PackedReadback;
+    case MemoryLocation::DeviceLocalHost: return PackedDeviceLocalHost;
     default: break;
     }
-    return Any(desc.usage & BufferUsage::Immutable) ? std::optional(kPackedImmutable) : std::nullopt;
+    return Any(desc.usage & BufferUsage::Immutable) ? std::optional(PackedImmutable) : std::nullopt;
 }
 
 bool D3D12Device::ShouldPackAccelStruct(u64 size) const
@@ -1025,11 +979,11 @@ std::optional<D3D12Device::PackedAllocation> D3D12Device::AllocatePacked(PackedP
         live += pool.blocks[i].resource ? 1 : 0;
     }
 
-    static constexpr MemoryLocation kLocations[kPackedPoolCount] = {
+    static constexpr MemoryLocation kLocations[PackedPoolCount] = {
         MemoryLocation::DeviceLocal, MemoryLocation::DeviceLocal, MemoryLocation::Upload, MemoryLocation::Readback,
         MemoryLocation::DeviceLocalHost};
     const MemoryLocation location = kLocations[kind];
-    const bool accelStruct = kind == kPackedAccelStruct;
+    const bool accelStruct = kind == PackedAccelStruct;
     const u64 blockSize = std::min(kPackedMaxBlockSize, kPackedFirstBlockSize << std::min(live, 8u));
     auto heap =
         mAllocator->Allocate({MemoryTypeKey(location, kPlacedCategory), location, blockSize, kPlacementAlignment});
@@ -1958,12 +1912,6 @@ std::unique_ptr<NativeCommandList> D3D12Device::AcquireList(QueueType type)
     {
         list->list.As(&list->list6);
     }
-#if AIR_D3D12_LINEAR_ALGEBRA
-    if (mCaps.linearAlgebra && type != QueueType::Copy)
-    {
-        list->list.As(&list->preview);
-    }
-#endif
 #if AIR_D3D12_CLUSTERS
     if (mCaps.clusteredGeometry && type != QueueType::Copy)
     {
@@ -1971,24 +1919,6 @@ std::unique_ptr<NativeCommandList> D3D12Device::AcquireList(QueueType type)
     }
 #endif
     return list;
-}
-
-u64 D3D12Device::GetMatrixSize(u32 rows, u32 columns, MatrixType type, MatrixLayout layout, u32 stride)
-{
-#if AIR_D3D12_LINEAR_ALGEBRA
-    if (mDevicePreview)
-    {
-        D3D12_LINEAR_ALGEBRA_MATRIX_CONVERSION_DEST_INFO info = {};
-        info.DestLayout = ToD3D12(layout);
-        info.DestStride = stride;
-        info.NumRows = rows;
-        info.NumColumns = columns;
-        info.DestDataType = ToD3D12(type);
-        mDevicePreview->GetLinearAlgebraMatrixConversionDestinationInfo(&info);
-        return info.DestSize;
-    }
-#endif
-    return PackedMatrixSize(rows, columns, type, layout, stride);
 }
 
 void D3D12Device::ReleaseAllocator(QueueType type, std::unique_ptr<CommandAllocator> allocator)

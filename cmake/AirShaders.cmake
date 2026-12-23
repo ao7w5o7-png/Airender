@@ -9,8 +9,6 @@
 # for the raster stages vs_6_x / ps_6_x / ms_6_x / as_6_x, which vertex and pixel shaders must name) sets
 # the kind and profile explicitly, for variants that include a shared kernel or need a newer shader
 # model; `// air-shader-dxil-only` skips SPIR-V (the raster stages are DXIL only).
-# Shader Model 6.10 targets (cs_6_10: dx/linalg.h) are compiled by the preview dxc
-# (AIR_DXC_PREVIEW_EXECUTABLE, with 16-bit types) to DXIL only, and skipped without it.
 # Outputs:
 #   <build>/shaders/<feature>/<Stem>.lib.dxil | <Stem>.cs.dxil      (always)
 #   <build>/shaders/<feature>/<Stem>.lib.spv  | <Stem>.cs.spv       (AIR_RHI_VULKAN only)
@@ -41,7 +39,6 @@ endif()
 
 # These options drive both the live registry and the direct DXC fallback.
 set(AIR_SHADER_COMMON_ARGS -HV 2021 -WX -Wno-ignored-attributes -Zpr)
-set(AIR_SHADER_PREVIEW_ARGS -enable-16bit-types -I "${AIR_DXC_PREVIEW_INCLUDE}")
 set(AIR_SHADER_SPIRV_ARGS "")
 if(AIR_RHI_VULKAN)
     set(AIR_SHADER_SPIRV_ARGS -spirv -fspv-target-env=vulkan1.3 -fvk-use-scalar-layout)
@@ -60,11 +57,6 @@ endif()
 if(NOT AIR_SHADER_OPTIMIZE)
     list(APPEND AIR_SHADER_DEBUG_ARGS -Od)
 endif()
-set(AIR_SHADER_PREVIEW_DEBUG_ARGS ${AIR_SHADER_DEBUG_ARGS})
-if(AIR_SHADER_DEBUG STREQUAL "embed")
-    set(AIR_SHADER_PREVIEW_DEBUG_ARGS "") # misplaced loop scopes in the preview verifier
-endif()
-
 # JSON array of strings from the remaining arguments.
 function(air_json_strings outVar)
     set(items "")
@@ -99,18 +91,10 @@ function(air_write_shader_manifest)
         air_json_strings(common ${AIR_SHADER_COMMON_ARGS})
         air_json_strings(dxil ${AIR_SHADER_DXIL_ARGS} ${AIR_SHADER_DEBUG_ARGS})
         air_json_strings(spirv ${AIR_SHADER_SPIRV_ARGS})
-        air_json_strings(preview ${AIR_SHADER_PREVIEW_ARGS})
-        air_json_strings(previewDxil ${AIR_SHADER_DXIL_ARGS} ${AIR_SHADER_PREVIEW_DEBUG_ARGS})
-        set(previewCompiler "")
-        if(AIR_DXC_PREVIEW_EXECUTABLE)
-            set(previewCompiler "${AIR_DXC_PREVIEW_EXECUTABLE}")
-        endif()
         file(WRITE "${manifest}.in" "{\n"
             "  \"compiler\": \"${AIR_DXC_EXECUTABLE}\",\n"
             "  \"python\": \"${AIR_SHADER_PYTHON}\", \"cacheTool\": \"${AIR_SHADER_CACHE_TOOL}\",\n"
-            "  \"profiles\": {\"common\": ${common}, \"dxil\": ${dxil}, \"spirv\": ${spirv},\n"
-            "    \"previewCompiler\": \"${previewCompiler}\", \"previewInclude\": \"${AIR_DXC_PREVIEW_INCLUDE}\",\n"
-            "    \"preview\": ${preview}, \"previewDxil\": ${previewDxil}},\n"
+            "  \"profiles\": {\"common\": ${common}, \"dxil\": ${dxil}, \"spirv\": ${spirv}},\n"
             "  \"registry\": [\n    ${registry}\n  ], \"shaders\": []\n}\n")
         # A fresh build needs its full entry list before the first compile. In
         # an existing build, hot reload may be using the last working entries.
@@ -164,10 +148,6 @@ function(air_compile_shaders)
         file(GLOB_RECURSE headers CONFIGURE_DEPENDS "${dir}/*.h" "${dir}/*.hlsli" "${dir}/*.hpp" "${dir}/*.inc")
         list(APPEND depends ${headers})
     endforeach()
-    if(AIR_DXC_PREVIEW_INCLUDE)
-        file(GLOB_RECURSE previewHeaders CONFIGURE_DEPENDS
-            "${AIR_DXC_PREVIEW_INCLUDE}/*.h" "${AIR_DXC_PREVIEW_INCLUDE}/*.hlsli")
-    endif()
     set(includeArgs "")
     foreach(dir IN LISTS includeDirs)
         list(APPEND includeArgs -I "${dir}")
@@ -194,17 +174,6 @@ function(air_compile_shaders)
             message(FATAL_ERROR "${source}: no [shader(...)], [outputtopology(...)] or [numthreads(...)] entry point "
                                 "found (vertex and pixel shaders name theirs: // air-shader-target: ps_6_6)")
         endif()
-        set(compiler "${AIR_DXC_EXECUTABLE}")
-        set(previewArgs "")
-        set(debugArgs ${AIR_SHADER_DEBUG_ARGS})
-        if(profile MATCHES "_6_1[0-9]$")
-            if(NOT AIR_DXC_PREVIEW_EXECUTABLE)
-                continue() # no preview compiler: the feature falls back to its portable kernels
-            endif()
-            set(compiler "${AIR_DXC_PREVIEW_EXECUTABLE}")
-            set(previewArgs ${AIR_SHADER_PREVIEW_ARGS})
-            set(debugArgs ${AIR_SHADER_PREVIEW_DEBUG_ARGS})
-        endif()
         set(profileArgs -T ${profile})
         if(NOT kind STREQUAL "lib")
             list(APPEND profileArgs -E Main)
@@ -215,12 +184,9 @@ function(air_compile_shaders)
         endif()
         file(GLOB localHeaders CONFIGURE_DEPENDS "${dir}/*.h" "${dir}/*.hlsli" "${dir}/*.hpp" "${dir}/*.inc")
         set(watch "${source}" ${localHeaders} ${depends})
-        if(previewArgs)
-            list(APPEND watch ${previewHeaders})
-        endif()
         list(REMOVE_DUPLICATES watch)
 
-        set(common ${profileArgs} ${AIR_SHADER_COMMON_ARGS} ${previewArgs} ${includeArgs} -I "${dir}")
+        set(common ${profileArgs} ${AIR_SHADER_COMMON_ARGS} ${includeArgs} -I "${dir}")
         set(dxil "${outDir}/${stem}.${kind}.dxil")
         if(dxil IN_LIST outputs)
             message(FATAL_ERROR "${source}: duplicate shader output ${dxil}")
@@ -228,15 +194,16 @@ function(air_compile_shaders)
         add_custom_command(
             OUTPUT "${dxil}"
             COMMAND ${CMAKE_COMMAND} -E make_directory "${outDir}" "${AIR_SHADER_OUTPUT_DIR}/pdb"
-            COMMAND "${compiler}" ${common} ${AIR_SHADER_DXIL_ARGS} ${debugArgs} "${source}" -Fo "${dxil}"
+            COMMAND "${AIR_DXC_EXECUTABLE}" ${common} ${AIR_SHADER_DXIL_ARGS} ${AIR_SHADER_DEBUG_ARGS} "${source}" -Fo "${dxil}"
             DEPENDS ${watch}
             COMMENT "dxc ${ARG_NAME}/${stem}.${kind}.dxil"
             VERBATIM)
         list(APPEND outputs "${dxil}")
         air_add_shader_manifest_entry(NAME ${ARG_NAME} SOURCE "${source}" OUTPUT "${dxil}" FORMAT dxil
-                                      COMPILER "${compiler}" ARGS ${common} ${AIR_SHADER_DXIL_ARGS} ${debugArgs} WATCH ${watch})
+                                      COMPILER "${AIR_DXC_EXECUTABLE}"
+                                      ARGS ${common} ${AIR_SHADER_DXIL_ARGS} ${AIR_SHADER_DEBUG_ARGS} WATCH ${watch})
 
-        if(AIR_RHI_VULKAN AND NOT text MATCHES "// air-shader-dxil-only" AND NOT previewArgs
+        if(AIR_RHI_VULKAN AND NOT text MATCHES "// air-shader-dxil-only"
            AND NOT kind MATCHES "^(vs|ps|ms|as)$")
             set(spv "${outDir}/${stem}.${kind}.spv")
             add_custom_command(

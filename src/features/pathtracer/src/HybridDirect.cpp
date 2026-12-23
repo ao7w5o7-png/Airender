@@ -74,7 +74,7 @@ HybridDirect::~HybridDirect()
 {
     ReleaseHistory();
     for (renderer::LazyComputePipeline* pipeline :
-         {&mSurfacePipeline, &mSurfaceNeuralPipeline, &mSurfaceVolumePipeline, &mRayPipeline, &mTemporalPipeline,
+         {&mSurfacePipeline, &mSurfaceLayeredPipeline, &mSurfaceVolumePipeline, &mRayPipeline, &mTemporalPipeline,
           &mFilterPipeline, &mAirRayPipeline, &mAirTemporalPipeline, &mComposePipeline})
     {
         pipeline->Destroy(mDevice);
@@ -85,8 +85,8 @@ void HybridDirect::Initialize(const std::filesystem::path& shaderDir)
 {
     mSurfacePipeline.Load(mDevice, shaderDir, "HybridSurfaces.cs", "PathTracer.HybridSurfaces",
                           sizeof(gpu::HybridSurfaceConstants));
-    mSurfaceNeuralPipeline.Load(mDevice, shaderDir, "HybridSurfacesNeural.cs", "PathTracer.HybridSurfacesNeural",
-                                sizeof(gpu::HybridSurfaceConstants));
+    mSurfaceLayeredPipeline.Load(mDevice, shaderDir, "HybridSurfacesLayered.cs", "PathTracer.HybridSurfacesLayered",
+                                 sizeof(gpu::HybridSurfaceConstants));
     mSurfaceVolumePipeline.Load(mDevice, shaderDir, "HybridSurfacesVolume.cs", "PathTracer.HybridSurfacesVolume",
                                 sizeof(gpu::HybridSurfaceConstants));
     mRayPipeline.Load(mDevice, shaderDir, "HybridSunRays.cs", "PathTracer.HybridSunRays",
@@ -105,7 +105,7 @@ void HybridDirect::Initialize(const std::filesystem::path& shaderDir)
 
 bool HybridDirect::IsAvailable() const
 {
-    return mSurfacePipeline.IsAvailable() && mSurfaceNeuralPipeline.IsAvailable() &&
+    return mSurfacePipeline.IsAvailable() && mSurfaceLayeredPipeline.IsAvailable() &&
            mSurfaceVolumePipeline.IsAvailable() && mRayPipeline.IsAvailable() && mTemporalPipeline.IsAvailable() &&
            mFilterPipeline.IsAvailable() && mAirRayPipeline.IsAvailable() && mAirTemporalPipeline.IsAvailable() &&
            mComposePipeline.IsAvailable();
@@ -236,7 +236,7 @@ void HybridDirect::AddPasses(rdg::RenderGraph& graph, const gpu::TraceConstants&
 
     // The surfaces.
     renderer::LazyComputePipeline& surfaces = frame.volumeShadows ? mSurfaceVolumePipeline
-                                              : frame.neural      ? mSurfaceNeuralPipeline
+                                              : frame.layered     ? mSurfaceLayeredPipeline
                                                                   : mSurfacePipeline;
     const rhi::PipelineHandle surfacePipeline = surfaces.Get(mDevice);
     AIR_CHECK(surfacePipeline.IsValid(), "PathTracer.HybridSurfaces did not compile");

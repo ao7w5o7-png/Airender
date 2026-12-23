@@ -2,6 +2,7 @@
 // has not or where it is switched off; the material's flag on the GPU.
 
 #include "TestHelpers.h"
+#include "air/scenes/Scenes.h"
 
 using namespace airtest;
 
@@ -11,7 +12,7 @@ namespace
 // The Cornell box with one of its materials a mirror.
 void MirrorScene(Headless& h)
 {
-    air::renderer::SceneDesc desc = air::renderer::MakeCornellBox();
+    air::renderer::SceneDesc desc = air::scenes::MakeCornellBox();
     desc.materials.back().mirror = true;
     h.scene = std::make_unique<air::renderer::Scene>(*h.device, std::move(desc));
 }

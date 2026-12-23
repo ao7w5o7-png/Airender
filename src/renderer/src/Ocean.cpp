@@ -3,15 +3,16 @@
 #include "air/renderer/Ocean.h"
 
 #include "air/core/Assert.h"
+#include "air/renderer/SceneDesc.h"
+#include "air/renderer/Water.h"
+#include "air/renderer/detail/PortableMath.h"
+#include "air/renderer/detail/SceneBuilders.h"
 #include "air/renderer/shader/OceanWhitecap.h"
-
-#include "PortableMath.h"
 
 #include <algorithm>
 #include <bit>
 #include <cmath>
 #include <format>
-#include <iterator>
 #include <limits>
 
 namespace air::renderer
@@ -153,14 +154,13 @@ float4 RoundToHalf(float4 v)
 // 1.2e-9).
 double NormalQuantile(double p)
 {
-    constexpr double a[6] = {-3.969683028665376e+01, 2.209460984245205e+02,  -2.759285104469687e+02,
-                             1.383577518672690e+02,  -3.066479806614716e+01, 2.506628277459239e+00};
-    constexpr double b[5] = {-5.447609879822406e+01, 1.615858368580409e+02, -1.556989798598866e+02,
-                             6.680131188771972e+01, -1.328068155288572e+01};
-    constexpr double c[6] = {-7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e+00,
-                             -2.549732539343734e+00, 4.374664141464968e+00,  2.938163982698783e+00};
-    constexpr double d[4] = {7.784695709041462e-03, 3.224671290700398e-01, 2.445134137142996e+00,
-                             3.754408661907416e+00};
+    const double a[6] = {-3.969683028665376e+01, 2.209460984245205e+02,  -2.759285104469687e+02,
+                         1.383577518672690e+02,  -3.066479806614716e+01, 2.506628277459239e+00};
+    const double b[5] = {-5.447609879822406e+01, 1.615858368580409e+02, -1.556989798598866e+02, 6.680131188771972e+01,
+                         -1.328068155288572e+01};
+    const double c[6] = {-7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e+00,
+                         -2.549732539343734e+00, 4.374664141464968e+00,  2.938163982698783e+00};
+    const double d[4] = {7.784695709041462e-03, 3.224671290700398e-01, 2.445134137142996e+00, 3.754408661907416e+00};
     const double low = 0.02425;
     if (p < low)
     {
@@ -561,35 +561,6 @@ Ocean::Ocean(const OceanWaves& waves, const OceanCascades& cascades) : mSpectrum
             float(variance > 0.0 ? frequency / variance : mSpectrum.Frequency(std::max(double(mBandLow[c]), dk)));
     }
 
-    // The node errors' table: every mode's wavelength and the variance it adds (its partner's included).
-    mShortWaves.reserve(points);
-    for (u32 c = 0; c < cascades.count; ++c)
-    {
-        const double dk = 2.0 * kPi / double(cascades.tiles[c]);
-        for (u32 z = 0; z < n; ++z)
-        {
-            for (u32 x = 0; x < n; ++x)
-            {
-                const size_t i = c * points + size_t(z) * n + x;
-                const double variance = 2.0 * (double(h0[i].x) * h0[i].x + double(h0[i].y) * h0[i].y);
-                if (variance > 0.0)
-                {
-                    const double k =
-                        std::sqrt(double(Signed(x, n)) * Signed(x, n) + double(Signed(z, n)) * Signed(z, n)) * dk;
-                    mShortWaves.push_back({2.0 * kPi / k, variance});
-                }
-            }
-        }
-    }
-    std::sort(mShortWaves.begin(), mShortWaves.end(),
-              [](const ShortWave& a, const ShortWave& b) { return a.wavelength < b.wavelength; });
-    double sum = 0.0;
-    for (ShortWave& w : mShortWaves)
-    {
-        sum += w.variance;
-        w.variance = sum;
-    }
-
     mSpectra.assign(points * gpu::kOceanPairs * cascades.count, float2(0.0f, 0.0f));
     const size_t texels = size_t(mCascadeTexels) * cascades.count;
     mDisplacement.assign(texels, float4(0.0f, 0.0f, 0.0f, 0.0f));
@@ -605,18 +576,6 @@ double Ocean::DrawnVariance() const
         sum += double(a.x) * a.x + double(a.y) * a.y;
     }
     return 2.0 * sum;
-}
-
-float Ocean::ShortWaveRms(double wavelength) const
-{
-    const auto it = std::lower_bound(mShortWaves.begin(), mShortWaves.end(), wavelength,
-                                     [](const ShortWave& w, double v) { return w.wavelength < v; });
-    if (it == mShortWaves.begin())
-    {
-        return 0.0f;
-    }
-    const double choppiness = double(mSpectrum.Waves().choppiness);
-    return float(std::sqrt(std::prev(it)->variance * (1.0 + choppiness * choppiness)));
 }
 
 void Ocean::TimeParts(double time, float& high, float& low)
@@ -857,6 +816,17 @@ float3 Ocean::NormalAt(double x, double z) const
     float jxz = 0.0f;
     DerivativesAt(px, pz, hx, hz, jxx, jzz, jxz);
     return hlsl::normalize(gpu::OceanNormal(hx, hz, jxx, jzz, jxz));
+}
+
+void AddSea(SceneDesc& scene, const OceanDesc& sea)
+{
+    scene.sea = sea;
+    scene.sea.enabled = true;
+    // Water of the open sea's kind (docs/architecture.md §8.37), its foam white: the sea's own foam layer gives each
+    // hit its coverage and albedo (OceanMaterialSample).
+    Material water = MakeWaterMaterial("Sea", MakeWaterMedium(WaterKind::Sea), 0.03f);
+    water.foamColor = {1.0f, 1.0f, 1.0f};
+    scene.sea.material = detail::AddMaterial(scene, water);
 }
 
 } // namespace air::renderer

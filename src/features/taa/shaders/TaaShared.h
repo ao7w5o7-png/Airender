@@ -5,7 +5,7 @@
 #include "air/renderer/shader/HlslCompat.h"
 
 #ifdef __cplusplus
-#include "air/renderer/Scene.h"
+#include "air/renderer/Camera.h"
 #include "air/renderer/Transfer.h"
 
 #include <cmath>

@@ -68,7 +68,7 @@
 //                    [--furnace] [--no-nee] [--light-tree-bounces N] [--sun E,A] [--aerosols D]
 //                    [--clouds C[,B,T]] [--clouds-exact] [--clouds-maritime | --clouds-stratocumulus]
 //                    [--cirrus C[,A,D]] [--cloud-events N]
-//                    [--ev EV100] [--subsurface-model 0|1|2] [--regularize SHARE] [--water-shadows 0|1]
+//                    [--ev EV100] [--subsurface-model 1|2] [--regularize SHARE] [--water-shadows 0|1]
 //                    [--air-shadows 0|1] [--camera ...]
 //                    [--volume ...] [--volume-grid NAME] [--volume-at ...] [--volume-events N]
 //                    [--volume-march [--frames N] [--probe-frames N] [--volume-step S]
@@ -89,16 +89,9 @@
 //   aircli triangle-sizes IMAGE.pfm   how many pixels the visible triangles of a pathtracer.debugView=20 image
 //                    cover (JSON; 18: clusters), written without tone mapping at the render size: render
 //                    --features pathtracer --set pathtracer.debugView=20 --output IMAGE.pfm
-//   aircli mlp-check [--backend d3d12] [--shaders DIR] [--samples N]   the GPU's neural network kernels
-//                    (float32 and linear algebra) against the CPU's (JSON; exit 1 when they disagree)
 //   aircli ocean-check [--backend d3d12] [--shaders DIR] [--frames N] [--shelter]   the sea's GPU fields and vertices
 //   against
 //                    its CPU twin (JSON; exit 1 when they disagree)
-//   aircli coat-check [--scene NAME] [--directions N]   the neural coat of a scene's coated materials
-//   aircli subsurface-fit [--walks N] [--steps N] [--write FILE]   the neural subsurface profile against
-//                         the half-space walk; --write fits it anew and writes the header (the
-//                         feature's shaders/SubsurfaceProfileNetwork.h)
-//                    against the random walk it learnt from: errors and albedos (JSON)
 //
 // `render` fails (exit 1) if any frame produced a validation error or the device was lost (the report's
 // deviceLost names the crash dump it left).
@@ -113,13 +106,11 @@
 #include "air/core/Memory.h"
 #include "air/core/Profiler.h"
 #include "air/core/TaskSystem.h"
-#include "air/features/pathtracer/NeuralCoat.h"
 #include "air/features/pathtracer/ReferenceRenderer.h"
-#include "air/features/pathtracer/SubsurfaceFit.h"
 #include "air/renderer/ClusterGeometry.h"
 #include "air/renderer/Diagnostics.h"
+#include "air/renderer/Forest.h"
 #include "air/renderer/FrameRunner.h"
-#include "air/renderer/NeuralNetwork.h"
 #include "air/renderer/Ocean.h"
 #include "air/renderer/PlantCards.h"
 #include "air/renderer/PlantLod.h"
@@ -134,6 +125,8 @@
 #include "air/renderer/World.h"
 #include "air/renderer/shader/UpscaleShared.h"
 #include "air/rhi/RHIDevice.h"
+#include "air/scenes/PropWorld.h"
+#include "air/scenes/Scenes.h"
 
 #include <algorithm>
 #include <atomic>
@@ -236,7 +229,7 @@ int Usage()
         "                [--clouds COVERAGE[,BOTTOM,TOP[,WIND[,HEADING[,TOWERING[,SCALE,EXTINCTION]]]]]]\n"
         "                [--clouds-exact] [--clouds-maritime | --clouds-stratocumulus]\n"
         "                [--cloud-events N]\n"
-        "                [--subsurface-model 0|1|2]   (neural profile, random walk, Burley's profile)\n"
+        "                [--subsurface-model 1|2]   (random walk, Burley's profile)\n"
         "                [--regularize SHARE]   (path regularization, as pathtracer.regularizeShare)\n"
         "                [--water-shadows 0|1]   (lights seen from under water: 1 in straight lines, 0 blocked)\n"
         "                [--air-shadows 0|1]   (the air's light only where the air is lit, as pathtracer.airShadows)\n"
@@ -257,10 +250,7 @@ int Usage()
         "  aircli flicker IMAGE.ppm [--threshold LEVELS] [--min-spot PIXELS] [--ignore-bottom ROWS] [--map out.ppm]\n"
         "                 [--top N]   (the spots that flicker in the frames of render --output-frames N, JSON)\n"
         "  aircli triangle-sizes IMAGE.pfm   (a debugView=20 image's visible triangles, JSON)\n"
-        "  aircli mlp-check [--backend d3d12] [--shaders DIR] [--samples N]\n"
         "  aircli ocean-check [--backend d3d12] [--shaders DIR] [--frames N] [--shelter]\n"
-        "  aircli coat-check [--scene NAME] [--directions N]\n"
-        "  aircli subsurface-fit [--walks N] [--steps N] [--write SubsurfaceProfileNetwork.h]\n"
         "  aircli tasks-bench [--workers N] [--foreground N] [--runs N]   (task system overheads, JSON)\n",
         stderr);
     return kExitUsage;
@@ -419,16 +409,16 @@ json::Value DescribeScene(const std::string& name, const renderer::SceneDesc& de
 int CommandScenes()
 {
     json::Value out = json::Value::MakeArray();
-    for (const std::string& name : renderer::SceneNames())
+    for (const std::string& name : scenes::SceneNames())
     {
-        if (const std::optional<renderer::SceneDesc> builtin = renderer::MakeBuiltinScene(name))
+        if (const std::optional<renderer::SceneDesc> builtin = scenes::MakeBuiltinScene(name))
         {
             out.Push(DescribeScene(name, *builtin));
             continue;
         }
         // A file scene (SceneFiles.h): loaded when its assets are there (seconds), else what is missing.
         std::string problem;
-        const std::optional<renderer::SceneDesc> found = renderer::MakeFileScene(name, &problem);
+        const std::optional<renderer::SceneDesc> found = scenes::MakeFileScene(name, &problem);
         json::Value item = found ? DescribeScene(name, *found) : json::Value::MakeObject();
         item["name"] = name;
         item["file"] = true;
@@ -443,14 +433,11 @@ int CommandScenes()
     return kExitOk;
 }
 
-// E1. One skin, clip and rest mesh set shared by the whole crowd. A clean checkout can use the
-// pinned validation asset (tools/air.py fetch-scenes skinned) without building the H4 character.
+// One skin, clip and rest mesh set shared by the whole crowd, from the pinned validation asset
+// (tools/air.py fetch-scenes skinned). `skinned` and `skinned_sample` name the same scene.
 std::optional<renderer::SceneDesc> MakeSkinnedScene(const std::string& name, u32 count, std::string* error)
 {
-    const std::filesystem::path worker = "out/H4/final/neutral_lod0.glb";
-    const bool sample = name == "skinned_sample" || !std::filesystem::is_regular_file(worker);
-    const auto model =
-        sample ? renderer::SceneAssetsDirectory() / "skinned/Models/CesiumMan/glTF-Binary/CesiumMan.glb" : worker;
+    const auto model = renderer::SceneAssetsDirectory() / "skinned/Models/CesiumMan/glTF-Binary/CesiumMan.glb";
     if (!std::filesystem::is_regular_file(model))
     {
         *error = std::format("{} missing. Run python tools/air.py fetch-scenes skinned", model.string());
@@ -479,22 +466,12 @@ std::optional<renderer::SceneDesc> MakeSkinnedScene(const std::string& name, u32
     }
     scene.figures.reserve(count);
     renderer::Figure& prototype = scene.figures.front();
-    if (!sample)
-    {
-        prototype.clip = renderer::FindClip(scene, "Walk", prototype.skeleton);
-        if (prototype.clip == renderer::kNoClip)
-        {
-            *error = "skinned: the H4 worker has no Walk clip";
-            return std::nullopt;
-        }
-        prototype.rootMotion = true;
-    }
     const u32 columns = std::min(count, u32(std::ceil(std::sqrt(1.5f * float(count)))));
     const u32 rows = (count + columns - 1) / columns;
     const float distance = count == 1 ? 4.0f : 1.9f * float(columns) + 0.85f * float(rows);
     const float yaw = count == 1 ? 0.65f : 0.0f;
     const float lift = count == 1 ? 0.38f : 0.38f * distance;
-    scene.camera.position = {distance * std::sin(yaw), 0.92f + lift, distance * std::cos(yaw) + (sample ? 0.0f : 0.7f)};
+    scene.camera.position = {distance * std::sin(yaw), 0.92f + lift, distance * std::cos(yaw)};
     scene.camera.yaw = yaw;
     scene.camera.pitch = -std::atan2(lift, distance);
     scene.instances.reserve(scene.instances.size() + (count - 1) * imported->instanceCount);
@@ -510,8 +487,9 @@ std::optional<renderer::SceneDesc> MakeSkinnedScene(const std::string& name, u32
             }
             scene.moverCount += imported->instanceCount;
         }
-        const float x = 1.25f * (float(i % columns) - 0.5f * float(columns - 1));
-        const float z = 2.10f * (0.5f * float(rows - 1) - float(i / columns));
+        const u32 column = i % columns, row = i / columns;
+        const float x = 1.25f * (float(column) - 0.5f * float(columns - 1));
+        const float z = 2.10f * (0.5f * float(rows - 1) - float(row));
         for (u32 j = 0; j < imported->instanceCount; ++j)
         {
             renderer::SetTransform(scene.instances[scene.figures.back().FirstInstance() + j], {x, 0, z});
@@ -526,8 +504,9 @@ template <typename T> bool ParseNonNegative(std::string_view value, T& out)
     {
         return false;
     }
-    const char* end = value.data() + value.size();
-    const auto parsed = std::from_chars(value.data(), end, out);
+    const char* begin = value.data();
+    const char* end = begin + value.size();
+    const auto parsed = std::from_chars(begin, end, out);
     return parsed.ec == std::errc{} && parsed.ptr == end && std::isfinite(out) && double(out) >= 0;
 }
 
@@ -838,18 +817,18 @@ struct SceneOptions
         const bool fixedPropWorld = worldFixed && name == "prop_world";
         if (reference || (!worldSize && !worldHlod && !worldDrop && !fixedPropWorld))
         {
-            return skinned ? MakeSkinnedScene(name, figureCount.value_or(1), error) : renderer::MakeScene(name, error);
+            return skinned ? MakeSkinnedScene(name, figureCount.value_or(1), error) : scenes::MakeScene(name, error);
         }
         if (name != "prop_world")
         {
             *error = "--world-size, --world-hlod, --world-drop: only prop_world is made with options";
             return std::nullopt;
         }
-        renderer::PropWorldOptions options;
+        scenes::PropWorldOptions options;
         options.sizeKm = worldSize.value_or(options.sizeKm);
         options.hlod = worldHlod.value_or(options.hlod) && !fixedPropWorld;
         options.dropPixels = worldDrop.value_or(options.dropPixels);
-        return renderer::MakePropWorld(options);
+        return scenes::MakePropWorld(options);
     }
 
     // False (logged) when a model cannot be read.
@@ -1316,6 +1295,7 @@ int CommandReference(Args& args)
         else if (arg == "--subsurface-model")
         {
             settings.subsurfaceModel = u32(std::stoul(std::string(args.Next()))); // as pathtracer.subsurfaceModel
+            args.error |= settings.subsurfaceModel < 1 || settings.subsurfaceModel > 2;
         }
         else if (arg == "--regularize")
         {
@@ -2507,8 +2487,8 @@ int CommandOceanCheck(Args& args)
         return kExitUsage;
     }
     device->SetCrashContext("commandLine", gCommandLine);
-    const renderer::OceanCheckResult r =
-        renderer::CheckOcean(*device, TaskSystem::Global(), shaderRoot, frames, shelter);
+    const renderer::OceanCheckResult r = renderer::CheckOcean(*device, TaskSystem::Global(), shaderRoot,
+                                                              *scenes::MakeBuiltinScene("ocean"), frames, shelter);
     json::Value report = json::Value::MakeObject();
     report["adapter"] = device->GetCapabilities().adapterName;
     report["ran"] = r.ran;
@@ -2529,163 +2509,6 @@ int CommandOceanCheck(Args& args)
     report["passed"] = r.passed;
     std::puts(report.Dump().c_str());
     return !r.ran ? kExitUsage : r.passed ? kExitOk : kExitCheckFailed;
-}
-
-// ---------------------------------------------------------------------------
-// mlp-check
-// ---------------------------------------------------------------------------
-int CommandMlpCheck(Args& args)
-{
-    rhi::Backend backend = rhi::Backend::D3D12;
-    std::filesystem::path shaderRoot = renderer::FrameRunnerDesc{}.shaderRoot;
-    u32 samples = 1024;
-    while (!args.Done())
-    {
-        const std::string_view arg = args.Take();
-        if (arg == "--backend")
-        {
-            const std::string_view b = args.Next();
-            backend = b == "d3d12" ? rhi::Backend::D3D12 : b == "vulkan" ? rhi::Backend::Vulkan : rhi::Backend::Null;
-        }
-        else if (arg == "--shaders")
-        {
-            shaderRoot = std::string(args.Next());
-        }
-        else if (arg == "--samples")
-        {
-            samples = u32(std::stoul(std::string(args.Next())));
-        }
-        else
-        {
-            args.error = true;
-        }
-    }
-    if (args.error)
-    {
-        return Usage();
-    }
-    auto device =
-        rhi::CreateDevice({.backend = backend, .enableValidation = true, .crashDumpDirectory = kCrashDumpDirectory});
-    if (!device)
-    {
-        AIR_LOG(Error, "aircli", "could not create a {} device", rhi::ToString(backend));
-        return kExitUsage;
-    }
-    device->SetCrashContext("commandLine", gCommandLine);
-    json::Value report = renderer::CheckNeuralNetwork(*device, shaderRoot / "renderer", samples, 1);
-    report["adapter"] = device->GetCapabilities().adapterName;
-    const bool passed = report["passed"].AsBool();
-    std::puts(report.Dump().c_str());
-    return passed ? kExitOk : kExitCheckFailed;
-}
-
-// ---------------------------------------------------------------------------
-// subsurface-fit
-// ---------------------------------------------------------------------------
-int CommandSubsurfaceFit(Args& args)
-{
-    u32 walks = 200000;
-    pt::SubsurfaceFitSettings settings;
-    std::string write;
-    while (!args.Done())
-    {
-        const std::string_view arg = args.Take();
-        if (arg == "--walks")
-        {
-            walks = u32(std::stoul(std::string(args.Next())));
-        }
-        else if (arg == "--steps")
-        {
-            settings.steps = u32(std::stoul(std::string(args.Next())));
-        }
-        else if (arg == "--write")
-        {
-            write = args.Next();
-        }
-        else
-        {
-            args.error = true;
-        }
-    }
-    if (args.error)
-    {
-        return Usage();
-    }
-    TaskSystem& tasks = TaskSystem::Global();
-    auto start = std::chrono::steady_clock::now();
-    const std::vector<pt::SubsurfaceProfileTable::Config> configs = pt::SubsurfaceFitConfigs();
-    const pt::SubsurfaceProfileTable table = pt::SimulateSubsurfaceProfiles(configs, walks, 1, &tasks);
-    const double walkSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    json::Value report = json::Value::MakeObject();
-    report["walksPerConfig"] = walks;
-    report["configs"] = u32(configs.size());
-    report["walkSeconds"] = walkSeconds;
-    report["compiled"] = pt::CheckSubsurfaceProfile(table, pt::CompiledSubsurfaceProfile());
-    if (!write.empty())
-    {
-        start = std::chrono::steady_clock::now();
-        const pt::SubsurfaceFitResult fit = pt::FitSubsurfaceProfile(table, settings, &tasks);
-        report["fitSeconds"] = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-        report["fitLoss"] = fit.loss;
-        report["fitted"] = pt::CheckSubsurfaceProfile(table, fit.parameters);
-        std::ofstream(write, std::ios::binary) << pt::SubsurfaceProfileHeader(fit.parameters);
-        report["written"] = write;
-    }
-    std::printf("%s\n", report.Dump(2).c_str());
-    return kExitOk;
-}
-
-// ---------------------------------------------------------------------------
-// coat-check
-// ---------------------------------------------------------------------------
-int CommandCoatCheck(Args& args)
-{
-    std::string sceneName = "coated";
-    u32 directions = 256;
-    while (!args.Done())
-    {
-        const std::string_view arg = args.Take();
-        if (arg == "--scene")
-        {
-            sceneName = args.Next();
-        }
-        else if (arg == "--directions")
-        {
-            directions = u32(std::stoul(std::string(args.Next())));
-        }
-        else
-        {
-            args.error = true;
-        }
-    }
-    std::string sceneError;
-    std::optional<renderer::SceneDesc> scene = renderer::MakeScene(sceneName, &sceneError);
-    if (!scene && !sceneError.empty())
-    {
-        AIR_LOG(Error, "aircli", "{}", sceneError);
-        return kExitUsage;
-    }
-    if (args.error || !scene)
-    {
-        return Usage();
-    }
-    TaskSystem& tasks = TaskSystem::Global();
-    const std::vector<pt::CoatMaterialSample> materials = pt::CollectCoatMaterials(*scene);
-    if (materials.empty())
-    {
-        AIR_LOG(Error, "aircli", "scene '{}' has no coated materials", sceneName);
-        return kExitUsage;
-    }
-    const auto start = std::chrono::steady_clock::now();
-    const pt::NeuralCoatResult coat = pt::TrainNeuralCoat(materials, {}, &tasks);
-    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    json::Value report = pt::CheckNeuralCoat(materials, coat.parameters, directions, &tasks);
-    report["scene"] = sceneName;
-    report["trainingLoss"] = coat.loss;
-    report["trainingSeconds"] = seconds;
-    report["cached"] = coat.cached;
-    std::puts(report.Dump().c_str());
-    return kExitOk;
 }
 
 // ---------------------------------------------------------------------------
@@ -4124,21 +3947,9 @@ int main(int argc, char** argv)
     {
         return CommandTriangleSizes(args);
     }
-    if (command == "mlp-check")
-    {
-        return CommandMlpCheck(args);
-    }
     if (command == "ocean-check")
     {
         return CommandOceanCheck(args);
-    }
-    if (command == "coat-check")
-    {
-        return CommandCoatCheck(args);
-    }
-    if (command == "subsurface-fit")
-    {
-        return CommandSubsurfaceFit(args);
     }
     if (command == "vdb")
     {

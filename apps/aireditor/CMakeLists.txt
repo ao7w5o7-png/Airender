@@ -9,7 +9,7 @@ add_library(air_editor_ui
     Widgets.cpp
 )
 target_include_directories(air_editor_ui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(air_editor_ui PUBLIC air_builtin_features air_imgui_core)
+target_link_libraries(air_editor_ui PUBLIC air_builtin_features air_scenes air_imgui_core)
 target_compile_definitions(air_editor_ui PUBLIC AIR_DEFAULT_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders")
 air_target_defaults(air_editor_ui)
 

@@ -13,10 +13,10 @@
 #include <windows.h>
 #else
 #include <cerrno>
-#include <cstring>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <system_error>
 #include <unistd.h>
 #endif
 
@@ -92,12 +92,12 @@ bool MappedFile::Open(const std::filesystem::path& path, std::string* error)
     mFd = ::open(path.c_str(), O_RDONLY);
     if (mFd < 0)
     {
-        return fail(std::format("cannot open it ({})", std::strerror(errno)));
+        return fail(std::format("cannot open it ({})", std::generic_category().message(errno)));
     }
     struct stat st = {};
     if (fstat(mFd, &st) != 0)
     {
-        return fail(std::format("cannot read its size ({})", std::strerror(errno)));
+        return fail(std::format("cannot read its size ({})", std::generic_category().message(errno)));
     }
     mSize = u64(st.st_size);
     mOpen = true;
@@ -108,7 +108,7 @@ bool MappedFile::Open(const std::filesystem::path& path, std::string* error)
     void* data = mmap(nullptr, mSize, PROT_READ, MAP_PRIVATE, mFd, 0);
     if (data == MAP_FAILED)
     {
-        return fail(std::format("cannot map it ({})", std::strerror(errno)));
+        return fail(std::format("cannot map it ({})", std::generic_category().message(errno)));
     }
     mData = static_cast<const u8*>(data);
 #endif

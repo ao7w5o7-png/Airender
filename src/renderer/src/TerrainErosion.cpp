@@ -9,10 +9,9 @@
 
 #include "air/renderer/TerrainErosion.h"
 
-#include "PortableMath.h"
-
 #include "air/core/Assert.h"
 #include "air/core/TaskSystem.h"
+#include "air/renderer/detail/PortableMath.h"
 
 #include <algorithm>
 #include <bit>

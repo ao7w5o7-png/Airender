@@ -55,7 +55,7 @@ public:
     {
         mDevice = &context.device;
         const auto dir = context.shaderDir.parent_path() / "renderer";
-        constexpr auto bytes = sizeof(gpu::ParticleConstants);
+        const auto bytes = sizeof(gpu::ParticleConstants);
         mReset.Load(*mDevice, dir, "ParticleReset.cs", "Particles.Reset", bytes);
         mSimulate.Load(*mDevice, dir, "ParticleSimulate.cs", "Particles.Simulate", bytes);
         mComposite.Load(*mDevice, dir, "ParticleComposite.cs", "Particles.Composite", bytes);
@@ -108,7 +108,7 @@ public:
         g.farLimit = batch.farLimit;
         g.cameraVelocity = batch.cameraVelocity;
         g.exposure = float(context.blackboard.GetValue(slots::kExposure, 1.0));
-        constexpr u32 tile = gpu::kParticleTile;
+        const u32 tile = gpu::kParticleTile;
         g.tiles = ((g.width + tile - 1) / tile) * ((g.height + tile - 1) / tile);
         // Bucket the buffer so changing source counts reuse the transient pool.
         g.capacity = std::bit_ceil(groups) * gpu::kParticleLanes;

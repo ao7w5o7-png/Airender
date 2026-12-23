@@ -6,7 +6,7 @@
 // that find no room there are not drawn, or at the level they had. The plants kept (Forest::plants but the layers') go
 // where they stand; those of the layers (Forest::layers) to the chunks ForestNearPlants gives them.
 
-#include "air/renderer/Scene.h"
+#include "air/renderer/Forest.h"
 
 #include <array>
 #include <vector>

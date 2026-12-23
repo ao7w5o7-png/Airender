@@ -27,6 +27,7 @@ The standards are enforced by tools rather than memory: code conforms when
 
 ```
 core  ←  rhi  ←  rdg  ←  renderer  ←  features/<name>      apps / tests may depend on anything
+                                   ←  scenes               (for apps and tests alone)
 ```
 
 - A module may only include modules to its left (lower layers); `tools/air.py layers` checks every
@@ -37,7 +38,12 @@ core  ←  rhi  ←  rdg  ←  renderer  ←  features/<name>      apps / tests 
   by `air_add_feature()` and link only `air_renderer`.
 - Public headers go in `include/air/<module>/`, implementation in `src/`; implementation details
   (e.g. backend classes) stay in `.cpp` files inside an anonymous namespace.
-- Headers include only what their interface needs; everything else is included in the `.cpp`.
+- Headers include only what their interface needs; everything else is included in the `.cpp`. A type that is
+  only named (a reference, a pointer, a return type) is forward declared.
+- What a header reaches is compiled again at every edit of it: ask `tools/air.py impact Name.h` before adding
+  to a widely included one, and include the narrow header of a family (`Camera.h`, `GpuScene.h`,
+  `SceneDesc.h` rather than `Scene.h`). Headers once taken apart are held apart by `KEEP_APART`
+  (`tools/impact.py`), which `air.py check` tests.
 
 ## 2. Extension points
 
@@ -132,8 +138,6 @@ Additional rules:
   `AIR_UNROLL` (HLSL `[unroll]`) on loops over register arrays.
   Resource access goes through hook functions that the including file defines (HLSL: descriptor
   loads; C++: a test kernel or the reference renderer), and CPU tests cover the shared code.
-- Shader Model 6.10 shaders (`// air-shader-target: cs_6_10`, linear algebra) build only with the
-  preview toolchain (`AIR_D3D12_PREVIEW`) and need a fallback kernel for when they are absent.
 
 ## 9. Language
 

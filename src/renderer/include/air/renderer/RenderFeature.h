@@ -25,8 +25,8 @@
 #include "air/core/Json.h"
 #include "air/core/TaskSystem.h"
 #include "air/rdg/RenderGraph.h"
+#include "air/renderer/GpuScene.h"
 #include "air/renderer/Parameters.h"
-#include "air/renderer/Scene.h"
 
 #include <filesystem>
 #include <functional>

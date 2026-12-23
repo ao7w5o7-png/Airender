@@ -97,9 +97,6 @@ public:
     // The height's variance the cascades' modes hold, expected (the sum of S(k) dk^2) and drawn.
     double ExpectedVariance() const { return mExpectedVariance; }
     double DrawnVariance() const;
-    // The RMS displacement (height and horizontal) of the waves shorter than `wavelength` metres: what a surface
-    // sampled too coarsely for them leaves out (the nodes' errors).
-    float ShortWaveRms(double wavelength) const;
 
     // frac(t / kOceanRepeat) in the two parts the GPU gets (OceanCycles).
     static void TimeParts(double time, float& high, float& low);
@@ -150,12 +147,6 @@ public:
     void InverseFft(hlsl::float2* signal) const;
 
 private:
-    struct ShortWave
-    {
-        double wavelength;
-        double variance; // summed over every shorter wave (after the table is sorted)
-    };
-
     const hlsl::float4* Field(const std::vector<hlsl::float4>& field, u32 cascade, u32 mip) const;
     void MakeMips(std::vector<hlsl::float4>& field, bool half);
     hlsl::float4 Bilinear(const std::vector<hlsl::float4>& field, u32 cascade, double x, double z) const;
@@ -174,7 +165,6 @@ private:
     std::vector<hlsl::float4> mAmplitudes;
     std::vector<float> mFrequencies;
     std::vector<hlsl::float2> mTwiddles;
-    std::vector<ShortWave> mShortWaves;
     std::vector<u32> mMipOffsets; // texels before mip m within a cascade
     u32 mCascadeTexels = 0;       // a cascade's texels over all its mips
     double mExpectedVariance = 0.0;
@@ -211,7 +201,7 @@ struct OceanCheckResult
     u32 waterPoints = 0;       // where the sea answered them
     bool passed = false;
 };
-OceanCheckResult CheckOcean(rhi::Device& device, TaskSystem& tasks, const std::filesystem::path& shaderRoot, u32 frames,
-                            bool shelter = false);
+OceanCheckResult CheckOcean(rhi::Device& device, TaskSystem& tasks, const std::filesystem::path& shaderRoot,
+                            SceneDesc desc, u32 frames, bool shelter = false);
 
 } // namespace air::renderer

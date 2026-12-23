@@ -15,9 +15,6 @@ namespace air::renderer
 rhi::ShaderBlob LoadShader(const rhi::Device& device, const std::filesystem::path& dir, const std::string& stem,
                            std::string entryPoint);
 
-// Check presence without decompressing the bytecode. Like LoadShader, dir is the feature directory.
-bool ShaderExists(const rhi::Device& device, const std::filesystem::path& dir, const std::string& stem);
-
 // Offline inventory for pipeline preparation. Returns feature/filename keys, or an empty list for
 // a missing or damaged pack. Unlike normal runtime loads this verifies every compressed entry.
 std::vector<std::string> ListPackedShaders(const std::filesystem::path& root);

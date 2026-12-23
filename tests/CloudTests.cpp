@@ -189,7 +189,7 @@ TEST(Clouds_GpuBricksPreserveTheFilterFootprintAndSkipOnlyEmptyCells)
     EXPECT(c.atlasInvDepth > 0.0f);
     EXPECT(packed.base.size() + packed.majorants.size() * sizeof(float) < dense.base.size());
     const size_t cells = dense.majorants.size();
-    constexpr u32 width = kCloudAtlasSide * kCloudBrickPitch;
+    const u32 width = kCloudAtlasSide * kCloudBrickPitch;
     const u32 pages = c.gridX / kCloudBrickSide;
     const u32 height = (c.gridY + kCloudBrickSide) / kCloudBrickSide;
     EXPECT(packed.majorants.size() == cells + size_t(pages) * pages * height);
@@ -408,11 +408,11 @@ TEST(Clouds_MarineBanksAndBrokenDecksFollowTheSeed)
         renderer::CloudProfile profile;
         float depth, scale, coverage, towering, heading;
     };
-    constexpr Layer layers[] = {{renderer::CloudProfile::Maritime, 3900.0f, 1.0f, 0.22f, 0.3f, 35.0f},
-                                {renderer::CloudProfile::Maritime, 4810.0f, 1.32f, 0.255f, 0.27f, 35.0f},
-                                {renderer::CloudProfile::Maritime, 3520.0f, 1.30f, 0.155f, 0.15f, 64.0f},
-                                {renderer::CloudProfile::Maritime, 2050.0f, 1.14f, 0.192f, 0.04f, -17.0f},
-                                {renderer::CloudProfile::Stratocumulus, 1800.0f, 1.0f, 0.76f, 0.0f, 35.0f}};
+    const Layer layers[] = {{renderer::CloudProfile::Maritime, 3900.0f, 1.0f, 0.22f, 0.3f, 35.0f},
+                            {renderer::CloudProfile::Maritime, 4810.0f, 1.32f, 0.255f, 0.27f, 35.0f},
+                            {renderer::CloudProfile::Maritime, 3520.0f, 1.30f, 0.155f, 0.15f, 64.0f},
+                            {renderer::CloudProfile::Maritime, 2050.0f, 1.14f, 0.192f, 0.04f, -17.0f},
+                            {renderer::CloudProfile::Stratocumulus, 1800.0f, 1.0f, 0.76f, 0.0f, 35.0f}};
     for (const auto& layer : layers)
     {
         const bool deck = layer.profile == renderer::CloudProfile::Stratocumulus;
@@ -447,7 +447,7 @@ TEST(Clouds_MarineBanksAndBrokenDecksFollowTheSeed)
                 return 0u;
             };
             size_t ragged = 0;
-            constexpr u32 across = 8;
+            const u32 across = 8;
             std::array<size_t, across * across> regions{};
             for (u32 z = 0; z < c.gridZ; z += 8)
             {

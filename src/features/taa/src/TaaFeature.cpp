@@ -11,8 +11,8 @@
 // slots::kColorBeforeTransparency, DLSS Ray Reconstruction, which also anti-aliases and upscales).
 
 #include "air/core/Log.h"
+#include "air/renderer/Camera.h"
 #include "air/renderer/RenderFeature.h"
-#include "air/renderer/Scene.h"
 #include "air/renderer/ShaderLoader.h"
 #include "air/renderer/shader/SceneShared.h"
 

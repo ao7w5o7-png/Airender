@@ -3,6 +3,7 @@
 // above the geometry and their resources follow edits.
 
 #include "TestHelpers.h"
+#include "air/scenes/Scenes.h"
 
 #include <algorithm>
 #include <array>
@@ -36,7 +37,7 @@ TEST(Scene_BuiltinScenesValidateAndRender)
         TaskSystem tasks(2);
         renderer::FeatureRegistry registry;
         renderer::RegisterBuiltinFeatures(registry);
-        for (const std::string& name : renderer::BuiltinSceneNames())
+        for (const std::string& name : scenes::BuiltinSceneNames())
         {
             // The forest pack's scenes take minutes each where it is fetched (they plant its whole valley): here as
             // without it, on the procedural world. docs/playbooks/forest.md renders the pack's.
@@ -45,7 +46,7 @@ TEST(Scene_BuiltinScenesValidateAndRender)
             {
                 withoutPack.emplace("AIR_SCENE_ASSETS", "no-scene-assets");
             }
-            std::optional<renderer::SceneDesc> desc = renderer::MakeBuiltinScene(name);
+            std::optional<renderer::SceneDesc> desc = scenes::MakeBuiltinScene(name);
             EXPECT(desc && renderer::Validate(*desc).empty());
             if (!desc)
             {
@@ -67,34 +68,32 @@ TEST(Scene_BuiltinScenesValidateAndRender)
 
 TEST(Scene_TestScenesContainWhatTheyTest)
 {
-    EXPECT(EmissiveInstances(*renderer::MakeBuiltinScene("veach_mis")) == 5); // 4 lights + the fill
-    const renderer::SceneDesc hall = *renderer::MakeBuiltinScene("many_lights");
+    EXPECT(EmissiveInstances(*scenes::MakeBuiltinScene("veach_mis")) == 5); // 4 lights + the fill
+    const renderer::SceneDesc hall = *scenes::MakeBuiltinScene("many_lights");
     EXPECT(EmissiveInstances(hall) >= 360);
     for (const char* name : {"sunset", "cumulus"})
     {
-        const renderer::Sky sky = renderer::MakeBuiltinScene(name)->sky;
+        const renderer::Sky sky = scenes::MakeBuiltinScene(name)->sky;
         EXPECT(sky.physical && sky.sunElevation > 0.0f); // daylight from the physical sky
     }
-    EXPECT(renderer::MakeBuiltinScene("cumulus")->clouds.enabled);
-    const auto golden = *renderer::MakeBuiltinScene("cumulus_golden");
+    EXPECT(scenes::MakeBuiltinScene("cumulus")->clouds.enabled);
+    const auto golden = *scenes::MakeBuiltinScene("cumulus_golden");
     EXPECT(golden.sky.physical && golden.clouds.enabled && golden.clouds.towering > 0.0f);
     EXPECT(golden.camera.position.y < golden.clouds.bottom);
-    const renderer::SceneDesc braziers = *renderer::MakeBuiltinScene("braziers");
+    const renderer::SceneDesc braziers = *scenes::MakeBuiltinScene("braziers");
     EXPECT(braziers.volumes.size() == 3 && EmissiveInstances(braziers) == 4); // 3 embers and the lantern
     // Generated with a fixed seed: building twice gives the same scene (the last LED's random place).
-    const renderer::SceneDesc again = *renderer::MakeBuiltinScene("many_lights");
+    const renderer::SceneDesc again = *scenes::MakeBuiltinScene("many_lights");
     EXPECT(again.instances.size() == hall.instances.size());
     const auto& a = again.instances.back().transform;
     const auto& b = hall.instances.back().transform;
     EXPECT(std::equal(&a[0][0], &a[0][0] + 12, &b[0][0]));
     // Only the Cornell box and the world, cloud and sea showcases appear in the scene browser.
-    const std::set<std::string> listed = {
-        "cornell_box",         "prop_world",           "terrain_vista", "forest",      "terrain_forest",
-        "terrain_forest_edge", "terrain_forest_vista", "ocean",         "ocean_vista", "coast",
-        "coast_cliff",         "coast_vista",          "cumulus_golden"};
-    for (const std::string& name : renderer::BuiltinSceneNames())
+    const std::set<std::string> listed = {"cornell_box",    "prop_world", "terrain_vista", "forest",
+                                          "terrain_forest", "ocean",      "coast",         "cumulus_golden"};
+    for (const std::string& name : scenes::BuiltinSceneNames())
     {
-        EXPECT(renderer::IsTestScene(name) == !listed.contains(name));
+        EXPECT(scenes::IsTestScene(name) == !listed.contains(name));
     }
 }
 
@@ -102,7 +101,7 @@ TEST(Scene_TestScenesContainWhatTheyTest)
 // making a material emissive at runtime adds its triangles.
 TEST(Scene_LightListHoldsOnlyEmitters)
 {
-    renderer::SceneDesc desc = *renderer::MakeBuiltinScene("cornell_box");
+    renderer::SceneDesc desc = *scenes::MakeBuiltinScene("cornell_box");
     const std::vector<u32> first = renderer::FirstLightIndices(desc);
     const std::vector<gpu::LightTriangle> lights = renderer::BuildLightTriangles(desc);
     EXPECT(lights.size() == 2); // the ceiling panel: one quad
@@ -130,7 +129,7 @@ TEST(Scene_LightListHoldsOnlyEmitters)
 // triangles all name it.
 TEST(Scene_LightGroupsGatherEachEmitter)
 {
-    const renderer::SceneDesc cornell = *renderer::MakeBuiltinScene("cornell_box");
+    const renderer::SceneDesc cornell = *scenes::MakeBuiltinScene("cornell_box");
     const std::vector<gpu::LightTriangle> lights = renderer::BuildLightTriangles(cornell);
     const std::vector<gpu::LightGroup> groups = renderer::BuildLightGroups(lights, cornell);
     EXPECT(groups.size() == 1);
@@ -144,7 +143,7 @@ TEST(Scene_LightGroupsGatherEachEmitter)
     EXPECT(std::abs(panel.power - 3000.0f * 0.2f * 3.14159265f) < 0.1f);
     EXPECT(cornell.instances[panel.instance].name == "Light");
 
-    const renderer::SceneDesc hall = *renderer::MakeBuiltinScene("many_lights");
+    const renderer::SceneDesc hall = *scenes::MakeBuiltinScene("many_lights");
     const std::vector<gpu::LightTriangle> hallLights = renderer::BuildLightTriangles(hall);
     const std::vector<gpu::LightGroup> hallGroups = renderer::BuildLightGroups(hallLights, hall);
     EXPECT(hallGroups.size() == EmissiveInstances(hall));
@@ -170,7 +169,7 @@ TEST(Scene_LightGroupsGatherEachEmitter)
 // with 1/N and kept with aliasThreshold, otherwise it hands the draw to its alias.
 TEST(Scene_LightAliasTableReproducesProbabilities)
 {
-    const renderer::SceneDesc desc = *renderer::MakeBuiltinScene("many_lights");
+    const renderer::SceneDesc desc = *scenes::MakeBuiltinScene("many_lights");
     const std::vector<gpu::LightTriangle> lights = renderer::BuildLightTriangles(desc);
     EXPECT(lights.size() > 10000);
     const double n = double(lights.size());
@@ -199,7 +198,7 @@ TEST(Scene_LightAliasTableReproducesProbabilities)
 // 100 m thick. The default clouds open above the scene around its camera, not above a far backdrop.
 TEST(Scene_CloudsMayReachDownToTheGeometry)
 {
-    renderer::SceneDesc desc = *renderer::MakeBuiltinScene("cumulus");
+    renderer::SceneDesc desc = *scenes::MakeBuiltinScene("cumulus");
     EXPECT(renderer::Validate(desc).empty());
     desc.clouds.bottom = 5.0f; // below the roofs
     EXPECT(renderer::Validate(desc).empty());
@@ -217,7 +216,7 @@ TEST(Scene_CloudResourcesFollowEdits)
 {
     auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
     {
-        renderer::Scene scene(*device, *renderer::MakeBuiltinScene("sunset"));
+        renderer::Scene scene(*device, *scenes::MakeBuiltinScene("sunset"));
         EXPECT(scene.Get().clouds.enabled == 0 && !scene.Get().cloudBase.IsValid());
         renderer::Clouds clouds{.enabled = true};
         scene.SetClouds(clouds);
@@ -254,8 +253,8 @@ TEST(Scene_AsyncRebuildsSwapInWhatFinishedAndEndLikeSynchronousOnes)
 {
     auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
     {
-        renderer::Scene sync(*device, *renderer::MakeBuiltinScene("smoke"));
-        renderer::Scene async(*device, *renderer::MakeBuiltinScene("smoke"));
+        renderer::Scene sync(*device, *scenes::MakeBuiltinScene("smoke"));
+        renderer::Scene async(*device, *scenes::MakeBuiltinScene("smoke"));
         async.SetAsyncRebuilds(true);
         renderer::Sky sky = sync.Desc().sky;
         sky.physical = true;
@@ -304,7 +303,7 @@ TEST(Scene_VolumeResourcesFollowEdits)
 {
     auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
     {
-        renderer::Scene scene(*device, *renderer::MakeBuiltinScene("smoke"));
+        renderer::Scene scene(*device, *scenes::MakeBuiltinScene("smoke"));
         scene.Update();
         const renderer::GpuScene& gpu = scene.Get();
         EXPECT(gpu.volumes.size() == 1 && gpu.volumes[0].enabled == 1 && gpu.volumeTable.IsValid() &&
@@ -339,7 +338,7 @@ TEST(Scene_VolumeResourcesFollowEdits)
     device->WaitIdle();
     EXPECT(device->GetMemoryStats().liveBuffers == 0 && device->GetMemoryStats().liveTextures == 0);
 
-    renderer::SceneDesc desc = *renderer::MakeBuiltinScene("smoke");
+    renderer::SceneDesc desc = *scenes::MakeBuiltinScene("smoke");
     EXPECT(renderer::Validate(desc).empty());
     desc.volumes[0].albedo = 1.5f;
     EXPECT(renderer::Validate(desc).find("volume 0") != std::string::npos);

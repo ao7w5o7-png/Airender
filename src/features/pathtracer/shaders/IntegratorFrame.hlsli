@@ -1,7 +1,7 @@
 // The integrator's parameters from the frame's data (FrameData, PathTracerShared.h), as the GPU's passes that evaluate
 // surfaces take them: the trace kernel, ReSTIR's passes, the volumes' probes and the hybrid's surfaces
-// (docs/architecture.md §8.34). Each changes what is its own after it (the radiance cache's, the water the camera is
-// in, the flags, the textures' footprint). Also sets the globals the integrator reads (gTextureSets, gNeuralCoat).
+// (docs/architecture.md §8.34). Each changes what is its own after it (the water the camera is in, the flags,
+// the textures' footprint). Also sets the global the integrator reads (gTextureSets).
 // Included after Integrator.hlsli.
 
 #ifndef AIR_PATHTRACER_INTEGRATOR_FRAME_HLSLI
@@ -24,7 +24,6 @@ IntegratorParams FrameIntegratorParams(FrameData f)
     params.coatFrameSeed = f.frameIndex;
     params.coatModel = f.coatModel;
     params.subsurfaceModel = f.subsurfaceModel;
-    gNeuralCoat = f.neuralCoat;
     params.lightCount = f.lightCount;
     params.maxBounces = f.maxBounces;
     params.flags = f.flags;
@@ -32,9 +31,6 @@ IntegratorParams FrameIntegratorParams(FrameData f)
     params.cloudEvents = f.cloudEvents;
     params.volumeEvents = f.volumeEvents;
     params.sunAlone = f.sunAlone != 0u;
-    params.nrcSpread = 0.0f; // paths end in the radiance cache only where the kernel says so
-    params.nrcSlot = 0u;
-    params.nrcRecords = 0u;
     params.regularization = f.regularization;
     // The camera rays' angle per pixel, where the frame filters textures over their footprint.
     params.pixelSpread = (f.flags & kFlagTextureFilter) != 0u ? 2.0f * f.camera.position.w / float(f.height) : 0.0f;

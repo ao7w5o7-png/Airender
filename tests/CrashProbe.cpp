@@ -31,6 +31,7 @@
 #include <string_view>
 #include <thread>
 
+// NOLINTNEXTLINE(readability-identifier-naming): the C runtime's own name
 extern "C" int __cdecl _purecall();
 
 namespace

@@ -94,7 +94,8 @@ struct Reader
         {
             return false;
         }
-        std::memcpy(&value, bytes.data(), sizeof(T));
+        const char* from = bytes.data(); // sizeof(T) of them, as checked
+        std::memcpy(&value, from, sizeof(T));
         bytes.remove_prefix(sizeof(T));
         return true;
     }
@@ -493,9 +494,9 @@ template <typename T> void PipelineRecipes::Add(const T& desc)
     {
         return;
     }
-    constexpr Kind kind = std::is_same_v<T, ComputePipelineDesc>    ? Kind::Compute
-                          : std::is_same_v<T, GraphicsPipelineDesc> ? Kind::Graphics
-                                                                    : Kind::RayTracing;
+    const Kind kind = std::is_same_v<T, ComputePipelineDesc>    ? Kind::Compute
+                      : std::is_same_v<T, GraphicsPipelineDesc> ? Kind::Graphics
+                                                                : Kind::RayTracing;
     Writer state;
     state.Field(kind);
     if (Fields(state, desc) && desc.debugName.size() <= kMaxText && desc.debugName.find('\0') == std::string::npos &&

@@ -47,9 +47,9 @@ ReSTIR::Pipelines ReSTIR::LoadPipelines(bool coatModels)
     {
         rhi::ComputePipelineDesc desc;
         desc.shader =
-            renderer::LoadShader(mDevice, mShaderDir, std::string(stem) + (coatModels ? "Neural.cs" : ".cs"), "Main");
+            renderer::LoadShader(mDevice, mShaderDir, std::string(stem) + (coatModels ? "Layered.cs" : ".cs"), "Main");
         desc.pushConstantBytes = sizeof(gpu::ReSTIRConstants);
-        desc.debugName = coatModels ? std::string(name) + "Neural" : std::string(name);
+        desc.debugName = coatModels ? std::string(name) + "Layered" : std::string(name);
         return mDevice.CreateComputePipeline(desc);
     };
     Pipelines p;

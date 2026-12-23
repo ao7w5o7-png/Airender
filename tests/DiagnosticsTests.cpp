@@ -2,6 +2,7 @@
 
 #include "air/core/Profiler.h"
 #include "air/renderer/Diagnostics.h"
+#include "air/scenes/Scenes.h"
 
 #include <cmath>
 
@@ -42,7 +43,7 @@ TEST(FrameRunner_ProfileReportsPassTimingsAndMemory)
     {
         renderer::FeatureRegistry registry;
         renderer::RegisterBuiltinFeatures(registry);
-        renderer::Scene scene(*device, renderer::MakeCornellBox());
+        renderer::Scene scene(*device, scenes::MakeCornellBox());
         renderer::FrameRunner runner(*device, tasks, {.width = 32, .height = 16, .profile = true});
         EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
 

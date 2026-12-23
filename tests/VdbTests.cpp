@@ -11,6 +11,7 @@
 #include "air/renderer/Transfer.h"
 #include "air/renderer/Vdb.h"
 #include "air/rhi/RHIDevice.h"
+#include "air/scenes/Scenes.h"
 
 #include <cmath>
 #include <cstdio>
@@ -787,7 +788,7 @@ TEST(Vdb_SceneReadsTheFileOnlyWhenItsSourceChanges)
     {
         VdbFile file;
         const std::filesystem::path path = WriteTemporary("scene", file.Write({{}}));
-        renderer::Scene scene(*device, *renderer::MakeBuiltinScene("smoke"));
+        renderer::Scene scene(*device, *scenes::MakeBuiltinScene("smoke"));
         renderer::Volume volume = scene.Desc().volumes[0];
         volume.file = path.string();
         scene.SetVolume(0, volume);

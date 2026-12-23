@@ -20,9 +20,8 @@ using Direction = std::array<float, 3>; // local shading frame, z = normal, poin
 enum class CoatModel : u32
 {
     None,
-    Neural,     // the approximation corrected by the MLP bound with BindNeuralCoat (else approximate)
-    RandomWalk, // the reference: one random walk per evaluation
-    Approximate,
+    RandomWalk,  // the reference: one random walk per evaluation
+    Approximate, // one bounce through a smooth interface, analytic
 };
 
 struct Material
@@ -60,10 +59,6 @@ std::span<const float> GetBsdfLut();
 
 BsdfValue EvaluateBsdf(const Material& material, const Direction& wo, const Direction& wi);
 BsdfDraw SampleBsdf(const Material& material, const Direction& wo, float uLobe, float u0, float u1);
-
-// The parameters of the neural coat's MLP (NeuralCoat.hlsli) that CoatModel::Neural evaluates on this
-// thread; empty: none.
-void BindNeuralCoat(std::span<const float> parameters);
 
 // Monte Carlo estimate of the directional albedo towards wo = (sin, 0, cos) using SampleBsdf (a
 // random walk coat draws new walks for every sample).

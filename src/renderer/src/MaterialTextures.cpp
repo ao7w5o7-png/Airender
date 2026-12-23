@@ -2,7 +2,7 @@
 // map, with colour, roughness and metallic laid out by the same pattern. Deterministic (integer hashes),
 // so the images rendered from them match across platforms, and they repeat seamlessly.
 
-#include "air/renderer/Scene.h"
+#include "air/renderer/SceneDesc.h"
 
 #include <algorithm>
 #include <cmath>

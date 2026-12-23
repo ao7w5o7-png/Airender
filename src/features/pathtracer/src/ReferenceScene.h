@@ -107,7 +107,6 @@ struct SceneTables
     std::vector<LightGroup> lightGroups; // one per emissive instance
     double lightPower = 0.0;             // 0: no emitters (`lights` holds a placeholder)
     std::span<const float> lut;
-    std::vector<float> neuralCoat; // the coated materials' network (NeuralCoat.h); empty: none
     renderer::SkyTable sky;
     renderer::CloudVolume clouds;
     // The volumes that loaded; their VolumeData's density and majorants hold their index here.
@@ -122,9 +121,8 @@ struct SceneTables
     std::vector<FogMedium> fog; // the fog's media but its fluids (renderer::MakeFogMedia)
 };
 
-// The tables of a scene that passes renderer::Validate, its BVH included, and the neural coat of its
-// coated materials (trained, or found in the cache, with `tasks` when set).
-SceneTables BuildSceneTables(const renderer::SceneDesc& scene, TaskSystem* tasks = nullptr);
+// The tables of a scene that passes renderer::Validate, its BVH included.
+SceneTables BuildSceneTables(const renderer::SceneDesc& scene);
 
 CameraData ToCameraData(const renderer::Camera& camera, float aspect);
 
@@ -154,10 +152,7 @@ Params MakeParams(const SceneTables& tables, const ReferenceSettings& settings, 
     params.fogDrift = float3(0.0f, 0.0f, 0.0f);
     params.textureSets = 0;
     params.coatFrameSeed = 0;
-    // Without a network (no coated materials) a neural coat is the approximation.
-    params.coatModel = tables.neuralCoat.empty() && settings.coatModel == u32(CoatModel::Neural)
-                           ? u32(CoatModel::Approximate)
-                           : settings.coatModel;
+    params.coatModel = settings.coatModel;
     params.subsurfaceModel = settings.subsurfaceModel;
     params.cloudEvents = settings.cloudEvents;
     params.volumeEvents = settings.volumeEvents;
@@ -172,9 +167,6 @@ Params MakeParams(const SceneTables& tables, const ReferenceSettings& settings, 
         params.flags |= kFlagThinGlass;
     }
     params.lightTreeBounces = settings.lightTreeBounces;
-    params.nrcSpread = 0.0f; // the CPU renderers have no radiance cache
-    params.nrcSlot = 0;
-    params.nrcRecords = 0;
     params.regularization = settings.regularization;
     params.pixelSpread = 0.0f; // the textures at level 0, as accumulating
     params.seaLobe = 0.0f;     // (no footprint: no lobe)
@@ -206,11 +198,6 @@ struct SceneHooks
     const SceneTables& tables;
 
     float BsdfLutLoad(uint index) const { return tables.lut[index]; }
-    float4 NeuralCoatWeights4(uint index) const
-    {
-        const std::vector<float>& w = tables.neuralCoat;
-        return index + 3 < w.size() ? float4(w[index], w[index + 1], w[index + 2], w[index + 3]) : float4(0.0f);
-    }
     InstanceData LoadInstance(uint instance) const { return tables.instances[instance]; }
     uint LoadInstanceLight(uint instance) const { return tables.instanceLights[instance]; }
     uint LoadIndex(InstanceData instance, uint index) const { return tables.indices[instance.indexBuffer][index]; }
@@ -248,7 +235,7 @@ struct SceneHooks
     TextureSetData LoadTextureSet(uint /*table*/, uint set) const
     {
         // The reference samples level zero and needs no normal spread table.
-        constexpr uint unused = air::gpu::kInvalidIndex;
+        const uint unused = air::gpu::kInvalidIndex;
         return {set * 2, set * 2 + 1, unused, unused, unused};
     }
     float4 MaterialTextureSample(uint texture, float2 uv) const

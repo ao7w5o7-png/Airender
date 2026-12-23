@@ -2,8 +2,7 @@
 
 #include "air/renderer/Transfer.h"
 #include "air/renderer/Volume.h"
-
-#include "ParallelFor.h"
+#include "air/renderer/detail/ParallelFor.h"
 
 #include <algorithm>
 #include <cmath>

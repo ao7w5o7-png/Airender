@@ -246,15 +246,9 @@ struct TimestampFrame
     u64 frame = ~0ull;
 };
 
-// Built against the preview Agility SDK (AIR_D3D12_PREVIEW): Shader Model 6.10 linear algebra. The
-// retail headers define D3D12_PREVIEW_SDK_VERSION as well, so the build says which SDK this is.
-#if AIR_D3D12_PREVIEW_SDK
-#define AIR_D3D12_LINEAR_ALGEBRA 1
-#else
-#define AIR_D3D12_LINEAR_ALGEBRA 0
-#endif
 // DXR clustered geometry (cluster level acceleration structures, partitioned TLAS) came with the 1.722
-// preview Agility SDK.
+// preview Agility SDK. The retail headers define D3D12_PREVIEW_SDK_VERSION as well, so the build says which SDK this
+// is (AIR_D3D12_PREVIEW).
 #if AIR_D3D12_PREVIEW_SDK && D3D12_PREVIEW_SDK_VERSION >= 722
 #define AIR_D3D12_CLUSTERS 1
 #else
@@ -277,9 +271,6 @@ struct NativeCommandList
 {
     ComPtr<ID3D12GraphicsCommandList4> list;
     ComPtr<ID3D12GraphicsCommandList6> list6; // DispatchMesh, with meshShaders (graphics queue)
-#if AIR_D3D12_LINEAR_ALGEBRA
-    ComPtr<ID3D12GraphicsCommandListPreview> preview; // ConvertLinearAlgebraMatrix, with linearAlgebra
-#endif
 #if AIR_D3D12_CLUSTERS
     ComPtr<ID3D12CommandListRaytracing2> raytracing2; // ExecuteIndirectRTASOperations, with clusteredGeometry
 #endif
@@ -361,7 +352,6 @@ public:
     void ExecuteClusterOperations(std::span<const ClusterOperation> operations) override;
     void BuildPartitionedTlas(AccelStructHandle tlas, BufferSpan ops, BufferSpan opCount, BufferHandle scratch,
                               bool initial) override;
-    void ConvertMatrices(std::span<const MatrixConversion> conversions) override;
 
     void BeginRenderPass(TextureHandle target, const float* clearColor) override;
     void EndRenderPass() override;
@@ -489,7 +479,6 @@ public:
     ClusterOpSizes GetClusterOperationSizes(const ClusterOpLimits& limits) override;
     u64 GetGpuAddress(BufferHandle buffer) override;
     u64 GetGpuAddress(AccelStructHandle blas) override;
-    u64 GetMatrixSize(u32 rows, u32 columns, MatrixType type, MatrixLayout layout, u32 stride) override;
 
     PipelineHandle CreateComputePipeline(const ComputePipelineDesc& desc) override;
     PipelineHandle CreateRayTracingPipeline(const RayTracingPipelineDesc& desc) override;
@@ -610,12 +599,12 @@ private:
     // Packing of small resources where tight alignment is missing (see the header comment).
     enum PackedPoolKind : u32
     {
-        kPackedImmutable = 0, // Immutable device-local buffers: COMMON, no UAV
-        kPackedAccelStruct,   // acceleration structures: RAYTRACING_ACCELERATION_STRUCTURE, UAV
-        kPackedUpload,        // host visible buffers: their heap's fixed state, persistently mapped
-        kPackedReadback,
-        kPackedDeviceLocalHost,
-        kPackedPoolCount
+        PackedImmutable = 0, // Immutable device-local buffers: COMMON, no UAV
+        PackedAccelStruct,   // acceleration structures: RAYTRACING_ACCELERATION_STRUCTURE, UAV
+        PackedUpload,        // host visible buffers: their heap's fixed state, persistently mapped
+        PackedReadback,
+        PackedDeviceLocalHost,
+        PackedPoolCount
     };
     struct PackedBlock
     {
@@ -704,11 +693,8 @@ private:
     u64 mPageInValue = 0;                // last value a page-in signals mResidencyFence with
     std::mutex mResidencyMutex;          // serialises Evict / MakeResident / deferred page-outs
     u64 mEvictRequests = 0;              // D3D12Heap::evictRequest counter
-#if AIR_D3D12_LINEAR_ALGEBRA
-    ComPtr<ID3D12DevicePreview> mDevicePreview; // with mCaps.linearAlgebra
 #if AIR_D3D12_CLUSTERS
     ComPtr<ID3D12DeviceRaytracing2> mRaytracing2; // GetRTASOperationPrebuildInfo, with mCaps.clusteredGeometry
-#endif
 #endif
     ComPtr<ID3D12InfoQueue1> mInfoQueue;
     DWORD mInfoQueueCookie = 0;
@@ -734,7 +720,7 @@ private:
     class HeapProvider;
     std::unique_ptr<HeapProvider> mHeapProvider;
     std::unique_ptr<GpuMemoryAllocator> mAllocator;
-    PackedPool mPackedPools[kPackedPoolCount];
+    PackedPool mPackedPools[PackedPoolCount];
 
     HandlePool<BufferTag, D3D12Buffer> mBuffers;
     HandlePool<TextureTag, D3D12Texture> mTextures;
@@ -779,25 +765,6 @@ private:
 
 std::unique_ptr<Swapchain> CreateD3D12Swapchain(D3D12Device& device, const SwapchainDesc& desc);
 D3D12_RESOURCE_STATES ToStates(Access access);
-
-#if AIR_D3D12_LINEAR_ALGEBRA
-inline D3D12_LINEAR_ALGEBRA_MATRIX_LAYOUT ToD3D12(MatrixLayout layout)
-{
-    switch (layout)
-    {
-    case MatrixLayout::RowMajor: return D3D12_LINEAR_ALGEBRA_MATRIX_LAYOUT_ROW_MAJOR;
-    case MatrixLayout::ColumnMajor: return D3D12_LINEAR_ALGEBRA_MATRIX_LAYOUT_COLUMN_MAJOR;
-    case MatrixLayout::MulOptimal: return D3D12_LINEAR_ALGEBRA_MATRIX_LAYOUT_MUL_OPTIMAL;
-    case MatrixLayout::OuterProductOptimal: return D3D12_LINEAR_ALGEBRA_MATRIX_LAYOUT_OUTER_PRODUCT_OPTIMAL;
-    }
-    return D3D12_LINEAR_ALGEBRA_MATRIX_LAYOUT_ROW_MAJOR;
-}
-
-inline D3D12_LINEAR_ALGEBRA_DATATYPE ToD3D12(MatrixType type)
-{
-    return type == MatrixType::Float16 ? D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT16 : D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT32;
-}
-#endif
 
 // GPU crash dumps (D3D12CrashDumps.cpp). After the device was lost: waits until the runtime has written
 // the dump it is writing, if dumps are on and the OS writes them, and returns its path (empty: none).

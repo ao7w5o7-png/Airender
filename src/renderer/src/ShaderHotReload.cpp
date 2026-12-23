@@ -104,8 +104,7 @@ std::string ShaderHotReload::ReadCatalog(Catalog& catalog) const
     {
         return std::format("{}: {}", manifestPath.generic_string(), error);
     }
-    // Each entry names its compiler (Shader Model 6.10 shaders use the preview one); the top-level
-    // one is the default.
+    // Each entry names its compiler; the top-level one is the default.
     const json::Value* defaultCompiler = manifest->Find("compiler");
     const fs::path fallback = defaultCompiler ? fs::path(defaultCompiler->AsString()) : fs::path();
 

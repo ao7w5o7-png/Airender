@@ -249,9 +249,9 @@ TEST(Fog_PressureRelaxesADipoleAgainstTheFloor)
 {
     // A horizontal shove in the first layer. One layer of zero pressure pads the open
     // boundaries, and the missing floor neighbour comes out of the diagonal.
-    constexpr int n = 11;
-    constexpr int layer = n * n;
-    constexpr int a = 5 * layer + n + 5;
+    const int n = 11;
+    const int layer = n * n;
+    const int a = 5 * layer + n + 5;
     std::vector<float> pressure(n * layer);
     float residual = 0.0f;
     for (int pass = 0; pass <= 12; ++pass)

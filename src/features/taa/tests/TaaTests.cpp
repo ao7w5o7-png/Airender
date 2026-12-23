@@ -223,7 +223,7 @@ TEST(Taa_PreviousDepthFollowsTheCameraAndRenderOrigin)
     air::renderer::Camera camera;
     air::renderer::Camera previous = camera;
     previous.position.z += 3.0f;
-    constexpr float aspect = 1.8f;
+    const float aspect = 1.8f;
     const float2 ndc(0.7f, -0.4f);
     const auto range = HistoryDepthRange(9.0f, ndc, PreviousViewAxis(camera, previous, aspect));
     EXPECT(HistoryVisible(float4(12.0f), float2(0.5f), range)); // stationary geometry

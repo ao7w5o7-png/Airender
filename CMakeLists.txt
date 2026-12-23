@@ -22,9 +22,8 @@ option(AIR_BUILD_APPS  "Build command line apps" ON)
 option(AIR_BUILD_EDITOR "Build the ImGui editor (UI library + tests everywhere, executable on Windows/D3D12)" ON)
 option(AIR_WITH_DLSS "Build the DLSS feature (Windows, D3D12, NVIDIA DLSS SDK)" ${AIR_D3D12_DEFAULT})
 option(AIR_WITH_NRD "Build the NRD denoiser feature (D3D12, NVIDIA NRD built from source)" ${AIR_D3D12_DEFAULT})
-# Preview Agility SDK + DXC: Shader Model 6.10 linear algebra (tensor-core matrix-vector products for
-# the neural radiance cache). Off: the retail SDK, and neural networks run their portable kernels.
-option(AIR_D3D12_PREVIEW "Use the preview Agility SDK and DXC for Shader Model 6.10 linear algebra" ${AIR_D3D12_DEFAULT})
+# Preview Agility SDK: DXR clustered geometry (docs/architecture.md §8.22). Off: the retail SDK, without it.
+option(AIR_D3D12_PREVIEW "Use the preview Agility SDK for DXR clustered geometry" ${AIR_D3D12_DEFAULT})
 # Shader debug information for GPU debuggers (cmake/AirShaders.cmake): pdb (default) writes it, with the
 # sources, to <build>/shaders/pdb/<hash>.pdb and keeps the DXIL as without; embed puts it in the DXIL.
 set(AIR_SHADER_DEBUG pdb CACHE STRING "Shader debug information: off, pdb or embed")
@@ -58,6 +57,7 @@ add_subdirectory(src/core)
 add_subdirectory(src/rhi)
 add_subdirectory(src/rdg)
 add_subdirectory(src/renderer)
+add_subdirectory(src/scenes EXCLUDE_FROM_ALL) # built for whoever links it
 add_subdirectory(src/features)
 add_subdirectory(src/physics)
 add_subdirectory(src/audio)

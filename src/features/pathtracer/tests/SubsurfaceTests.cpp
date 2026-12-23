@@ -1,15 +1,19 @@
-// Subsurface scattering (Subsurface.hlsli, SubsurfaceFit.cpp, docs/architecture.md §8.20): the medium's
-// half-space reflects the material's colour in all, the neural profile follows the walk closer than
-// Burley's, and the integrator neither creates nor loses light with any of the three models.
+// Subsurface scattering (Subsurface.hlsli, docs/architecture.md §8.20): the medium's half-space reflects the
+// material's colour in all, and the integrator neither creates nor loses light with either model.
 
 #include "TestFramework.h"
 #include "TestHelpers.h"
 
+#include "air/features/pathtracer/Bsdf.h"
 #include "air/features/pathtracer/ReferenceRenderer.h"
-#include "air/features/pathtracer/SubsurfaceFit.h"
+#include "air/renderer/shader/HlslCompat.h"
+#include "air/scenes/Scenes.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <iterator>
+#include <span>
 
 using namespace air;
 using renderer::float3;
@@ -58,61 +62,103 @@ pt::ReferenceSettings Settings(TaskSystem& tasks, u32 spp, u32 model)
     return settings;
 }
 
+// The medium's shader code on the CPU.
+namespace walk
+{
+
+using namespace air::hlsl;
+
+thread_local const float* tLut = nullptr; // the BSDF's tables
+
+float BsdfLutLoad(uint index)
+{
+    return tLut[index];
+}
+
+// NOLINTBEGIN(readability-identifier-naming)
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4127) // the shader compares constants
+#endif
+#include "../shaders/Bsdf.hlsli"
+#include "../shaders/SubsurfaceProfile.hlsli"
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+// NOLINTEND(readability-identifier-naming)
+
+// What leaves a flat half-space of the medium per unit of light that enters it (cosine-weighted, through an
+// index-matched boundary).
+double HalfSpaceReflectance(float color, float g, u32 walks, uint seed)
+{
+    const float sigmaT = SubsurfaceExtinction(color, g);
+    const float albedo = SubsurfaceSingleScattering(color, g);
+    double sum = 0.0;
+    for (u32 w = 0; w < walks; ++w)
+    {
+        uint rng = Pcg(seed ^ Pcg(w));
+        const float u = Rand(rng);
+        const float phi = kTwoPi * Rand(rng);
+        float3 d(std::sqrt(u) * std::cos(phi), std::sqrt(u) * std::sin(phi), std::sqrt(1.0f - u)); // z: down
+        float depth = 0.0f;
+        float weight = 1.0f;
+        while (weight > 0.0f)
+        {
+            depth -= std::log(1.0f - Rand(rng)) / sigmaT * d.z;
+            if (depth <= 0.0f)
+            {
+                sum += weight;
+                break;
+            }
+            weight *= albedo;
+            // Henyey-Greenstein about the direction.
+            const float xi = Rand(rng);
+            const float t = (1.0f - g * g) / (1.0f - g + 2.0f * g * xi);
+            const float cosTheta =
+                g < 1e-3f ? 2.0f * xi - 1.0f : std::clamp((1.0f + g * g - t * t) / (2.0f * g), -1.0f, 1.0f);
+            const float sinTheta = std::sqrt(std::max(0.0f, 1.0f - cosTheta * cosTheta));
+            const float turn = kTwoPi * Rand(rng);
+            d = ToWorld(MakeFrame(d), float3(sinTheta * std::cos(turn), sinTheta * std::sin(turn), cosTheta));
+            if (weight < 0.05f)
+            {
+                weight = Rand(rng) < 0.25f ? weight * 4.0f : 0.0f;
+            }
+        }
+    }
+    return sum / double(walks);
+}
+
+} // namespace walk
+
 } // namespace
 
 // The half-space of the medium the BSDF LUT's inversion chooses reflects the colour in all.
 TEST(Subsurface_HalfSpaceReflectsItsColour)
 {
+    constexpr u32 kWalks = 40000;
     TaskSystem tasks;
-    const pt::SubsurfaceProfileTable::Config configs[] = {{0.2f, 0.0f}, {0.5f, 0.3f},  {0.8f, 0.0f},
-                                                          {0.8f, 0.6f}, {0.95f, 0.9f}, {0.7f, 0.45f}};
-    const pt::SubsurfaceProfileTable table = pt::SimulateSubsurfaceProfiles(configs, 40000, 7, &tasks);
-    for (size_t c = 0; c < table.configs.size(); ++c)
+    const std::span<const float> lut = pt::GetBsdfLut();
+    const float configs[][2] = {{0.2f, 0.0f}, {0.5f, 0.3f}, {0.8f, 0.0f}, {0.8f, 0.6f}, {0.95f, 0.9f}, {0.7f, 0.45f}};
+    double totals[std::size(configs)] = {};
+    tasks.ParallelFor(u32(std::size(configs)),
+                      [&](u32 c)
+                      {
+                          walk::tLut = lut.data();
+                          totals[c] = walk::HalfSpaceReflectance(configs[c][0], configs[c][1], kWalks, 7u + c);
+                      });
+    for (size_t c = 0; c < std::size(configs); ++c)
     {
-        const double a = table.configs[c].color;
-        EXPECT(Near(table.total[c], a, 0.01 + 4.0 * std::sqrt(a * (1.0 - a) / 40000.0), "half-space reflectance"));
+        const double a = configs[c][0];
+        EXPECT(Near(totals[c], a, 0.01 + 4.0 * std::sqrt(a * (1.0 - a) / kWalks), "half-space reflectance"));
     }
-}
-
-// The network the shaders compile is the one the CPU evaluates.
-TEST(Subsurface_ShaderNetworkMatchesTheCpu)
-{
-    const std::span<const float> p = pt::CompiledSubsurfaceProfile();
-    for (float logRadius : {-5.0f, -2.0f, 0.0f, 1.5f, 3.0f})
-    {
-        for (float color : {0.1f, 0.5f, 0.9f})
-        {
-            for (float g : {0.0f, 0.45f, 0.9f})
-            {
-                EXPECT(std::abs(pt::ShaderSubsurfaceProfileCorrection(logRadius, color, g) -
-                                pt::EvaluateSubsurfaceProfileCorrection(p, logRadius, color, g)) < 1e-5f);
-            }
-        }
-    }
-}
-
-// The compiled network follows the walk's profile far closer than Burley's, and keeps its energy.
-TEST(Subsurface_NeuralProfileFollowsTheWalk)
-{
-    TaskSystem tasks;
-    const pt::SubsurfaceProfileTable::Config configs[] = {{0.3f, 0.0f}, {0.6f, 0.15f}, {0.85f, 0.3f},
-                                                          {0.9f, 0.6f}, {0.5f, 0.75f}, {0.97f, 0.0f}};
-    const pt::SubsurfaceProfileTable table = pt::SimulateSubsurfaceProfiles(configs, 60000, 11, &tasks);
-    json::Value report = pt::CheckSubsurfaceProfile(table, pt::CompiledSubsurfaceProfile());
-    const double burley = report["burleyRms"].AsNumber();
-    const double network = report["networkRms"].AsNumber();
-    std::printf("  profile error: Burley %.3f, network %.3f; energy error: Burley %.4f, network %.4f\n", burley,
-                network, report["burleyEnergyError"].AsNumber(), report["networkEnergyError"].AsNumber());
-    EXPECT(network < 0.5 * burley);
-    EXPECT(report["networkEnergyError"].AsNumber() < 0.03);
 }
 
 // White spheres of a subsurface material vanish into a uniform environment: the light that goes
-// beneath leaves again, all of it, with every model.
+// beneath leaves again, all of it, with either model.
 TEST(Subsurface_WhiteFurnace)
 {
     TaskSystem tasks;
-    renderer::SceneDesc scene = renderer::MakeFurnaceScene();
+    renderer::SceneDesc scene = scenes::MakeFurnaceScene();
     for (renderer::Mesh& mesh : scene.meshes)
     {
         mesh = renderer::MakeSphere(mesh.name, 0.2f, 24);
@@ -123,20 +169,20 @@ TEST(Subsurface_WhiteFurnace)
         m.coat = false;
         m.subsurfaceRadius = {0.05f, 0.02f, 0.01f};
     }
-    for (u32 model : {0u, 1u, 2u})
+    for (u32 model : {1u, 2u})
     {
         pt::ReferenceSettings settings = Settings(tasks, model == 1u ? 64 : 32, model);
         settings.width = 48;
         settings.furnace = true;
         const double mean = MeanLuminance(pt::RenderReference(scene, scene.camera, settings));
         std::printf("  model %u: furnace mean %.4f\n", model, mean);
-        // The walk is exact; the profiles lose a little on the spheres' curvature.
+        // The walk is exact; the profile loses a little on the spheres' curvature.
         EXPECT(Near(mean, 0.18, model == 1u ? 0.002 : 0.005, "subsurface furnace mean"));
     }
 }
 
-// A scene with subsurface materials runs the kernels that carry its light beneath (the neural variants)
-// with every model; materials out of range do not validate.
+// A scene with subsurface materials runs the kernels that carry its light beneath (the layered variants)
+// with either model; materials out of range do not validate.
 TEST(Subsurface_ScenesRunTheirKernels)
 {
     airtest::Headless h({"pathtracer", "tonemap"});
@@ -144,14 +190,15 @@ TEST(Subsurface_ScenesRunTheirKernels)
     h.scene = std::make_unique<renderer::Scene>(*h.device, airtest::BuiltinScene("subsurface"));
     h.camera = h.scene->Desc().camera;
     EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
-    for (const char* model : {"0", "1", "2"})
+    for (const char* model : {"1", "2"})
     {
         EXPECT(h.runner->SetParameter("pathtracer.subsurfaceModel", model));
         const renderer::FrameResult frame = h.Frame();
         EXPECT(frame.validationErrors.empty());
-        EXPECT(airtest::ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.TraceGiNeural'"));
+        EXPECT(airtest::ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.TraceGiLayered'"));
     }
     EXPECT(!h.runner->SetParameter("pathtracer.subsurfaceModel", "3"));
+    EXPECT(!h.runner->SetParameter("pathtracer.subsurfaceModel", "0"));
 
     renderer::SceneDesc bad = airtest::BuiltinScene("subsurface");
     bad.materials[0].metallic = 0.5f;
@@ -182,7 +229,7 @@ TEST(Subsurface_FlatSlabReflectsAsTheDiffuseLimit)
     settings.applyExposure = false;
     const double plain = MeanLuminance(pt::RenderReference(scene, scene.camera, settings));
     scene.materials[0].subsurfaceRadius = {0.05f, 0.03f, 0.02f};
-    for (u32 model : {0u, 1u, 2u})
+    for (u32 model : {1u, 2u})
     {
         settings.subsurfaceModel = model;
         const double beneath = MeanLuminance(pt::RenderReference(scene, scene.camera, settings));

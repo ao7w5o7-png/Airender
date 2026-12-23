@@ -16,8 +16,9 @@
 
 #include "air/features/pathtracer/PathTracer.h"
 #include "air/rdg/RenderGraph.h"
+#include "air/renderer/GpuScene.h"
 #include "air/renderer/RenderFeature.h"
-#include "air/renderer/Scene.h"
+#include "air/renderer/SceneDesc.h"
 #include "air/renderer/ShaderLoader.h"
 #include "air/renderer/Wind.h"
 

@@ -114,8 +114,6 @@ std::string_view RenderCategory(std::string_view feature, std::string_view group
             return "Hybrid Indirect Lighting";
         if (group == "Denoiser inputs")
             return "Denoiser Inputs";
-        if (group == "Neural radiance cache")
-            return "Neural Radiance Cache";
         return group;
     }
     if (feature == "dlss")
@@ -160,14 +158,13 @@ bool EditParameters(std::string_view feature, renderer::ParameterSet& parameters
         }
     }
     // Keep related controls together regardless of their registration order.
-    constexpr std::string_view order[] = {"Path Tracing",
+    constexpr std::string_view kRank[] = {"Path Tracing",
                                           "Raster",
                                           "Shadows",
                                           "Grass",
                                           "Hybrid Direct Lighting",
                                           "Hybrid Indirect Lighting",
                                           "ReSTIR",
-                                          "Neural Radiance Cache",
                                           "Clouds",
                                           "Fog",
                                           "Volumes",
@@ -175,7 +172,7 @@ bool EditParameters(std::string_view feature, renderer::ParameterSet& parameters
                                           "Water",
                                           "Denoiser Inputs"};
     std::stable_sort(sections.begin(), sections.end(), [&](const Section& a, const Section& b)
-                     { return std::ranges::find(order, a.title) < std::ranges::find(order, b.title); });
+                     { return std::ranges::find(kRank, a.title) < std::ranges::find(kRank, b.title); });
     bool changed = false;
     for (const auto& section : sections)
     {

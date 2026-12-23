@@ -10,8 +10,8 @@
 // clipped to its neighbourhood (SsrTemporal), and adds its light times the specular albedo (SsrComposite).
 
 #include "air/core/Log.h"
+#include "air/renderer/Camera.h"
 #include "air/renderer/RenderFeature.h"
-#include "air/renderer/Scene.h"
 #include "air/renderer/ShaderLoader.h"
 #include "air/renderer/shader/SceneShared.h"
 

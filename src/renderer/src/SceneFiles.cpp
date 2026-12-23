@@ -4,10 +4,10 @@
 #include "air/renderer/SceneFiles.h"
 
 #include "air/renderer/Glass.h"
+#include "air/renderer/detail/ParallelFor.h"
+#include "air/renderer/detail/SceneBuilders.h"
 
 #include "GltfMaterials.h"
-#include "ParallelFor.h"
-#include "SceneBuilders.h"
 
 #include <algorithm>
 #include <array>
@@ -33,6 +33,7 @@ namespace air::renderer
 
 std::filesystem::path SceneAssetsDirectory()
 {
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing in the engine writes the environment
     if (const char* dir = std::getenv("AIR_SCENE_ASSETS"); dir && *dir)
     {
         return dir;
@@ -901,7 +902,7 @@ bool ReadInfluences(const cgltf_primitive& prim, size_t paletteSize, Mesh& mesh)
         for (u32 k = 0; k < 4; ++k)
         {
             cumulative += vertex[k].weight;
-            const u32 rounded = u32(cumulative / sum * double(gpu::kSkinWeightOne) + 0.5);
+            const u32 rounded = u32(std::lround(cumulative / sum * double(gpu::kSkinWeightOne)));
             weight[k] = rounded - previous;
             joint[k] = weight[k] ? vertex[k].joint : 0;
             previous = rounded;
@@ -1498,6 +1499,103 @@ std::optional<ImportedModel> ImportModel(SceneDesc& scene, const std::filesystem
     }
     return std::nullopt;
 #endif
+}
+
+void PlaceModel(SceneDesc& scene, const ImportedModel& model, float scale, float yawDegrees, float3 at)
+{
+    const float yaw = yawDegrees * std::numbers::pi_v<float> / 180.0f;
+    const float c = std::cos(yaw) * scale;
+    const float s = std::sin(yaw) * scale;
+    const float turn[3][4] = {{c, 0.0f, s, 0.0f}, {0.0f, scale, 0.0f, 0.0f}, {-s, 0.0f, c, 0.0f}};
+    float3 lo(1e30f);
+    float3 hi(-1e30f);
+    for (u32 i = model.firstInstance; i < model.firstInstance + model.instanceCount; ++i)
+    {
+        Instance& instance = scene.instances[i];
+        float moved[3][4];
+        for (int r = 0; r < 3; ++r)
+        {
+            for (int k = 0; k < 4; ++k)
+            {
+                moved[r][k] = turn[r][0] * instance.transform[0][k] + turn[r][1] * instance.transform[1][k] +
+                              turn[r][2] * instance.transform[2][k];
+            }
+        }
+        std::memcpy(instance.transform, moved, sizeof(moved));
+        for (const gpu::Vertex& v : scene.meshes[instance.mesh].vertices)
+        {
+            const float3 p = TransformPoint(instance.transform, v.position);
+            lo = hlsl::min(lo, p);
+            hi = hlsl::max(hi, p);
+        }
+    }
+    const float3 offset = at - float3((lo.x + hi.x) * 0.5f, lo.y, (lo.z + hi.z) * 0.5f);
+    for (u32 i = model.firstInstance; i < model.firstInstance + model.instanceCount; ++i)
+    {
+        Instance& instance = scene.instances[i];
+        instance.transform[0][3] += offset.x;
+        instance.transform[1][3] += offset.y;
+        instance.transform[2][3] += offset.z;
+    }
+}
+
+std::optional<SceneDesc> MakeModelScene(const std::filesystem::path& file, std::string* error)
+{
+    SceneDesc scene;
+    scene.name = file.stem().string();
+    const std::optional<ImportedModel> model = ImportModel(scene, file, {}, error);
+    if (!model)
+    {
+        return std::nullopt;
+    }
+    auto number = [](const json::Value& object, const char* key, float fallback)
+    {
+        const json::Value* v = object.Find(key);
+        return v ? float(v->AsNumber(fallback)) : fallback;
+    };
+    const json::Value& settings = model->settings;
+    if (model->sun)
+    {
+        constexpr float kDegrees = 180.0f / std::numbers::pi_v<float>;
+        const float3 d = *model->sun;
+        detail::SetSun(scene, std::asin(std::clamp(d.y, -1.0f, 1.0f)) * kDegrees, std::atan2(d.x, d.z) * kDegrees);
+        scene.sky.sunAngularRadius = number(model->sunSettings, "angularRadius", scene.sky.sunAngularRadius);
+        scene.sky.aerosolDepth = number(settings, "aerosolDepth", scene.sky.aerosolDepth);
+        scene.sky.altitude = number(settings, "altitude", scene.sky.altitude);
+        scene.sky.groundAlbedo = number(settings, "groundAlbedo", scene.sky.groundAlbedo);
+        if (const json::Value* clouds = settings.Find("clouds"); clouds && clouds->IsObject())
+        {
+            scene.clouds.enabled = true;
+            scene.clouds.coverage = number(*clouds, "coverage", scene.clouds.coverage);
+            scene.clouds.bottom = number(*clouds, "bottom", scene.clouds.bottom);
+            scene.clouds.top = std::max(number(*clouds, "top", scene.clouds.top), scene.clouds.bottom + 100.0f);
+            scene.clouds.towering = number(*clouds, "towering", scene.clouds.towering);
+        }
+    }
+    else
+    {
+        // Without a sun: the uniform environment the settings give (nits), else an overcast one.
+        const json::Value* environment = settings.Find("environment");
+        const bool given = environment && environment->AsArray().size() == 3;
+        scene.environment =
+            given ? float3(float(environment->AsArray()[0].AsNumber()), float(environment->AsArray()[1].AsNumber()),
+                           float(environment->AsArray()[2].AsNumber()))
+                  : float3(1000.0f);
+    }
+    if (model->camera)
+    {
+        scene.camera = *model->camera;
+    }
+    else
+    {
+        // A view of the whole model from above one corner.
+        const float3 centre = (model->boundsMin + model->boundsMax) * 0.5f;
+        const float radius = std::max(hlsl::length(model->boundsMax - model->boundsMin) * 0.5f, 0.01f);
+        detail::LookAt(scene.camera, centre + hlsl::normalize(float3(0.8f, 0.5f, 1.2f)) * radius * 2.2f, centre);
+        scene.camera.verticalFov = 0.7f;
+    }
+    scene.camera.ev100 = number(settings, "ev100", model->sun ? 14.0f : 10.0f);
+    return scene;
 }
 
 } // namespace air::renderer

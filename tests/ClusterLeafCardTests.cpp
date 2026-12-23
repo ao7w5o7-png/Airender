@@ -455,8 +455,9 @@ TEST(Cluster_LeafCardsKeepTheirTextureCoordinates)
     {
         const u32 tile = (v / 4u) % 256u; // MakeCrown: four corners a card, counter-clockwise
         const u32 corner = v % 4u;
-        uvs[v] = hlsl::float2(float(tile % 16u + (corner == 1u || corner == 2u ? 1u : 0u)) / 16.0f,
-                              float(tile / 16u + (corner >= 2u ? 1u : 0u)) / 16.0f);
+        const u32 column = tile % 16u + (corner == 1u || corner == 2u ? 1u : 0u);
+        const u32 row = tile / 16u + (corner >= 2u ? 1u : 0u);
+        uvs[v] = hlsl::float2(float(column) / 16.0f, float(row) / 16.0f);
     }
     const auto geometry = renderer::BuildClusterGeometry(
         1,

@@ -6,6 +6,7 @@
 #include "air/renderer/FrameRunner.h"
 #include "air/renderer/Scene.h"
 #include "air/renderer/Transfer.h"
+#include "air/scenes/Scenes.h"
 
 #include <cmath>
 #include <cstdio>
@@ -20,7 +21,7 @@ using namespace air;
 std::optional<Image> Capture(rhi::Device& device, TaskSystem& tasks, const std::filesystem::path& shaders,
                              const std::filesystem::path& output, u32 view, bool enabled, bool moved)
 {
-    auto desc = renderer::MakeBuiltinScene("ocean");
+    auto desc = scenes::MakeBuiltinScene("ocean");
     if (!desc)
         return {};
     desc->name = "CoastFixture";
@@ -32,7 +33,7 @@ std::optional<Image> Capture(rhi::Device& device, TaskSystem& tasks, const std::
     desc->camera.pitch = -.12f;
     if (moved)
     {
-        constexpr float dx = 4096.f, dz = -8192.f;
+        const float dx = 4096.f, dz = -8192.f;
         desc->origin = {dx, 0., dz};
         auto& model = desc->coast;
         model.shoreX += dx;
