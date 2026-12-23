@@ -19,7 +19,7 @@ GUIDE = "docs/repository-layout.md"
 FOLDERS = {
     "": {".claude", ".codex", ".gemini", ".github", "apps", "cmake", "docs", "src", "tests", "tools"},
     "apps": {"aircli", "aireditor"},
-    "docs": {"clouds", "crew", "playbooks"},
+    "docs": {"clouds", "crew", "images", "playbooks"},
     "src": {"audio", "core", "features", "physics", "rdg", "renderer", "rhi", "scenes"},
     "tools": {"blender", "clouds", "content", "crew", "lighting", "shadows", "tests"},
 }
@@ -35,6 +35,8 @@ OUTPUTS = {".bmp", ".csv", ".diff", ".dmp", ".docx", ".dxdmp", ".gif", ".log", "
 FOREIGN = re.compile("[\u0400-\u052f\u0590-\u06ff\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uff00-\uffef]")
 # The photographers' names, as their licences ask for them.
 CREDITS = "photos.json"
+# The pictures documents show, JPEG alone: small enough for a history that keeps every version of them.
+PICTURES = "docs/images/"
 
 
 def repository_files(root: Path) -> list[str]:
@@ -63,7 +65,14 @@ def outputs(files: list[str], binary: list[str]) -> list[str]:
     suffixes = OUTPUTS | {PurePosixPath(pattern).suffix for pattern in binary}
     return [f"{file}: a binary or something a run wrote; it goes to out/, unless a test in tests/golden/ needs it"
             for file in files
-            if PurePosixPath(file).suffix.lower() in suffixes and not file.startswith("tests/golden/")]
+            if PurePosixPath(file).suffix.lower() in suffixes and not file.startswith("tests/golden/")
+            and not (file.startswith(PICTURES) and file.endswith(".jpg"))]
+
+
+def unused_pictures(files: list[str], texts: dict[str, str]) -> list[str]:
+    documents = [text for file, text in texts.items() if file.endswith(".md")]
+    return [f"{file}: no document shows it" for file in files
+            if file.startswith(PICTURES) and not any(PurePosixPath(file).name in text for text in documents)]
 
 
 def not_english(files: list[str], texts: dict[str, str]) -> list[str]:
@@ -128,5 +137,5 @@ def problems(root: Path) -> list[str]:
         except UnicodeDecodeError:
             pass  # a binary: outputs() judges it by its suffix
     binary = json.loads(texts.get("crew.json", "{}")).get("gates", {}).get("static", {}).get("binary", [])
-    return (misplaced(files) + outputs(files, binary) + not_english(files, texts) + broken_links(root, texts)
-            + unlisted(texts))
+    return (misplaced(files) + outputs(files, binary) + unused_pictures(files, texts) + not_english(files, texts)
+            + broken_links(root, texts) + unlisted(texts))

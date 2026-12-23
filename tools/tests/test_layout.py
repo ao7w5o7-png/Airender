@@ -16,7 +16,7 @@ ORDERLY = {
     "AGENTS.md": "# Rules\n",
     "CLAUDE.md": "- [Sea](docs/playbooks/sea.md): waves.\n",
     "README.md": "[Standards](docs/standards.md), [the sea](docs/playbooks/sea.md#waves), [site](https://example.com)\n",
-    "crew.json": '{"gates": {"static": {"binary": ["*.png", "*.bin"]}}}',
+    "crew.json": '{"gates": {"static": {"binary": ["*.png", "*.jpg", "*.bin"]}}}',
     "docs/standards.md": "Run `tools/clouds/check.py`. Not links: `[a](b.md)`.\n```\n[c](d.md)\n```\n",
     "docs/playbooks/sea.md": "# Sea\n\nSigma \u03c3 \u2264 1 \u2713\n",
     "docs/crew/roles/qa.md": "read by the crew's tools\n",
@@ -58,6 +58,16 @@ class Layout(unittest.TestCase):
     def test_what_a_run_wrote(self) -> None:
         self.one("docs/shot.PNG:", "goes to out/", **{"docs/shot.PNG": "x"})
         self.one("tools/clouds/session.patch:", "goes to out/", **{"tools/clouds/session.patch": "x"})
+
+    def test_pictures_of_documents(self) -> None:
+        text = ORDERLY["docs/standards.md"] + "![The sea](images/sea.jpg)\n"
+        shown = {"docs/standards.md": text}
+        self.assertEqual(self.found(**shown, **{"docs/images/sea.jpg": "x"}), [])
+        self.one("docs/images/sea.jpg:", "no document shows it", **{"docs/images/sea.jpg": "x"})
+        self.one("docs/standards.md:", "leads nowhere", **shown)
+        self.one("docs/sea.jpg:", "goes to out/", **{"docs/sea.jpg": "x"})
+        self.one("docs/images/sea.png:", "goes to out/",
+                 **{"docs/images/sea.png": "x", "docs/standards.md": text.replace(".jpg", ".png")})
 
     def test_text_that_is_not_english(self) -> None:
         self.one("src/core/src/Json.cpp:2:", "not in English", **{"src/core/src/Json.cpp": "//\n// \u4e91\n"})

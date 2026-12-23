@@ -57,6 +57,7 @@ A new folder under `tools/` that has tests gets its rule in `crew.json` (`affect
 | How to iterate on a subsystem and judge it: commands, scenes, comparisons | `docs/playbooks/<subsystem>.md`, with its line in the index of `CLAUDE.md` |
 | How code is written | `docs/coding-standards.md` |
 | What binds everyone / what games may rely on | `docs/crew/decisions/` / `docs/crew/contracts/` |
+| The pictures the `README.md` shows | `docs/images/`: JPEG, at most 1600 pixels wide and 400 KB, rendered by a command the `README.md` states |
 | Rules for agents | `AGENTS.md` (every vendor), `CLAUDE.md` (the iteration loop and the index): short, details elsewhere |
 
 Everything is in English. A document describes the engine as it is now. History belongs to git, except a measurement that
@@ -69,7 +70,8 @@ explains a decision.
   and anyone may empty: what must last does not live there alone. `out/.gpu` is the lock of the GPU: leave it.
 - Hand-over notes, progress reports, plans of a session, presentations, handbooks and packages made for other people.
 - Articles, papers, screenshots and other reference material: keep them outside the repository's folder.
-- Images and other binaries, unless a test compares against them (`tests/golden/`).
+- Images and other binaries, unless a test compares against them (`tests/golden/`) or the `README.md` shows them
+  (`docs/images/`, a handful: git keeps every version of each).
 
 ## Moving and deleting
 

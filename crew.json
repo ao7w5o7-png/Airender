@@ -127,6 +127,7 @@
         "*.pdb"
       ],
       "binaryAllowed": [
+        "docs/images/*.jpg",
         "tests/golden/**"
       ],
       "forbiddenWordHashes": [

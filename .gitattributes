@@ -1,4 +1,5 @@
 * text=auto eol=lf
+*.jpg binary
 *.pfm binary
 *.ppm binary
 *.dxil binary
