@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "scene": "cornell_box",
+  "look": "../looks/material-study.json",
+  "adaptation": "Keep the authored ceiling panel and evaluate the contact under the sphere and the colour reflected onto the block.",
+  "size": [512, 512],
+  "frames": 32,
+  "spp": 8,
+  "sources": [
+    {
+      "source": "Ceiling panel",
+      "receiver": "Matte block and polished sphere",
+      "shadow": "Keep both contacts.",
+      "transmission": "plain",
+      "air": "off",
+      "reason": "The source faces opaque surfaces in clear air."
+    }
+  ],
+  "views": [
+    {
+      "id": "front",
+      "label": "Front",
+      "camera": [0, 1, 3.8, 0, 1, 0, 39.6],
+      "regions": {"block": [0.34, 0.5, 0.43, 0.68], "sphere": [0.57, 0.61, 0.74, 0.82]},
+      "checks": [{"rule": "R8", "region": "block", "metric": "clipped", "max": 0.01}]
+    }
+  ],
+  "states": [
+    {"id": "authored", "label": "Ceiling light", "ev": 8, "fog": "off"}
+  ]
+}

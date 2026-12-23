@@ -1,0 +1,74 @@
+{
+  "schema": 1,
+  "about": "A batch of tiling surfaces: three written out, nine generated from ranges.",
+  "kind": "texture",
+  "rulebook": "texture",
+  "class": "tiling",
+  "builder": {
+    "run": [
+      "{py}",
+      "{content}/generators/surface.py",
+      "{item}",
+      "{out}"
+    ],
+    "sources": [
+      "{content}/generators/surface.py",
+      "{content}/noise.py",
+      "{content}/images.py"
+    ]
+  },
+  "params": {
+    "size": 128,
+    "roughness": 0.75
+  },
+  "items": [
+    {
+      "id": "sand_fine",
+      "seed": 11,
+      "params": {
+        "tint": "sand",
+        "relief": 1.2
+      }
+    },
+    {
+      "id": "slate_wet",
+      "seed": 12,
+      "params": {
+        "tint": "slate",
+        "roughness": 0.35
+      }
+    },
+    {
+      "id": "chalk_dry",
+      "seed": 13,
+      "params": {
+        "tint": "chalk",
+        "roughness": 0.9
+      }
+    }
+  ],
+  "generate": [
+    {
+      "id": "ground_{tint}_{index:02d}",
+      "count": 9,
+      "seed": 300,
+      "params": {
+        "tint": {
+          "choice": [
+            "grey",
+            "ochre",
+            "moss"
+          ]
+        },
+        "roughness": [
+          0.55,
+          0.95
+        ],
+        "relief": [
+          1.0,
+          3.0
+        ]
+      }
+    }
+  ]
+}

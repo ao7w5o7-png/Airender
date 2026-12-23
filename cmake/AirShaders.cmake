@@ -27,6 +27,7 @@ set(AIR_SHADER_COMMON_INCLUDE "${PROJECT_SOURCE_DIR}/src/renderer/include")
 
 set(AIR_SHADER_CACHE_TOOL "${PROJECT_SOURCE_DIR}/tools/shader_cache.py")
 set(AIR_SHADER_CACHE_JOBS 2 CACHE STRING "Concurrent DXC jobs per feature (1 to 8)")
+set(AIR_SHADER_CACHE_DIR "" CACHE PATH "Shared shader object cache (empty: build tree shader-cache/v1)")
 if(AIR_DXC_EXECUTABLE)
     find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
@@ -92,6 +93,8 @@ function(air_write_shader_manifest)
         air_json_strings(dxil ${AIR_SHADER_DXIL_ARGS} ${AIR_SHADER_DEBUG_ARGS})
         air_json_strings(spirv ${AIR_SHADER_SPIRV_ARGS})
         file(WRITE "${manifest}.in" "{\n"
+            "  \"sourceRoot\": \"${PROJECT_SOURCE_DIR}\", \"depsRoot\": \"${AIR_DEPS_DIR}\",\n"
+            "  \"cacheDir\": \"${AIR_SHADER_CACHE_DIR}\",\n"
             "  \"compiler\": \"${AIR_DXC_EXECUTABLE}\",\n"
             "  \"python\": \"${AIR_SHADER_PYTHON}\", \"cacheTool\": \"${AIR_SHADER_CACHE_TOOL}\",\n"
             "  \"profiles\": {\"common\": ${common}, \"dxil\": ${dxil}, \"spirv\": ${spirv}},\n"
@@ -113,6 +116,18 @@ function(air_write_shader_manifest)
     configure_file("${manifest}.in" "${manifest}" COPYONLY)
 endfunction()
 
+# Whoever runs needs the shaders; no C++ source reads them. As a dependency of the library they would hold back every
+# source of every target above it until the last shader is compiled (minutes, after an edit of a shared header). With
+# Ninja the programs that link the library wait for them, when they link: `stamp` is written once and never again, so
+# that a changed shader links nothing. Visual Studio orders whole projects only.
+function(air_need_shaders target stamp)
+    if(CMAKE_GENERATOR MATCHES "Ninja")
+        set_property(TARGET ${target} APPEND PROPERTY INTERFACE_LINK_DEPENDS "${stamp}")
+    else()
+        add_dependencies(${target} ${target}_shaders)
+    endif()
+endfunction()
+
 function(air_compile_shaders)
     cmake_parse_arguments(ARG "" "TARGET;NAME;DIRECTORY" "INCLUDE_DIRS" ${ARGN})
     if(NOT AIR_DXC_EXECUTABLE)
@@ -131,10 +146,11 @@ function(air_compile_shaders)
         add_custom_target(${ARG_TARGET}_shaders
             COMMAND "${AIR_SHADER_PYTHON}" -I "${AIR_SHADER_CACHE_TOOL}"
                     --manifest "${AIR_SHADER_OUTPUT_DIR}/manifest.json"
-                    --feature "${ARG_NAME}" --jobs "${AIR_SHADER_CACHE_JOBS}"
+                    --feature "${ARG_NAME}" --jobs "${AIR_SHADER_CACHE_JOBS}" --stamp "${outDir}.checked"
+            BYPRODUCTS "${outDir}.checked"
             COMMENT "Checking cached shaders for ${ARG_NAME}"
             VERBATIM)
-        add_dependencies(${ARG_TARGET} ${ARG_TARGET}_shaders)
+        air_need_shaders(${ARG_TARGET} "${outDir}.checked")
         return()
     endif()
 

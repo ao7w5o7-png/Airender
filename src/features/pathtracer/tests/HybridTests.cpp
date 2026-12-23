@@ -464,45 +464,47 @@ TEST(Hybrid_HistoryFollowsTheRenderOriginHeadless)
     EXPECT(HistoryResets(h) == resets + 1);
 }
 
-TEST(Hybrid_SurfacePassVariantsHeadless)
+// Clear coats and subsurface scattering: the layered variant (AIR_PT_LAYERED), as the paths' kernels.
+TEST(Hybrid_CoatedSurfacesHeadless)
 {
-    // Clear coats and subsurface scattering: the layered variant (AIR_PT_LAYERED), as the paths' kernels.
+    Headless h({"pathtracer", "tonemap"});
+    renderer::SceneDesc desc = BuiltinScene("coated");
+    desc.sky.physical = true;
+    desc.sky.sunElevation = 35.0f;
+    UseScene(h, std::move(desc));
+    const renderer::FrameResult frame = h.Frame();
+    EXPECT(Valid(frame) && HasHybridPasses(frame));
+    EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.HybridSurfacesLayered'"));
+}
+
+// Real-time volumes: the sun reaches the surfaces through their shadow maps (AIR_PT_VOLUME_SHADOWS), and the
+// samples carry their first hit's distance to the march.
+TEST(Hybrid_VolumesHeadless)
+{
+    Headless h({"pathtracer", "tonemap"});
+    UseScene(h, BuiltinScene("smoke"));
+    renderer::FrameResult frame = h.Frame();
+    EXPECT(Valid(frame) && HasHybridPasses(frame));
+    EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.HybridSurfacesVolume'"));
+    EXPECT(HasPass(frame.graphText, "VolumeMarch.March"));
+    EXPECT(PassBefore(frame.graphText, "PathTracer.HybridDirectLight", "VolumeMarch.March"));
+    // In a frame of its own too, the surfaces' light is whole before the march lays the volumes over it.
+    EXPECT(h.runner->SetParameter("pathtracer.debugView", "25"));
+    frame = h.Frame();
+    EXPECT(Valid(frame) && HasHybridPasses(frame));
+    EXPECT(!HasPass(frame.graphText, "PathTracer.Trace"));
+    EXPECT(PassBefore(frame.graphText, "PathTracer.HybridDirectLight", "VolumeMarch.March"));
+}
+
+// Real-time clouds: the sun's light through their shadow and the layer in front of the surfaces.
+TEST(Hybrid_CloudsHeadless)
+{
+    Headless h({"pathtracer", "tonemap"});
+    UseScene(h, BuiltinScene("cumulus"));
+    for (int i = 0; i < 2; ++i)
     {
-        Headless h({"pathtracer", "tonemap"});
-        renderer::SceneDesc desc = BuiltinScene("coated");
-        desc.sky.physical = true;
-        desc.sky.sunElevation = 35.0f;
-        UseScene(h, std::move(desc));
         const renderer::FrameResult frame = h.Frame();
         EXPECT(Valid(frame) && HasHybridPasses(frame));
-        EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.HybridSurfacesLayered'"));
-    }
-    // Real-time volumes: the sun reaches the surfaces through their shadow maps (AIR_PT_VOLUME_SHADOWS), and the
-    // samples carry their first hit's distance to the march.
-    {
-        Headless h({"pathtracer", "tonemap"});
-        UseScene(h, BuiltinScene("smoke"));
-        renderer::FrameResult frame = h.Frame();
-        EXPECT(Valid(frame) && HasHybridPasses(frame));
-        EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.HybridSurfacesVolume'"));
-        EXPECT(HasPass(frame.graphText, "VolumeMarch.March"));
-        EXPECT(PassBefore(frame.graphText, "PathTracer.HybridDirectLight", "VolumeMarch.March"));
-        // In a frame of its own too, the surfaces' light is whole before the march lays the volumes over it.
-        EXPECT(h.runner->SetParameter("pathtracer.debugView", "25"));
-        frame = h.Frame();
-        EXPECT(Valid(frame) && HasHybridPasses(frame));
-        EXPECT(!HasPass(frame.graphText, "PathTracer.Trace"));
-        EXPECT(PassBefore(frame.graphText, "PathTracer.HybridDirectLight", "VolumeMarch.March"));
-    }
-    // Real-time clouds: the sun's light through their shadow and the layer in front of the surfaces.
-    {
-        Headless h({"pathtracer", "tonemap"});
-        UseScene(h, BuiltinScene("cumulus"));
-        for (int i = 0; i < 2; ++i)
-        {
-            const renderer::FrameResult frame = h.Frame();
-            EXPECT(Valid(frame) && HasHybridPasses(frame));
-        }
     }
 }
 

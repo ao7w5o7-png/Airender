@@ -1,0 +1,29 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "required": ["schema", "walker", "course"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string" },
+    "schema": { "type": "integer", "minimum": 1 },
+    "about": { "type": "string" },
+    "walker": {
+      "type": "object",
+      "required": ["speed"],
+      "additionalProperties": false,
+      "properties": {
+        "speed": { "type": "number", "minimum": 0.5, "maximum": 12, "description": "How fast the walker goes, in m/s" }
+      }
+    },
+    "course": {
+      "type": "object",
+      "required": ["length", "timeLimit", "coins"],
+      "additionalProperties": false,
+      "properties": {
+        "length": { "type": "number", "minimum": 1, "maximum": 10000, "description": "From the start to the goal, in m" },
+        "timeLimit": { "type": "number", "minimum": 1, "maximum": 3600, "description": "When the course is lost, in s" },
+        "coins": { "type": "integer", "minimum": 0, "maximum": 1000, "description": "Placed on the way by the play's seed" }
+      }
+    }
+  }
+}

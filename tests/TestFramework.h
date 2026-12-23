@@ -2,7 +2,9 @@
 
 // Minimal self-registering test framework (no external dependencies, works offline).
 //   TEST(Name) { EXPECT(a == b); }
+//   TEST_CASES(Name, {"a", "b"}) { EXPECT(Works(testCase)); }   // Name.a and Name.b, which run side by side
 // Run all: air_tests        Run matching: air_tests <substring>
+// List matching names: --list; select suite prefixes: --suite PREFIX (repeatable); split: --shard I/N.
 
 #include <cstdio>
 #include <functional>
@@ -14,7 +16,7 @@ namespace airtest
 
 struct TestCase
 {
-    const char* name;
+    std::string name;
     std::function<void()> fn;
 };
 
@@ -33,6 +35,13 @@ inline int& FailureCount()
 struct Registrar
 {
     Registrar(const char* name, std::function<void()> fn) { Registry().push_back({name, std::move(fn)}); }
+    Registrar(const char* name, const std::vector<std::string>& cases, void (*fn)(const std::string&))
+    {
+        for (const std::string& testCase : cases)
+        {
+            Registry().push_back({std::string(name) + "." + testCase, [fn, testCase] { fn(testCase); }});
+        }
+    }
 };
 
 } // namespace airtest
@@ -44,6 +53,13 @@ struct Registrar
     static void AIR_TEST_CONCAT(Test_, name)();                                                                        \
     static ::airtest::Registrar AIR_TEST_CONCAT(Registrar_, name)(#name, &AIR_TEST_CONCAT(Test_, name));               \
     static void AIR_TEST_CONCAT(Test_, name)()
+
+// A test of its own for each of the cases, a std::vector<std::string> or a list of names (made before main: no other
+// file's dynamic state). For a loop whose rounds take seconds each: tools/test_runner.py spreads tests, not loops.
+#define TEST_CASES(name, ...)                                                                                          \
+    static void AIR_TEST_CONCAT(Test_, name)(const std::string& testCase);                                             \
+    static ::airtest::Registrar AIR_TEST_CONCAT(Registrar_, name)(#name, __VA_ARGS__, &AIR_TEST_CONCAT(Test_, name));  \
+    static void AIR_TEST_CONCAT(Test_, name)(const std::string& testCase)
 
 #define EXPECT(cond)                                                                                                   \
     do                                                                                                                 \

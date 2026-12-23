@@ -1,0 +1,54 @@
+{
+  "schema": 1,
+  "about": "Looping wind sway for plants and ropes: idle clips of a few bones.",
+  "kind": "animation",
+  "rulebook": "animation",
+  "class": "idle",
+  "builder": {
+    "run": [
+      "{py}",
+      "{content}/generators/sway.py",
+      "{item}",
+      "{out}"
+    ],
+    "sources": [
+      "{content}/generators/sway.py",
+      "{content}/gltf.py"
+    ]
+  },
+  "items": [
+    {
+      "id": "reed_sway",
+      "seed": 31,
+      "params": {
+        "bones": 5,
+        "duration": 3.0,
+        "amplitude": 9.0
+      }
+    }
+  ],
+  "generate": [
+    {
+      "id": "rope_sway_{index}",
+      "count": 5,
+      "seed": 500,
+      "params": {
+        "bones": [
+          3,
+          8
+        ],
+        "duration": {
+          "choice": [
+            2.0,
+            3.0,
+            4.0
+          ]
+        },
+        "amplitude": [
+          3.0,
+          12.0
+        ]
+      }
+    }
+  ]
+}

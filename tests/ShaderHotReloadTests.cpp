@@ -12,11 +12,47 @@
 #include <iterator>
 #include <thread>
 
+#if defined(_WIN32)
+#include <process.h>
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
 using namespace air;
 namespace fs = std::filesystem;
 
 namespace
 {
+
+// A deadline for a hung worker, not a performance limit on a shared build machine.
+constexpr auto kCompileTimeout = std::chrono::minutes(5);
+
+fs::path TemporaryRoot(const char* name)
+{
+#if defined(_WIN32)
+    const auto process = _getpid();
+#else
+    const auto process = getpid();
+#endif
+    return fs::temp_directory_path() /
+           std::format("{} {} {}", name, process, std::chrono::steady_clock::now().time_since_epoch().count());
+}
+
+bool ReloadMatches(const renderer::ShaderHotReload& reload, const std::optional<renderer::ShaderCompileResult>& result,
+                   bool matches)
+{
+    if (!matches && result)
+    {
+        std::fprintf(stderr,
+                     "  Reload result: success=%d compiled=%zu cacheHits=%zu restored=%zu shaders=%zu removed=%zu "
+                     "sharedHeaderChanged=%d milliseconds=%.1f registered=%zu watched=%zu\nCompiler log:\n%s\n",
+                     result->success, result->compiled, result->cacheHits, result->restored, result->shaders.size(),
+                     result->removed.size(), result->sharedHeaderChanged, result->milliseconds, reload.GetShaderCount(),
+                     reload.GetWatchedFileCount(), result->log.c_str());
+    }
+    return matches;
+}
 
 std::string ReadText(const fs::path& path)
 {
@@ -24,17 +60,41 @@ std::string ReadText(const fs::path& path)
     return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
 }
 
-// Writes `text` and moves the file time forward, so a change is seen even within the file system's
-// timestamp resolution.
-void WriteSource(const fs::path& path, const std::string& text)
+// Publish content and its final timestamp together. A background scan must not see a truncated
+// write or the intermediate timestamp of a save that deliberately preserves the old time.
+void WriteSource(const fs::path& path, const std::string& text,
+                 std::optional<fs::file_time_type> preservedTime = std::nullopt)
 {
     const bool existed = fs::exists(path);
     const fs::file_time_type before = existed ? fs::last_write_time(path) : fs::file_time_type::min();
-    std::ofstream(path, std::ios::binary) << text;
-    if (existed && fs::last_write_time(path) <= before)
+    const fs::path temporary = path.string() + ".save";
+    std::ofstream(temporary, std::ios::binary) << text;
+    if (preservedTime)
     {
-        fs::last_write_time(path, before + std::chrono::seconds(1));
+        fs::last_write_time(temporary, *preservedTime);
     }
+    else if (existed && fs::last_write_time(temporary) <= before)
+    {
+        fs::last_write_time(temporary, before + std::chrono::seconds(1));
+    }
+#if defined(_WIN32)
+    // A watcher may briefly hold the old file without delete sharing.
+    const auto deadline = std::chrono::steady_clock::now() + kCompileTimeout;
+    while (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
+    {
+        const auto error = GetLastError();
+        if ((error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION) ||
+            std::chrono::steady_clock::now() >= deadline)
+        {
+            fs::remove(temporary);
+            throw fs::filesystem_error("cannot publish test source", path,
+                                       std::error_code(static_cast<int>(error), std::system_category()));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+#else
+    fs::rename(temporary, path);
+#endif
 }
 
 // The compiler the build itself uses, from its manifest; empty when shaders are not compiled.
@@ -47,7 +107,7 @@ fs::path BuildCompiler()
 
 std::optional<renderer::ShaderCompileResult> WaitForCompile(renderer::ShaderHotReload& reload)
 {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    const auto deadline = std::chrono::steady_clock::now() + kCompileTimeout;
     while (std::chrono::steady_clock::now() < deadline)
     {
         if (std::optional<renderer::ShaderCompileResult> result = reload.Poll())
@@ -56,6 +116,9 @@ std::optional<renderer::ShaderCompileResult> WaitForCompile(renderer::ShaderHotR
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
+    std::fprintf(stderr, "  No reload result within %lld seconds: compiling=%d registered=%zu watched=%zu\n",
+                 static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(kCompileTimeout).count()),
+                 reload.IsCompiling(), reload.GetShaderCount(), reload.GetWatchedFileCount());
     return std::nullopt;
 }
 
@@ -105,7 +168,7 @@ TEST(Process_RunsProgramsAndCapturesOutput)
 
 TEST(ShaderHotReload_UnavailableWithoutManifest)
 {
-    renderer::ShaderHotReload reload(fs::temp_directory_path() / "air_no_such_shader_root");
+    renderer::ShaderHotReload reload(TemporaryRoot("air_no_such_shader_root"));
     EXPECT(!reload.IsAvailable() && !reload.GetUnavailableReason().empty());
     EXPECT(!reload.Poll());
 }
@@ -122,7 +185,7 @@ static void CheckHotReload(bool cached)
     {
         return;
     }
-    const fs::path root = fs::temp_directory_path() / (cached ? "air hot cache test" : "air_hot_reload_test");
+    const fs::path root = TemporaryRoot(cached ? "air hot cache test" : "air_hot_reload_test");
     fs::remove_all(root);
     fs::create_directories(root / "src");
     const fs::path source = root / "src" / "Fill.hlsl";
@@ -161,62 +224,68 @@ static void CheckHotReload(bool cached)
     if (cached)
     {
         const auto cold = WaitForCompile(reload);
-        EXPECT(cold && cold->success && cold->compiled == 1 && cold->shaders.size() == 1);
+        EXPECT(ReloadMatches(reload, cold, cold && cold->success && cold->compiled == 1 && cold->shaders.size() == 1));
         const auto original = fs::last_write_time(output);
         // A touch validates the content but must not recompile, replace outputs or reset pipelines.
         fs::last_write_time(header, fs::last_write_time(header) + std::chrono::seconds(1));
         const auto warm = WaitForCompile(reload);
-        EXPECT(warm && warm->success && warm->cacheHits == 1 && warm->compiled == 0 && warm->shaders.empty());
+        EXPECT(ReloadMatches(reload, warm,
+                             warm && warm->success && warm->cacheHits == 1 && warm->compiled == 0 &&
+                                 warm->shaders.empty()));
         EXPECT(fs::last_write_time(output) == original);
     }
     const auto timestamp = fs::last_write_time(header);
 
     // Editing an included header recompiles the shader that includes it.
-    WriteSource(header, "static const float4 kFill = float4(0.5, 0.5, 0.5, 1);\n");
-    if (cached)
-    {
-        fs::last_write_time(header, timestamp); // preserved times must not hide a genuine edit
-    }
+    // Preserved times must not hide a genuine edit.
+    WriteSource(header, "static const float4 kFill = float4(0.5, 0.5, 0.5, 1);\n",
+                cached ? std::optional(timestamp) : std::nullopt);
     std::optional<renderer::ShaderCompileResult> result = WaitForCompile(reload);
-    EXPECT(result && result->success && result->shaders.size() == 1 && result->shaders[0] == "test/Fill.cs.dxil");
-    EXPECT(result && result->sharedHeaderChanged); // *Shared.h is also compiled into C++ by convention
+    EXPECT(ReloadMatches(reload, result,
+                         result && result->success && result->shaders.size() == 1 &&
+                             result->shaders[0] == "test/Fill.cs.dxil"));
+    EXPECT(ReloadMatches(reload, result,
+                         result && result->sharedHeaderChanged)); // *Shared.h is also compiled into C++ by convention
     EXPECT(fs::exists(output));
     const std::string good = ReadText(output);
 
     // A syntax error fails the compile, reports the compiler's message and keeps the previous output.
     WriteSource(source, "void Main( {\n");
     result = WaitForCompile(reload);
-    EXPECT(result && !result->success && result->log.find("error") != std::string::npos);
+    EXPECT(ReloadMatches(reload, result, result && !result->success && result->log.find("error") != std::string::npos));
     EXPECT(ReadText(output) == good);
     EXPECT(!fs::exists(fs::path(output.string() + ".tmp")));
 
     // Fixed again, and a forced recompile of everything.
     WriteSource(source, kGoodShader);
     result = WaitForCompile(reload);
-    EXPECT(result && result->success);
+    EXPECT(ReloadMatches(reload, result, result && result->success));
     reload.RecompileAll();
     result = WaitForCompile(reload);
-    EXPECT(result && result->success && !result->sharedHeaderChanged && result->compiled == 1);
+    EXPECT(ReloadMatches(reload, result,
+                         result && result->success && !result->sharedHeaderChanged && result->compiled == 1));
     if (cached)
     {
         WriteSource(header, "static const float4 kFill = float4(1, 1, 1, 1);\n");
         result = WaitForCompile(reload);
-        EXPECT(result && result->success && result->cacheHits == 1 && result->restored == 1);
-        EXPECT(result && result->shaders.size() == 1 && ReadText(output) != good);
+        EXPECT(ReloadMatches(reload, result,
+                             result && result->success && result->cacheHits == 1 && result->restored == 1));
+        EXPECT(ReloadMatches(reload, result, result && result->shaders.size() == 1 && ReadText(output) != good));
         const auto extra = root / "src" / "Extra.hlsli";
         WriteSource(extra, "static const float4 kFill = float4(0.2, 1, 1, 1);\n");
         WriteSource(header, "#include \"Extra.hlsli\"\n");
         result = WaitForCompile(reload);
-        EXPECT(result && result->success && reload.GetWatchedFileCount() == 3);
+        EXPECT(ReloadMatches(reload, result, result && result->success && reload.GetWatchedFileCount() == 3));
         WriteSource(extra, "static const float4 kFill = float4(0.4, 1, 1, 1);\n");
         result = WaitForCompile(reload);
-        EXPECT(result && result->success && result->compiled == 1 && result->shaders.size() == 1);
+        EXPECT(ReloadMatches(reload, result,
+                             result && result->success && result->compiled == 1 && result->shaders.size() == 1));
         WriteSource(header, "#include \"Late.hlsli\"\n");
         result = WaitForCompile(reload);
-        EXPECT(result && !result->success);
+        EXPECT(ReloadMatches(reload, result, result && !result->success));
         WriteSource(root / "src" / "Late.hlsli", "static const float4 kFill = float4(0.8, 1, 1, 1);\n");
         result = WaitForCompile(reload);
-        EXPECT(result && result->success && result->shaders.size() == 1);
+        EXPECT(ReloadMatches(reload, result, result && result->success && result->shaders.size() == 1));
     }
     fs::remove_all(root);
 }
@@ -238,8 +307,7 @@ TEST(ShaderHotReload_DiscoversNewEntriesAndRetiresOutputs)
     {
         return;
     }
-    const auto sandbox = fs::temp_directory_path() /
-                         std::format("air discovery {}", std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto sandbox = TemporaryRoot("air discovery");
     const auto root = sandbox / "shaders";
     const auto sources = sandbox / "src";
     fs::create_directories(root);
@@ -261,7 +329,7 @@ TEST(ShaderHotReload_DiscoversNewEntriesAndRetiresOutputs)
         renderer::ShaderHotReload reload(root);
         EXPECT(reload.IsAvailable() && !reload.GetShaderCount());
         auto result = WaitForCompile(reload);
-        EXPECT(result && result->success && result->shaders.empty());
+        EXPECT(ReloadMatches(reload, result, result && result->success && result->shaders.empty()));
 
         // Editors can create a file before its first complete save. Fixing the file itself
         // must recover registration even though no successful entry existed to watch.
@@ -269,7 +337,7 @@ TEST(ShaderHotReload_DiscoversNewEntriesAndRetiresOutputs)
         WriteSource(source, "// incomplete\n");
         // Repair between worker completion and the frame that consumes the error. A
         // watcher attached only after reading that error would miss the second save.
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        const auto deadline = std::chrono::steady_clock::now() + kCompileTimeout;
         while (!reload.IsCompiling() && std::chrono::steady_clock::now() < deadline)
         {
             reload.Poll();
@@ -283,16 +351,18 @@ TEST(ShaderHotReload_DiscoversNewEntriesAndRetiresOutputs)
         const std::string code = "[numthreads(1,1,1)] void Main() {}\n";
         WriteSource(source, code);
         result = WaitForCompile(reload);
-        EXPECT(result && !result->success && !reload.GetShaderCount());
+        EXPECT(ReloadMatches(reload, result, result && !result->success && !reload.GetShaderCount()));
         result = WaitForCompile(reload);
         const auto output = root / "test" / "First.cs.dxil";
-        EXPECT(result && result->success && result->compiled == 1 && reload.GetShaderCount() == 1);
+        EXPECT(ReloadMatches(reload, result,
+                             result && result->success && result->compiled == 1 && reload.GetShaderCount() == 1));
         EXPECT(fs::exists(output));
 
         // A target change must replace the old identity even with the same source filename.
         WriteSource(source, "// air-shader-target: ps_6_6\nfloat4 Main() : SV_Target { return 1; }\n");
         result = WaitForCompile(reload);
-        EXPECT(result && result->success && result->removed.size() == 1 && result->shaders.size() == 1);
+        EXPECT(ReloadMatches(reload, result,
+                             result && result->success && result->removed.size() == 1 && result->shaders.size() == 1));
         EXPECT(!fs::exists(output) && fs::exists(root / "test" / "First.ps.dxil"));
 
         // Another build can register the file before the editor sees the directory change.
@@ -303,12 +373,15 @@ TEST(ShaderHotReload_DiscoversNewEntriesAndRetiresOutputs)
                                          {"-I", manifest["cacheTool"].AsString(), "--manifest", manifestPath.string()});
         EXPECT(external.exitCode == 0);
         result = WaitForCompile(reload);
-        EXPECT(result && result->success && result->compiled == 0 && reload.GetShaderCount() == 2);
-        EXPECT(result && result->shaders.size() == 1 && result->shaders[0] == "test/Second.cs.dxil");
+        EXPECT(ReloadMatches(reload, result,
+                             result && result->success && result->compiled == 0 && reload.GetShaderCount() == 2));
+        EXPECT(ReloadMatches(reload, result,
+                             result && result->shaders.size() == 1 && result->shaders[0] == "test/Second.cs.dxil"));
         fs::remove(source);
         fs::remove(nested);
         result = WaitForCompile(reload);
-        EXPECT(result && result->success && result->removed.size() == 2 && result->shaders.empty());
+        EXPECT(ReloadMatches(reload, result,
+                             result && result->success && result->removed.size() == 2 && result->shaders.empty()));
         EXPECT(reload.IsAvailable() && !reload.GetShaderCount());
         EXPECT(!fs::exists(root / "test" / "First.ps.dxil") && !fs::exists(root / "test" / "Second.cs.dxil"));
     }

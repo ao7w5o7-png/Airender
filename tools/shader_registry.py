@@ -128,7 +128,7 @@ class Registration:
 
     def merge(self, latest, snapshot):
         """Under the publish lock, preserve concurrently updated unrelated groups."""
-        if any(self.table.get(k) != latest.get(k) for k in ("compiler", "profiles", "registry")):
+        if any(self.table.get(k) != latest.get(k) for k in ("compiler", "profiles", "registry", "sourceRoot", "depsRoot")):
             raise RuntimeError("shader configuration changed during registration, retry")
         if {path for _, path in self.sources()} != self.inputs.keys() or any(
                 snapshot.file(str(path)) != digest for path, digest in self.inputs.items()):

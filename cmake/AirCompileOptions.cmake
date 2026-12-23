@@ -8,6 +8,13 @@ if(MSVC)
     foreach(kind EXE SHARED MODULE)
         string(APPEND CMAKE_${kind}_LINKER_FLAGS_RELEASE " /DEBUG /OPT:REF /OPT:ICF")
     endforeach()
+    # Ninja starts a compiler per file: debug information goes into each object, or they would queue for the one PDB of
+    # their target. The linker writes the program's PDB either way.
+    if(CMAKE_GENERATOR MATCHES "Ninja")
+        foreach(config DEBUG RELWITHDEBINFO RELEASE)
+            string(REPLACE "/Zi" "/Z7" CMAKE_CXX_FLAGS_${config} "${CMAKE_CXX_FLAGS_${config}}")
+        endforeach()
+    endif()
 endif()
 
 function(air_target_defaults target)
@@ -35,5 +42,5 @@ endfunction()
 # Gives executable `target` the engine's global operator new / delete (air/core/Memory.h: the engine's
 # allocator and its statistics). Every executable of the project takes it.
 function(air_use_engine_allocator target)
-    target_sources(${target} PRIVATE "${PROJECT_SOURCE_DIR}/src/core/src/OperatorNew.cpp")
+    target_sources(${target} PRIVATE "${AIR_ENGINE_DIR}/src/core/src/OperatorNew.cpp")
 endfunction()

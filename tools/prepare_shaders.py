@@ -2,10 +2,10 @@
 """Prepare and verify every configured shader, optionally warming one local GPU batch.
 
     python tools/prepare_shaders.py --jobs 4
-    python tools/prepare_shaders.py --prewarm game
+    python tools/prepare_shaders.py --prewarm all
 
-Copy the resulting shaders folder next to the installed executable. Keep development
-outputs separate so the editor continues to watch the build manifest.
+The default writes a pack alongside the build shaders. For installation, pass
+--output with a dedicated folder and copy that folder next to the executable.
 """
 
 from __future__ import annotations
@@ -19,27 +19,27 @@ import time
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--build", type=Path, default=Path("build"))
-    parser.add_argument("--output", type=Path, help="pack-only folder, default <build>/game/shaders")
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    parser.add_argument("--build", type=Path, default=Path("build"), help="configured build directory")
+    parser.add_argument("--output", type=Path, help="shader folder (use a dedicated folder for installation), default <build>/shaders")
     parser.add_argument("--jobs", type=int, choices=range(1, 9), default=4)
     parser.add_argument("--force", action="store_true", help="bypass cached shader bytecode")
-    parser.add_argument("--prewarm", help="game, all, collected, graphics, compute, nrd, raytracing or a feature/file.cs.dxil or .lib.dxil")
+    parser.add_argument("--prewarm", help="all, collected, graphics, compute, nrd, raytracing or a feature/file.cs.dxil or .lib.dxil")
     parser.add_argument("--recipes", type=Path, help="override the local recorded pipeline file for offline replay")
-    parser.add_argument("--batches", type=int, help="separate driver jobs, default 8 for compute/game/all")
+    parser.add_argument("--batches", type=int, help="separate driver jobs, default 8 for compute/all")
     parser.add_argument("--batch", type=int, help="run only this 1-based batch, e.g. --batch 3 --batches 8")
     parser.add_argument("--editor", type=Path, help="path to aireditor.exe for D3D12 preparation")
     args = parser.parse_args()
-    multi = args.prewarm in ("compute", "game", "all", "raytracing", "collected")
-    batches = args.batches if args.batches is not None else (8 if args.prewarm in ("compute", "game", "all") else 1)
+    multi = args.prewarm in ("compute", "all", "raytracing", "collected")
+    batches = args.batches if args.batches is not None else (8 if args.prewarm in ("compute", "all") else 1)
     if not 1 <= batches <= 64 or (args.batch is not None and not 1 <= args.batch <= batches):
         parser.error("expected 1 <= batch <= batches <= 64")
     if (not multi and batches != 1) or (not args.prewarm and args.batch):
-        parser.error("splitting needs a compute, game, all, collected or raytracing batch")
+        parser.error("splitting needs a compute, all, collected or raytracing batch")
     if args.recipes and not args.prewarm:
         parser.error("--recipes needs a --prewarm mode")
     build = args.build.resolve()
-    root = (args.output or build / "game" / "shaders").resolve()
+    root = (args.output or build / "shaders").resolve()
     manifest = build / "shaders" / "manifest.json"
     editor = args.editor or build / "apps" / "aireditor" / "Release" / "aireditor.exe"
     tools = Path(__file__).resolve().parent
@@ -48,7 +48,7 @@ def main() -> int:
             parser.error(f"missing {manifest}, configure a build with DXC first")
         if args.prewarm and not editor.is_file():
             parser.error(f"missing {editor}, build aireditor or supply --editor")
-        if root.exists() and any(p.name != "shaders.airpack" for p in root.iterdir()):
+        if root != manifest.parent and root.exists() and any(p.name != "shaders.airpack" for p in root.iterdir()):
             parser.error(f"use a dedicated output directory without loose overrides: {root}")
         if args.recipes and not args.recipes.is_file():
             parser.error(f"missing recipe file {args.recipes}")

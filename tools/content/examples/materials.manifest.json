@@ -1,0 +1,357 @@
+{
+ "items": {
+  "deck_rust": {
+   "class": "default",
+   "findings": [],
+   "hash": "bea064284f1b07ec73d5490ad633b9c2ec668c8e66b9aae039e9cbf9d121aa16",
+   "measured": {
+    "baseColor": [
+     0.2384,
+     0.0844,
+     0.0423
+    ],
+    "emissive": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "metallic": 0.0,
+    "roughness": 0.6,
+    "textures": [
+     "basecolor",
+     "normal",
+     "orm"
+    ]
+   },
+   "outputs": {
+    "deck_rust.material.json": {
+     "bytes": 237,
+     "sha256": "96ef6eb80cc501251710d52b7016e0adc1135edee6f26745596884fc1cd0fb5f"
+    },
+    "deck_rust_basecolor.png": {
+     "bytes": 5337,
+     "sha256": "12761560ef55a293fbbf12f7335b0a6ebc2349697918dfd4dbca3a961e5fc983"
+    },
+    "deck_rust_normal.png": {
+     "bytes": 9751,
+     "sha256": "7a647b174d32f8eecd229bd2d48f14e861c3cf07f381a294436ab808b95ff922"
+    },
+    "deck_rust_orm.png": {
+     "bytes": 7718,
+     "sha256": "91541943c26544bd1d32de661f1a1f8e5196a57347f03a78a568a1976e943e10"
+    }
+   },
+   "status": "ok"
+  },
+  "stone_grey_1": {
+   "class": "default",
+   "findings": [],
+   "hash": "3e9d29772c97596dcba3fa562408c35b2cec90e0e8c4603304495c76093e5019",
+   "measured": {
+    "baseColor": [
+     0.2159,
+     0.2086,
+     0.1946
+    ],
+    "emissive": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "metallic": 0.0,
+    "roughness": 0.745,
+    "textures": [
+     "basecolor",
+     "normal",
+     "orm"
+    ]
+   },
+   "outputs": {
+    "stone_grey_1.material.json": {
+     "bytes": 251,
+     "sha256": "ac85ea11be5ee3cd7dcfb974614c112f9e6aec80d1d670a87f8329d6ac85d002"
+    },
+    "stone_grey_1_basecolor.png": {
+     "bytes": 5548,
+     "sha256": "b85cf0d1c9dd37f7dde1046702ffea775ebc2631ca5c9164a464556309aaa74f"
+    },
+    "stone_grey_1_normal.png": {
+     "bytes": 9756,
+     "sha256": "df11360be10300f769dc1d19781db924f4ba64dc28cec33edfdc095bc50936aa"
+    },
+    "stone_grey_1_orm.png": {
+     "bytes": 7610,
+     "sha256": "171af0db34ffba310a518267d9db07d93840a3be7ccb4e185ff096ad9ff1a68e"
+    }
+   },
+   "status": "ok"
+  },
+  "stone_ochre_2": {
+   "class": "default",
+   "findings": [],
+   "hash": "236b814ab5cff1cdde911962fcd52dc619caf22f432e2ad578bd66cb37e74f64",
+   "measured": {
+    "baseColor": [
+     0.305,
+     0.1946,
+     0.0931
+    ],
+    "emissive": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "metallic": 0.0,
+    "roughness": 0.517,
+    "textures": [
+     "basecolor",
+     "normal",
+     "orm"
+    ]
+   },
+   "outputs": {
+    "stone_ochre_2.material.json": {
+     "bytes": 254,
+     "sha256": "635a0eac6bb38e41b4b33bb86cb4e34f807b2ded93579b722d03cd025ff64bf4"
+    },
+    "stone_ochre_2_basecolor.png": {
+     "bytes": 5452,
+     "sha256": "ea5c10f8d72ec89871dcc6d476083c488efa7290589d5b19d8c4c99561b3039f"
+    },
+    "stone_ochre_2_normal.png": {
+     "bytes": 9534,
+     "sha256": "3cb2346025bebe4548fe7e3ff45a2b2e4c2cb0eb7ff0e366c5f3b8d166959e62"
+    },
+    "stone_ochre_2_orm.png": {
+     "bytes": 7465,
+     "sha256": "a68ec3a9492063a483e5617820ffc52d88da8d398ca88e328eb36bc1c6dc2536"
+    }
+   },
+   "status": "ok"
+  },
+  "stone_ochre_5": {
+   "class": "default",
+   "findings": [],
+   "hash": "e0654c17567b539f58c3bec3e2299dc3984fd988dfc5a93c0f267264ef50ecd0",
+   "measured": {
+    "baseColor": [
+     0.305,
+     0.1946,
+     0.0931
+    ],
+    "emissive": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "metallic": 0.0,
+    "roughness": 0.644,
+    "textures": [
+     "basecolor",
+     "normal",
+     "orm"
+    ]
+   },
+   "outputs": {
+    "stone_ochre_5.material.json": {
+     "bytes": 254,
+     "sha256": "bf5f516d1aa3f2b4b30ffb0d80c654cdad31b4737dd46ffed3e976ca915dc482"
+    },
+    "stone_ochre_5_basecolor.png": {
+     "bytes": 5716,
+     "sha256": "fbc40abe07ebb592d619731d4239f5404f7da81b349bb9418c3f3aa468cb86a9"
+    },
+    "stone_ochre_5_normal.png": {
+     "bytes": 9740,
+     "sha256": "fec689bc881c0ca379b77a2f0257b96d7519c9393ed33a436f47720f75bc0b39"
+    },
+    "stone_ochre_5_orm.png": {
+     "bytes": 7592,
+     "sha256": "5c885e17e033c18f73bea06716225d899ea2daaf308083ae393a15a2b33396bc"
+    }
+   },
+   "status": "ok"
+  },
+  "stone_slate_0": {
+   "class": "default",
+   "findings": [],
+   "hash": "1ec3d6f12a732f4ea6721b4cb737aecf8fa7cde09ef9ec0ba66883d7f6ab13e8",
+   "measured": {
+    "baseColor": [
+     0.0887,
+     0.107,
+     0.1384
+    ],
+    "emissive": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "metallic": 0.0,
+    "roughness": 0.887,
+    "textures": [
+     "basecolor",
+     "normal",
+     "orm"
+    ]
+   },
+   "outputs": {
+    "stone_slate_0.material.json": {
+     "bytes": 254,
+     "sha256": "cf9d7ea569f33e12c1529368e9d4e86999955a31b1c43ded6ae657b228280847"
+    },
+    "stone_slate_0_basecolor.png": {
+     "bytes": 5093,
+     "sha256": "5d94fbcd4bd8d3dff4401fabb9bf4b662666e62ea0b440fe250a08f0b81d6384"
+    },
+    "stone_slate_0_normal.png": {
+     "bytes": 9682,
+     "sha256": "8bd4ab481b4eb113275c08401dfff576fec592d0c4d56c030ca145bc7cbb99f0"
+    },
+    "stone_slate_0_orm.png": {
+     "bytes": 7290,
+     "sha256": "6f35955072226675ad1e7dff1e4251cc9219c9c6f7c35ecbe24f7ee1e6f93b5f"
+    }
+   },
+   "status": "ok"
+  },
+  "stone_slate_3": {
+   "class": "default",
+   "findings": [],
+   "hash": "92c800fbfbf4bec5193c646410a79396890d016bb2a9bd3092d56c9583afe75e",
+   "measured": {
+    "baseColor": [
+     0.0887,
+     0.107,
+     0.1384
+    ],
+    "emissive": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "metallic": 0.0,
+    "roughness": 0.673,
+    "textures": [
+     "basecolor",
+     "normal",
+     "orm"
+    ]
+   },
+   "outputs": {
+    "stone_slate_3.material.json": {
+     "bytes": 254,
+     "sha256": "9bba979886daf922bba4f1aa6047fb6d0b4ad3e9370339c1f39d05c6903c6938"
+    },
+    "stone_slate_3_basecolor.png": {
+     "bytes": 5065,
+     "sha256": "1a16dd52a97cb75535d3409c0b12f7bc5e1b6e6cf32f5613e611a57e4d42ffdd"
+    },
+    "stone_slate_3_normal.png": {
+     "bytes": 9547,
+     "sha256": "9db7a96f5809322adb442683cb698a21260d4e13a132d5fab3ed95bc10b3afb0"
+    },
+    "stone_slate_3_orm.png": {
+     "bytes": 7549,
+     "sha256": "ca591fbabae826291f9bb14c5709762ed3637134961a4b92d4a1c5d9d32d6a23"
+    }
+   },
+   "status": "ok"
+  },
+  "stone_slate_4": {
+   "class": "default",
+   "findings": [],
+   "hash": "e8d7c250b144d0dff9bdd0a6b8229f7e8f255e3d4c247443e67f8247f6108a0e",
+   "measured": {
+    "baseColor": [
+     0.0887,
+     0.107,
+     0.1384
+    ],
+    "emissive": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "metallic": 0.0,
+    "roughness": 0.619,
+    "textures": [
+     "basecolor",
+     "normal",
+     "orm"
+    ]
+   },
+   "outputs": {
+    "stone_slate_4.material.json": {
+     "bytes": 254,
+     "sha256": "d63c381afd9c0af8b8237d75b78bb450cdddfa0c9d8af92f9096786db033af58"
+    },
+    "stone_slate_4_basecolor.png": {
+     "bytes": 5074,
+     "sha256": "5b67976e079182948b2827efe6ec66adf52b6eeea98c897fd44cfe7e05ad847c"
+    },
+    "stone_slate_4_normal.png": {
+     "bytes": 9589,
+     "sha256": "57c751c7b499483ae2f2520cd8f22417cc35874267167d35aaea573005390d7f"
+    },
+    "stone_slate_4_orm.png": {
+     "bytes": 7587,
+     "sha256": "353d588a4ded5952c4c8e9d738c1cadfddcc5ba04e37664b8410051a8d339295"
+    }
+   },
+   "status": "ok"
+  },
+  "wall_plaster": {
+   "class": "default",
+   "findings": [],
+   "hash": "3cf09dc0038cc70bdbf3c81911ccfd85bf24d78693aa80f453ad00004eef614e",
+   "measured": {
+    "baseColor": [
+     0.552,
+     0.5271,
+     0.4678
+    ],
+    "emissive": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "metallic": 0.0,
+    "roughness": 0.85,
+    "textures": [
+     "basecolor",
+     "normal",
+     "orm"
+    ]
+   },
+   "outputs": {
+    "wall_plaster.material.json": {
+     "bytes": 249,
+     "sha256": "1941875c7d3a10b7e3dad6ac9fac5d6ce8fcd154e7ff7c2f514335ec3159af16"
+    },
+    "wall_plaster_basecolor.png": {
+     "bytes": 6334,
+     "sha256": "3c199835256554a95a25180f56c33852c3c3da4309602310c824504795fb0c90"
+    },
+    "wall_plaster_normal.png": {
+     "bytes": 9731,
+     "sha256": "888e95f733bebd2bfcc05eebdcdaff078e88b907b6e23e9520642fa6c0104ef4"
+    },
+    "wall_plaster_orm.png": {
+     "bytes": 7322,
+     "sha256": "cdd41a45c6f08f4e3bb618c71a806e3bb9570eb5544e7aaadbf42883dcc03ca0"
+    }
+   },
+   "status": "ok"
+  }
+ },
+ "kind": "material",
+ "schema": 1,
+ "spec": "tools/content/examples/materials.spec.json",
+ "summary": {
+  "failed": 0,
+  "items": 8,
+  "ok": 8,
+  "warnings": 0
+ }
+}

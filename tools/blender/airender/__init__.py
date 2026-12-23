@@ -196,7 +196,7 @@ def repository():
 def build_path(*parts):
     path = repository().joinpath("build", *parts)
     if not path.exists():
-        raise RuntimeError(f"{path} is missing: build Airender (cmake --build build --config Release) or set "
+        raise RuntimeError(f"{path} is missing: build Airender (tools/air.py build --preset release) or set "
                            "its folder in the add-on's preferences")
     return path
 

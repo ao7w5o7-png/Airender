@@ -1,0 +1,793 @@
+{
+ "items": {
+  "chalk_dry": {
+   "class": "tiling",
+   "findings": [],
+   "hash": "8e4b8826208cc3679d994b0e04412382c6b9abb62e4656a1e824591a0fcbd73a",
+   "measured": {
+    "files": {
+     "chalk_dry_basecolor.png": "128x128",
+     "chalk_dry_normal.png": "128x128",
+     "chalk_dry_orm.png": "128x128"
+    },
+    "pixels": {
+     "chalk_dry_basecolor.png": {
+      "deviation": [
+       19.87,
+       19.46,
+       18.45
+      ],
+      "mean": [
+       189.49,
+       185.61,
+       175.92
+      ]
+     },
+     "chalk_dry_normal.png": {
+      "deviation": [
+       14.46,
+       14.15,
+       1.65
+      ],
+      "mean": [
+       127.5,
+       127.5,
+       253.4
+      ]
+     },
+     "chalk_dry_orm.png": {
+      "deviation": [
+       7.34,
+       13.57,
+       0.0
+      ],
+      "mean": [
+       224.78,
+       228.84,
+       0.0
+      ]
+     }
+    }
+   },
+   "outputs": {
+    "chalk_dry_basecolor.png": {
+     "bytes": 21463,
+     "sha256": "db601333b7918f3313933880d7b9189da5650628e68992b5449a7fa406b7ec82"
+    },
+    "chalk_dry_normal.png": {
+     "bytes": 34596,
+     "sha256": "9f8ee2aa8997979283d880ff90c986b6af994a995de4d8638ba7cf902ff7db40"
+    },
+    "chalk_dry_orm.png": {
+     "bytes": 26807,
+     "sha256": "49e2ffbafa08272e9d81e2bc29a07f2762d5bd26ab32e5bdff0a7299ff431e8e"
+    }
+   },
+   "status": "ok"
+  },
+  "ground_grey_02": {
+   "class": "tiling",
+   "findings": [],
+   "hash": "fffa6f923069dbe2fe878a57dbf9ffe33d142c3e26bd7dc9e6659dbc3c0aaf82",
+   "measured": {
+    "files": {
+     "ground_grey_02_basecolor.png": "128x128",
+     "ground_grey_02_normal.png": "128x128",
+     "ground_grey_02_orm.png": "128x128"
+    },
+    "pixels": {
+     "ground_grey_02_basecolor.png": {
+      "deviation": [
+       13.38,
+       13.17,
+       12.75
+      ],
+      "mean": [
+       124.64,
+       122.68,
+       118.77
+      ]
+     },
+     "ground_grey_02_normal.png": {
+      "deviation": [
+       15.55,
+       15.42,
+       1.94
+      ],
+      "mean": [
+       127.51,
+       127.5,
+       253.12
+      ]
+     },
+     "ground_grey_02_orm.png": {
+      "deviation": [
+       7.57,
+       13.87,
+       0.0
+      ],
+      "mean": [
+       225.39,
+       189.92,
+       0.0
+      ]
+     }
+    }
+   },
+   "outputs": {
+    "ground_grey_02_basecolor.png": {
+     "bytes": 18503,
+     "sha256": "79c058e865cd696d132d606b1c0c999030402b9259a7c53486d5152cbe33f7bf"
+    },
+    "ground_grey_02_normal.png": {
+     "bytes": 35507,
+     "sha256": "c840758254a22ed193477d92b33a928ef483f69567f20dd4c7646bdf82dd86e2"
+    },
+    "ground_grey_02_orm.png": {
+     "bytes": 27990,
+     "sha256": "75ed8da1625cf8c1971a2368ef2519f7406d97c1ff70d5ce8e40e852ee34414e"
+    }
+   },
+   "status": "ok"
+  },
+  "ground_grey_05": {
+   "class": "tiling",
+   "findings": [],
+   "hash": "ee2bbac7feb72d034d2ac7b6fe135cea7311709005cb850a2bc864ce091f8a5c",
+   "measured": {
+    "files": {
+     "ground_grey_05_basecolor.png": "128x128",
+     "ground_grey_05_normal.png": "128x128",
+     "ground_grey_05_orm.png": "128x128"
+    },
+    "pixels": {
+     "ground_grey_05_basecolor.png": {
+      "deviation": [
+       12.56,
+       12.37,
+       11.97
+      ],
+      "mean": [
+       132.37,
+       130.3,
+       126.15
+      ]
+     },
+     "ground_grey_05_normal.png": {
+      "deviation": [
+       15.23,
+       15.47,
+       1.88
+      ],
+      "mean": [
+       127.49,
+       127.5,
+       253.15
+      ]
+     },
+     "ground_grey_05_orm.png": {
+      "deviation": [
+       7.1,
+       13.82,
+       0.0
+      ],
+      "mean": [
+       229.75,
+       221.57,
+       0.0
+      ]
+     }
+    }
+   },
+   "outputs": {
+    "ground_grey_05_basecolor.png": {
+     "bytes": 18561,
+     "sha256": "2cea75fb99e9c2ff6467da966f23b489d519de42b4c10015d82c178b31bdad30"
+    },
+    "ground_grey_05_normal.png": {
+     "bytes": 35350,
+     "sha256": "58ddae36bcd772c826d2ba44de20e71c48be7d46a74ae560738c637d5e51d043"
+    },
+    "ground_grey_05_orm.png": {
+     "bytes": 27135,
+     "sha256": "efbb8cc107d65bb6edc07a6452df3b970bc7837ca1c73c95e4bb42a36ec44b8f"
+    }
+   },
+   "status": "ok"
+  },
+  "ground_moss_00": {
+   "class": "tiling",
+   "findings": [],
+   "hash": "42379093a6fc939349fa70ea48fd48814b8b058ea273a9a4122c9923b87addb8",
+   "measured": {
+    "files": {
+     "ground_moss_00_basecolor.png": "128x128",
+     "ground_moss_00_normal.png": "128x128",
+     "ground_moss_00_orm.png": "128x128"
+    },
+    "pixels": {
+     "ground_moss_00_basecolor.png": {
+      "deviation": [
+       8.8,
+       10.08,
+       7.15
+      ],
+      "mean": [
+       91.43,
+       104.84,
+       74.19
+      ]
+     },
+     "ground_moss_00_normal.png": {
+      "deviation": [
+       10.98,
+       11.04,
+       1.05
+      ],
+      "mean": [
+       127.5,
+       127.5,
+       254.08
+      ]
+     },
+     "ground_moss_00_orm.png": {
+      "deviation": [
+       6.64,
+       13.94,
+       0.0
+      ],
+      "mean": [
+       223.94,
+       199.57,
+       0.0
+      ]
+     }
+    }
+   },
+   "outputs": {
+    "ground_moss_00_basecolor.png": {
+     "bytes": 16833,
+     "sha256": "78d6de9600b616ce246ff2d2843cd739b5ddef7297d00115b32391bfc2b41b1a"
+    },
+    "ground_moss_00_normal.png": {
+     "bytes": 32149,
+     "sha256": "c1dfd6cd51f05cd56002a6d6fe38adb162b5759e28afe5aeadb86a1f8382f786"
+    },
+    "ground_moss_00_orm.png": {
+     "bytes": 27488,
+     "sha256": "cf3783f4fa1439d31076ca7f0d70981f4f857067e5853b1353e6ef446859f307"
+    }
+   },
+   "status": "ok"
+  },
+  "ground_moss_01": {
+   "class": "tiling",
+   "findings": [],
+   "hash": "34b585f42ca80b21064894d7b568e1934da38ccdf8ffb2bc6860c989747dc339",
+   "measured": {
+    "files": {
+     "ground_moss_01_basecolor.png": "128x128",
+     "ground_moss_01_normal.png": "128x128",
+     "ground_moss_01_orm.png": "128x128"
+    },
+    "pixels": {
+     "ground_moss_01_basecolor.png": {
+      "deviation": [
+       9.94,
+       11.39,
+       8.08
+      ],
+      "mean": [
+       96.97,
+       111.19,
+       78.7
+      ]
+     },
+     "ground_moss_01_normal.png": {
+      "deviation": [
+       14.7,
+       14.09,
+       1.72
+      ],
+      "mean": [
+       127.5,
+       127.5,
+       253.37
+      ]
+     },
+     "ground_moss_01_orm.png": {
+      "deviation": [
+       7.49,
+       14.01,
+       0.0
+      ],
+      "mean": [
+       228.11,
+       218.98,
+       0.0
+      ]
+     }
+    }
+   },
+   "outputs": {
+    "ground_moss_01_basecolor.png": {
+     "bytes": 17292,
+     "sha256": "0017866cae3dceb8f53c062057d350aa826fda41a5ad4cb787ece017efbb59e5"
+    },
+    "ground_moss_01_normal.png": {
+     "bytes": 34720,
+     "sha256": "ef2b230ec2ec97403516a57aafffd5aa25e114d1fed66e02e9dcd559b0c6d3bd"
+    },
+    "ground_moss_01_orm.png": {
+     "bytes": 27599,
+     "sha256": "61b95be16a9535b48d4be05b70e496cb33824f1d74587ae48b419ca8536640cf"
+    }
+   },
+   "status": "ok"
+  },
+  "ground_moss_06": {
+   "class": "tiling",
+   "findings": [],
+   "hash": "31cc23a75fdc2dd70fc642e1bba3b4341f24a4f41e78578460599c1390a7320d",
+   "measured": {
+    "files": {
+     "ground_moss_06_basecolor.png": "128x128",
+     "ground_moss_06_normal.png": "128x128",
+     "ground_moss_06_orm.png": "128x128"
+    },
+    "pixels": {
+     "ground_moss_06_basecolor.png": {
+      "deviation": [
+       9.41,
+       10.79,
+       7.65
+      ],
+      "mean": [
+       96.07,
+       110.15,
+       77.96
+      ]
+     },
+     "ground_moss_06_normal.png": {
+      "deviation": [
+       8.66,
+       8.15,
+       0.67
+      ],
+      "mean": [
+       127.5,
+       127.5,
+       254.51
+      ]
+     },
+     "ground_moss_06_orm.png": {
+      "deviation": [
+       7.1,
+       13.77,
+       0.0
+      ],
+      "mean": [
+       227.43,
+       183.83,
+       0.0
+      ]
+     }
+    }
+   },
+   "outputs": {
+    "ground_moss_06_basecolor.png": {
+     "bytes": 17114,
+     "sha256": "aa2ae20b22efcec130375e8b675ddc0c97e9610c0589cb6901f7f7f6473eb3e5"
+    },
+    "ground_moss_06_normal.png": {
+     "bytes": 29559,
+     "sha256": "0ebdc412a2bb66b1034f296c021540fca42a218406da8075452b49552d726fda"
+    },
+    "ground_moss_06_orm.png": {
+     "bytes": 28049,
+     "sha256": "f5d6810a9eceaa16b4559a09ce7decc3d9896d55fc09284990fd8301bf476532"
+    }
+   },
+   "status": "ok"
+  },
+  "ground_moss_08": {
+   "class": "tiling",
+   "findings": [],
+   "hash": "a5ae3c953964f35113a0e0bfc44a273734c7eba57fffa8df64e9e5a5796a399a",
+   "measured": {
+    "files": {
+     "ground_moss_08_basecolor.png": "128x128",
+     "ground_moss_08_normal.png": "128x128",
+     "ground_moss_08_orm.png": "128x128"
+    },
+    "pixels": {
+     "ground_moss_08_basecolor.png": {
+      "deviation": [
+       10.07,
+       11.53,
+       8.18
+      ],
+      "mean": [
+       95.02,
+       108.95,
+       77.11
+      ]
+     },
+     "ground_moss_08_normal.png": {
+      "deviation": [
+       17.7,
+       18.14,
+       2.54
+      ],
+      "mean": [
+       127.51,
+       127.51,
+       252.45
+      ]
+     },
+     "ground_moss_08_orm.png": {
+      "deviation": [
+       7.59,
+       13.83,
+       0.0
+      ],
+      "mean": [
+       226.64,
+       160.2,
+       0.0
+      ]
+     }
+    }
+   },
+   "outputs": {
+    "ground_moss_08_basecolor.png": {
+     "bytes": 17093,
+     "sha256": "b9c5a349a74b091820c201190aa2e57a9bc0daaaf25f737ee711a0d672bd7462"
+    },
+    "ground_moss_08_normal.png": {
+     "bytes": 37117,
+     "sha256": "7f13d9b8e39734513504d7493b748e31fca140046ad141b2460c1685fb14faba"
+    },
+    "ground_moss_08_orm.png": {
+     "bytes": 28214,
+     "sha256": "7cdf9444c5517a2af5760d997bcbcb3ecdcb67f272022af27cf97492ca6bb3b9"
+    }
+   },
+   "status": "ok"
+  },
+  "ground_ochre_03": {
+   "class": "tiling",
+   "findings": [],
+   "hash": "96448cb442cbc617977b255c47c392fbced360fe973a8f68ac5d4ecce57e7176",
+   "measured": {
+    "files": {
+     "ground_ochre_03_basecolor.png": "128x128",
+     "ground_ochre_03_normal.png": "128x128",
+     "ground_ochre_03_orm.png": "128x128"
+    },
+    "pixels": {
+     "ground_ochre_03_basecolor.png": {
+      "deviation": [
+       15.24,
+       12.4,
+       8.74
+      ],
+      "mean": [
+       151.9,
+       123.45,
+       86.87
+      ]
+     },
+     "ground_ochre_03_normal.png": {
+      "deviation": [
+       7.91,
+       7.83,
+       0.6
+      ],
+      "mean": [
+       127.5,
+       127.5,
+       254.59
+      ]
+     },
+     "ground_ochre_03_orm.png": {
+      "deviation": [
+       7.36,
+       13.71,
+       0.0
+      ],
+      "mean": [
+       228.16,
+       154.61,
+       0.0
+      ]
+     }
+    }
+   },
+   "outputs": {
+    "ground_ochre_03_basecolor.png": {
+     "bytes": 18856,
+     "sha256": "303d371efa6529aa5f5d981ff5ab77b4ddb2d40b8fa45e873fd6f7e153c2834f"
+    },
+    "ground_ochre_03_normal.png": {
+     "bytes": 28947,
+     "sha256": "031fff9c24035865682c6311d23342ae09d38ed893adcc3d04f961f1f4aaaf0e"
+    },
+    "ground_ochre_03_orm.png": {
+     "bytes": 28346,
+     "sha256": "190be90725b98546515ce2da3cae64b907f1ef6f12b43ff2a1e04901056a2842"
+    }
+   },
+   "status": "ok"
+  },
+  "ground_ochre_04": {
+   "class": "tiling",
+   "findings": [],
+   "hash": "a76cc6878ab0e5f6ad2d4ec1ab24dcc0cd7f4cac7ceee9763b06d56c91edd4bf",
+   "measured": {
+    "files": {
+     "ground_ochre_04_basecolor.png": "128x128",
+     "ground_ochre_04_normal.png": "128x128",
+     "ground_ochre_04_orm.png": "128x128"
+    },
+    "pixels": {
+     "ground_ochre_04_basecolor.png": {
+      "deviation": [
+       14.07,
+       11.44,
+       8.07
+      ],
+      "mean": [
+       143.2,
+       116.37,
+       81.88
+      ]
+     },
+     "ground_ochre_04_normal.png": {
+      "deviation": [
+       15.08,
+       14.75,
+       1.8
+      ],
+      "mean": [
+       127.5,
+       127.5,
+       253.26
+      ]
+     },
+     "ground_ochre_04_orm.png": {
+      "deviation": [
+       6.79,
+       13.84,
+       0.0
+      ],
+      "mean": [
+       223.96,
+       197.39,
+       0.0
+      ]
+     }
+    }
+   },
+   "outputs": {
+    "ground_ochre_04_basecolor.png": {
+     "bytes": 18550,
+     "sha256": "4c85de9e1952a0c45592d78a2b9654039de63f28d22e9bb4abb2e27bd98ae89c"
+    },
+    "ground_ochre_04_normal.png": {
+     "bytes": 35140,
+     "sha256": "b2d001f5aac361f32aeb0503ad388a8533b9bdbe8501291623cae324fe3a15c4"
+    },
+    "ground_ochre_04_orm.png": {
+     "bytes": 27622,
+     "sha256": "7bf312c95a2e62bd519c7e568428cb88c94bab7d68dfb293859eb1d5e5701370"
+    }
+   },
+   "status": "ok"
+  },
+  "ground_ochre_07": {
+   "class": "tiling",
+   "findings": [],
+   "hash": "2556b3994f49eb1e4f8312c10d4cbd69e7a8d9808303a882438af15e2d1e97f3",
+   "measured": {
+    "files": {
+     "ground_ochre_07_basecolor.png": "128x128",
+     "ground_ochre_07_normal.png": "128x128",
+     "ground_ochre_07_orm.png": "128x128"
+    },
+    "pixels": {
+     "ground_ochre_07_basecolor.png": {
+      "deviation": [
+       14.05,
+       11.42,
+       8.06
+      ],
+      "mean": [
+       150.78,
+       122.54,
+       86.23
+      ]
+     },
+     "ground_ochre_07_normal.png": {
+      "deviation": [
+       18.13,
+       17.9,
+       2.61
+      ],
+      "mean": [
+       127.51,
+       127.5,
+       252.42
+      ]
+     },
+     "ground_ochre_07_orm.png": {
+      "deviation": [
+       6.78,
+       13.94,
+       0.0
+      ],
+      "mean": [
+       227.61,
+       172.36,
+       0.0
+      ]
+     }
+    }
+   },
+   "outputs": {
+    "ground_ochre_07_basecolor.png": {
+     "bytes": 18454,
+     "sha256": "0ad6d0ba2d065cdadf1d06d513f721fb088071e1de47b54b9a56d8f05f98b437"
+    },
+    "ground_ochre_07_normal.png": {
+     "bytes": 37308,
+     "sha256": "0987948fdbb0fa4a88de47491d0f3403366ab926bf85bc992e9318397c886a3c"
+    },
+    "ground_ochre_07_orm.png": {
+     "bytes": 27749,
+     "sha256": "fa0d499579d96193db7905074a9ee37077aeda91767a3d05a1896e55e18b9810"
+    }
+   },
+   "status": "ok"
+  },
+  "sand_fine": {
+   "class": "tiling",
+   "findings": [],
+   "hash": "e84d059d29de6679ac7be913f6e88fd7208ee9a467111e490bc978634697cf5b",
+   "measured": {
+    "files": {
+     "sand_fine_basecolor.png": "128x128",
+     "sand_fine_normal.png": "128x128",
+     "sand_fine_orm.png": "128x128"
+    },
+    "pixels": {
+     "sand_fine_basecolor.png": {
+      "deviation": [
+       17.86,
+       16.03,
+       12.58
+      ],
+      "mean": [
+       173.77,
+       155.94,
+       122.27
+      ]
+     },
+     "sand_fine_normal.png": {
+      "deviation": [
+       7.87,
+       7.82,
+       0.61
+      ],
+      "mean": [
+       127.5,
+       127.5,
+       254.59
+      ]
+     },
+     "sand_fine_orm.png": {
+      "deviation": [
+       7.35,
+       13.78,
+       0.0
+      ],
+      "mean": [
+       226.29,
+       190.62,
+       0.0
+      ]
+     }
+    }
+   },
+   "outputs": {
+    "sand_fine_basecolor.png": {
+     "bytes": 20219,
+     "sha256": "8e2bada239e7969f41b1835babaa1f77575fbf948d7105863b665ec6f7cb28e4"
+    },
+    "sand_fine_normal.png": {
+     "bytes": 28894,
+     "sha256": "a3463298ea5fd8dc27466509fc1bb3233745262e3494cb3ee8df185ea60e344e"
+    },
+    "sand_fine_orm.png": {
+     "bytes": 27839,
+     "sha256": "c8429b02942d7383ed542c8fa47fa8394195f28292ec189f469d963b55083750"
+    }
+   },
+   "status": "ok"
+  },
+  "slate_wet": {
+   "class": "tiling",
+   "findings": [],
+   "hash": "9e49e5b049f7fc7b2ad7ac83cdc8fe53f77f7e2e334cb62670c8e1a68f3e205b",
+   "measured": {
+    "files": {
+     "slate_wet_basecolor.png": "128x128",
+     "slate_wet_normal.png": "128x128",
+     "slate_wet_orm.png": "128x128"
+    },
+    "pixels": {
+     "slate_wet_basecolor.png": {
+      "deviation": [
+       7.18,
+       7.86,
+       8.88
+      ],
+      "mean": [
+       82.42,
+       90.31,
+       102.16
+      ]
+     },
+     "slate_wet_normal.png": {
+      "deviation": [
+       14.09,
+       14.33,
+       1.67
+      ],
+      "mean": [
+       127.5,
+       127.5,
+       253.42
+      ]
+     },
+     "slate_wet_orm.png": {
+      "deviation": [
+       6.18,
+       13.87,
+       0.0
+      ],
+      "mean": [
+       226.07,
+       89.05,
+       0.0
+      ]
+     }
+    }
+   },
+   "outputs": {
+    "slate_wet_basecolor.png": {
+     "bytes": 16450,
+     "sha256": "615245111ee1edf7eb6724fe6a1535df2fcbbac6a36f7f5d6e4ff2ae977fc585"
+    },
+    "slate_wet_normal.png": {
+     "bytes": 34626,
+     "sha256": "179515e50e6be199984dc2c196800f85a631ed414df36c0d8f26bf02745ed66e"
+    },
+    "slate_wet_orm.png": {
+     "bytes": 27652,
+     "sha256": "b6e8f5e3f9126f8833949835c8a6568b5710ec2fee5469940b5a245eec139bb2"
+    }
+   },
+   "status": "ok"
+  }
+ },
+ "kind": "texture",
+ "schema": 1,
+ "spec": "tools/content/examples/surfaces.spec.json",
+ "summary": {
+  "failed": 0,
+  "items": 12,
+  "ok": 12,
+  "warnings": 0
+ }
+}

@@ -1,0 +1,520 @@
+{
+ "items": {
+  "rock_hero": {
+   "class": "prop.large",
+   "findings": [],
+   "hash": "5a2c9001aa28eae754e5adeabf27cd553694300f5fc90ceb8e0177dba7351b8d",
+   "measured": {
+    "lods": [],
+    "materials": 1,
+    "max": [
+     1.10516,
+     1.49943,
+     1.2
+    ],
+    "min": [
+     -1.10516,
+     0.0,
+     -1.2
+    ],
+    "primitives": 1,
+    "size": [
+     2.21033,
+     1.49943,
+     2.4
+    ],
+    "textures": [
+     "128x128",
+     "128x128",
+     "128x128"
+    ],
+    "triangles": 5120,
+    "vertices": 15360
+   },
+   "outputs": {
+    "rock_hero.glb": {
+     "bytes": 880040,
+     "sha256": "c03470788f01e305d3c71d3ccd8a01d9b13f5168392f45a55131bcca3a209b62"
+    }
+   },
+   "status": "ok"
+  },
+  "rock_small_00": {
+   "class": "prop.small",
+   "findings": [],
+   "hash": "72a66d919542fc32a9593a584809db9de068fee03b9f632914d031cc01a60323",
+   "measured": {
+    "lods": [],
+    "materials": 1,
+    "max": [
+     0.24729,
+     0.21723,
+     0.2232
+    ],
+    "min": [
+     -0.24729,
+     0.0,
+     -0.2232
+    ],
+    "primitives": 1,
+    "size": [
+     0.49459,
+     0.21723,
+     0.44639
+    ],
+    "textures": [
+     "64x64",
+     "64x64",
+     "64x64"
+    ],
+    "triangles": 320,
+    "vertices": 960
+   },
+   "outputs": {
+    "rock_small_00.glb": {
+     "bytes": 74648,
+     "sha256": "4b8ef49bb120f6dedc0176455395dc7ee2673ad9e209e1405eceb6c92c8cae72"
+    }
+   },
+   "status": "ok"
+  },
+  "rock_small_01": {
+   "class": "prop.small",
+   "findings": [],
+   "hash": "d1389a4b3ba0983203acdcd61ee0b7d30bc3b8c3260741a2733885e5188b7eb7",
+   "measured": {
+    "lods": [],
+    "materials": 1,
+    "max": [
+     0.36746,
+     0.47658,
+     0.36353
+    ],
+    "min": [
+     -0.36746,
+     0.0,
+     -0.36353
+    ],
+    "primitives": 1,
+    "size": [
+     0.73492,
+     0.47658,
+     0.72705
+    ],
+    "textures": [
+     "64x64",
+     "64x64",
+     "64x64"
+    ],
+    "triangles": 320,
+    "vertices": 960
+   },
+   "outputs": {
+    "rock_small_01.glb": {
+     "bytes": 74616,
+     "sha256": "0aff98ec9ade7cd1fb961206355fb74ef64805c6f081d363abf8ddd606b8acf7"
+    }
+   },
+   "status": "ok"
+  },
+  "rock_small_02": {
+   "class": "prop.small",
+   "findings": [],
+   "hash": "3f5f10ffaae8d38221c317c8db7909a8398e07394d9c603935ad31846afd3742",
+   "measured": {
+    "lods": [],
+    "materials": 1,
+    "max": [
+     0.31232,
+     0.3384,
+     0.3061
+    ],
+    "min": [
+     -0.31232,
+     0.0,
+     -0.3061
+    ],
+    "primitives": 1,
+    "size": [
+     0.62464,
+     0.3384,
+     0.61219
+    ],
+    "textures": [
+     "64x64",
+     "64x64",
+     "64x64"
+    ],
+    "triangles": 320,
+    "vertices": 960
+   },
+   "outputs": {
+    "rock_small_02.glb": {
+     "bytes": 74964,
+     "sha256": "18a1e6d9e36b3aad9d8ce6f7a3196633c9be3e045194f94cce18844f146c1eba"
+    }
+   },
+   "status": "ok"
+  },
+  "rock_small_03": {
+   "class": "prop.small",
+   "findings": [],
+   "hash": "f37cfd0ca95a3117a5eff5f058ecd84568aec31e9d94b26e19180deaff5b5f73",
+   "measured": {
+    "lods": [],
+    "materials": 1,
+    "max": [
+     0.10376,
+     0.12523,
+     0.12768
+    ],
+    "min": [
+     -0.10376,
+     0.0,
+     -0.12768
+    ],
+    "primitives": 1,
+    "size": [
+     0.20751,
+     0.12523,
+     0.25535
+    ],
+    "textures": [
+     "64x64",
+     "64x64",
+     "64x64"
+    ],
+    "triangles": 320,
+    "vertices": 960
+   },
+   "outputs": {
+    "rock_small_03.glb": {
+     "bytes": 74964,
+     "sha256": "1be713ee05f9b3c69e1335d34a19cf2d9e635cec748113b7272c2b2328e31f11"
+    }
+   },
+   "status": "ok"
+  },
+  "rock_small_04": {
+   "class": "prop.small",
+   "findings": [],
+   "hash": "921818edfed7324526cf5460eff7a92b77106207f2346090606f5740818bc461",
+   "measured": {
+    "lods": [],
+    "materials": 1,
+    "max": [
+     0.14004,
+     0.15536,
+     0.14455
+    ],
+    "min": [
+     -0.14004,
+     0.0,
+     -0.14455
+    ],
+    "primitives": 1,
+    "size": [
+     0.28008,
+     0.15536,
+     0.28909
+    ],
+    "textures": [
+     "64x64",
+     "64x64",
+     "64x64"
+    ],
+    "triangles": 320,
+    "vertices": 960
+   },
+   "outputs": {
+    "rock_small_04.glb": {
+     "bytes": 74012,
+     "sha256": "c881fc4159aef4859a951a6c65ab21965245334931c56008607b4e517ffa966b"
+    }
+   },
+   "status": "ok"
+  },
+  "rock_small_05": {
+   "class": "prop.small",
+   "findings": [],
+   "hash": "3a0e8ef0979d8eb04fb6a0d0ab4b85b5656c2a6bef2c22016365bd4a2192dea5",
+   "measured": {
+    "lods": [],
+    "materials": 1,
+    "max": [
+     0.38196,
+     0.48356,
+     0.32296
+    ],
+    "min": [
+     -0.38196,
+     0.0,
+     -0.32296
+    ],
+    "primitives": 1,
+    "size": [
+     0.76393,
+     0.48356,
+     0.64592
+    ],
+    "textures": [
+     "64x64",
+     "64x64",
+     "64x64"
+    ],
+    "triangles": 320,
+    "vertices": 960
+   },
+   "outputs": {
+    "rock_small_05.glb": {
+     "bytes": 74588,
+     "sha256": "2feacab41a03d8884fc6851db32d0c12f40cde661be55360e2306032383bec6a"
+    }
+   },
+   "status": "ok"
+  },
+  "rock_small_06": {
+   "class": "prop.small",
+   "findings": [],
+   "hash": "ca68d7dd0c50bda1a14c60fadb15ee91748a237dcf925f6b2e5c46ebd17b4397",
+   "measured": {
+    "lods": [],
+    "materials": 1,
+    "max": [
+     0.36382,
+     0.37056,
+     0.44177
+    ],
+    "min": [
+     -0.36382,
+     0.0,
+     -0.44177
+    ],
+    "primitives": 1,
+    "size": [
+     0.72764,
+     0.37056,
+     0.88355
+    ],
+    "textures": [
+     "64x64",
+     "64x64",
+     "64x64"
+    ],
+    "triangles": 320,
+    "vertices": 960
+   },
+   "outputs": {
+    "rock_small_06.glb": {
+     "bytes": 74604,
+     "sha256": "ccc4c1a336e67e5913dd76fcad3ba66d1781ec7be5a1083fdb676c9d59dd0330"
+    }
+   },
+   "status": "ok"
+  },
+  "rock_small_07": {
+   "class": "prop.small",
+   "findings": [],
+   "hash": "5ea70e1e40dc3d4211747f96877fb508e39d8cd732edf937f81c197b1213823c",
+   "measured": {
+    "lods": [],
+    "materials": 1,
+    "max": [
+     0.10724,
+     0.10993,
+     0.1076
+    ],
+    "min": [
+     -0.10724,
+     0.0,
+     -0.1076
+    ],
+    "primitives": 1,
+    "size": [
+     0.21447,
+     0.10993,
+     0.21521
+    ],
+    "textures": [
+     "64x64",
+     "64x64",
+     "64x64"
+    ],
+    "triangles": 320,
+    "vertices": 960
+   },
+   "outputs": {
+    "rock_small_07.glb": {
+     "bytes": 74716,
+     "sha256": "20b40d55c04ae16022254c89cd9968cd468e820db69849364c46c63e34fec55e"
+    }
+   },
+   "status": "ok"
+  },
+  "rock_small_08": {
+   "class": "prop.small",
+   "findings": [],
+   "hash": "cd447796c6a3494ea013703adf8fc36f20f03982c39543f3926472f62a26f44a",
+   "measured": {
+    "lods": [],
+    "materials": 1,
+    "max": [
+     0.26033,
+     0.38099,
+     0.32993
+    ],
+    "min": [
+     -0.26033,
+     0.0,
+     -0.32993
+    ],
+    "primitives": 1,
+    "size": [
+     0.52065,
+     0.38099,
+     0.65986
+    ],
+    "textures": [
+     "64x64",
+     "64x64",
+     "64x64"
+    ],
+    "triangles": 320,
+    "vertices": 960
+   },
+   "outputs": {
+    "rock_small_08.glb": {
+     "bytes": 74728,
+     "sha256": "f0d5679ab6d61821b81999983258be77b4a80b3822f69acfbd4d3b69047eee89"
+    }
+   },
+   "status": "ok"
+  },
+  "rock_small_09": {
+   "class": "prop.small",
+   "findings": [],
+   "hash": "568829d21e5b21accb38b91d1c547b402807f957416fc9fd21f031701d40ca92",
+   "measured": {
+    "lods": [],
+    "materials": 1,
+    "max": [
+     0.38177,
+     0.50335,
+     0.32941
+    ],
+    "min": [
+     -0.38177,
+     0.0,
+     -0.32941
+    ],
+    "primitives": 1,
+    "size": [
+     0.76354,
+     0.50335,
+     0.65882
+    ],
+    "textures": [
+     "64x64",
+     "64x64",
+     "64x64"
+    ],
+    "triangles": 320,
+    "vertices": 960
+   },
+   "outputs": {
+    "rock_small_09.glb": {
+     "bytes": 74804,
+     "sha256": "e59fb1676615282dbee20c3c3f7234ca259dac515bda15f33cedd0b94184a1bc"
+    }
+   },
+   "status": "ok"
+  },
+  "rock_small_10": {
+   "class": "prop.small",
+   "findings": [],
+   "hash": "9dceddc83435e7a4268322084d92bd81557bf70d0724fa4dd3b5f53cccd94c22",
+   "measured": {
+    "lods": [],
+    "materials": 1,
+    "max": [
+     0.27537,
+     0.35147,
+     0.29781
+    ],
+    "min": [
+     -0.27537,
+     0.0,
+     -0.29781
+    ],
+    "primitives": 1,
+    "size": [
+     0.55073,
+     0.35147,
+     0.59562
+    ],
+    "textures": [
+     "64x64",
+     "64x64",
+     "64x64"
+    ],
+    "triangles": 320,
+    "vertices": 960
+   },
+   "outputs": {
+    "rock_small_10.glb": {
+     "bytes": 74992,
+     "sha256": "d0b523c22caa3ea103878cc0ef899107567b770709dc4a2690a5baacee791c0c"
+    }
+   },
+   "status": "ok"
+  },
+  "rock_small_11": {
+   "class": "prop.small",
+   "findings": [],
+   "hash": "49fb6b52d98ca79775d8113b10451b9c03d6aedad23a5bad04ac1e08ff62e383",
+   "measured": {
+    "lods": [],
+    "materials": 1,
+    "max": [
+     0.29919,
+     0.46956,
+     0.27752
+    ],
+    "min": [
+     -0.29919,
+     0.0,
+     -0.27752
+    ],
+    "primitives": 1,
+    "size": [
+     0.59837,
+     0.46956,
+     0.55503
+    ],
+    "textures": [
+     "64x64",
+     "64x64",
+     "64x64"
+    ],
+    "triangles": 320,
+    "vertices": 960
+   },
+   "outputs": {
+    "rock_small_11.glb": {
+     "bytes": 74680,
+     "sha256": "38a44b37032df2dfbbe4e78f8f3e8a47b5a5e950eda64d063601df07ec40d337"
+    }
+   },
+   "status": "ok"
+  }
+ },
+ "kind": "model",
+ "schema": 1,
+ "spec": "tools/content/examples/rocks.spec.json",
+ "summary": {
+  "failed": 0,
+  "items": 13,
+  "ok": 13,
+  "warnings": 0
+ }
+}

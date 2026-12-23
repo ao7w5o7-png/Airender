@@ -1,0 +1,6 @@
+build/
+out/
+__pycache__/
+*.pyc
+# What the content pipeline makes: it can be made again from specs (content/specs) and their manifests.
+content/.cache/

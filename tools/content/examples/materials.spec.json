@@ -1,0 +1,61 @@
+{
+  "schema": 1,
+  "about": "Material definitions with their texture sets, and two without textures.",
+  "kind": "material",
+  "rulebook": "material",
+  "builder": {
+    "run": [
+      "{py}",
+      "{content}/generators/surface.py",
+      "{item}",
+      "{out}"
+    ],
+    "sources": [
+      "{content}/generators/surface.py",
+      "{content}/noise.py",
+      "{content}/images.py"
+    ]
+  },
+  "params": {
+    "size": 64,
+    "material": true
+  },
+  "items": [
+    {
+      "id": "wall_plaster",
+      "seed": 21,
+      "params": {
+        "tint": "chalk",
+        "roughness": 0.85
+      }
+    },
+    {
+      "id": "deck_rust",
+      "seed": 22,
+      "params": {
+        "tint": "rust",
+        "roughness": 0.6
+      }
+    }
+  ],
+  "generate": [
+    {
+      "id": "stone_{tint}_{index}",
+      "count": 6,
+      "seed": 400,
+      "params": {
+        "tint": {
+          "choice": [
+            "grey",
+            "slate",
+            "ochre"
+          ]
+        },
+        "roughness": [
+          0.5,
+          0.95
+        ]
+      }
+    }
+  ]
+}

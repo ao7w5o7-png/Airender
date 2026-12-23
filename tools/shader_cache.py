@@ -9,12 +9,14 @@ Only a missing or damaged object needs code generation. A batch publishes togeth
 from __future__ import annotations
 
 import argparse
+import base64
 import concurrent.futures
 import contextlib
 import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -27,6 +29,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from shader_registry import Registration, shader_id
 sys.path.pop(0)
+
+ATOMIC_WRITE_TIMEOUT_SECONDS = 5.0
+ATOMIC_WRITE_RETRY_SECONDS = .05
 
 
 def digest(data: bytes) -> str:
@@ -44,9 +49,43 @@ def atomic_write(path: Path, data: bytes):
     try:
         with temp:
             temp.write(data)
-        os.replace(name, path)
+        deadline = None
+        while True:
+            try:
+                os.replace(name, path)
+                break
+            except PermissionError as error:
+                # Windows readers and scanners can temporarily deny replacement. The time counts from the first
+                # refusal: on a loaded machine that attempt alone can take longer than all of it.
+                now = time.monotonic()
+                deadline = deadline or now + ATOMIC_WRITE_TIMEOUT_SECONDS
+                remaining = deadline - now
+                if remaining <= 0:
+                    raise PermissionError(
+                        f"{path}: replacement refused for {ATOMIC_WRITE_TIMEOUT_SECONDS:g}s ({error})") from error
+                time.sleep(min(ATOMIC_WRITE_RETRY_SECONDS, remaining))
     finally:
         name.unlink(missing_ok=True)
+
+
+@contextlib.contextmanager
+def scratch_folder(parent: Path):
+    """A folder for one shader's intermediate files, removed afterwards. Not `tempfile.TemporaryDirectory`:
+    that makes its folder for the owner alone, and a sandbox that runs the build under a restricted token
+    is refused in the folder it has just made."""
+    for _ in range(tempfile.TMP_MAX):
+        path = parent / f"tmp{os.urandom(4).hex()}"
+        try:
+            path.mkdir()  # the default mode: the parent's permissions
+        except FileExistsError:
+            continue
+        break
+    else:
+        raise FileExistsError(f"no usable name for a scratch folder in {parent}")
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
 
 
 @contextlib.contextmanager
@@ -98,16 +137,76 @@ class Snapshot:
         return digest(encode([self.inventory(directory)[legacy] for directory in sorted(directories)]))
 
     def recipe(self, shader):
+        # This index addresses a tree's absolute dependencies. Shared object keys
+        # use content_recipe instead; they never include this index's identity.
         compiler = Path(shader["compiler"])
         if not self.file(str(compiler)):
             raise RuntimeError(f"missing compiler {compiler}")
         libraries = ("dxcompiler.dll", "dxil.dll") if os.name == "nt" else ("libdxcompiler.so", "libdxil.so")
         toolchain = [self.file(str(compiler))] + [self.file(str(compiler.parent / name)) for name in libraries]
-        recipe = digest(encode([shader["compiler"], toolchain, shader["args"], shader["source"], shader["format"]]))
+        recipe = digest(encode([2, shader["compiler"], toolchain, shader["args"], shader["source"], shader["format"],
+                                shader.get("sourceRoot"), shader.get("depsRoot")]))
         return recipe, self.layout(shader)
+
+    def content_recipe(self, shader):
+        compiler = Path(shader["compiler"])
+        libraries = ("dxcompiler.dll", "dxil.dll") if os.name == "nt" else ("libdxcompiler.so", "libdxil.so")
+        toolchain = [self.file(str(compiler))] + [self.file(str(compiler.parent / name)) for name in libraries]
+        args = shader["args"]
+        normalized = []
+        for i, arg in enumerate(args):
+            if i and args[i - 1] == "-Fd":
+                normalized.append("<pdb>")
+            elif i and args[i - 1] == "-I":
+                normalized.append(portable_path(shader, arg))
+            else:
+                normalized.append(arg)
+        return digest(encode([2, toolchain, normalized, portable_path(shader, shader["source"]), shader["format"]]))
 
     def inputs(self, paths):
         return digest(encode([(path, self.file(path)) for path in paths]))
+
+
+def portable_path(shader, path):
+    """Only configured roots are relocatable. Unknown external paths stay distinct."""
+    path = Path(os.path.normpath(path))
+    # Test the SDK root first: the default SDK directory is inside the source root.
+    for label, root in (("deps", shader.get("depsRoot")), ("source", shader.get("sourceRoot"))):
+        if root:
+            try:
+                return label + "/" + path.relative_to(os.path.normpath(root)).as_posix()
+            except ValueError:
+                pass
+    return path.as_posix()
+
+
+def portable_expansion(shader, expanded):
+    def replace(match):
+        filename = match[2].decode("utf-8").replace("\\\\", "\\")
+        name = portable_path(shader, filename).replace("\\", "\\\\")
+        return match[1] + name.encode("utf-8") + b'"'
+    # Do not replace paths in ordinary source strings (including __FILE__).
+    return re.sub(rb'(^#line \d+ ")([^"\r\n]+)"', replace, expanded, flags=re.MULTILINE)
+
+
+def artifact(data, symbols):
+    return encode(dict(bytecode=base64.b64encode(data).decode("ascii"),
+                       symbols={name: base64.b64encode(value).decode("ascii") for name, value in symbols.items()}))
+
+
+def restore_artifact(shader, payload):
+    table = json.loads(payload)
+    args = shader["args"]
+    if "-Fd" in args:
+        directory = Path(args[args.index("-Fd") + 1])
+        for name, value in table["symbols"].items():
+            if Path(name).name != name or not re.fullmatch(r"[0-9a-fA-F]+\.pdb", name):
+                raise ValueError("invalid shader PDB name")
+            output = directory / name
+            data = base64.b64decode(value, validate=True)
+            if not output.exists() or output.read_bytes() != data:
+                atomic_write(output, data)
+    return base64.b64decode(table["bytecode"], validate=True)
 
 
 def read_index(path):
@@ -122,7 +221,10 @@ def read_index(path):
 
 def load_object(cache, key):
     try:
-        blob = (cache / (key + ".z")).read_bytes()
+        # Windows readers can deny replacement of an open file. The object lock
+        # guards just the read/replace, independently of each tree's recipe lock.
+        with exclusive(cache / (key + ".object.lock")):
+            blob = (cache / (key + ".z")).read_bytes()
         stream = zlib.decompressobj()
         data = stream.decompress(blob[32:], 128 * 1024 * 1024)
         if (data and stream.eof and not stream.unused_data and
@@ -197,7 +299,7 @@ def prepare(shader, snapshot, layout, recipe, scratch, tracked):
     if discovered and preprocess(shader, scratch) != expanded:
         raise RuntimeError(f"{source}: input changed during preprocessing, retry")
     return {"files": files, "inputs": inputs, "layout": layout,
-            "key": digest(recipe.encode() + expanded)}
+            "key": digest(snapshot.content_recipe(shader).encode() + portable_expansion(shader, expanded))}
 
 
 def compile_one(shader, snapshot, cache, force, tracked=None):
@@ -220,8 +322,8 @@ def compile_one(shader, snapshot, cache, force, tracked=None):
             tracked.update(match["files"])
         data = load_object(cache, match["key"]) if match and not force else None
         if data:
-            return shader, recipe, match, data, False, ""
-        scratch = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=cache)))
+            return shader, recipe, match, restore_artifact(shader, data), False, ""
+        scratch = stack.enter_context(scratch_folder(cache))
         record = match or prepare(shader, snapshot, layout, recipe, scratch, tracked)
         key = record["key"]
         data = None if force or match else load_object(cache, key)
@@ -229,13 +331,25 @@ def compile_one(shader, snapshot, cache, force, tracked=None):
         log = ""
         if compiled:
             args = shader["args"]
+            compile_shader = shader
+            symbols = {}
             if "-Fd" in args:
-                Path(args[args.index("-Fd") + 1]).mkdir(parents=True, exist_ok=True)
+                # Capture exactly this compilation's PDBs, never another job's symbols.
+                pdb = scratch / "pdb"
+                pdb.mkdir()
+                args = list(args)
+                args[args.index("-Fd") + 1] = str(pdb) + os.sep
+                compile_shader = dict(shader, args=args)
             output = scratch / Path(shader["output"]).name
-            log = invoke(shader, ["-Fo", str(output)])
+            log = invoke(compile_shader, ["-Fo", str(output)])
             data = output.read_bytes()
             if not data:
                 raise RuntimeError(f"{shader['source']}: DXC produced empty bytecode")
+            if "-Fd" in args:
+                symbols = {p.name: p.read_bytes() for p in pdb.glob("*.pdb")}
+                if not symbols:
+                    raise RuntimeError(f"{shader['source']}: DXC produced no PDB")
+            data = artifact(data, symbols)
         # Never store a mismatched entry. This validation also covers cache hits
         # found by preprocessing after an edit of a disabled code path.
         current = Snapshot()
@@ -243,16 +357,13 @@ def compile_one(shader, snapshot, cache, force, tracked=None):
             raise RuntimeError(f"{shader['source']}: input changed during compilation, retry")
         if compiled:
             payload = hashlib.sha256(key.encode() + data).digest() + zlib.compress(data, 3)
-            atomic_write(cache / (key + ".z"), payload)
+            with exclusive(cache / (key + ".object.lock")):
+                atomic_write(cache / (key + ".z"), payload)
         if match is None:
             recent = [record, *history[:7]]
             atomic_write(index, encode({"records": recent, "checksum": digest(encode(recent))}))
-            # Keys include the recipe, so its lock also protects these objects.
-            for expired in {r["key"] for r in history} - {r["key"] for r in recent}:
-                if re.fullmatch("[0-9a-f]{64}", expired):
-                    with contextlib.suppress(OSError):
-                        (cache / (expired + ".z")).unlink()
-        return shader, recipe, record, data, compiled, log
+            # Objects can be referenced by another tree's index; never retire them here.
+        return shader, recipe, record, restore_artifact(shader, data), compiled, log
 
 
 def publish(batch, manifest, original, cache, registration=None):
@@ -325,7 +436,8 @@ def configure(manifest, config, cache):
 
 def build(args, report):
     manifest = args.manifest.resolve()
-    cache = manifest.parent.parent / "shader-cache" / "v1"
+    config = json.loads((args.configure or manifest).read_bytes())
+    cache = Path(config.get("cacheDir") or manifest.parent.parent / "shader-cache" / "v1")
     cache.mkdir(parents=True, exist_ok=True)
     if args.configure:
         configure(manifest, args.configure, cache)
@@ -349,7 +461,8 @@ def build(args, report):
             continue
         if name in selected:
             raise RuntimeError(f"duplicate shader {name}")
-        selected[name] = dict(shader, id=name, compiler=shader.get("compiler") or table["compiler"])
+        selected[name] = dict(shader, id=name, compiler=shader.get("compiler") or table["compiler"],
+                              **{k: table[k] for k in ("sourceRoot", "depsRoot") if k in table})
     if (not selected and not registration) or requested - selected.keys():
         raise RuntimeError(f"no matching shaders for {args.feature or sorted(requested - selected.keys())}")
     # Schedule the largest libraries first so the shorter kernels can fill the gaps.
@@ -398,6 +511,7 @@ def main():
     parser.add_argument("--jobs", type=int, default=2, choices=range(1, 9))
     parser.add_argument("--force", action="store_true", help="run DXC even on cache hits")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--stamp", type=Path, help="a file to create once all is there, and to leave alone after that")
     args = parser.parse_args()
     report = dict(success=False, changed=[], hits=0, compiled=0, restored=0, watch=[], log="",
                   registryChanged=False, removed=[])
@@ -405,6 +519,8 @@ def main():
         build(args, report)
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, IndexError) as error:
         report["log"] += str(error) + "\n"
+    if args.stamp and report["success"] and not args.stamp.exists():
+        atomic_write(args.stamp, b"")
     if args.json:
         print(json.dumps(report))
     else:

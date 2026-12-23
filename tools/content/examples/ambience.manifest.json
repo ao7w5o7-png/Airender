@@ -1,0 +1,93 @@
+{
+ "items": {
+  "surf_low": {
+   "class": "ambience",
+   "findings": [],
+   "hash": "211fcaa277e14ad16807b3be0bcd577674d60e86cef1681aba52ce2cabb3f64f",
+   "measured": {
+    "bits": 16,
+    "channels": 2,
+    "duration": 6.0,
+    "peakDb": -9.0,
+    "rate": 48000,
+    "seam": 0.0
+   },
+   "outputs": {
+    "surf_low.wav": {
+     "bytes": 1152044,
+     "sha256": "09d6faab8280c99480fa30171b6dead04299e083b212b173419d9ab8b6f764b3"
+    }
+   },
+   "status": "ok"
+  },
+  "wind_dark_1": {
+   "class": "ambience",
+   "findings": [],
+   "hash": "9cc5a7e5d07bd23bec644c2432e9e704a17e3d392dfdca15e4b4713ecf2d1792",
+   "measured": {
+    "bits": 16,
+    "channels": 2,
+    "duration": 5.0,
+    "peakDb": -12.91,
+    "rate": 48000,
+    "seam": 0.0
+   },
+   "outputs": {
+    "wind_dark_1.wav": {
+     "bytes": 960044,
+     "sha256": "7525d936429c80d9e2091db289a5c2f49810f575a2c525b061ae1dbaa3d9d015"
+    }
+   },
+   "status": "ok"
+  },
+  "wind_dark_2": {
+   "class": "ambience",
+   "findings": [],
+   "hash": "e57319b1b4a54bfda03366473ac8e10659d998c807797f61d7a69a70440bbff9",
+   "measured": {
+    "bits": 16,
+    "channels": 2,
+    "duration": 5.0,
+    "peakDb": -10.24,
+    "rate": 48000,
+    "seam": 0.0
+   },
+   "outputs": {
+    "wind_dark_2.wav": {
+     "bytes": 960044,
+     "sha256": "9e88baf59a321f8f5fa293a846e6a6d25f811d8b6391c824a5a11985eef9f7f2"
+    }
+   },
+   "status": "ok"
+  },
+  "wind_mid_0": {
+   "class": "ambience",
+   "findings": [],
+   "hash": "d41e63acd43ebaed8b1edc55b6ca9ef95e28bf387732e359e09a62e3f3e583c1",
+   "measured": {
+    "bits": 16,
+    "channels": 2,
+    "duration": 5.0,
+    "peakDb": -8.0,
+    "rate": 48000,
+    "seam": 0.0
+   },
+   "outputs": {
+    "wind_mid_0.wav": {
+     "bytes": 960044,
+     "sha256": "ff6d31c6c54d8ae31eb1b11c731ed38110d6b392e90afbe5960af3d8753ceadc"
+    }
+   },
+   "status": "ok"
+  }
+ },
+ "kind": "audio",
+ "schema": 1,
+ "spec": "tools/content/examples/ambience.spec.json",
+ "summary": {
+  "failed": 0,
+  "items": 4,
+  "ok": 4,
+  "warnings": 0
+ }
+}

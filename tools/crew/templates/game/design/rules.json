@@ -1,0 +1,13 @@
+{
+  "$schema": "./rules.schema.json",
+  "schema": 1,
+  "about": "The game's first design file, for a placeholder game: replace it with the real rules. Its reasoning belongs in rules.md.",
+  "walker": {
+    "speed": 1.5
+  },
+  "course": {
+    "length": 24,
+    "timeLimit": 30,
+    "coins": 5
+  }
+}

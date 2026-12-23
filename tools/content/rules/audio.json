@@ -1,0 +1,92 @@
+{
+  "schema": 1,
+  "kind": "audio",
+  "about": "What every sound satisfies. A project extends this file ({\"extends\": \"audio\"} in a rulebook of its own) to change classes and levels; an asset never carries an exception of its own.",
+  "conventions": "WAV, PCM. A loop starts and ends at silence or at a zero crossing.",
+  "naming": "^[a-z][a-z0-9]*(_[a-z0-9]+)*$",
+  "outputs": [
+    "*.wav"
+  ],
+  "rules": {
+    "U1": {
+      "level": "error",
+      "text": "The file is PCM WAV that reads, named after its item."
+    },
+    "U2": {
+      "level": "error",
+      "text": "Sample rate, channels and bit depth are among the class's (sampleRates, channels, bits)."
+    },
+    "U3": {
+      "level": "error",
+      "text": "The duration is inside the class's range in seconds (duration)."
+    },
+    "U4": {
+      "level": "error",
+      "text": "The peak stays under the class's ceiling in dBFS (peakDb), and the sound is not silent (minPeakDb)."
+    },
+    "U5": {
+      "level": "error",
+      "text": "A looping class's sound starts and ends near zero (loopSeam, as a share of full scale)."
+    }
+  },
+  "classes": {
+    "default": {
+      "sampleRates": [
+        48000
+      ],
+      "channels": [
+        1,
+        2
+      ],
+      "bits": [
+        16,
+        24
+      ],
+      "duration": [
+        0.02,
+        600.0
+      ],
+      "peakDb": -1.0,
+      "minPeakDb": -40.0,
+      "loop": false,
+      "loopSeam": 0.02
+    },
+    "effect": {
+      "channels": [
+        1
+      ],
+      "duration": [
+        0.02,
+        10.0
+      ]
+    },
+    "ambience": {
+      "loop": true,
+      "channels": [
+        2
+      ],
+      "duration": [
+        4.0,
+        120.0
+      ]
+    },
+    "music": {
+      "channels": [
+        2
+      ],
+      "duration": [
+        5.0,
+        600.0
+      ]
+    },
+    "voice": {
+      "channels": [
+        1
+      ],
+      "duration": [
+        0.1,
+        60.0
+      ]
+    }
+  }
+}

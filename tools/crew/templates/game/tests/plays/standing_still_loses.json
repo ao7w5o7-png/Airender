@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "about": "The course is lost when the time runs out, and not before.",
+  "seed": 1,
+  "seconds": 40,
+  "input": [],
+  "expect": [
+    { "at": 25, "value": "lost", "max": 0 },
+    { "by": 40, "value": "lost", "min": 1 },
+    { "always": true, "value": "won", "max": 0 }
+  ]
+}

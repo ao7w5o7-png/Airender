@@ -888,14 +888,17 @@ right and, if not, what is wrong, without a GPU and without looking at a screen.
 | Tool | Command | Output |
 |---|---|---|
 | Gate | `python3 tools/air.py check [--full]` | `ok/FAIL` per step, the tail of the output on failure, `--json` summary, exit code |
-| Unit tests | `python3 tools/air.py test [filter]` | Tests for core / rhi / rdg / renderer / every feature, all on the Null backend |
+| Unit tests | `python3 tools/air.py test [filter]` | Tests for core / rhi / rdg / renderer / every feature, all on the Null backend, and of physics and audio; spread over processes, so that a crash costs one test its result and no other |
+| One suite | `python3 tools/air.py test --suite physics\|audio\|engine\|tools [filter]` | The same, building that suite's program only; `tools`: the Python tests of the tools |
+| A game's loop | `python tools/project.py check \| try \| play` in its repository | Design data against its schemas, tests, plays (scripted input and what must come of it), what another number would change ([roles.md](roles.md)) |
 | Render | `python3 tools/air.py run -- render ... --report r.json` | JSON report: per-frame pass / barrier / aliasing stats, feature parameters and status, validation errors, memory leaks after shutdown |
 | Command stream | `aircli render --dump-commands` | Every GPU command of a frame (barriers, dispatches, events) with resource names |
 | Snapshots | `tests/golden/*.txt` + `air.py golden-update` | Render graph and command stream of reference scenarios; any behaviour change is a reviewable text diff |
 | Image comparison | `aircli compare ref.pfm test.pfm --diff d.ppm` | rmse / psnr / max error / differing pixel fraction (JSON) and a diff heatmap |
 | Flicker | `aircli flicker image.ppm --map m.ppm` | Of the frames `render --output-frames N` wrote: the pixels and spots that change from frame to frame or slowly, the strongest spots' boxes (JSON) and a map |
 | Scaffolding | `air.py new-feature <name>` | New feature skeleton |
-| Conventions | `air.py format` / `tidy` / `layers` | Formatting, static analysis (naming + bug patterns), module layering |
+| Reach of a change | `air.py impact [FILE...] [--top N]` | How many sources and shaders a header makes the build compile again, and through which headers; the headers that cost most (§10) |
+| Conventions | `air.py format` / `tidy` / `layers` / `layout` | Formatting, static analysis (naming + bug patterns), module layering, files where they belong |
 
 Principles:
 
@@ -7580,12 +7583,23 @@ The compiler-only fallback uses CMake discovery at build time and a fixed list a
   compilation. Only owned outputs are retired. A failed batch leaves the old catalog and
   bytecode in place. A removal by itself leaves already created GPU objects alive.
 - The build checks all outputs in the feature even when file times have been preserved.
-  The local store at `<build>/shader-cache/v1` tracks DXC and library contents, arguments,
-  source, backend, include search layout and the contents of actual preprocessor dependencies.
+  Set the CMake path `AIR_SHADER_CACHE_DIR` to share one object store across build trees;
+  empty keeps the store at `<build>/shader-cache/v1`. The manifest carries this choice into
+  hot reload and command-line checks. Tree-specific recipe indices track absolute dependency
+  paths, include search layout and file contents so an edit in one checkout cannot validate
+  another checkout's inputs. Shared object keys track DXC and library contents, arguments,
+  backend, and expanded HLSL. Source and include paths under the configured source and SDK
+  roots use root-relative names; preprocessor `#line` filenames are normalized before hashing.
+  Unknown external paths remain distinct, as do ordinary strings expanded from `__FILE__`.
   On an input miss, a second lookup checks the expanded HLSL before running the optimizer.
   Reverting to an earlier input can restore bytecode directly. Up to eight input records
-  per recipe are retained. Checksums detect damaged objects. Each recipe has a process lock.
+  per recipe are retained. Checksums detect damaged objects. Bytecode and its PDB are one
+  checksummed, compressed artifact, replaced atomically. Process locks guard each recipe,
+  and each object's read/replace (including across different trees on Windows).
   Publication rechecks inputs under a separate lock and replaces only changed files.
+  Objects outlive index eviction because other trees may reference them. Remove an unused
+  store while no builds or editors are using it to reclaim its space. The artifact schema
+  changes the key version; existing cache objects are left unused and rebuilt once.
 - With shader hot reload enabled, a background startup check catches edits made while closed.
   Background scans check times every 250 ms and content every two seconds. Saving a source
   queues a cache check after 150 ms of quiet. The current output remains active on a compiler
@@ -7652,6 +7666,12 @@ includes) in `pdb/<hash>.pdb`, named after the shader's hash; the DXIL keeps onl
 part, 56 bytes) and is otherwise the same as without. Hash names keep recompiles with the same command
 line (hot reload, `air.py shaders`) from overwriting a PDB another binary refers to. Add
 `<build>/shaders/pdb` to PIX's shader PDB search paths (Settings) for source-level shader debugging.
+The content cache restores this PDB on a hit, including when only the PDB has been deleted.
+A cross-checkout hit retains the producing checkout's source paths and embedded source snapshots
+in its PDB. Debugging therefore shows the sources that produced the cached shader; those paths
+can name another or removed checkout. Use the embedded sources rather than newer files at those
+paths. A forced compile records the current checkout's paths. Debug information and container
+checksums can differ between such compiles without changing the executable shader instructions.
 `embed` (`-Zi -Qembed_debug`) puts the debug information in the DXIL instead: the driver's DXIL
 verifier then prints, at every pipeline creation, the scopes DXC misplaces for loops in inlined
 functions (such as the ray queries' candidate loops of alpha cutouts); `off` has none. `-DAIR_SHADER_OPTIMIZE=OFF` adds `-Od`, so
@@ -7781,15 +7801,55 @@ JSON, Markdown) and `DxDmpMcp.exe` serves the same as MCP tools.
 ```bash
 python3 tools/air.py check                     # configure + build + every check
 python3 tools/air.py run -- render --frames 2 --dump-commands
+python3 tools/air.py build air_tests           # these targets alone, and only what changed
+python3 tools/air.py build --preset release aircli   # Release, beside Debug in the same tree (Windows)
 # or plain CMake:
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug && cmake --build build && ctest --test-dir build
 ```
+
+**The build of the loop** (`air.py build`, and all that builds first; `tools/building.py`). An agent builds dozens of
+times an hour, often beside a person at the same machine and beside other agents:
+
+- *Only what changed.* New trees use Ninja where there is one (Visual Studio brings it; its compiler's environment is
+  looked up once and kept in the tree), with Debug and Release side by side in folders, as Visual Studio has them. A
+  tree made for Visual Studio stays one. `AIR_CMAKE_ARGS` holds arguments of this machine for new trees, a game's too:
+  `-DAIR_DEPS_DIR=...` for one copy of the downloads, `-DAIR_SHADER_CACHE_DIR=...` for shaders compiled once.
+- *Every free core.* As many compilers as fast cores, fewer where the memory would not hold them, and the builds of
+  one machine share them (each notes itself in `%LOCALAPPDATA%/airender-builds`). `CMAKE_BUILD_PARALLEL_LEVEL` sets the
+  number by hand. Two builds of one tree take turns: they would write the same objects.
+- *Not in the way.* Compilers run below normal priority, held on the fast cores (Windows puts low-priority work without
+  a window on the slow ones otherwise): whoever works at the machine gets a core first.
+- *Nothing waits for what it does not read.* Programs wait for the shaders when they link; no source does, so an edit
+  of a header that C++ and HLSL share compiles both at once. Static libraries do not wait for each other. With Ninja
+  debug information goes into the objects, or the compilers of a target would queue for its one PDB.
+- *Short answers.* The first error is printed when it happens; the build goes on with what does not depend on the
+  failed file, and ends with the errors of all of them, each once. The whole output is in the tree's `air-build.log`.
+
+**How far a change reaches** decides the rest: a header that half of the engine includes costs half of a build at every
+edit. `air.py impact Name.h` counts the sources and shaders behind a header and names the headers that carry it;
+`--top 20` ranks headers by that reach times how often they changed lately. What to do about one: split it by who needs
+what, forward declare what is only named (a reference, a pointer, a return type), move bodies into the `.cpp`. What has
+been taken apart stays apart: `KEEP_APART` in `tools/impact.py` names the pairs, and `air.py check` fails when an
+include joins them again. The scene's headers are the example: `Camera.h`, `SceneDesc.h` (the description), `GpuScene.h`
+(what features read), `Forest.h`, `ClusterSettings.h`, and `Scene.h` for who owns or edits a scene.
+
+What that came to (i7-13700K, Debug, `air_tests` and `aircli`, both trees in turn on a machine others worked at; medians
+of seven and eight runs, headers measured once):
+
+| Changed | Visual Studio tree, one `Scene.h` | Ninja tree, headers apart |
+|---|---|---|
+| nothing | 11.0 s | 4.1 s |
+| one source of the renderer | 10.9 s | 4.8 s |
+| `Scene.h` | 121 sources, 147 s | 52 sources, 38 s |
+| `SceneDesc.h` | (in `Scene.h`) | 108 sources, 78 s |
+| `GpuScene.h` | (in `Scene.h`) | 95 sources, 41 s |
 
 | Option | Default | Description |
 |---|---|---|
 | `AIR_RHI_D3D12` | ON on Windows | D3D12 backend (Agility SDK and DXC are downloaded) |
 | `AIR_RHI_VULKAN` | OFF | The Vulkan backend's stub, which creates no device yet (§3.2; requires the Vulkan SDK) |
 | `AIR_BUILD_EDITOR` | ON | Editor UI library and tests everywhere, `aireditor.exe` with D3D12 |
+| `AIR_WITH_UI` | OFF | The UI libraries (`air_imgui_core`, `air_imgui`, `air_webview2`) without the editor, for an application with a window of its own |
 | `AIR_WITH_DLSS` | ON with D3D12 | `dlss` feature; the SDK is downloaded or taken from `AIR_DLSS_SDK_DIR` |
 | `AIR_D3D12_PREVIEW` | ON with D3D12 | Preview Agility SDK, for DXR clustered geometry (§8.22); off: the retail SDK, without it |
 | `AIR_BUILD_TESTS` | ON | Unit tests |

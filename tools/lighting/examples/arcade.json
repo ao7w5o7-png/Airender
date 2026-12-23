@@ -1,0 +1,54 @@
+{
+  "schema": 1,
+  "scene": "sponza",
+  "look": "../looks/vespers.json",
+  "adaptation": "Use the roof opening as the key and let the approach lead to the last arch. The arcades and fabric test the spatial design. This court has no stained-glass transmission or interior practicals. The final study stops at blue hour.",
+  "size": [960, 540],
+  "frames": 96,
+  "spp": 8,
+  "sources": [
+    {
+      "source": "Open roof",
+      "receiver": "Paving and upper arcades",
+      "shadow": "Keep the structural shadows and the contacts under the vessels.",
+      "transmission": "plain",
+      "air": "neutral",
+      "reason": "The aperture is open. Let the sun give the air its colour. A decorative mask would have no source."
+    }
+  ],
+  "views": [
+    {
+      "id": "approach",
+      "label": "Approach",
+      "camera": [-10.5, 1.7, -0.4, 4, 3.2, 0.6, 50],
+      "regions": {
+        "far-arch": [0.405, 0.49, 0.515, 0.68],
+        "paving": [0.39, 0.84, 0.59, 0.98],
+        "fabric": [0.76, 0.63, 0.81, 0.81]
+      },
+      "checks": [
+        {"rule": "R8", "region": "paving", "metric": "p99", "max": 248},
+        {"rule": "R1", "region": "far-arch", "against": "paving", "metric": "mean", "min": 6}
+      ]
+    },
+    {
+      "id": "return",
+      "label": "Return",
+      "camera": [6.2, 1.5, 1.4, -5, 3.2, -1.2, 51],
+      "regions": {
+        "arcade": [0.57, 0.18, 0.82, 0.63],
+        "threshold": [0.391, 0.54, 0.49, 0.74],
+        "paving": [0.48, 0.86, 0.72, 0.98]
+      },
+      "checks": [
+        {"rule": "R8", "region": "paving", "metric": "clipped", "max": 0.02}
+      ]
+    }
+  ],
+  "states": [
+    {"id": "midday", "label": "Midday", "sun": [57, 104], "ev": 12.35, "fog": [0.0032, 0, 10, 0.92, 0.40, 0.15], "multiple": 0.35, "contrast": [0.63, 0.75]},
+    {"id": "morning", "label": "Morning", "sun": [30, 278], "ev": 10.85, "fog": [0.0055, 0, 10, 0.92, 0.40, 0.15], "multiple": 0.35, "contrast": [0.63, 0.75]},
+    {"id": "evening", "label": "Evening", "sun": [12, 95], "ev": 9.55, "fog": [0.0015, 0, 10, 0.92, 0.40, 0.15], "multiple": 0.35, "contrast": [0.63, 0.75]},
+    {"id": "blue-hour", "label": "Blue hour", "sun": [-2.7, 100], "ev": 4.65, "fog": [0.004, 0, 10, 0.92, 0.40, 0.15], "multiple": 0.35, "contrast": [0.63, 0.75]}
+  ]
+}

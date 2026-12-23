@@ -1,0 +1,59 @@
+{
+  "schema": 1,
+  "about": "Looping beds of wind and surf.",
+  "kind": "audio",
+  "rulebook": "audio",
+  "class": "ambience",
+  "builder": {
+    "run": [
+      "{py}",
+      "{content}/generators/ambience.py",
+      "{item}",
+      "{out}"
+    ],
+    "sources": [
+      "{content}/generators/ambience.py"
+    ]
+  },
+  "items": [
+    {
+      "id": "surf_low",
+      "seed": 51,
+      "params": {
+        "duration": 6.0,
+        "colour": "dark",
+        "swell": 3.0
+      }
+    }
+  ],
+  "generate": [
+    {
+      "id": "wind_{colour}_{index}",
+      "count": 3,
+      "seed": 700,
+      "params": {
+        "duration": {
+          "choice": [
+            4.0,
+            5.0
+          ]
+        },
+        "colour": {
+          "choice": [
+            "dark",
+            "mid",
+            "bright"
+          ]
+        },
+        "level": [
+          -14.0,
+          -6.0
+        ],
+        "swell": [
+          1.5,
+          4.0
+        ]
+      }
+    }
+  ]
+}

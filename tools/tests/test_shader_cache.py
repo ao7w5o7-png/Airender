@@ -31,6 +31,131 @@ def find_compiler():
 DXC = find_compiler()
 
 
+class AtomicWriteTests(unittest.TestCase):
+    def test_refused_replacement_stops_at_deadline_and_cleans_temporary_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "shader.dxil"
+            output.write_bytes(b"old")
+            with patch.object(CACHE.os, "replace", side_effect=PermissionError("locked")) as replace, \
+                    patch.object(CACHE.time, "monotonic", side_effect=[0, CACHE.ATOMIC_WRITE_TIMEOUT_SECONDS]), \
+                    patch.object(CACHE.time, "sleep") as sleep, self.assertRaises(PermissionError) as failure:
+                CACHE.atomic_write(output, b"new")
+            self.assertIn(str(output), str(failure.exception))
+            self.assertIn("replacement refused", str(failure.exception))
+            self.assertEqual(replace.call_count, 2)
+            sleep.assert_called_once_with(CACHE.ATOMIC_WRITE_RETRY_SECONDS)
+            self.assertEqual(output.read_bytes(), b"old")
+            self.assertEqual(list(Path(folder).iterdir()), [output])
+
+    def test_a_refusal_that_took_long_is_tried_again(self):
+        clock, tries = [0.0], []
+
+        def replace(source, target):
+            tries.append(target)
+            if len(tries) == 1:  # a scanner holds the first attempt itself for longer than all the time there is
+                clock[0] += 2 * CACHE.ATOMIC_WRITE_TIMEOUT_SECONDS
+                raise PermissionError("locked")
+            Path(target).write_bytes(Path(source).read_bytes())
+
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "shader.dxil"
+            with patch.object(CACHE.os, "replace", side_effect=replace), \
+                    patch.object(CACHE.time, "monotonic", side_effect=lambda: clock[0]), \
+                    patch.object(CACHE.time, "sleep"):
+                CACHE.atomic_write(output, b"new")
+            self.assertEqual(output.read_bytes(), b"new")
+            self.assertEqual(len(tries), 2)
+
+    def test_other_io_errors_fail_without_retry(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "shader.dxil"
+            with patch.object(CACHE.os, "replace", side_effect=OSError("disk full")) as replace, \
+                    patch.object(CACHE.time, "sleep") as sleep, self.assertRaisesRegex(OSError, "disk full"):
+                CACHE.atomic_write(output, b"new")
+            replace.assert_called_once()
+            sleep.assert_not_called()
+            self.assertEqual(list(Path(folder).iterdir()), [])
+
+
+class PortableKeyTests(unittest.TestCase):
+    def test_air_shader_check_preserves_shared_cache_configuration(self):
+        spec = importlib.util.spec_from_file_location("air_shader_test", TOOL.with_name("air.py"))
+        air = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(air)
+        with tempfile.TemporaryDirectory() as folder:
+            build = Path(folder)
+            (build / "shaders").mkdir()
+            settings = dict(cacheDir=str(build / "shared"), sourceRoot=str(build / "source"),
+                            depsRoot=str(build / "sdk"))
+            table = dict(settings, compiler="dxc", python=sys.executable, cacheTool=str(TOOL),
+                         registry=[], shaders=[])
+            (build / "shaders/manifest.json").write_text(json.dumps(table))
+            entries = [dict(name="demo", output=str(build / "shaders/Fill.cs.dxil"))]
+            captured = []
+            def check_manifest(name, command):
+                captured.append(json.loads(Path(command[command.index("--manifest") + 1]).read_bytes()))
+                return True
+            with patch.object(air, "configure", return_value=True), \
+                    patch.object(air, "build_dir", return_value=build), \
+                    patch.object(CACHE.Registration, "discover", return_value=entries), \
+                    patch.object(air, "run_step", side_effect=check_manifest):
+                self.assertTrue(air.compile_shaders("debug", "Fill"))
+            self.assertEqual(len(captured), 1)
+            self.assertEqual({k: captured[0][k] for k in settings}, settings)
+            self.assertNotIn("registry", captured[0])
+
+    def test_symbol_names_cannot_escape_the_pdb_directory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            shader = dict(args=["-Fd", folder + os.sep])
+            for name in ("../bad.pdb", "symbols.pdb"):
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, "invalid shader PDB name"):
+                    CACHE.restore_artifact(shader, CACHE.artifact(b"bytecode", {name: b"symbols"}))
+
+    def test_missing_pdb_does_not_publish_an_artifact(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            compiler = root / "dxc"
+            compiler.write_bytes(b"compiler")
+            source = root / "Fill.hlsl"
+            source.write_text("// shader\n")
+            shader = dict(compiler=str(compiler), source=str(source), output=str(root / "Fill.cs.dxil"),
+                          format="dxil", args=["-Zi", "-Fd", str(root / "symbols") + os.sep])
+            def compile_without_symbols(shader, extra):
+                Path(extra[1]).write_bytes(b"bytecode")
+                return ""
+            with patch.object(CACHE, "preprocess", return_value=b"// shader\n"), \
+                    patch.object(CACHE, "invoke", side_effect=compile_without_symbols), \
+                    self.assertRaisesRegex(RuntimeError, "DXC produced no PDB"):
+                CACHE.compile_one(shader, CACHE.Snapshot(), root, False)
+            self.assertFalse(list(root.glob("*.z")))
+            self.assertFalse(list(root.glob("*.json")))
+
+    def test_only_directive_paths_are_relocated(self):
+        shader = dict(sourceRoot="/checkout", depsRoot="/checkout/.deps")
+        self.assertEqual(CACHE.portable_path(shader, "/checkout/.deps/sdk/Header.h"), "deps/sdk/Header.h")
+        self.assertEqual(CACHE.portable_path(shader, "/checkout/src/Header.h"), "source/src/Header.h")
+        self.assertEqual(CACHE.portable_path(shader, "/external/Header.h"), "/external/Header.h")
+        self.assertEqual(CACHE.portable_path(shader, "/checkout/../external/Header.h"), "/external/Header.h")
+        expanded = b'#line 2 "/checkout/src/Header.h"\nconst char *file = "/checkout/src/Header.h";\n'
+        self.assertEqual(CACHE.portable_expansion(shader, expanded),
+                         b'#line 2 "source/src/Header.h"\nconst char *file = "/checkout/src/Header.h";\n')
+
+    def test_compiler_identity_uses_contents(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            compilers = [root / name / "dxc" for name in ("first", "second")]
+            for compiler in compilers:
+                compiler.parent.mkdir()
+                compiler.write_bytes(b"compiler version one")
+            shader = dict(compiler=str(compilers[0]), source="/first/src/Fill.hlsl", sourceRoot="/first",
+                          format="dxil", args=["-I", "/first/include", "-Fd", "/first/build/pdb/"])
+            other = dict(shader, compiler=str(compilers[1]), source="/second/src/Fill.hlsl", sourceRoot="/second",
+                         args=["-I", "/second/include", "-Fd", "/second/other-build/pdb/"])
+            self.assertEqual(CACHE.Snapshot().content_recipe(shader), CACHE.Snapshot().content_recipe(other))
+            compilers[1].write_bytes(b"compiler version two")
+            self.assertNotEqual(CACHE.Snapshot().content_recipe(shader), CACHE.Snapshot().content_recipe(other))
+
+
 @unittest.skipUnless(DXC and Path(DXC).is_file(), "configure with DXC or set AIR_TEST_DXC")
 class ShaderCacheTests(unittest.TestCase):
     def setUp(self):
@@ -70,6 +195,97 @@ class ShaderCacheTests(unittest.TestCase):
         report = json.loads(run.stdout)
         self.assertEqual(report["success"], success, report["log"])
         return report
+
+    def second_tree(self, debug):
+        deps = self.root / "sdk"
+        deps.mkdir()
+        (deps / "Common.hlsli").write_text("#define EXTRA 0u\n")
+        self.source.write_text('#include "Common.hlsli"\n' + self.source.read_text().replace("= VALUE;", "= VALUE + EXTRA;"))
+        self.table.update(sourceRoot=str(self.root / "source"), depsRoot=str(deps),
+                          cacheDir=str(self.root / "shared cache"))
+        for shader in self.table["shaders"]:
+            shader["args"].extend(["-I", str(deps), *debug])
+        self.manifest.write_text(json.dumps(self.table))
+        other = self.root / "different tree"
+        shutil.copytree(self.source.parent, other / "source")
+        shutil.copytree(deps, other / "sdk")
+        table = json.loads(json.dumps(self.table).replace(str(self.root).replace("\\", "\\\\"),
+                                                        str(other).replace("\\", "\\\\")))
+        table["cacheDir"] = self.table["cacheDir"]
+        manifest = other / "shaders/manifest.json"
+        manifest.parent.mkdir()
+        manifest.write_text(json.dumps(table))
+        return other, manifest, table
+
+    def test_two_trees_share_objects_and_preserve_local_dependencies(self):
+        other, manifest, table = self.second_tree([])
+        first = self.run_tool()
+        self.assertEqual(first["compiled"], 2)
+        command = [sys.executable, "-I", str(TOOL), "--manifest", str(manifest), "--json"]
+        def run(*args):
+            process = subprocess.run(command + list(args), capture_output=True)
+            self.assertEqual(process.returncode, 0, process.stderr or process.stdout)
+            return json.loads(process.stdout)
+        self.assertEqual((run()["compiled"], run()["hits"]), (0, 2))
+        copied = [Path(s["output"]) for s in table["shaders"]]
+        self.assertEqual([p.read_bytes() for p in self.out], [p.read_bytes() for p in copied])
+        self.assertEqual(run("--force")["compiled"], 2)
+        self.assertEqual([p.read_bytes() for p in self.out], [p.read_bytes() for p in copied])
+        (other / "source/nested/Leaf.h").write_text("#define VALUE 13u\n")
+        edited = run()
+        self.assertEqual((edited["compiled"], edited["changed"]), (1, self.ids[1:]))
+        self.assertEqual(self.run_tool()["compiled"], 0)
+        self.assertEqual(self.run_tool()["hits"], 2)
+
+    def test_cross_tree_pdb_is_restored_with_bytecode(self):
+        other, manifest, table = self.second_tree(["-Zi", "-Qstrip_debug", "-Fd", str(self.root / "shaders/pdb") + os.sep])
+        self.run_tool()
+        command = [sys.executable, "-I", str(TOOL), "--manifest", str(manifest), "--json"]
+        run = subprocess.run(command, capture_output=True)
+        self.assertEqual(run.returncode, 0, run.stdout)
+        self.assertEqual(json.loads(run.stdout)["compiled"], 0)
+        original = {p.name: p.read_bytes() for p in (self.root / "shaders/pdb").glob("*.pdb")}
+        restored = {p.name: p.read_bytes() for p in (other / "shaders/pdb").glob("*.pdb")}
+        self.assertTrue(original)
+        self.assertEqual(original, restored)
+        for path in (other / "shaders/pdb").glob("*.pdb"):
+            path.unlink()
+        self.assertEqual(json.loads(subprocess.check_output(command))["compiled"], 0)
+        self.assertEqual(original, {p.name: p.read_bytes() for p in (other / "shaders/pdb").glob("*.pdb")})
+
+    def test_cross_tree_embedded_debug_retains_producing_sources(self):
+        other, manifest, table = self.second_tree(["-Zi", "-Qembed_debug"])
+        self.run_tool()
+        command = [sys.executable, "-I", str(TOOL), "--manifest", str(manifest), "--json"]
+        result = json.loads(subprocess.check_output(command))
+        self.assertEqual((result["compiled"], result["hits"]), (0, 2))
+        for first, second in zip(self.out, table["shaders"]):
+            self.assertEqual(first.read_bytes(), Path(second["output"]).read_bytes())
+
+    def test_cross_tree_spirv(self):
+        other, manifest, table = self.second_tree(["-spirv", "-fspv-target-env=vulkan1.3"])
+        for source_table, path in ((self.table, self.manifest), (table, manifest)):
+            for shader in source_table["shaders"]:
+                shader["format"] = "spirv"
+            path.write_text(json.dumps(source_table))
+        self.run_tool()
+        command = [sys.executable, "-I", str(TOOL), "--manifest", str(manifest), "--json"]
+        self.assertEqual(json.loads(subprocess.check_output(command))["compiled"], 0)
+        self.assertEqual(json.loads(subprocess.check_output(command + ["--force"]))["compiled"], 2)
+        for first, second in zip(self.out, table["shaders"]):
+            self.assertEqual(first.read_bytes(), Path(second["output"]).read_bytes())
+
+    def test_concurrent_trees_publish_complete_artifacts(self):
+        other, manifest, table = self.second_tree(["-Zi", "-Qstrip_debug", "-Fd", str(self.root / "shaders/pdb") + os.sep])
+        command = [sys.executable, "-I", str(TOOL), "--manifest", str(manifest), "--json"]
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            self.run_tool()
+            output, error = process.communicate(timeout=40)
+            self.assertEqual(process.returncode, 0, (output, error))
+        for shader in table["shaders"]:
+            self.assertTrue(Path(shader["output"]).read_bytes())
+        self.assertEqual(self.run_tool()["hits"], 2)
+        self.assertEqual(json.loads(subprocess.check_output(command))["hits"], 2)
 
     def test_actual_includes_rollback_and_force(self):
         first = self.run_tool("--feature", "demo")
@@ -247,6 +463,49 @@ class ShaderCacheTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "input changed"):
             CACHE.publish(batch, self.manifest, original, cache)
         self.assertEqual([path.read_bytes() for path in self.out], old)
+
+    def changed_batch(self):
+        self.run_tool()
+        old = [path.read_bytes() for path in self.out]
+        self.source.write_text(self.source.read_text().replace("= VALUE;", "= 5u;"))
+        cache = self.root / "shader-cache/v1"
+        snapshot = CACHE.Snapshot()
+        batch = [CACHE.compile_one(dict(shader, compiler=DXC, id=name), snapshot, cache, False)
+                 for name, shader in zip(self.ids, self.table["shaders"])]
+        return batch, cache, old
+
+    @unittest.skipUnless(os.name == "nt", "Windows open handles deny replacement")
+    def test_publish_retries_output_held_open_until_released(self):
+        batch, cache, old = self.changed_batch()
+        replace = os.replace
+        refused = []
+        with self.out[1].open("rb") as held:
+            def release_after_refusal(source, target):
+                try:
+                    replace(source, target)
+                except PermissionError:
+                    self.assertEqual(target, self.out[1])
+                    if not held.closed:  # a scanner may refuse it once more
+                        self.assertEqual(held.read(), old[1])
+                        refused.append(target)
+                        held.close()
+                    raise
+            with patch.object(CACHE.os, "replace", side_effect=release_after_refusal):
+                changed, _ = CACHE.publish(batch, self.manifest, self.manifest.read_bytes(), cache)
+        self.assertEqual(refused, [self.out[1]])
+        self.assertCountEqual(changed, self.ids)
+        self.assertEqual([path.read_bytes() for path in self.out], [item[3] for item in batch])
+        self.assertEqual(sorted(self.out[1].parent.iterdir()), self.out)
+
+    @unittest.skipUnless(os.name == "nt", "Windows open handles deny replacement")
+    def test_publish_times_out_with_filename_and_rolls_back_held_output(self):
+        batch, cache, old = self.changed_batch()
+        with self.out[1].open("rb"), self.assertRaises(PermissionError) as failure:
+            CACHE.publish(batch, self.manifest, self.manifest.read_bytes(), cache)
+        self.assertIn(str(self.out[1]), str(failure.exception))
+        self.assertIn("replacement refused", str(failure.exception))
+        self.assertEqual([path.read_bytes() for path in self.out], old)
+        self.assertEqual(sorted(self.out[1].parent.iterdir()), self.out)
 
 
 if __name__ == "__main__":

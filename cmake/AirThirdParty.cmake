@@ -260,9 +260,9 @@ else()
 endif()
 
 # ---------------------------------------------------------------------------
-# Dear ImGui (docking branch)
+# Dear ImGui (docking branch): for the editor, or by itself for another application's window (AIR_WITH_UI)
 # ---------------------------------------------------------------------------
-if(AIR_BUILD_EDITOR)
+if(AIR_BUILD_EDITOR OR AIR_WITH_UI)
     set(AIR_IMGUI_DIR "" CACHE PATH "Local Dear ImGui checkout (docking branch)")
     if(NOT AIR_IMGUI_DIR)
         air_fetch_github_files(ocornut/imgui ${AIR_IMGUI_TAG} imgui imguiDir
@@ -277,9 +277,10 @@ if(AIR_BUILD_EDITOR)
     if(NOT AIR_IMGUI_DIR)
         message(WARNING "Airender: could not download Dear ImGui (set AIR_IMGUI_DIR); building without the editor")
         set(AIR_BUILD_EDITOR OFF)
+        set(AIR_WITH_UI OFF)
     endif()
 endif()
-if(AIR_BUILD_EDITOR)
+if(AIR_BUILD_EDITOR OR AIR_WITH_UI)
     # Core only: the editor UI library and its headless tests build on every platform.
     add_library(air_imgui_core STATIC
         ${AIR_IMGUI_DIR}/imgui.cpp
@@ -301,7 +302,7 @@ endif()
 # Microsoft WebView2 SDK: the editor shows the HTML profile report in a panel. Only the static
 # loader is linked; the browser runtime itself is part of Windows 11.
 # ---------------------------------------------------------------------------
-if(AIR_BUILD_EDITOR AND AIR_RHI_D3D12)
+if((AIR_BUILD_EDITOR OR AIR_WITH_UI) AND AIR_RHI_D3D12)
     set(AIR_WEBVIEW2_SDK_DIR "" CACHE PATH "Local WebView2 SDK (unpacked Microsoft.Web.WebView2 package)")
     if(NOT AIR_WEBVIEW2_SDK_DIR)
         air_fetch_nuget(Microsoft.Web.WebView2 ${AIR_WEBVIEW2_VERSION} ${AIR_WEBVIEW2_SHA256} webviewDir)
@@ -379,6 +380,26 @@ function(air_fetch_github_archive url name outVar)
     set(${outVar} "${root}" PARENT_SCOPE)
 endfunction()
 
+function(air_patch_nrd_config nrdDir)
+    # NRD writes this generated header into its source tree on every configure. That tree is
+    # shared: stage the content in each build tree and preserve the source header's timestamp
+    # when it is unchanged. Patch already-fetched copies too, but never rewrite a patched file.
+    set(cmakeFile "${nrdDir}/CMakeLists.txt")
+    file(READ "${cmakeFile}" contents)
+    string(REGEX MATCH "file\\(WRITE \"Shaders/NRDConfig.hlsli\"[^)]*\\)" writeConfig "${contents}")
+    if(writeConfig)
+        string(REPLACE [["Shaders/NRDConfig.hlsli"]]
+                       [["${CMAKE_CURRENT_BINARY_DIR}/NRDConfig.hlsli"]] stagedConfig "${writeConfig}")
+        string(APPEND stagedConfig [[
+
+file(COPY_FILE "${CMAKE_CURRENT_BINARY_DIR}/NRDConfig.hlsli" "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/NRDConfig.hlsli"
+     ONLY_IF_DIFFERENT)
+]])
+        string(REPLACE "${writeConfig}" "${stagedConfig}" contents "${contents}")
+        file(WRITE "${cmakeFile}" "${contents}")
+    endif()
+endfunction()
+
 if(AIR_WITH_NRD)
     set(AIR_NRD_DIR "" CACHE PATH "Local NRD source (github.com/NVIDIA-RTX/NRD)")
     set(nrdDir "${AIR_NRD_DIR}")
@@ -392,6 +413,7 @@ if(AIR_WITH_NRD)
     air_fetch_github_archive("https://github.com/NVIDIA-RTX/MathLib/archive/refs/tags/${AIR_MATHLIB_TAG}.zip"
                              mathlib-${AIR_MATHLIB_TAG} mathLibDir)
     if(nrdDir AND shaderMakeDir AND mathLibDir AND AIR_DXC_EXECUTABLE AND EXISTS "${nrdDir}/Include/NRD.h")
+        air_patch_nrd_config("${nrdDir}")
         set(FETCHCONTENT_SOURCE_DIR_SHADERMAKE "${shaderMakeDir}" CACHE PATH "" FORCE)
         set(FETCHCONTENT_SOURCE_DIR_MATHLIB "${mathLibDir}" CACHE PATH "" FORCE)
         set(SHADERMAKE_FIND_COMPILERS OFF CACHE BOOL "" FORCE)

@@ -1,0 +1,65 @@
+{
+  "version": "1.0",
+  "rules": [
+    {
+      "id": "R1",
+      "title": "Visual hierarchy and depth",
+      "action": "Name the first read, the route, and the information that can recede. Separate planes with silhouette, value, colour, overlap or material response.",
+      "review": "At thumbnail size, can you find the subject? At full size, can you distinguish the intended foreground, middle distance and background? A dark subject against a bright field can work."
+    },
+    {
+      "id": "R2",
+      "title": "Respect the scene",
+      "action": "Start from the existing sources, geometry, materials and locks. Limit a correction to the lights responsible for the problem. Keep scenery and framing intact.",
+      "review": "Compare scene identity and camera poses. Check that no prop, opening or surface was added or moved to disguise a lighting defect."
+    },
+    {
+      "id": "R3",
+      "title": "Motivate the key",
+      "action": "Trace the dominant illumination from its source through an opening or a plausible bounce to the receiver. Uniform sky leakage must never provide the key in an interior.",
+      "review": "At fixed exposure, isolate any artificial ambient lift if the scene allows it. Check sealed spaces and contact shadows. Daylight through a genuine opening may lead."
+    },
+    {
+      "id": "R4",
+      "title": "Reconcile related sources",
+      "action": "Compare openings on different levels and adjacent lights of the same family. Account for orientation, aperture, distance, obstruction, surface finish and intended emphasis.",
+      "review": "Compare the luminous surface, its receiving patch and its beam separately. Explain discontinuities before changing output. Equal wattage does not guarantee a visual match."
+    },
+    {
+      "id": "R5",
+      "title": "Ground objects with shadows",
+      "action": "Check the emitter, occluder, receiver and contact point. Keep the shadows that explain weight and depth. Place the apparent origin of a beam at its source.",
+      "review": "Inspect contacts, silhouettes, leakage, hard cone boundaries and exposed hotspots from the side and in reverse. Match penumbra to emitter size and blocker distance."
+    },
+    {
+      "id": "R6",
+      "title": "Choose transmission per light",
+      "action": "Decide solid occlusion, translucent shadows, pattern projection and tint separately. Require a transmitting material, a plausible path and a receiver on which the pattern helps the composition.",
+      "review": "Compare with plain illumination on detailed surfaces. Preserve ordinary shadows and visible glass. Recheck peak brightness after removing a mask. Flag a shared mask if it prevents isolation."
+    },
+    {
+      "id": "R7",
+      "title": "Give air a purpose",
+      "action": "Use participating media only when they explain depth, weather or a visible light path. Choose scattering, edge softness and tint independently of surface projections.",
+      "review": "Hold the camera, lighting and exposure fixed. Compare with the medium disabled. Inspect distant landmarks, beam origins, depth discontinuities and halos. A patterned surface alone does not justify coloured fog."
+    },
+    {
+      "id": "R8",
+      "title": "Control local highlights",
+      "action": "Distinguish diffuse brightness, a specular reflection, a beam hotspot and bloom. Address the contributing source, angle, spread, size or reflection before altering global exposure.",
+      "review": "Check near surfaces and secondary areas against the subject from more than one view. Preserve texture and intentional glints. Inspect upper percentiles alongside the actual pixels."
+    },
+    {
+      "id": "R9",
+      "title": "Finish the intended palette",
+      "action": "Establish lighting before grading. Evaluate white balance, midtone colour, saturation, contrast, highlight roll-off and bloom against the brief. A narrow palette or hard shadows may be deliberate.",
+      "review": "Compare materials in light and shade. Can you read the intended details and distinguish the subject without an accidental cast, crushed blacks or a veil of glare?"
+    },
+    {
+      "id": "R10",
+      "title": "Recheck the whole change",
+      "action": "Recapture each affected view, time and target configuration. Keep comparison conditions explicit. Separate renderer validity, pixel measurements and art decisions.",
+      "review": "Check adjacent views, reverses and movement where applicable. Keep exceptions visible. Record what changed, why, and which checks still require an artist or a platform run."
+    }
+  ]
+}

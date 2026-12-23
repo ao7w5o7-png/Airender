@@ -5,22 +5,27 @@ Designed so that a human or an AI agent can iterate with a single command and ge
 unambiguous answer (every step prints `ok` / `FAIL`, the exit code is non-zero on failure, and
 `--json` prints a machine readable summary).
 
-    python3 tools/air.py check              # format + layering + build + tests (the pre-push gate)
+    python3 tools/air.py check              # format + layering + layout + build + all tests (the pre-push gate)
     python3 tools/air.py check --full       # + clang-tidy + ThreadSanitizer run
-    python3 tools/air.py test [filter]      # build and run unit tests (substring filter)
+    python3 tools/air.py test [filter]      # build and run the C++ tests, side by side (substring filter)
+    python3 tools/air.py test --suite physics|audio|engine|tools [filter]   # one suite; tools: the Python tests
     python3 tools/air.py shaders [filter]   # compile every HLSL shader with the build's dxc commands
     python3 tools/air.py run -- render --features pathtracer --frames 2 --report out/report.json
+    python3 tools/air.py lighting tools/lighting/examples/materials.json --plan
     python3 tools/air.py golden-update      # rewrite tests/golden/* after an intended change
     python3 tools/air.py new-feature bloom  # scaffold src/features/bloom from the example feature
-    python3 tools/air.py format [--check] | tidy | layers
+    python3 tools/air.py format [--check] | tidy | layers | layout
     python3 tools/air.py fetch-scenes [picapica sponza zorah lilies leaves ...]  # assets of file scenes
     python3 tools/air.py blender-export x.blend x.glb | blender-install   # Blender's side (§8.25)
     python3 tools/air.py dxdmp [out/crashes/x.dxdmp]          # read a GPU crash dump (PIX's DxDmp)
+    python3 tools/air.py crew status | next | deliver ...     # agents working as a team (docs/crew/README.md)
+    python3 tools/air.py content rules | plan | build | check ...  # content made by rules, in batches
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -41,6 +46,8 @@ PRESETS = {
     "asan": {"dir": "build-asan", "args": ["-DCMAKE_BUILD_TYPE=Debug", "-DAIR_ENABLE_ASAN=ON"]},
     "tsan": {"dir": "build-tsan", "args": ["-DCMAKE_BUILD_TYPE=RelWithDebInfo", "-DAIR_ENABLE_TSAN=ON"]},
 }
+# What a build tree with several configurations builds.
+CONFIGS = {"debug": "Debug", "release": "Release", "asan": "Debug", "tsan": "RelWithDebInfo"}
 
 # Module layering: a module may include only the modules listed for it. Features may additionally
 # include their own headers, never another feature's.
@@ -50,6 +57,7 @@ LAYERS = {
     "rdg": {"core", "rhi", "rdg"},
     "renderer": {"core", "rhi", "rdg", "renderer"},
     "feature": {"core", "rhi", "rdg", "renderer"},
+    "scenes": {"core", "rhi", "rdg", "renderer", "scenes"},
     "physics": {"core", "physics"},
     "audio": {"core", "audio"},
 }
@@ -60,6 +68,27 @@ RESULTS: list[dict] = []
 # ---------------------------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------------------------
+@contextlib.contextmanager
+def scratch_folder():
+    """A folder for temporary files, removed afterwards. Not `tempfile.TemporaryDirectory`: that makes its
+    folder for the owner alone, and a sandbox that runs tools under a restricted token is refused in the folder
+    it has just made."""
+    parent = Path(tempfile.gettempdir())
+    for _ in range(tempfile.TMP_MAX):
+        path = parent / f"air{os.urandom(4).hex()}"
+        try:
+            path.mkdir()  # the default mode: the parent's permissions
+        except FileExistsError:
+            continue
+        break
+    else:
+        raise FileExistsError(f"no usable name for a scratch folder in {parent}")
+    try:
+        yield str(path)
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
 def log(message: str) -> None:
     print(f"[air] {message}", flush=True)
 
@@ -121,13 +150,17 @@ def source_files(suffixes: set[str] = CPP_SUFFIXES) -> list[Path]:
 
 
 def build_dir(preset: str) -> Path:
+    """The preset's build tree. Release lies beside Debug where one tree holds both: they share the shaders."""
+    debug = ROOT / PRESETS["debug"]["dir"]
+    if preset == "release" and building_tools().several_configurations(debug):
+        return debug
     return ROOT / PRESETS[preset]["dir"]
 
 
-def exe(path: Path) -> Path:
+def exe(path: Path, config: str = "Debug") -> Path:
     if os.name == "nt":
-        for candidate in (path.with_suffix(".exe"), path.parent / "Debug" / (path.name + ".exe"),
-                          path.parent / "Release" / (path.name + ".exe")):
+        for candidate in (path.parent / config / (path.name + ".exe"), path.with_suffix(".exe"),
+                          path.parent / "Debug" / (path.name + ".exe"), path.parent / "Release" / (path.name + ".exe")):
             if candidate.exists():
                 return candidate
     return path
@@ -144,31 +177,131 @@ def find_tool(*names: str) -> str | None:
 # ---------------------------------------------------------------------------------------------
 # commands
 # ---------------------------------------------------------------------------------------------
+def building_tools():
+    if __package__:
+        from . import building
+    else:
+        import building
+    return building
+
+
 def configure(preset: str) -> bool:
     directory = build_dir(preset)
     if (directory / "CMakeCache.txt").exists():
         return True
-    cmd = ["cmake", "-S", str(ROOT), "-B", str(directory), *PRESETS[preset]["args"]]
-    if find_tool("ninja"):
-        cmd += ["-G", "Ninja"]
-    return run_step(f"configure[{preset}]", cmd)
+    arguments, env = building_tools().configure_arguments(directory)
+    return run_step(f"configure[{preset}]", ["cmake", "-S", str(ROOT), "-B", str(directory), *PRESETS[preset]["args"],
+                                             *arguments], env=env)
 
 
-def build(preset: str) -> bool:
-    # A bare --parallel takes every core; CMAKE_BUILD_PARALLEL_LEVEL, when set, caps the projects built at once instead
-    # (several working copies building side by side).
-    jobs = [] if os.environ.get("CMAKE_BUILD_PARALLEL_LEVEL") else ["--parallel"]
-    return configure(preset) and run_step(f"build[{preset}]", ["cmake", "--build", str(build_dir(preset)), *jobs])
-
-
-def test(preset: str, test_filter: str | None, env: dict | None = None) -> bool:
-    if not build(preset):
+def build(preset: str, targets: list[str] | None = None) -> bool:
+    """Builds what changed (tools/building.py). On failure prints the errors, each once: the whole output is in the
+    build tree's air-build.log."""
+    if not configure(preset):
         return False
-    binary = exe(build_dir(preset) / "tests" / "air_tests")
-    cmd = [str(binary)] + ([test_filter] if test_filter else [])
-    if preset == "tsan" and sys.platform.startswith("linux") and find_tool("setarch"):
-        cmd = ["setarch", "-R", *cmd]  # TSAN needs ASLR off on newer kernels
-    return run_step(f"test[{preset}]" + (f"({test_filter})" if test_filter else ""), cmd, env=env, tail=120)
+    start = time.monotonic()
+    name = f"build[{preset}]" + (f"({', '.join(targets)})" if targets else "")
+    ok, errors, work = building_tools().build(build_dir(preset), targets or [], CONFIGS[preset], ROOT,
+                                              lambda text: log(f"{name}: {text}"))
+    elapsed = time.monotonic() - start
+    RESULTS.append({"step": name, "ok": ok, "seconds": round(elapsed, 2), "work": work, "errors": errors})
+    log(f"{name}: {'ok' if ok else 'FAIL'} ({work}, {elapsed:.1f}s)")
+    if not ok:
+        print("\n".join(errors))
+        annotate(name, errors)
+    return ok
+
+
+# The C++ test programs. Physics and audio build without the renderer: seconds instead of minutes.
+SUITES = {"engine": "air_tests", "physics": "air_physics_tests", "audio": "air_audio_tests"}
+TOOL_TESTS = "tools"  # the suite of the Python tests in tools/tests
+SHOWN_LINES = 40  # of a failed test's output
+
+
+def test_runner():
+    if __package__:
+        from . import test_runner as runner
+    else:
+        import test_runner as runner
+    return runner
+
+
+def tests_done(name: str, ran: int, failed: dict[str, list[str]], seconds: float, unit: str = "",
+               slowest: str = "") -> bool:
+    """Prints a suite's failures with their output and records it. `unit`: what failed, where that is not a test."""
+    for title, output in failed.items():
+        print(f"[ FAIL ] {title}")
+        print("\n".join(output[-SHOWN_LINES:]))
+    lines = [line for title, output in failed.items() for line in [f"[ FAIL ] {title}", *output]]
+    ok = not failed
+    RESULTS.append({"step": name, "ok": ok, "seconds": round(seconds, 2), "tests": ran, "failed": list(failed)})
+    log(f"{name}: {'ok' if ok else 'FAIL'} ({ran} tests, {len(failed)} {unit}failed, {seconds:.1f}s{slowest})")
+    if not ok:
+        annotate(name, lines)
+    return ok
+
+
+def test(preset: str, test_filter: str | None, env: dict | None = None, suite: str | None = None,
+         jobs: int | None = None) -> bool:
+    """Builds and runs the C++ tests that match: all suites, or one, of which only its program is built."""
+    if suite == TOOL_TESTS:
+        return test_tools(test_filter, jobs)
+    if not build(preset, [SUITES[suite]] if suite else None):
+        return False
+    runner = test_runner()
+    # TSAN needs ASLR off on newer kernels.
+    prefix = ["setarch", "-R"] if preset == "tsan" and sys.platform.startswith("linux") and find_tool("setarch") else []
+    ok, ran = True, 0
+    for name in [suite] if suite else SUITES:
+        start = time.monotonic()
+        step = f"test[{preset}] {name}" + (f"({test_filter})" if test_filter else "")
+        run = runner.run_program(exe(build_dir(preset) / "tests" / SUITES[name], CONFIGS[preset]), test_filter,
+                                 jobs or runner.default_jobs(), scratch_folder, ROOT, env, prefix,
+                                 lambda text, step=step: log(f"{step}: {text}"))
+        if isinstance(run, str):
+            ok = record(step, False, run)
+            continue
+        passed = [test_name for test_name in run.passed if test_name not in run.failed]
+        ran += len(passed) + len(run.failed)
+        if not passed and not run.failed:
+            continue  # the filter names tests of another suite
+        slow = max([*passed, *run.failed], key=lambda test_name: run.seconds[test_name])
+        slowest = f", slowest {slow} {run.seconds[slow]:.0f}s" if run.seconds[slow] >= runner.LONG_SECONDS else ""
+        seconds = time.monotonic() - start
+        ok = tests_done(step, len(passed) + len(run.failed), run.failed, seconds, slowest=slowest) and ok
+    if not ran and ok:
+        return record(f"test[{preset}]", False, f"no test's name holds '{test_filter}'")
+    return ok
+
+
+def test_tools(test_filter: str | None = None, jobs: int | None = None) -> bool:
+    """The Python tests of the tools: the files whose name holds the filter, else the tests whose name does."""
+    runner = test_runner()
+    files = sorted((ROOT / "tools" / "tests").glob("test_*.py"))
+    if named := [file for file in files if test_filter and test_filter in file.stem]:
+        files, test_filter = named, None
+    start = time.monotonic()
+    # They wait for git and small programs most of the time.
+    found = runner.run_python(files, test_filter, jobs or max(4, runner.default_jobs()), scratch_folder, ROOT)
+    failed = {file: output for file, (_, ok, output) in found.items() if not ok}
+    count = sum(ran for ran, _, _ in found.values())
+    if not count and not failed:
+        return record("test tools", False, f"no test's name holds '{test_filter}'")
+    return tests_done("test tools", count, failed, time.monotonic() - start, unit="files ")
+
+
+def tools_changed() -> bool:
+    """Whether what would be pushed, or lies in the working tree, touches what the tools' tests read."""
+    paths = ["tools", "crew.json", "docs/crew", "cmake"]
+    base = subprocess.run(["git", "merge-base", "HEAD", "origin/main"], cwd=ROOT, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, text=True).stdout.strip()
+    if not base:
+        return True
+    changed = subprocess.run(["git", "diff", "--name-only", base, "--", *paths], cwd=ROOT, stdout=subprocess.PIPE,
+                             text=True).stdout
+    new = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "--", *paths], cwd=ROOT,
+                         stdout=subprocess.PIPE, text=True).stdout
+    return bool(changed.strip() or new.strip())
 
 
 HLSL_SUFFIXES = {".hlsl", ".hlsli"}
@@ -218,11 +351,15 @@ def format_sources(check: bool) -> bool:
     clang_format = find_tool("clang-format", "clang-format-18", "clang-format-17")
     if not clang_format:
         return record("format", False, "clang-format not found")
-    files = [str(p) for p in source_files()]
-    if check:
-        ok = run_step("format --check", [clang_format, "--dry-run", "--Werror", *files], tail=40)
-    else:
-        ok = run_step("format", [clang_format, "-i", *files])
+    # The sources are named in a file: with all of them on it, a command line outgrows what Windows starts
+    # (in a checkout with a longer path than a few letters).
+    with scratch_folder() as folder:
+        listing = Path(folder) / "sources.txt"
+        listing.write_text("\n".join(str(p) for p in source_files()), encoding="utf-8")
+        if check:
+            ok = run_step("format --check", [clang_format, "--dry-run", "--Werror", f"--files={listing}"], tail=40)
+        else:
+            ok = run_step("format", [clang_format, "-i", f"--files={listing}"])
     return format_hlsl(check) and ok
 
 
@@ -253,7 +390,8 @@ def check_layers() -> bool:
         module, feature = module_of(path)
         if module not in LAYERS:
             continue
-        allowed = LAYERS[module]
+        # A feature's tests are part of air_tests, which links the built-in scenes.
+        allowed = LAYERS[module] | ({"scenes"} if feature and "tests" in path.relative_to(ROOT).parts else set())
         for number, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
             match = include_re.match(line)
             if not match:
@@ -271,8 +409,42 @@ def check_layers() -> bool:
     return record("layers", not violations, f"{len(violations)} violation(s)" if violations else "")
 
 
+def impact_tools():
+    if __package__:
+        from . import impact as tool
+    else:
+        import impact as tool
+    return tool
+
+
+def impact(files: list[str], top: int | None) -> bool:
+    ok, lines = (True, impact_tools().top(ROOT, top)) if top else impact_tools().report(ROOT, files)
+    print("\n".join(lines))
+    return ok
+
+
+def check_impact() -> bool:
+    """No header leads again to one it was taken apart from (tools/impact.py KEEP_APART)."""
+    found = impact_tools().joined_again(ROOT)
+    for problem in found:
+        print(problem)
+    return record("impact", not found, f"{len(found)} problem(s)" if found else "")
+
+
+def check_layout() -> bool:
+    """Every file where docs/repository-layout.md puts it (tools/layout.py)."""
+    if __package__:
+        from . import layout
+    else:
+        import layout
+    found = layout.problems(ROOT)
+    for problem in found:
+        print(problem)
+    return record("layout", not found, f"{len(found)} problem(s)" if found else "")
+
+
 def golden_update(preset: str) -> bool:
-    ok = test(preset, "Golden", env={"AIR_UPDATE_GOLDEN": "1"})
+    ok = test(preset, "Golden", env={"AIR_UPDATE_GOLDEN": "1"}, suite="engine")
     if ok and find_tool("git"):
         subprocess.run(["git", "--no-pager", "diff", "--stat", "--", "tests/golden"], cwd=ROOT)
     return ok
@@ -281,7 +453,7 @@ def golden_update(preset: str) -> bool:
 def run_aircli(preset: str, args: list[str]) -> bool:
     if not build(preset):
         return False
-    binary = exe(build_dir(preset) / "apps" / "aircli" / "aircli")
+    binary = exe(build_dir(preset) / "apps" / "aircli" / "aircli", CONFIGS[preset])
     log(f"aircli {' '.join(args)}")
     return subprocess.run([str(binary), *args], cwd=ROOT).returncode == 0
 
@@ -344,7 +516,8 @@ def compile_shaders(preset: str, name_filter: str | None) -> bool:
             finally:
                 sys.path.pop(0)
             manifest = {"compiler": manifest["compiler"], "python": manifest["python"],
-                        "cacheTool": manifest["cacheTool"], "shaders": entries}
+                        "cacheTool": manifest["cacheTool"], "shaders": entries,
+                        **{k: manifest[k] for k in ("cacheDir", "sourceRoot", "depsRoot") if k in manifest}}
         selected = []
         for shader in manifest["shaders"]:
             name = f"{shader['name']}/{Path(shader['output']).name}"
@@ -352,7 +525,7 @@ def compile_shaders(preset: str, name_filter: str | None) -> bool:
                 selected.append({**shader, "output": str(scratch / name)})
         if not selected:
             return record("shaders", False, "no matching shader")
-        # The scratch directory shares the content store but never publishes game outputs.
+        # The scratch directory shares the content store but never publishes application outputs.
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=scratch,
                                          suffix=".json", delete=False) as stream:
             json.dump({**manifest, "shaders": selected}, stream)
@@ -810,7 +983,7 @@ def dxdmp(dump: str | None, full: bool) -> bool:
     log(f"{tool} summary {path}")
     summary = [str(tool), "summary", str(path), "--output", "markdown", "--quiet"] + (["--full"] if full else [])
     ok = subprocess.run(summary, cwd=ROOT).returncode == 0
-    with tempfile.TemporaryDirectory() as blobs:
+    with scratch_folder() as blobs:
         subprocess.run([str(tool), "blobs", str(path), "--out-dir", blobs, "--quiet"], cwd=ROOT,
                        stdout=subprocess.DEVNULL)
         found = False
@@ -830,6 +1003,12 @@ def dxdmp(dump: str | None, full: bool) -> bool:
 def check(full: bool) -> bool:
     ok = format_sources(check=True)
     ok = check_layers() and ok
+    ok = check_layout() and ok
+    ok = check_impact() and ok
+    if full or tools_changed():
+        ok = test_tools() and ok
+    else:
+        log("test tools: skipped, nothing they cover differs from origin/main (test --suite tools runs them)")
     ok = test("debug", None) and ok
     if full:
         ok = tidy("debug", []) and ok
@@ -839,6 +1018,23 @@ def check(full: bool) -> bool:
 
 # ---------------------------------------------------------------------------------------------
 def main() -> int:
+    if sys.argv[1:2] == ["crew"]:  # the crew's own command line (docs/crew/README.md)
+        if __package__:
+            from .crew import cli
+        else:
+            from crew import cli
+        return cli.main(sys.argv[2:])
+    if sys.argv[1:2] == ["content"]:  # content made by rules, in batches (docs/content-harness.md)
+        if __package__:
+            from .content import harness as content
+        else:
+            from content import harness as content
+        return content.main(sys.argv[2:])
+    if __package__:
+        from .lighting import harness
+    else:
+        from lighting import harness
+
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--json", action="store_true", help="print a JSON summary of all steps at the end")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -848,19 +1044,27 @@ def main() -> int:
         return p
 
     with_preset(sub.add_parser("configure"))
-    with_preset(sub.add_parser("build"))
-    p = with_preset(sub.add_parser("test"))
-    p.add_argument("filter", nargs="?")
+    p = with_preset(sub.add_parser("build", help="build what changed (tools/building.py)"))
+    p.add_argument("targets", nargs="*", help="only these (air_tests, aircli, aireditor, ...): faster than everything")
+    p = sub.add_parser("impact", help="what a change makes the build compile again (tools/impact.py)")
+    p.add_argument("files", nargs="*", help="headers or sources; without any, what the working tree changed")
+    p.add_argument("--top", type=int, metavar="N", help="the N headers whose changes cost most")
+    p = with_preset(sub.add_parser("test", help="build and run tests, side by side"))
+    p.add_argument("filter", nargs="?", help="only tests whose name holds this")
+    p.add_argument("--suite", choices=[*SUITES, TOOL_TESTS], help="one suite, and build only what it needs")
+    p.add_argument("--jobs", type=int, help="test processes at once (each may hold a gigabyte)")
     p = with_preset(sub.add_parser("shaders", help="compile every shader from the build manifest"))
     p.add_argument("filter", nargs="?")
     p = with_preset(sub.add_parser("run", help="run aircli; pass its arguments after --"))
     p.add_argument("args", nargs=argparse.REMAINDER)
+    harness.configure(sub.add_parser("lighting", help="plan, render and measure a lighting study"))
     with_preset(sub.add_parser("golden-update"))
     p = sub.add_parser("format")
     p.add_argument("--check", action="store_true")
     p = with_preset(sub.add_parser("tidy"))
     p.add_argument("paths", nargs="*")
     sub.add_parser("layers")
+    sub.add_parser("layout", help="check that every file is where docs/repository-layout.md puts it")
     p = sub.add_parser("check")
     p.add_argument("--full", action="store_true", help="also run clang-tidy and the TSAN test run")
     p = sub.add_parser("new-feature")
@@ -884,11 +1088,19 @@ def main() -> int:
     if args.command == "configure":
         ok = configure(args.preset)
     elif args.command == "build":
-        ok = build(args.preset)
+        ok = build(args.preset, args.targets)
+    elif args.command == "impact":
+        ok = impact(args.files, args.top)
     elif args.command == "test":
-        ok = test(args.preset, args.filter)
+        ok = test(args.preset, args.filter, suite=args.suite, jobs=args.jobs)
     elif args.command == "shaders":
         ok = compile_shaders(args.preset, args.filter)
+    elif args.command == "lighting":
+        ok, detail = harness.run(args, find_aircli())
+        if args.plan and ok:
+            print(json.dumps(detail, indent=2))
+            return 0
+        record("lighting", ok, detail)
     elif args.command == "run":
         ok = run_aircli(args.preset, [a for a in args.args if a != "--"])
     elif args.command == "golden-update":
@@ -899,6 +1111,8 @@ def main() -> int:
         ok = tidy(args.preset, args.paths)
     elif args.command == "layers":
         ok = check_layers()
+    elif args.command == "layout":
+        ok = check_layout()
     elif args.command == "check":
         ok = check(args.full)
     elif args.command == "fetch-scenes":

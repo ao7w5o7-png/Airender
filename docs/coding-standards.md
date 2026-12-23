@@ -8,6 +8,7 @@ The standards are enforced by tools rather than memory: code conforms when
 | Formatting | clang-format 18 | `.clang-format` |
 | Naming, common bugs, concurrency, performance | clang-tidy 18 | `.clang-tidy` (bug patterns and naming are errors) |
 | Module layering | `tools/air.py layers` | `LAYERS` table in the script |
+| Where files belong | `tools/air.py layout` | `docs/repository-layout.md`; the tables of `tools/layout.py` |
 | Editors | EditorConfig | `.editorconfig` |
 | Behaviour | Unit tests + golden snapshots | `tests/`, `src/features/*/tests/`, `tests/golden/` |
 
@@ -24,6 +25,8 @@ The standards are enforced by tools rather than memory: code conforms when
 - Never hand-format around the tools: run `python3 tools/air.py format` and commit the result.
 
 ## 1. Modules and dependencies (low coupling)
+
+Which folder a file belongs in: [repository-layout.md](repository-layout.md).
 
 ```
 core  ←  rhi  ←  rdg  ←  renderer  ←  features/<name>      apps / tests may depend on anything
@@ -123,6 +126,16 @@ Additional rules:
   change is confirmed as intended, run `python3 tools/air.py golden-update` and review the
   `tests/golden/` diff in the PR.
 - Tests must not depend on timing, thread scheduling, or randomness other than fixed seeds.
+- `air_tests [NAME]` runs tests whose names contain the case-sensitive substring `NAME`.
+  Add `--suite PREFIX` to select names beginning with a case-sensitive prefix; repeat it to select
+  any of several prefixes. The substring and suite filters narrow each other.
+- `air_tests --list` prints one matching test name per line without running tests or printing a summary.
+  It accepts the same filters as a test run. No matches prints a diagnostic and exits 1 in either mode.
+- `--shard I/N` selects one of `N` shards, numbered from 1 (`1 <= I <= N <= 4294967295`).
+  A test belongs to shard `1 + (FNV-1a-32(name bytes) % N)`, independent of registration order,
+  platform, and other tests added to the registry. Shards are approximately equal in size and intersect
+  the other filters. For example, `air_tests --suite Core_ --shard 1/4` runs that part of the suite.
+  Invalid arguments exit 2; test runs retain their final `N tests, M failed` summary and exit 1 on failure.
 
 ## 8. Shaders
 
@@ -148,4 +161,4 @@ Additional rules:
 - Run `python3 tools/air.py check` before pushing (CI runs the same checks, plus TSAN and the
   Windows build).
 - One pull request does one thing; the first line of a commit message is an imperative English
-  summary of the change.
+  summary of the change. At most a few short points follow, and no trailers (co-authors, sessions, tasks).

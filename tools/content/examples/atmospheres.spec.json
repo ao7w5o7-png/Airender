@@ -1,0 +1,67 @@
+{
+  "schema": 1,
+  "about": "A day of atmospheres for one place: every three hours, in four kinds of weather.",
+  "kind": "environment",
+  "rulebook": "environment",
+  "builder": {
+    "run": [
+      "{py}",
+      "{content}/generators/atmosphere.py",
+      "{item}",
+      "{out}"
+    ],
+    "sources": [
+      "{content}/generators/atmosphere.py"
+    ]
+  },
+  "params": {
+    "latitude": 50.0
+  },
+  "generate": [
+    {
+      "id": "day_{weather}_{index:02d}",
+      "count": 16,
+      "seed": 600,
+      "params": {
+        "hour": [
+          0.0,
+          24.0
+        ],
+        "weather": {
+          "choice": [
+            "clear",
+            "haze",
+            "overcast",
+            "storm"
+          ]
+        }
+      }
+    }
+  ],
+  "items": [
+    {
+      "id": "noon_clear",
+      "seed": 41,
+      "params": {
+        "hour": 12.0,
+        "weather": "clear"
+      }
+    },
+    {
+      "id": "dusk_haze",
+      "seed": 42,
+      "params": {
+        "hour": 18.2,
+        "weather": "haze"
+      }
+    },
+    {
+      "id": "night_storm",
+      "seed": 43,
+      "params": {
+        "hour": 1.0,
+        "weather": "storm"
+      }
+    }
+  ]
+}

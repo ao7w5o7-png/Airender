@@ -1,0 +1,133 @@
+{
+ "items": {
+  "reed_sway": {
+   "class": "idle",
+   "findings": [],
+   "hash": "ae255cf3b4124f7d44e7bbfb3760ac39da88fcc1e0e22813c13468aa9bd324d4",
+   "measured": {
+    "bones": 5,
+    "channels": 4,
+    "duration": 3.0,
+    "fps": 30.0,
+    "loopError": 0.0,
+    "rootTravel": 0.0
+   },
+   "outputs": {
+    "reed_sway.glb": {
+     "bytes": 7748,
+     "sha256": "bb67d20adf275620bc1b886fba86c6a31e571e52df1e58c7801b11e9dde93b53"
+    }
+   },
+   "status": "ok"
+  },
+  "rope_sway_0": {
+   "class": "idle",
+   "findings": [],
+   "hash": "eb640f7e205d734066cc8f8fdf014018edc685c2471162844edcfc8df893b4e8",
+   "measured": {
+    "bones": 8,
+    "channels": 7,
+    "duration": 4.0,
+    "fps": 30.0,
+    "loopError": 0.0,
+    "rootTravel": 0.0
+   },
+   "outputs": {
+    "rope_sway_0.glb": {
+     "bytes": 16444,
+     "sha256": "65f9cc051b05f1cb98530f4902eb20f4e07192eec1f90f3d118c6235ecc53d81"
+    }
+   },
+   "status": "ok"
+  },
+  "rope_sway_1": {
+   "class": "idle",
+   "findings": [],
+   "hash": "298c0e0296bce0639c77ec8424ee07dae1a7a6d1dff9290f270e04d4aada330a",
+   "measured": {
+    "bones": 4,
+    "channels": 3,
+    "duration": 2.0,
+    "fps": 30.0,
+    "loopError": 0.0,
+    "rootTravel": 0.0
+   },
+   "outputs": {
+    "rope_sway_1.glb": {
+     "bytes": 4456,
+     "sha256": "9e227803c59cc64e249daa434178555a55ae60afd3331411605875563ece4db0"
+    }
+   },
+   "status": "ok"
+  },
+  "rope_sway_2": {
+   "class": "idle",
+   "findings": [],
+   "hash": "2f5df201bfbd328634bfc248042f49e4b6e0bc5e3bbabb6a11827a1c1c19aa94",
+   "measured": {
+    "bones": 5,
+    "channels": 4,
+    "duration": 4.0,
+    "fps": 30.0,
+    "loopError": 0.0,
+    "rootTravel": 0.0
+   },
+   "outputs": {
+    "rope_sway_2.glb": {
+     "bytes": 9796,
+     "sha256": "cdd38336b6c96c589a20405084b64be11e773d1094b105635a43f30d0dd70ed5"
+    }
+   },
+   "status": "ok"
+  },
+  "rope_sway_3": {
+   "class": "idle",
+   "findings": [],
+   "hash": "04d1061d1b92289ee8cf5ac72f947181612b62cdcc8f949fca7a1a8eeec7cb4e",
+   "measured": {
+    "bones": 7,
+    "channels": 6,
+    "duration": 2.0,
+    "fps": 30.0,
+    "loopError": 0.0,
+    "rootTravel": 0.0
+   },
+   "outputs": {
+    "rope_sway_3.glb": {
+     "bytes": 8300,
+     "sha256": "cd80a5faf18343c39641cfd9ad5b8aa8d20524e7f5d7f24856d6566ec2812f78"
+    }
+   },
+   "status": "ok"
+  },
+  "rope_sway_4": {
+   "class": "idle",
+   "findings": [],
+   "hash": "db234e3c82703b71de030da377c958d6f463ccff67641b91a8e2cebe8f2328da",
+   "measured": {
+    "bones": 6,
+    "channels": 5,
+    "duration": 2.0,
+    "fps": 30.0,
+    "loopError": 0.0,
+    "rootTravel": 0.0
+   },
+   "outputs": {
+    "rope_sway_4.glb": {
+     "bytes": 7032,
+     "sha256": "7fa8fa2bf5627c7010779f924eece7031c87ecfad51a0e4bbba867037a2dfd7b"
+    }
+   },
+   "status": "ok"
+  }
+ },
+ "kind": "animation",
+ "schema": 1,
+ "spec": "tools/content/examples/sway.spec.json",
+ "summary": {
+  "failed": 0,
+  "items": 6,
+  "ok": 6,
+  "warnings": 0
+ }
+}

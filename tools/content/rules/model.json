@@ -1,0 +1,145 @@
+{
+  "schema": 1,
+  "kind": "model",
+  "about": "What every model satisfies. A project extends this file ({\"extends\": \"model\"} in a rulebook of its own) to change classes and levels; an asset never carries an exception of its own.",
+  "conventions": "Binary glTF 2.0. Metres, Y up, the front faces +Z. One root node at the origin without rotation or scale.",
+  "naming": "^[a-z][a-z0-9]*(_[a-z0-9]+)*$",
+  "outputs": [
+    "*.glb"
+  ],
+  "rules": {
+    "M1": {
+      "level": "error",
+      "text": "The file is a binary glTF 2.0 that reads, with one scene whose single root node has the identity transform."
+    },
+    "M2": {
+      "level": "error",
+      "text": "Triangles are within the class's budget (maxTriangles)."
+    },
+    "M3": {
+      "level": "error",
+      "text": "The largest dimension is within the class's range in metres (sizeMetres)."
+    },
+    "M4": {
+      "level": "error",
+      "text": "The pivot is where the class puts it: `base` (the lowest point at height 0, centred over the origin) or `centre`."
+    },
+    "M5": {
+      "level": "error",
+      "text": "Every primitive has normals and texture coordinates, and tangents where its material has a normal map."
+    },
+    "M6": {
+      "level": "error",
+      "text": "Materials are within the class's count (maxMaterials), and each has a name that follows the naming rule."
+    },
+    "M7": {
+      "level": "error",
+      "text": "Embedded textures are powers of two and no larger than the class allows (maxTextureSize)."
+    },
+    "M8": {
+      "level": "error",
+      "text": "The file is named after its item; node and mesh names follow the naming rule."
+    },
+    "M9": {
+      "level": "warning",
+      "text": "No triangle has zero area."
+    },
+    "M10": {
+      "level": "error",
+      "text": "A class with levels of detail (lods) has them as `<item>_lod1.glb` ..., each with at most lodRatio of the triangles of the one before."
+    }
+  },
+  "classes": {
+    "default": {
+      "maxTriangles": 20000,
+      "sizeMetres": [
+        0.02,
+        100.0
+      ],
+      "pivot": "base",
+      "pivotTolerance": 0.02,
+      "maxMaterials": 4,
+      "maxTextureSize": 2048,
+      "lods": 0,
+      "lodRatio": 0.5
+    },
+    "prop": {
+      "maxTriangles": 8000,
+      "sizeMetres": [
+        0.05,
+        4.0
+      ],
+      "maxMaterials": 2
+    },
+    "prop.small": {
+      "maxTriangles": 1500,
+      "sizeMetres": [
+        0.05,
+        1.0
+      ],
+      "maxMaterials": 1,
+      "maxTextureSize": 1024
+    },
+    "prop.large": {
+      "maxTriangles": 12000,
+      "sizeMetres": [
+        1.0,
+        8.0
+      ]
+    },
+    "structure": {
+      "maxTriangles": 80000,
+      "sizeMetres": [
+        2.0,
+        200.0
+      ],
+      "maxMaterials": 8,
+      "maxTextureSize": 4096
+    },
+    "character": {
+      "maxTriangles": 60000,
+      "sizeMetres": [
+        0.3,
+        4.0
+      ],
+      "maxMaterials": 6,
+      "maxTextureSize": 4096
+    },
+    "vegetation": {
+      "maxTriangles": 40000,
+      "sizeMetres": [
+        0.1,
+        40.0
+      ],
+      "maxMaterials": 3
+    }
+  },
+  "capture": {
+    "about": "How an item is drawn for the review sheet, on the GPU: {aircli} the renderer, {shaders} its compiled shaders, {file} the model, {camera} a three-quarter view of its bounds, {image} where the picture goes. The exposure is metered, so that a dark and a bright model can both be judged.",
+    "gpu": true,
+    "run": [
+      "{aircli}",
+      "render",
+      "--backend",
+      "d3d12",
+      "--shaders",
+      "{shaders}",
+      "--scene",
+      "{file}",
+      "--sun",
+      "40,135",
+      "--camera",
+      "{camera}",
+      "--features",
+      "pathtracer,exposure,tonemap",
+      "--frames",
+      "64",
+      "--width",
+      "512",
+      "--height",
+      "512",
+      "--output",
+      "{image}"
+    ]
+  }
+}

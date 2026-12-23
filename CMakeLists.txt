@@ -5,6 +5,13 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+# A static library waits only for what makes a file it compiles, not for the libraries its programs will link.
+set(CMAKE_OPTIMIZE_DEPENDENCIES ON)
+
+# The engine's source folder. A project built on the engine may add this folder to its own build tree
+# (add_subdirectory): the helpers of cmake/*.cmake then run in that project's directories, where
+# PROJECT_SOURCE_DIR is its own. They name the engine's files by this.
+set(AIR_ENGINE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 
 # ---------------------------------------------------------------------------
 # Options
@@ -20,6 +27,9 @@ option(AIR_RHI_VULKAN "Build the Vulkan RHI backend (requires Vulkan SDK)" OFF)
 option(AIR_BUILD_TESTS "Build unit tests" ON)
 option(AIR_BUILD_APPS  "Build command line apps" ON)
 option(AIR_BUILD_EDITOR "Build the ImGui editor (UI library + tests everywhere, executable on Windows/D3D12)" ON)
+# The libraries the editor draws with (Dear ImGui, its Win32 and D3D12 backends, the WebView2 loader), for an
+# application with a window of its own that is built without the editor.
+option(AIR_WITH_UI "Build the UI libraries without the editor" OFF)
 option(AIR_WITH_DLSS "Build the DLSS feature (Windows, D3D12, NVIDIA DLSS SDK)" ${AIR_D3D12_DEFAULT})
 option(AIR_WITH_NRD "Build the NRD denoiser feature (D3D12, NVIDIA NRD built from source)" ${AIR_D3D12_DEFAULT})
 # Preview Agility SDK: DXR clustered geometry (docs/architecture.md §8.22). Off: the retail SDK, without it.
@@ -78,3 +88,11 @@ air_write_shader_manifest()
 
 message(STATUS "Airender: D3D12=${AIR_RHI_D3D12} Vulkan=${AIR_RHI_VULKAN} Editor=${AIR_BUILD_EDITOR} "
                "DLSS=${AIR_WITH_DLSS} Tests=${AIR_BUILD_TESTS}")
+
+# Built inside another project's tree, the helpers its targets call (air_use_engine_allocator,
+# air_target_d3d12_runtime) read variables of this directory: hand them up. The cache holds the others.
+if(NOT PROJECT_IS_TOP_LEVEL)
+    foreach(name AIR_ENGINE_DIR AIR_AGILITY_EXPORTS AIR_SHADER_OUTPUT_DIR)
+        set(${name} "${${name}}" PARENT_SCOPE)
+    endforeach()
+endif()

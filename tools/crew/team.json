@@ -1,0 +1,216 @@
+{
+  "schema": 1,
+  "about": "The crew's own configuration: who can be on the team and how each vendor's agent is started (docs/crew/README.md). Every agent reads the office's installed copy; change it through a task. What a repository allows each role is in that repository's crew.json.",
+  "taskBranch": "task/{id}",
+  "lease": {"taskMinutes": 240, "reviewMinutes": 150, "itemMinutes": 60},
+  "review": {
+    "required": 1,
+    "crossVendor": "prefer",
+    "highRiskRequired": 2,
+    "rounds": 2,
+    "dimensions": [
+      {"id": "logic", "title": "Logic",
+       "ask": "Does the change do what the brief asks, and is it right? Follow the changed paths with the cases the brief names and the ones it forgot: empty, zero, the largest, the first frame, the second thread, the error path. Code that works by accident is a finding."},
+      {"id": "tests", "title": "Tests",
+       "ask": "Would the tests fail without the change, and do they check the behaviour and not the way it is written? Run the one you doubt. What the brief asks for and no test or probe covers is a finding."},
+      {"id": "performance", "title": "Performance",
+       "ask": "What does it cost where it runs often? The probes' frame and pass times against the baseline; work that grows with the scene, allocations or locks on a frame's path, a wait on another queue. A flagged time needs its reason."},
+      {"id": "picture", "title": "Picture",
+       "ask": "Is what it shows right? Open the probes' pictures and the ones the report names; compare with the reference the brief or the repository's rules give for this subsystem. Look for what a mean hides: seams, leaks, trails, flicker."},
+      {"id": "memory", "title": "Memory",
+       "ask": "Video and process memory against the baseline; a leak at shutdown, growth from frame to frame, a pool or a history that never shrinks, a copy where a view would do."},
+      {"id": "stability", "title": "Stability",
+       "ask": "Can it crash the CPU or lose the GPU device? Lifetimes of what is captured and released, indices and sizes that come from data, a device without the feature, a missing or broken file, validation messages in the probes' logs."},
+      {"id": "contract", "title": "Contract",
+       "ask": "Public headers, file formats, command lines and reports that others build on change only where the brief says so, with their documents. Every rule of AGENTS.md holds; nothing reaches outside the task's paths unseen."}
+    ]
+  },
+  "loop": {
+    "maxSessions": 4,
+    "taskTokens": {"low": 10, "normal": 30, "high": 80},
+    "sessions": 12,
+    "hours": 8,
+    "tokens": 100,
+    "parallel": 2
+  },
+  "models": {
+    "about": "Which model works on what (models.py). A task's difficulty names a grade, the risk where nobody said it; the grade a model of each vendor and how hard it thinks (`answer`: a review of the answers to findings). `first`: whose account a new task goes to while it has room; `bulk`: whose, where a task reads much and is not hard. `reserve`: what of an account's window the crew leaves to the person. `ample`: an account runs low when less than this part of the week's own remainder is left of it. Names are what the vendors' command lines take: an alias (haiku, sonnet, opus) is the newest of its kind, a full name has to be raised by hand, and an old command line refuses the newest. gpt-6-luna is out on the person's word.",
+    "byRisk": {"low": "easy", "normal": "medium", "high": "hard"},
+    "grades": {"easy": "light", "medium": "middle", "hard": "strong"},
+    "effort": {"light": "high", "middle": "high", "strong": "xhigh", "answer": "medium"},
+    "vendors": {
+      "claude": {"light": "haiku", "middle": "sonnet", "strong": "opus"},
+      "codex": {"light": "gpt-6.1-terra", "middle": "gpt-6.2-sol", "strong": "gpt-6.3-astra"}
+    },
+    "first": "claude",
+    "bulk": "codex",
+    "reserve": 0.1,
+    "ample": 0.75,
+    "readMinutes": 10
+  },
+  "roles": {
+    "director": {
+      "prefix": "DIR",
+      "title": "Director",
+      "access": "write",
+      "build": "none",
+      "about": "plans, writes briefs, answers questions, relays the person's verdicts"
+    },
+    "engine": {
+      "prefix": "ENG",
+      "title": "Engine programming",
+      "access": "write",
+      "build": "source",
+      "about": "the engine's kernel: rendering, simulation, animation, audio, world, core, platform"
+    },
+    "tools": {
+      "prefix": "TOOL",
+      "title": "Tools, pipeline and build",
+      "access": "write",
+      "build": "source",
+      "about": "harnesses, content pipeline, build and CI, in any repository"
+    },
+    "gameplay": {
+      "prefix": "GAME",
+      "title": "Gameplay programming",
+      "access": "write",
+      "build": "source",
+      "about": "a game's own code, on the engine's interfaces"
+    },
+    "design": {
+      "prefix": "DES",
+      "title": "Game design",
+      "access": "write",
+      "build": "kit",
+      "about": "rules, systems, levels and tuning as data"
+    },
+    "art-model": {
+      "prefix": "MDL",
+      "title": "Models",
+      "access": "write",
+      "build": "kit",
+      "network": true,
+      "about": "meshes and their levels of detail"
+    },
+    "art-surface": {
+      "prefix": "SRF",
+      "title": "Textures and materials",
+      "access": "write",
+      "build": "kit",
+      "network": true,
+      "about": "texture sets and material definitions"
+    },
+    "art-lighting": {
+      "prefix": "LGT",
+      "title": "Lighting",
+      "access": "write",
+      "build": "kit",
+      "about": "looks, light rigs and exposure of scenes"
+    },
+    "art-animation": {
+      "prefix": "ANM",
+      "title": "Animation",
+      "access": "write",
+      "build": "kit",
+      "network": true,
+      "about": "rigs, clips and their graphs"
+    },
+    "art-environment": {
+      "prefix": "ENV",
+      "title": "Environment and atmosphere",
+      "access": "write",
+      "build": "kit",
+      "network": true,
+      "about": "terrain, vegetation, sky, weather, set dressing"
+    },
+    "audio": {
+      "prefix": "AUD",
+      "title": "Audio content",
+      "access": "write",
+      "build": "kit",
+      "network": true,
+      "about": "sounds, music and their mix"
+    },
+    "qa": {
+      "prefix": "QA",
+      "title": "Quality assurance",
+      "access": "write",
+      "build": "source",
+      "about": "tests, reproduction of bugs, soak and performance runs"
+    },
+    "review": {
+      "prefix": "REV",
+      "title": "Review",
+      "access": "read",
+      "build": "none",
+      "about": "judges deliveries; changes nothing"
+    },
+    "integrator": {
+      "prefix": "INT",
+      "title": "Integration",
+      "access": "write",
+      "build": "source",
+      "about": "merges, keeps integration branches green, publishes kits"
+    }
+  },
+  "vendors": {
+    "claude": {
+      "about": "Claude Code, headless. `auto` lets it work unattended behind its safety classifier. The context is summarized at 150,000 tokens and only the tools a crew session uses are loaded: every step reads both again. `judging`: the environment of a session that reviews. Claude Code gives each new session the memory that others of the project wrote, the author's among them: a reviewer gets none.",
+      "argv": [
+        "claude", "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "{access}",
+        "--autocompact", "150000", "--strict-mcp-config", "--tools",
+        "Bash,PowerShell,Read,Edit,Write,Glob,Grep,TaskStop,WebFetch,WebSearch", "--add-dir",
+        "{office}", "--add-dir", "{out}", "--add-dir", "{tmp}", "-n", "{agent}", "{options}"
+      ],
+      "stdin": true,
+      "model": ["--model", "{model}"],
+      "effort": ["--effort", "{effort}"],
+      "access": {"read": "auto", "write": "auto", "full": "bypassPermissions"},
+      "read": [
+        "claude", "-p", "--model", "{model}", "--effort", "{effort}", "--output-format", "stream-json", "--verbose",
+        "--permission-mode", "default", "--tools", "Read,Glob,Grep", "--strict-mcp-config", "--no-session-persistence"
+      ],
+      "judging": {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"},
+      "guard": "claude-hook",
+      "output": "claude-stream"
+    },
+    "codex": {
+      "about": "Codex CLI, `codex exec`. Its sandbox keeps writes inside the worktree and the folders added; .git stays read-only there, so the launcher commits its deliveries (`crew snapshot`). Its memories of earlier sessions stay off: a reviewer is not to know its author's.",
+      "argv": [
+        "codex", "exec", "-C", "{worktree}", "-s", "{access}", "--add-dir", "{office}", "--add-dir",
+        "{out}", "--add-dir", "{tmp}", "--add-dir", "{gpulock}", "--add-dir", "{cache}", "--json", "-o", "{last}",
+        "-c", "model_auto_compact_token_limit=150000", "-c", "features.memories=false", "{options}", "-"
+      ],
+      "stdin": true,
+      "model": ["-m", "{model}"],
+      "effort": ["-c", "model_reasoning_effort={effort}"],
+      "read": [
+        "codex", "exec", "-C", "{worktree}", "-s", "read-only", "--json", "-o", "{last}", "-m", "{model}",
+        "-c", "model_reasoning_effort={effort}", "-c", "features.memories=false", "-"
+      ],
+      "network": ["-c", "sandbox_workspace_write.network_access=true"],
+      "access": {"read": "workspace-write", "write": "workspace-write", "full": "danger-full-access"},
+      "output": "codex-jsonl"
+    },
+    "gemini": {
+      "about": "Gemini CLI, headless. The flags are those of its command-line reference (read 2026-12-19); it has not run on the machine this was written on, so try `crew launch AGENT --dry-run` and one small task first.",
+      "argv": [
+        "gemini", "-p", "{prompt}", "--output-format", "json", "--approval-mode", "{access}",
+        "--include-directories", "{office},{out},{tmp}", "--skip-trust", "{options}"
+      ],
+      "stdin": false,
+      "model": ["-m", "{model}"],
+      "access": {"read": "yolo", "write": "yolo", "full": "yolo"},
+      "output": "gemini-json"
+    },
+    "mock": {
+      "about": "A scripted stand-in that follows the protocol without a model: tests and dry runs.",
+      "argv": ["{py}", "{crewdir}/mock_agent.py", "--agent", "{agent}", "{options}"],
+      "stdin": false,
+      "access": {"read": "read", "write": "write", "full": "full"},
+      "output": "text"
+    }
+  },
+  "launch": {"timeoutMinutes": 120, "guardHook": true, "warmUp": true},
+  "housekeeping": {"everyHours": 24, "tmpHours": 24, "outDays": 14, "logDays": 30, "kits": 5, "idleDays": 30}
+}

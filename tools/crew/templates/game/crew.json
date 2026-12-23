@@ -1,0 +1,245 @@
+{
+  "name": "{{name}}",
+  "about": "{{title}}: a game built on the {{engine}} repository's kits. Design, content and game code live here; engine changes are tasks in the engine's repository.",
+  "integration": "crew/main",
+  "protected": [
+    "main",
+    "master"
+  ],
+  "shared": [
+    ".gitignore",
+    ".gitattributes",
+    "docs/crew/decisions/**"
+  ],
+  "uses": [
+    {
+      "repo": "{{engine}}",
+      "lock": "engine.lock.json"
+    }
+  ],
+  "domains": {
+    "director": [
+      "docs/**",
+      "AGENTS.md",
+      "README.md",
+      "crew.json"
+    ],
+    "design": [
+      "design/**",
+      "tests/plays/**",
+      "docs/design/**"
+    ],
+    "gameplay": [
+      "game/**",
+      "tests/**",
+      "CMakeLists.txt",
+      "cmake/**",
+      "docs/tech/**"
+    ],
+    "tools": [
+      "tools/**",
+      "content/rulebooks/**",
+      "content/generators/**",
+      "content/README.md",
+      "CMakeLists.txt",
+      "cmake/**",
+      "engine.lock.json",
+      "crew.json",
+      "AGENTS.md",
+      "CLAUDE.md",
+      "GEMINI.md",
+      ".clang-format",
+      "docs/tech/**"
+    ],
+    "art-model": [
+      "content/specs/models/**",
+      "content/generators/models/**"
+    ],
+    "art-surface": [
+      "content/specs/surfaces/**",
+      "content/generators/surfaces/**",
+      "content/materials/**"
+    ],
+    "art-lighting": [
+      "content/specs/lighting/**",
+      "content/lighting/**"
+    ],
+    "art-animation": [
+      "content/specs/animation/**",
+      "content/generators/animation/**"
+    ],
+    "art-environment": [
+      "content/specs/environment/**",
+      "content/generators/environment/**",
+      "content/world/**"
+    ],
+    "audio": [
+      "content/specs/audio/**",
+      "content/generators/audio/**"
+    ],
+    "qa": [
+      "tests/**",
+      "docs/qa/**"
+    ]
+  },
+  "kit": {
+    "apps": {
+      "game": "game"
+    },
+    "required": [
+      "game"
+    ],
+    "shaders": "shaders",
+    "source": []
+  },
+  "gates": {
+    "static": {
+      "maxFileBytes": 1048576,
+      "binary": [
+        "*.png",
+        "*.jpg",
+        "*.jpeg",
+        "*.glb",
+        "*.gltf.bin",
+        "*.ktx2",
+        "*.wav",
+        "*.ogg",
+        "*.exe",
+        "*.dll",
+        "*.pdb",
+        "*.zip",
+        "*.blend"
+      ],
+      "binaryAllowed": [],
+      "clangFormat": [
+        "game/**",
+        "tests/**"
+      ],
+      "checks": [
+        {
+          "name": "design data",
+          "when": [
+            "design/**"
+          ],
+          "run": [
+            "{py}",
+            "tools/check_design.py",
+            "design"
+          ],
+          "show": "^design"
+        },
+        {
+          "name": "content manifests",
+          "when": [
+            "content/**"
+          ],
+          "run": [
+            "{py}",
+            "{tools:{{engine}}}/air.py",
+            "content",
+            "check",
+            "--files-from",
+            "{filelist}"
+          ],
+          "show": "^FAIL"
+        }
+      ]
+    },
+    "affected": [
+      {
+        "name": "tuning and plays",
+        "paths": [
+          "design/rules.json",
+          "tests/plays/**"
+        ],
+        "targets": [
+          "game"
+        ],
+        "tests": [
+          [
+            "game",
+            "--play",
+            "design/rules.json",
+            "tests/plays"
+          ]
+        ]
+      },
+      {
+        "name": "game code",
+        "paths": [
+          "game/**",
+          "tests/**",
+          "CMakeLists.txt",
+          "cmake/**",
+          "engine.lock.json"
+        ],
+        "targets": [
+          "game",
+          "game_tests"
+        ],
+        "tests": [
+          [
+            "game_tests"
+          ],
+          [
+            "game",
+            "--play",
+            "design/rules.json",
+            "tests/plays"
+          ]
+        ]
+      },
+      {
+        "name": "project tools",
+        "paths": [
+          "tools/**"
+        ],
+        "python": [
+          "tools/tests"
+        ]
+      },
+      {
+        "name": "design",
+        "paths": [
+          "design/**"
+        ]
+      },
+      {
+        "name": "content",
+        "paths": [
+          "content/**"
+        ]
+      },
+      {
+        "name": "documents and settings",
+        "paths": [
+          "docs/**",
+          "*.md",
+          "crew.json",
+          ".gitignore",
+          ".gitattributes",
+          ".clang-format"
+        ]
+      }
+    ],
+    "integration": {
+      "config": "Release",
+      "targets": [
+        "game",
+        "game_tests"
+      ],
+      "tests": [
+        [
+          "game_tests"
+        ],
+        [
+          "game",
+          "--play",
+          "design/rules.json",
+          "tests/plays"
+        ]
+      ],
+      "smoke": []
+    }
+  }
+}

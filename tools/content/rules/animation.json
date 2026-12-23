@@ -1,0 +1,74 @@
+{
+  "schema": 1,
+  "kind": "animation",
+  "about": "What every animation clip satisfies. A project extends this file ({\"extends\": \"animation\"} in a rulebook of its own) to change classes and levels; an asset never carries an exception of its own.",
+  "conventions": "Binary glTF 2.0 with the skeleton and one animation per clip, named after its item. Keys at a fixed rate. A character faces +Z; its root stays at the origin unless the class allows root motion.",
+  "naming": "^[a-z][a-z0-9]*(_[a-z0-9]+)*$",
+  "outputs": [
+    "*.glb"
+  ],
+  "rules": {
+    "A1": {
+      "level": "error",
+      "text": "The file reads and holds exactly one animation, named after its item."
+    },
+    "A2": {
+      "level": "error",
+      "text": "The clip's duration is inside the class's range in seconds (duration)."
+    },
+    "A3": {
+      "level": "error",
+      "text": "Keys are evenly spaced at the class's rate (fps, within fpsTolerance)."
+    },
+    "A4": {
+      "level": "error",
+      "text": "A looping class's clip ends in the pose it starts in (every channel within loopTolerance)."
+    },
+    "A5": {
+      "level": "error",
+      "text": "The skeleton has no more bones than the class allows (maxBones)."
+    },
+    "A6": {
+      "level": "error",
+      "text": "The root does not travel unless the class allows root motion (rootMotion, within rootTolerance metres)."
+    }
+  },
+  "classes": {
+    "default": {
+      "duration": [
+        0.1,
+        30.0
+      ],
+      "fps": 30,
+      "fpsTolerance": 0.5,
+      "loop": false,
+      "loopTolerance": 0.001,
+      "maxBones": 150,
+      "rootMotion": false,
+      "rootTolerance": 0.01
+    },
+    "locomotion": {
+      "loop": true,
+      "duration": [
+        0.3,
+        3.0
+      ]
+    },
+    "idle": {
+      "loop": true,
+      "duration": [
+        1.0,
+        20.0
+      ]
+    },
+    "action": {
+      "duration": [
+        0.1,
+        6.0
+      ]
+    },
+    "traversal": {
+      "rootMotion": true
+    }
+  }
+}

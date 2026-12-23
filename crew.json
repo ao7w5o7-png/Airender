@@ -1,0 +1,1036 @@
+{
+  "schema": 1,
+  "name": "engine",
+  "about": "What the crew may do in this repository (docs/crew/README.md): the engine. It holds no game and no project content: a game built on it lives in a repository of its own and takes the engine as a published kit.",
+  "integration": "crew/main",
+  "protected": [
+    "main",
+    "master"
+  ],
+  "shared": [
+    "CMakeLists.txt",
+    "tests/CMakeLists.txt",
+    "src/features/CMakeLists.txt",
+    "apps/*/CMakeLists.txt",
+    "src/*/CMakeLists.txt",
+    "tools/air.py",
+    "docs/crew/decisions/**",
+    ".gitignore"
+  ],
+  "domains": {
+    "director": [
+      "docs/**",
+      "AGENTS.md",
+      "crew.json"
+    ],
+    "engine": [
+      "src/**",
+      "apps/aircli/**",
+      "apps/aireditor/**",
+      "tests/**",
+      "cmake/**",
+      "CMakeLists.txt",
+      "docs/**"
+    ],
+    "tools": [
+      "tools/**",
+      "cmake/**",
+      "CMakeLists.txt",
+      ".github/**",
+      "tests/**",
+      "docs/**",
+      "AGENTS.md",
+      "CLAUDE.md",
+      "GEMINI.md",
+      ".gemini/**",
+      ".claude/**",
+      ".codex/**",
+      "crew.json"
+    ],
+    "qa": [
+      "tests/**",
+      "tools/tests/**",
+      "docs/qa/**"
+    ],
+    "art-lighting": [
+      "tools/lighting/looks/**",
+      "tools/lighting/examples/**"
+    ],
+    "art-model": [
+      "tools/blender/**",
+      "tools/content/examples/**"
+    ],
+    "art-surface": [
+      "tools/blender/**",
+      "tools/content/examples/**"
+    ],
+    "art-animation": [
+      "tools/blender/**",
+      "tools/content/examples/**"
+    ],
+    "art-environment": [
+      "tools/blender/**",
+      "tools/content/examples/**"
+    ]
+  },
+  "uses": [],
+  "kit": {
+    "apps": {
+      "aircli": "apps/aircli",
+      "aireditor": "apps/aireditor"
+    },
+    "required": [
+      "aircli"
+    ],
+    "shaders": "shaders",
+    "source": [
+      "tools/air.py",
+      "tools/lighting",
+      "tools/content",
+      "tools/blender/airender",
+      "tools/blender/export.py"
+    ]
+  },
+  "gates": {
+    "static": {
+      "maxFileBytes": 1048576,
+      "binary": [
+        "*.png",
+        "*.jpg",
+        "*.jpeg",
+        "*.tga",
+        "*.exr",
+        "*.hdr",
+        "*.dds",
+        "*.ktx2",
+        "*.glb",
+        "*.gltf",
+        "*.fbx",
+        "*.obj",
+        "*.blend",
+        "*.wav",
+        "*.ogg",
+        "*.mp3",
+        "*.mp4",
+        "*.vdb",
+        "*.bin",
+        "*.zip",
+        "*.7z",
+        "*.pdf",
+        "*.pfm",
+        "*.ppm",
+        "*.dxil",
+        "*.spv",
+        "*.exe",
+        "*.dll",
+        "*.lib",
+        "*.pdb"
+      ],
+      "binaryAllowed": [
+        "tests/golden/**"
+      ],
+      "forbiddenWordHashes": [
+        "28c9483d0805aa42d0bfe2feab26d4fb95dd995b6412faecb40267182415d271",
+        "c629695bba3cbb3a0fb0eab3a7746c72836fecb938073f483627bb144ebbfeb6",
+        "9133cef75d0f779f2625ecb2d0a9b385e3ff78def57018f05e22b9b4e37eb0e4",
+        "1ddb9d47febe71a9addf98ba893defe24f5dbf28b1631d504795bb746af5d100",
+        "ec2df8b0c57f10737da172992e3991293b07509b9a19674cbfbdaa478c8c82d9",
+        "5f1e90e5bbf30fa0c0291e7d1e7bfd17a09ae64689ced1caae917d5fd428eabe",
+        "f74d960b83ec72686e1165c55ac93e4864c8a3e67bf8253128362acc67f5dda6",
+        "ba85051d97d6042db2bddf85a3a97e520406753942a0d87ba59c529202482fbc",
+        "f1fa3d620a6278465cc907aa6e93381e52f1165e5b225423a06a2d791b09a216",
+        "006b3a91c6cb72f11d885f243b879acfa3e18991bc2157d971be100858f85bb4",
+        "3d0516b6e8f798eebe02eed316f94d28934183ed85a4ace632e1f734b2ed79a7",
+        "2c201fc5a7bf751155012e45a0b99fffe1b32a852107f64d2c6c1dbd7a0fb5c6",
+        "0247ea5c4be35125957b7bd711a7c2149361fb25e6b3f5d399c5b81b83edd88d"
+      ],
+      "forbiddenWhy": "other game engines are not named anywhere in the repository (AGENTS.md)",
+      "clangFormat": [
+        "src/**",
+        "apps/**",
+        "tests/**"
+      ],
+      "hlslBraces": [
+        "src/**/*.hlsl",
+        "src/**/*.hlsli"
+      ],
+      "checks": [
+        {
+          "name": "layers",
+          "when": [
+            "src/**/*.h",
+            "src/**/*.hpp",
+            "src/**/*.cpp"
+          ],
+          "run": [
+            "{py}",
+            "tools/air.py",
+            "layers"
+          ],
+          "show": "must not include"
+        },
+        {
+          "name": "layout",
+          "when": [
+            "**"
+          ],
+          "run": [
+            "{py}",
+            "tools/air.py",
+            "layout"
+          ],
+          "show": "^(?!\\[air\\])."
+        }
+      ]
+    },
+    "affected": [
+      {
+        "name": "a test itself",
+        "paths": [
+          "tools/tests/test_*.py"
+        ],
+        "python": [
+          "{file}"
+        ]
+      },
+      {
+        "name": "crew tools",
+        "paths": [
+          "tools/crew/**",
+          "tools/tests/crewtest.py"
+        ],
+        "python": [
+          "tools/tests/test_crew_*.py"
+        ]
+      },
+      {
+        "name": "content examples",
+        "paths": [
+          "tools/content/examples/**"
+        ],
+        "python": [
+          "tools/tests/test_content*.py"
+        ]
+      },
+      {
+        "name": "content tools",
+        "paths": [
+          "tools/content/**"
+        ],
+        "python": [
+          "tools/tests/test_content*.py",
+          "tools/tests/test_crew_build.py"
+        ]
+      },
+      {
+        "name": "shader tools",
+        "paths": [
+          "tools/shader_*.py",
+          "tools/prepare_shaders.py"
+        ],
+        "python": [
+          "tools/tests/test_shader_*.py",
+          "tools/tests/test_prepare_*.py",
+          "tools/tests/test_crew_sandbox.py"
+        ]
+      },
+      {
+        "name": "shadow tools",
+        "paths": [
+          "tools/shadows/**"
+        ],
+        "python": [
+          "tools/tests/test_*shadow*.py"
+        ]
+      },
+      {
+        "name": "lighting tools",
+        "paths": [
+          "tools/lighting/**"
+        ],
+        "python": [
+          "tools/tests/test_lighting*.py"
+        ]
+      },
+      {
+        "name": "cloud tools",
+        "paths": [
+          "tools/clouds/**"
+        ],
+        "python": [
+          "tools/tests/test_cloud*.py"
+        ]
+      },
+      {
+        "name": "Blender tools",
+        "paths": [
+          "tools/blender/**"
+        ],
+        "python": [
+          "tools/tests/test_blender*.py"
+        ]
+      },
+      {
+        "name": "the command line of every tool",
+        "paths": [
+          "tools/air.py"
+        ],
+        "python": [
+          "tools/tests"
+        ]
+      },
+      {
+        "name": "other tools: every test but the crew's own",
+        "paths": [
+          "tools/**"
+        ],
+        "python": [
+          "tools/tests/test_[!c]*.py",
+          "tools/tests/test_c[!r]*.py"
+        ]
+      },
+      {
+        "name": "documents",
+        "paths": [
+          "docs/**",
+          "*.md",
+          "crew.json",
+          ".github/**",
+          ".gemini/**",
+          ".claude/**",
+          ".codex/**"
+        ]
+      },
+      {
+        "name": "shaders",
+        "paths": [
+          "src/**/*.hlsl",
+          "src/**/*.hlsli"
+        ],
+        "targets": [
+          "aircli",
+          "air_tests"
+        ],
+        "tests": [
+          [
+            "air_tests"
+          ]
+        ]
+      },
+      {
+        "name": "physics",
+        "paths": [
+          "src/physics/**",
+          "tests/physics/**"
+        ],
+        "targets": [
+          "air_physics_tests"
+        ],
+        "tests": [
+          [
+            "air_physics_tests"
+          ]
+        ]
+      },
+      {
+        "name": "audio",
+        "paths": [
+          "src/audio/**",
+          "tests/audio/**"
+        ],
+        "targets": [
+          "air_audio_tests"
+        ],
+        "tests": [
+          [
+            "air_audio_tests"
+          ]
+        ]
+      },
+      {
+        "name": "engine and apps",
+        "paths": [
+          "src/**",
+          "apps/**",
+          "tests/**",
+          "cmake/**",
+          "CMakeLists.txt"
+        ],
+        "targets": [
+          "air_tests",
+          "aircli"
+        ],
+        "tests": [
+          [
+            "air_tests"
+          ]
+        ]
+      }
+    ],
+    "integration": {
+      "config": "Release",
+      "targets": [
+        "aircli",
+        "air_tests",
+        "air_physics_tests",
+        "air_audio_tests"
+      ],
+      "optionalTargets": [
+        "aireditor"
+      ],
+      "tests": [
+        [
+          "air_tests"
+        ],
+        [
+          "air_physics_tests"
+        ],
+        [
+          "air_audio_tests"
+        ]
+      ],
+      "optionalTests": [],
+      "smoke": [
+        [
+          "{aircli}",
+          "render",
+          "--features",
+          "pathtracer,example",
+          "--frames",
+          "2",
+          "--report",
+          "{out}/smoke.json"
+        ]
+      ]
+    },
+    "probes": [
+      {
+        "name": "cornell",
+        "about": "the path tracer accumulating in the Cornell box: the reference path, the same picture to the bit from run to run",
+        "when": [
+          "src/core/**",
+          "src/rhi/**",
+          "src/rdg/**",
+          "src/renderer/**",
+          "src/scenes/**",
+          "src/features/**",
+          "apps/aircli/**",
+          "cmake/**",
+          "CMakeLists.txt"
+        ],
+        "needs": [
+          "aircli"
+        ],
+        "gpu": true,
+        "repeat": 2,
+        "timeout": 900,
+        "run": [
+          "{aircli}",
+          "render",
+          "--backend",
+          "d3d12",
+          "--shaders",
+          "{shaders}",
+          "--scene",
+          "cornell_box",
+          "--features",
+          "pathtracer,tonemap",
+          "--frames",
+          "64",
+          "--profile",
+          "--report",
+          "{probe}/report.json",
+          "--output",
+          "{probe}/frame.pfm"
+        ],
+        "report": "{probe}/report.json",
+        "crashes": "out/crashes",
+        "sound": [
+          {
+            "path": "passed",
+            "is": true
+          },
+          {
+            "path": "errors",
+            "empty": true
+          },
+          {
+            "path": "frames.*.validationErrors",
+            "empty": true
+          },
+          {
+            "path": "memoryAfterShutdown.*.usedBytes",
+            "empty": true
+          }
+        ],
+        "measure": [
+          {
+            "name": "gpu frame",
+            "dimension": "performance",
+            "path": "frames.*.gpu.frameMs",
+            "last": 32,
+            "reduce": "median",
+            "unit": "ms",
+            "worse": "higher",
+            "warn": 0.06,
+            "noise": 0.2,
+            "fail": 0.3
+          },
+          {
+            "name": "PathTracer.Trace",
+            "dimension": "performance",
+            "path": "frames.*.gpu.scopes[name=PathTracer.Trace].ms",
+            "last": 32,
+            "reduce": "median",
+            "unit": "ms",
+            "worse": "higher",
+            "warn": 0.06,
+            "noise": 0.2
+          },
+          {
+            "name": "cpu work",
+            "dimension": "performance",
+            "path": "frames.*.cpuMs",
+            "minus": "frames.*.cpuWaitMs",
+            "last": 32,
+            "reduce": "median",
+            "unit": "ms",
+            "worse": "higher",
+            "warn": 0.6,
+            "noise": 0.5
+          },
+          {
+            "name": "allocations a frame",
+            "dimension": "memory",
+            "path": "frames.*.cpuMemory.allocations",
+            "last": 32,
+            "reduce": "median",
+            "worse": "higher",
+            "warn": 0.1,
+            "noise": 4
+          },
+          {
+            "name": "video memory",
+            "dimension": "memory",
+            "path": "frames.*.videoMemory.usageBytes",
+            "reduce": "max",
+            "unit": "MiB",
+            "scale": 9.5367431640625e-07,
+            "worse": "higher",
+            "warn": 0.03,
+            "noise": 2
+          },
+          {
+            "name": "cpu memory",
+            "dimension": "memory",
+            "path": "frames.*.cpuMemory.liveBytes",
+            "reduce": "last",
+            "unit": "MiB",
+            "scale": 9.5367431640625e-07,
+            "worse": "higher",
+            "warn": 0.08,
+            "noise": 2
+          },
+          {
+            "name": "cpu memory growth",
+            "dimension": "memory",
+            "path": "frames.*.cpuMemory.liveBytes",
+            "last": 32,
+            "reduce": "growth",
+            "unit": "KiB",
+            "scale": 0.0009765625,
+            "worse": "higher",
+            "warn": 0.1,
+            "noise": 16
+          },
+          {
+            "name": "video memory growth",
+            "dimension": "memory",
+            "path": "frames.*.videoMemory.usageBytes",
+            "last": 32,
+            "reduce": "growth",
+            "unit": "MiB",
+            "scale": 9.5367431640625e-07,
+            "worse": "higher",
+            "warn": 0.1,
+            "noise": 1,
+            "max": 64
+          }
+        ],
+        "images": [
+          {
+            "name": "frame",
+            "file": "{probe}/frame.pfm",
+            "compare": [
+              "{aircli}",
+              "compare",
+              "{baseline}",
+              "{file}"
+            ],
+            "value": "rmse",
+            "warn": 1e-07,
+            "view": "display"
+          }
+        ]
+      },
+      {
+        "name": "realtime",
+        "about": "the hybrid real-time frame through nrd, taa, exposure and tonemap on the textured test scene: its picture differs by an rmse of about 0.001 from run to run",
+        "when": [
+          "src/core/**",
+          "src/rhi/**",
+          "src/rdg/**",
+          "src/renderer/**",
+          "src/scenes/**",
+          "src/features/**",
+          "apps/aircli/**",
+          "cmake/**",
+          "CMakeLists.txt"
+        ],
+        "needs": [
+          "aircli"
+        ],
+        "gpu": true,
+        "repeat": 2,
+        "timeout": 900,
+        "run": [
+          "{aircli}",
+          "render",
+          "--backend",
+          "d3d12",
+          "--shaders",
+          "{shaders}",
+          "--scene",
+          "textured",
+          "--features",
+          "pathtracer,nrd,taa,exposure,tonemap",
+          "--set",
+          "pathtracer.accumulate=0",
+          "--set",
+          "pathtracer.spp=1",
+          "--set",
+          "pathtracer.hybrid=1",
+          "--frames",
+          "96",
+          "--profile",
+          "--report",
+          "{probe}/report.json",
+          "--output",
+          "{probe}/frame.pfm"
+        ],
+        "report": "{probe}/report.json",
+        "crashes": "out/crashes",
+        "sound": [
+          {
+            "path": "passed",
+            "is": true
+          },
+          {
+            "path": "errors",
+            "empty": true
+          },
+          {
+            "path": "frames.*.validationErrors",
+            "empty": true
+          },
+          {
+            "path": "memoryAfterShutdown.*.usedBytes",
+            "empty": true
+          }
+        ],
+        "measure": [
+          {
+            "name": "gpu frame",
+            "dimension": "performance",
+            "path": "frames.*.gpu.frameMs",
+            "last": 32,
+            "reduce": "median",
+            "unit": "ms",
+            "worse": "higher",
+            "warn": 0.04,
+            "noise": 0.15,
+            "fail": 0.3
+          },
+          {
+            "name": "NRD.Denoise",
+            "dimension": "performance",
+            "path": "frames.*.gpu.scopes[name=NRD.Denoise].ms",
+            "last": 32,
+            "reduce": "median",
+            "unit": "ms",
+            "worse": "higher",
+            "warn": 0.15,
+            "noise": 0.1
+          },
+          {
+            "name": "PathTracer.HybridSurfaces",
+            "dimension": "performance",
+            "path": "frames.*.gpu.scopes[name=PathTracer.HybridSurfaces].ms",
+            "last": 32,
+            "reduce": "median",
+            "unit": "ms",
+            "worse": "higher",
+            "warn": 0.1,
+            "noise": 0.05
+          },
+          {
+            "name": "PathTracer.Indirect.Reflect",
+            "dimension": "performance",
+            "path": "frames.*.gpu.scopes[name=PathTracer.Indirect.Reflect].ms",
+            "last": 32,
+            "reduce": "median",
+            "unit": "ms",
+            "worse": "higher",
+            "warn": 0.1,
+            "noise": 0.05
+          },
+          {
+            "name": "cpu work",
+            "dimension": "performance",
+            "path": "frames.*.cpuMs",
+            "minus": "frames.*.cpuWaitMs",
+            "last": 32,
+            "reduce": "median",
+            "unit": "ms",
+            "worse": "higher",
+            "warn": 0.6,
+            "noise": 0.8
+          },
+          {
+            "name": "allocations a frame",
+            "dimension": "memory",
+            "path": "frames.*.cpuMemory.allocations",
+            "last": 32,
+            "reduce": "median",
+            "worse": "higher",
+            "warn": 0.1,
+            "noise": 4
+          },
+          {
+            "name": "video memory",
+            "dimension": "memory",
+            "path": "frames.*.videoMemory.usageBytes",
+            "reduce": "max",
+            "unit": "MiB",
+            "scale": 9.5367431640625e-07,
+            "worse": "higher",
+            "warn": 0.03,
+            "noise": 2
+          },
+          {
+            "name": "cpu memory",
+            "dimension": "memory",
+            "path": "frames.*.cpuMemory.liveBytes",
+            "reduce": "last",
+            "unit": "MiB",
+            "scale": 9.5367431640625e-07,
+            "worse": "higher",
+            "warn": 0.08,
+            "noise": 2
+          },
+          {
+            "name": "cpu memory growth",
+            "dimension": "memory",
+            "path": "frames.*.cpuMemory.liveBytes",
+            "last": 32,
+            "reduce": "growth",
+            "unit": "KiB",
+            "scale": 0.0009765625,
+            "worse": "higher",
+            "warn": 0.1,
+            "noise": 16
+          },
+          {
+            "name": "video memory growth",
+            "dimension": "memory",
+            "path": "frames.*.videoMemory.usageBytes",
+            "last": 32,
+            "reduce": "growth",
+            "unit": "MiB",
+            "scale": 9.5367431640625e-07,
+            "worse": "higher",
+            "warn": 0.1,
+            "noise": 1,
+            "max": 64
+          }
+        ],
+        "images": [
+          {
+            "name": "frame",
+            "file": "{probe}/frame.pfm",
+            "compare": [
+              "{aircli}",
+              "compare",
+              "{baseline}",
+              "{file}"
+            ],
+            "value": "rmse",
+            "warn": 0.004,
+            "view": "display"
+          }
+        ]
+      },
+      {
+        "name": "sea",
+        "about": "the open sea in real time: the waves' transforms, the clustered surface, the water's paths; the same picture to the bit from run to run",
+        "when": [
+          "src/core/**",
+          "src/rhi/**",
+          "src/rdg/**",
+          "src/renderer/**",
+          "src/scenes/**",
+          "src/features/**",
+          "apps/aircli/**",
+          "cmake/**",
+          "CMakeLists.txt"
+        ],
+        "needs": [
+          "aircli"
+        ],
+        "gpu": true,
+        "repeat": 2,
+        "timeout": 900,
+        "run": [
+          "{aircli}",
+          "render",
+          "--backend",
+          "d3d12",
+          "--shaders",
+          "{shaders}",
+          "--scene",
+          "ocean",
+          "--features",
+          "pathtracer,nrd,taa,exposure,tonemap",
+          "--set",
+          "pathtracer.accumulate=0",
+          "--set",
+          "pathtracer.spp=1",
+          "--frames",
+          "64",
+          "--profile",
+          "--report",
+          "{probe}/report.json",
+          "--output",
+          "{probe}/frame.pfm"
+        ],
+        "report": "{probe}/report.json",
+        "crashes": "out/crashes",
+        "sound": [
+          {
+            "path": "passed",
+            "is": true
+          },
+          {
+            "path": "errors",
+            "empty": true
+          },
+          {
+            "path": "frames.*.validationErrors",
+            "empty": true
+          },
+          {
+            "path": "memoryAfterShutdown.*.usedBytes",
+            "empty": true
+          }
+        ],
+        "measure": [
+          {
+            "name": "gpu frame",
+            "dimension": "performance",
+            "path": "frames.*.gpu.frameMs",
+            "last": 32,
+            "reduce": "median",
+            "unit": "ms",
+            "worse": "higher",
+            "warn": 0.04,
+            "noise": 0.2,
+            "fail": 0.3
+          },
+          {
+            "name": "PathTracer.Trace",
+            "dimension": "performance",
+            "path": "frames.*.gpu.scopes[name=PathTracer.Trace].ms",
+            "last": 32,
+            "reduce": "median",
+            "unit": "ms",
+            "worse": "higher",
+            "warn": 0.05,
+            "noise": 0.2
+          },
+          {
+            "name": "PathTracer.WaterBranch",
+            "dimension": "performance",
+            "path": "frames.*.gpu.scopes[name=PathTracer.WaterBranch].ms",
+            "last": 32,
+            "reduce": "median",
+            "unit": "ms",
+            "worse": "higher",
+            "warn": 0.1,
+            "noise": 0.08
+          },
+          {
+            "name": "Ocean.Blas",
+            "dimension": "performance",
+            "path": "frames.*.gpu.scopes[name=Ocean.Blas].ms",
+            "last": 32,
+            "reduce": "median",
+            "unit": "ms",
+            "worse": "higher",
+            "warn": 0.2,
+            "noise": 0.05
+          },
+          {
+            "name": "cpu work",
+            "dimension": "performance",
+            "path": "frames.*.cpuMs",
+            "minus": "frames.*.cpuWaitMs",
+            "last": 32,
+            "reduce": "median",
+            "unit": "ms",
+            "worse": "higher",
+            "warn": 0.6,
+            "noise": 2.0
+          },
+          {
+            "name": "allocations a frame",
+            "dimension": "memory",
+            "path": "frames.*.cpuMemory.allocations",
+            "last": 32,
+            "reduce": "median",
+            "worse": "higher",
+            "warn": 0.1,
+            "noise": 4
+          },
+          {
+            "name": "video memory",
+            "dimension": "memory",
+            "path": "frames.*.videoMemory.usageBytes",
+            "reduce": "max",
+            "unit": "MiB",
+            "scale": 9.5367431640625e-07,
+            "worse": "higher",
+            "warn": 0.03,
+            "noise": 2
+          },
+          {
+            "name": "cpu memory",
+            "dimension": "memory",
+            "path": "frames.*.cpuMemory.liveBytes",
+            "reduce": "last",
+            "unit": "MiB",
+            "scale": 9.5367431640625e-07,
+            "worse": "higher",
+            "warn": 0.08,
+            "noise": 2
+          },
+          {
+            "name": "cpu memory growth",
+            "dimension": "memory",
+            "path": "frames.*.cpuMemory.liveBytes",
+            "last": 32,
+            "reduce": "growth",
+            "unit": "KiB",
+            "scale": 0.0009765625,
+            "worse": "higher",
+            "warn": 0.1,
+            "noise": 16
+          },
+          {
+            "name": "video memory growth",
+            "dimension": "memory",
+            "path": "frames.*.videoMemory.usageBytes",
+            "last": 32,
+            "reduce": "growth",
+            "unit": "MiB",
+            "scale": 9.5367431640625e-07,
+            "worse": "higher",
+            "warn": 0.1,
+            "noise": 1,
+            "max": 64
+          }
+        ],
+        "images": [
+          {
+            "name": "frame",
+            "file": "{probe}/frame.pfm",
+            "compare": [
+              "{aircli}",
+              "compare",
+              "{baseline}",
+              "{file}"
+            ],
+            "value": "rmse",
+            "warn": 1e-07,
+            "view": "display"
+          }
+        ]
+      },
+      {
+        "name": "validation",
+        "about": "eight hybrid real-time frames under the GPU's own validation, with full crash dumps: seconds once the driver has cached its checked shaders, minutes before, so for high-risk tasks and on demand",
+        "risk": "high",
+        "when": [
+          "src/core/**",
+          "src/rhi/**",
+          "src/rdg/**",
+          "src/renderer/**",
+          "src/scenes/**",
+          "src/features/**",
+          "apps/aircli/**",
+          "cmake/**",
+          "CMakeLists.txt"
+        ],
+        "needs": [
+          "aircli"
+        ],
+        "gpu": true,
+        "timeout": 1800,
+        "run": [
+          "{aircli}",
+          "render",
+          "--backend",
+          "d3d12",
+          "--shaders",
+          "{shaders}",
+          "--scene",
+          "cornell_box",
+          "--features",
+          "pathtracer,nrd,taa,exposure,tonemap",
+          "--set",
+          "pathtracer.accumulate=0",
+          "--set",
+          "pathtracer.spp=1",
+          "--set",
+          "pathtracer.hybrid=1",
+          "--frames",
+          "8",
+          "--gpu-validation",
+          "--crash-dumps",
+          "full",
+          "--report",
+          "{probe}/report.json"
+        ],
+        "report": "{probe}/report.json",
+        "crashes": "out/crashes",
+        "sound": [
+          {
+            "path": "passed",
+            "is": true
+          },
+          {
+            "path": "errors",
+            "empty": true
+          },
+          {
+            "path": "frames.*.validationErrors",
+            "empty": true
+          },
+          {
+            "path": "memoryAfterShutdown.*.usedBytes",
+            "empty": true
+          }
+        ]
+      }
+    ]
+  }
+}

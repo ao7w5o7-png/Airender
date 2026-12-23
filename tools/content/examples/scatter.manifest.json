@@ -1,0 +1,89 @@
+{
+ "items": {
+  "meadow_cell_00": {
+   "class": "scatter.rocks",
+   "findings": [],
+   "hash": "d2a87fe29326b190e1b370cca328879740bf935c257eb6451ea067459dfff9f2",
+   "measured": {
+    "placement": {
+     "instances": 179,
+     "models": 4,
+     "tooClose": 0
+    }
+   },
+   "outputs": {
+    "meadow_cell_00.placement.json": {
+     "bytes": 22791,
+     "sha256": "272e767f0f4ddef613b94c7029e848bdb87ec98afdd389171345a790ac63dfac"
+    }
+   },
+   "status": "ok"
+  },
+  "meadow_cell_01": {
+   "class": "scatter.rocks",
+   "findings": [],
+   "hash": "a3bac27db4c36da322d9c8d94479fbb174309a44b267d3f86cd554555f231f99",
+   "measured": {
+    "placement": {
+     "instances": 249,
+     "models": 4,
+     "tooClose": 0
+    }
+   },
+   "outputs": {
+    "meadow_cell_01.placement.json": {
+     "bytes": 31695,
+     "sha256": "10aa17ecd7a8534d6009a430b4a7f1f73c26bb7e7704afb9261060fe3aeefcf9"
+    }
+   },
+   "status": "ok"
+  },
+  "meadow_cell_02": {
+   "class": "scatter.rocks",
+   "findings": [],
+   "hash": "b44381d6b9ba7704161b5777d2d979769ecc0a598917af5e0b3531e7a06d4320",
+   "measured": {
+    "placement": {
+     "instances": 358,
+     "models": 4,
+     "tooClose": 0
+    }
+   },
+   "outputs": {
+    "meadow_cell_02.placement.json": {
+     "bytes": 45526,
+     "sha256": "1753ee709b662b61e2728ae27ec40c965ddc327bb404fcc81135ab77bed0aeeb"
+    }
+   },
+   "status": "ok"
+  },
+  "meadow_cell_03": {
+   "class": "scatter.rocks",
+   "findings": [],
+   "hash": "40fc96db7267aa58fc4629afb99e05bcfaab3392fcbe93a077c9ae8f3f2f6a10",
+   "measured": {
+    "placement": {
+     "instances": 343,
+     "models": 4,
+     "tooClose": 0
+    }
+   },
+   "outputs": {
+    "meadow_cell_03.placement.json": {
+     "bytes": 43657,
+     "sha256": "49d850dd038ad168dc89db284be7922eb5e2236b8cff6a38c8f968bfb7f5d015"
+    }
+   },
+   "status": "ok"
+  }
+ },
+ "kind": "environment",
+ "schema": 1,
+ "spec": "tools/content/examples/scatter.spec.json",
+ "summary": {
+  "failed": 0,
+  "items": 4,
+  "ok": 4,
+  "warnings": 0
+ }
+}

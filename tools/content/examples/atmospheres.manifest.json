@@ -1,0 +1,431 @@
+{
+ "items": {
+  "day_clear_01": {
+   "class": "default",
+   "findings": [],
+   "hash": "fa7bba165ca6acbfa51e92f55b1ddeb5e06ce176ca83d53026cb05d7c46bf34b",
+   "measured": {
+    "atmosphere": {
+     "cloudCoverage": 0.142,
+     "ev100": 13.36,
+     "fogDensity": 0.00039,
+     "period": "day",
+     "sunElevation": 10.27,
+     "wind": 4.41
+    }
+   },
+   "outputs": {
+    "day_clear_01.atmosphere.json": {
+     "bytes": 197,
+     "sha256": "bb816fd877ee6c8482d0aa8da8215ee3ec7151c44593eabb6bafae75fdf55438"
+    }
+   },
+   "status": "ok"
+  },
+  "day_clear_02": {
+   "class": "default",
+   "findings": [],
+   "hash": "29780e071713e303835364d7979818251c4687c4e461245390bd25d2aea54640",
+   "measured": {
+    "atmosphere": {
+     "cloudCoverage": 0.084,
+     "ev100": 0.0,
+     "fogDensity": 0.0008,
+     "period": "night",
+     "sunElevation": -34.41,
+     "wind": 4.41
+    }
+   },
+   "outputs": {
+    "day_clear_02.atmosphere.json": {
+     "bytes": 195,
+     "sha256": "ff83890810fbdaca321d9864c5be48c11110a629020b78c66f33edb62c28f5a7"
+    }
+   },
+   "status": "ok"
+  },
+  "day_clear_11": {
+   "class": "default",
+   "findings": [],
+   "hash": "fb8bcc467c1d0bf8f8320a4a41815d346e7c15b2cd5d42ff1645911aeb9d8884",
+   "measured": {
+    "atmosphere": {
+     "cloudCoverage": 0.242,
+     "ev100": 7.31,
+     "fogDensity": 0.00109,
+     "period": "twilight",
+     "sunElevation": 0.62,
+     "wind": 3.77
+    }
+   },
+   "outputs": {
+    "day_clear_11.atmosphere.json": {
+     "bytes": 199,
+     "sha256": "6a402d2e8fcd84fecf370bf642a627b4b205f77dfd5a02abf9b22638f51c65e3"
+    }
+   },
+   "status": "ok"
+  },
+  "day_clear_12": {
+   "class": "default",
+   "findings": [],
+   "hash": "b8ac32e6e769568c3207769081879bc7226ca2d216a749db195225d99ed9a800",
+   "measured": {
+    "atmosphere": {
+     "cloudCoverage": 0.056,
+     "ev100": 14.17,
+     "fogDensity": 0.00165,
+     "period": "day",
+     "sunElevation": 35.95,
+     "wind": 4.64
+    }
+   },
+   "outputs": {
+    "day_clear_12.atmosphere.json": {
+     "bytes": 198,
+     "sha256": "901639b14704f543c792af0f006e622c5290055215b0618cc5dc9cb94dc0dfe9"
+    }
+   },
+   "status": "ok"
+  },
+  "day_haze_00": {
+   "class": "default",
+   "findings": [],
+   "hash": "88b43d2e88a645fda4063e2bbe6cd22dd13a6cb0a20286ed9868728f6f82a27d",
+   "measured": {
+    "atmosphere": {
+     "cloudCoverage": 0.238,
+     "ev100": -0.15,
+     "fogDensity": 0.01905,
+     "period": "night",
+     "sunElevation": -37.89,
+     "wind": 1.76
+    }
+   },
+   "outputs": {
+    "day_haze_00.atmosphere.json": {
+     "bytes": 200,
+     "sha256": "3e6a6c43072e2f46bf057eda65ad2e11f319385487751e3d829f7b269cf727af"
+    }
+   },
+   "status": "ok"
+  },
+  "day_haze_03": {
+   "class": "default",
+   "findings": [],
+   "hash": "680b11273f277967d502e359ff7df1a60acd9052f6ed1d11e12711201e9eeb4c",
+   "measured": {
+    "atmosphere": {
+     "cloudCoverage": 0.328,
+     "ev100": -0.15,
+     "fogDensity": 0.00664,
+     "period": "night",
+     "sunElevation": -39.5,
+     "wind": 1.78
+    }
+   },
+   "outputs": {
+    "day_haze_03.atmosphere.json": {
+     "bytes": 197,
+     "sha256": "8424db8ece1c277f2957532ed53f66e357459125fc30956a33b42ac6eab4b7bd"
+    }
+   },
+   "status": "ok"
+  },
+  "day_haze_04": {
+   "class": "default",
+   "findings": [],
+   "hash": "980e97432c75d4725e3dcf8a3d6ad7197add28952af1385b644d313e35b7112a",
+   "measured": {
+    "atmosphere": {
+     "cloudCoverage": 0.465,
+     "ev100": -0.15,
+     "fogDensity": 0.00503,
+     "period": "night",
+     "sunElevation": -29.04,
+     "wind": 3.08
+    }
+   },
+   "outputs": {
+    "day_haze_04.atmosphere.json": {
+     "bytes": 199,
+     "sha256": "2a14cfdc61b9263ab0e6c3a56972b3b10c2c59ce2cdc26fd88ed1c076186ef1b"
+    }
+   },
+   "status": "ok"
+  },
+  "day_overcast_08": {
+   "class": "default",
+   "findings": [],
+   "hash": "6f6e188b5653d57cd0d82464a59d69928c73777bdd1ad8cdd72ce4b0a48f9962",
+   "measured": {
+    "atmosphere": {
+     "cloudCoverage": 0.977,
+     "ev100": 12.77,
+     "fogDensity": 0.00218,
+     "period": "day",
+     "sunElevation": 39.34,
+     "wind": 7.65
+    }
+   },
+   "outputs": {
+    "day_overcast_08.atmosphere.json": {
+     "bytes": 201,
+     "sha256": "1777770eb1316fd65990acd7ee2d122dd857735e4d5c64685f8e774bc510854e"
+    }
+   },
+   "status": "ok"
+  },
+  "day_overcast_09": {
+   "class": "default",
+   "findings": [],
+   "hash": "9dd2c766ed3e5d808567381888601d24a259799918a6c4e742e01af7c1cf46d8",
+   "measured": {
+    "atmosphere": {
+     "cloudCoverage": 0.862,
+     "ev100": -0.45,
+     "fogDensity": 0.00667,
+     "period": "night",
+     "sunElevation": -16.66,
+     "wind": 3.4
+    }
+   },
+   "outputs": {
+    "day_overcast_09.atmosphere.json": {
+     "bytes": 201,
+     "sha256": "4cd0503ccc13724e9944353ca4cf6a854f08d18d2621b3d9818cbd3bdff2083d"
+    }
+   },
+   "status": "ok"
+  },
+  "day_overcast_13": {
+   "class": "default",
+   "findings": [],
+   "hash": "599f14cd3d29625b7c890a9865981870780385fe5679b64f196ce427d6b4ab3d",
+   "measured": {
+    "atmosphere": {
+     "cloudCoverage": 0.958,
+     "ev100": 9.85,
+     "fogDensity": 0.0035,
+     "period": "twilight",
+     "sunElevation": 7.21,
+     "wind": 8.22
+    }
+   },
+   "outputs": {
+    "day_overcast_13.atmosphere.json": {
+     "bytes": 201,
+     "sha256": "84a3e603cc200f6a49804e9e373cacb267e2ed5bf56ad2aaea9d0f5d0dd4fd49"
+    }
+   },
+   "status": "ok"
+  },
+  "day_overcast_15": {
+   "class": "default",
+   "findings": [],
+   "hash": "ee48e92f7b3980dc5e7a0954492c70d98900cc1ed3ba03bd435a6e45b77c96d4",
+   "measured": {
+    "atmosphere": {
+     "cloudCoverage": 0.815,
+     "ev100": 11.94,
+     "fogDensity": 0.00308,
+     "period": "day",
+     "sunElevation": 12.77,
+     "wind": 7.25
+    }
+   },
+   "outputs": {
+    "day_overcast_15.atmosphere.json": {
+     "bytes": 201,
+     "sha256": "5da4d9427f65b511f5f9b6c58c34fdf754cef7960d35fa9083161dd9839c663e"
+    }
+   },
+   "status": "ok"
+  },
+  "day_storm_05": {
+   "class": "default",
+   "findings": [],
+   "hash": "87710d0aad22484de611e3050db869eca2c85f4c898ae496694273f31740a299",
+   "measured": {
+    "atmosphere": {
+     "cloudCoverage": 0.957,
+     "ev100": 11.62,
+     "fogDensity": 0.00765,
+     "period": "day",
+     "sunElevation": 24.35,
+     "wind": 18.95
+    }
+   },
+   "outputs": {
+    "day_storm_05.atmosphere.json": {
+     "bytes": 199,
+     "sha256": "266378d3a8bbdc54008af9374b546e4888b12430cb41355962277f5d8cb2af25"
+    }
+   },
+   "status": "ok"
+  },
+  "day_storm_06": {
+   "class": "default",
+   "findings": [],
+   "hash": "b5bb2cebdc6a523a6873b73367945d7d44fe48bbe2a58fb9f125280c265953df",
+   "measured": {
+    "atmosphere": {
+     "cloudCoverage": 0.906,
+     "ev100": 11.5,
+     "fogDensity": 0.02285,
+     "period": "day",
+     "sunElevation": 20.61,
+     "wind": 22.66
+    }
+   },
+   "outputs": {
+    "day_storm_06.atmosphere.json": {
+     "bytes": 198,
+     "sha256": "951d635a923f236784515ad3071a9baf7b4cd123f357c2d0f8f89013453a2be8"
+    }
+   },
+   "status": "ok"
+  },
+  "day_storm_07": {
+   "class": "default",
+   "findings": [],
+   "hash": "5a54a3bc58b0d5640a24755e164db9fe7e6d11553abf6f05b08ed1e7a3d7a665",
+   "measured": {
+    "atmosphere": {
+     "cloudCoverage": 0.998,
+     "ev100": 11.95,
+     "fogDensity": 0.02184,
+     "period": "day",
+     "sunElevation": 35.18,
+     "wind": 13.77
+    }
+   },
+   "outputs": {
+    "day_storm_07.atmosphere.json": {
+     "bytes": 199,
+     "sha256": "2b7257c8132324a54f6d5e1cd46c154566262ad85b485f72555596bff8553f70"
+    }
+   },
+   "status": "ok"
+  },
+  "day_storm_10": {
+   "class": "default",
+   "findings": [],
+   "hash": "8a5295c679c31bb8651700d419fa70603159b1312d49a8b09fb66f16119473e4",
+   "measured": {
+    "atmosphere": {
+     "cloudCoverage": 0.931,
+     "ev100": 11.96,
+     "fogDensity": 0.01501,
+     "period": "day",
+     "sunElevation": 35.44,
+     "wind": 27.85
+    }
+   },
+   "outputs": {
+    "day_storm_10.atmosphere.json": {
+     "bytes": 199,
+     "sha256": "f88cf22d718d5a722d99888bf2656835fac15f6a11d0c4067f91a3baf0b67278"
+    }
+   },
+   "status": "ok"
+  },
+  "day_storm_14": {
+   "class": "default",
+   "findings": [],
+   "hash": "25f7a2914e4d8d1a4676d65926e890156adfdb6f7faaae350ac41e7154e7da19",
+   "measured": {
+    "atmosphere": {
+     "cloudCoverage": 0.96,
+     "ev100": 11.29,
+     "fogDensity": 0.00985,
+     "period": "day",
+     "sunElevation": 14.03,
+     "wind": 15.1
+    }
+   },
+   "outputs": {
+    "day_storm_14.atmosphere.json": {
+     "bytes": 197,
+     "sha256": "19cc4eea11a3b866fca8d985a4f1682f3f7ad9905a5e6be9545ea0b9fa3db4f4"
+    }
+   },
+   "status": "ok"
+  },
+  "dusk_haze": {
+   "class": "default",
+   "findings": [],
+   "hash": "820fd6999a4aca96c7c33cef56cc867b009027c64fed0926548ce2b773249779",
+   "measured": {
+    "atmosphere": {
+     "cloudCoverage": 0.11,
+     "ev100": 5.79,
+     "fogDensity": 0.01423,
+     "period": "twilight",
+     "sunElevation": -1.93,
+     "wind": 1.1
+    }
+   },
+   "outputs": {
+    "dusk_haze.atmosphere.json": {
+     "bytes": 193,
+     "sha256": "106c639b0a3ead35779ba97f1966da690b67e89f87cfaa42b45cf8a62a0cc663"
+    }
+   },
+   "status": "ok"
+  },
+  "night_storm": {
+   "class": "default",
+   "findings": [],
+   "hash": "e4f20a20e28e04723e58dc27bd80583f8cf3921c0a5f2e7d78363cc99027bf85",
+   "measured": {
+    "atmosphere": {
+     "cloudCoverage": 0.97,
+     "ev100": -0.66,
+     "fogDensity": 0.00404,
+     "period": "night",
+     "sunElevation": -38.38,
+     "wind": 14.3
+    }
+   },
+   "outputs": {
+    "night_storm.atmosphere.json": {
+     "bytes": 193,
+     "sha256": "c12f61c936d9452e0f905ae871f89bc0d49169da96cb44fc3ff8997511133e91"
+    }
+   },
+   "status": "ok"
+  },
+  "noon_clear": {
+   "class": "default",
+   "findings": [],
+   "hash": "3ddf26a695295ad75237fb6a035a4430bfc63d816ded63becaa7fa34443ee0dd",
+   "measured": {
+    "atmosphere": {
+     "cloudCoverage": 0.058,
+     "ev100": 14.29,
+     "fogDensity": 0.00076,
+     "period": "day",
+     "sunElevation": 40.0,
+     "wind": 1.0
+    }
+   },
+   "outputs": {
+    "noon_clear.atmosphere.json": {
+     "bytes": 190,
+     "sha256": "038e2b6953944cb3420f36f40ce51579319e994388ba95cd3e7ccb188f461265"
+    }
+   },
+   "status": "ok"
+  }
+ },
+ "kind": "environment",
+ "schema": 1,
+ "spec": "tools/content/examples/atmospheres.spec.json",
+ "summary": {
+  "failed": 0,
+  "items": 19,
+  "ok": 19,
+  "warnings": 0
+ }
+}

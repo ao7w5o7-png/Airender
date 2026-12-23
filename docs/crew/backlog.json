@@ -1,0 +1,199 @@
+{
+  "about": "The first tasks for a crew working on the engine: what makes every later task faster. `crew plan apply docs/crew/backlog.json` creates them; edit before applying.",
+  "repo": "engine",
+  "tasks": [
+    {
+      "key": "sandbox-scratch",
+      "repo": "engine",
+      "role": "tools",
+      "priority": 3,
+      "title": "The engine's own tools make scratch folders a sandbox can use",
+      "paths": [
+        "tools/air.py",
+        "tools/tests/test_lighting.py"
+      ],
+      "brief": "Python's tempfile.mkdtemp and TemporaryDirectory make folders for their owner alone (on Windows since Python 3.12.4, by an access control list). A session under a restricted token cannot enter such a folder even though it made it, so a command that uses one fails with `Access is denied` when an agent runs it in its sandbox. `tools/air.py` uses one where it summarises a crash dump and `tools/tests/test_lighting.py` for its cases (the crew's and the content harness's are done: `crew.store.new_folder`). Replace each with a folder made by a plain mkdir under the temporary directory and removed afterwards.",
+      "accept": [
+        {
+          "kind": "auto",
+          "run": [
+            "{py}",
+            "-c",
+            "import pathlib, re, sys; bad = [p.as_posix() for p in pathlib.Path('tools').rglob('*.py') if re.search(r'tempfile\\.(mkdtemp|TemporaryDirectory)\\(', p.read_text(encoding='utf-8', errors='replace'))]; print('\\n'.join(bad) or 'none'); sys.exit(1 if bad else 0)"
+          ],
+          "text": "no script under tools/ makes a folder with mkdtemp or TemporaryDirectory"
+        },
+        "The crash dump summary still lists a dump's sections (the report shows its output on a dump from out/crashes, or says that none was at hand)"
+      ]
+    },
+    {
+      "key": "sdk",
+      "repo": "engine",
+      "role": "engine",
+      "risk": "high",
+      "priority": 1,
+      "title": "Export the engine as an SDK: headers, libraries and a CMake package",
+      "paths": [
+        "cmake/**",
+        "tests/sdk/**",
+        "docs/crew/contracts/kit.md",
+        "docs/architecture.md"
+      ],
+      "reads": [
+        "docs/crew/contracts/kit.md",
+        "docs/crew/decisions/0001-the-engine-holds-no-game.md"
+      ],
+      "brief": "A game's repository builds against a pinned engine. Today it adds the engine's source as a subdirectory and compiles the engine libraries in its own build tree; every game worktree pays that once per engine version. Make the engine installable instead.\n\n- `cmake --install build --config Release --component sdk --prefix DIR` writes `include/` (every `src/*/include`), `lib/` (the engine's static libraries and the third-party ones they link, Release and RelWithDebInfo) and `cmake/AirenderConfig.cmake` with imported targets of the same names (`air_core`, `air_rhi`, `air_rdg`, `air_renderer`, `air_builtin_features`, ...) and their usage requirements (definitions, system libraries, the runtime files to copy).\n- The helpers a consumer calls (`air_target_defaults`, `air_use_engine_allocator`, the shader functions) work from the package: none may name `PROJECT_SOURCE_DIR` or `CMAKE_SOURCE_DIR` of the engine's own tree (they name `AIR_ENGINE_DIR`, which the package sets), and the shader functions and `air_add_feature`, which read variables of the engine's root directory, become callable from a consumer. What a game uses today belongs in the SDK too: the UI libraries (`AIR_WITH_UI`) and the test framework (`tests/TestMain.cpp`, `TestFramework.h`, `TestHelpers.h`).\n- `tests/sdk/` holds a consumer project (one executable that parses JSON with air_core and one that creates the Null device and runs a frame) that configures against an installed SDK with `find_package(Airender CONFIG REQUIRED PATHS ... NO_DEFAULT_PATH)` and nothing else of this repository.\n- The top-level CMake files are shared files of this repository: keep edits there small and additive.\n- Update `docs/crew/contracts/kit.md` (the `sdk/` row and \"Building a game on it\") in the same delivery.",
+      "accept": [
+        "auto: {py} tools/air.py sdk-check :: installs the SDK from the build into a temporary folder, configures and builds tests/sdk against it and runs its two executables",
+        "The consumer project's build compiles no engine source file (its log names only its own sources)",
+        "The report gives the consumer's clean configure and build times next to the same project built from the engine's source",
+        "docs/crew/contracts/kit.md describes the SDK as it is now"
+      ]
+    },
+    {
+      "key": "sdk-kit",
+      "repo": "engine",
+      "role": "tools",
+      "deps": [
+        "sdk"
+      ],
+      "risk": "high",
+      "priority": 1,
+      "title": "Publish the SDK in every kit",
+      "paths": [
+        "tools/crew/kit.py",
+        "tools/crew/templates/game/**",
+        "tools/tests/test_crew_repos.py",
+        "crew.json"
+      ],
+      "reads": [
+        "docs/crew/contracts/kit.md"
+      ],
+      "brief": "`crew kit publish` copies applications, shaders and tools. Add the SDK: a `sdk` entry in crew.json's `kit` section names the install component, and publishing runs the install into `<kit>/sdk`. `Tools.sdk()` and `{sdk:NAME}` already look for that folder; the game template's CMake already prefers it. Give the template a second target that needs the renderer (a headless frame on the Null device) once the SDK provides it.",
+      "accept": [
+        "A kit published from a build that has the SDK component holds sdk/cmake/AirenderConfig.cmake; one from a build without it is published as before and says so",
+        "The tests of tools/tests cover both, with a build tree made of files as the other kit tests do",
+        "human: A game made by `crew repo new` configures and builds against a real kit's SDK without compiling engine sources; the times are in the report"
+      ]
+    },
+    {
+      "key": "editor-session",
+      "repo": "engine",
+      "role": "engine",
+      "priority": 2,
+      "title": "A session interface in the editor: a game plugs its play mode in, and the editor names no game",
+      "paths": [
+        "apps/aireditor/**",
+        "tests/EditorTests.cpp",
+        "docs/architecture.md"
+      ],
+      "reads": [
+        "docs/crew/decisions/0001-the-engine-holds-no-game.md"
+      ],
+      "brief": "A game that runs inside the editor's frame (its world in place of the panels, its own input, interface and clock) has to copy the editor's sources today and weave itself into EditorApp: the scene as it loads, the runner's features and parameters, the frame's time step, the interface, the window. Give the editor an interface instead (an abstract session in the editor's header): what a session may amend when a scene loads, the features and parameters it adds when the runner is made, the step of the scene's clock, drawing in place of the panels, the window's title and loading text, quitting. The executable takes a session from a function a game's library provides and is the editor as now without one. No name, path or rule of any game enters this repository: the tests register a small session of their own.",
+      "accept": [
+        "auto: {py} tools/air.py test Editor_ :: the editor's tests pass, with one that runs a session of its own through scene load, runner, frames and quit on the Null device",
+        "The editor without a session behaves as before: its existing tests are unchanged and pass",
+        "docs/architecture.md describes the interface and what a session may and may not do"
+      ]
+    },
+    {
+      "key": "object-cache",
+      "repo": "engine",
+      "role": "tools",
+      "priority": 2,
+      "title": "Share compiled objects between worktrees: measure a compiler cache and decide",
+      "paths": [
+        "cmake/AirCompileOptions.cmake",
+        "tools/building.py",
+        "tools/tests/test_building.py",
+        "docs/architecture.md",
+        "docs/crew/decisions/**"
+      ],
+      "brief": "Each agent's worktree compiles the same engine sources. `air.py build` makes Ninja trees whose debug information is in the objects, as compiler caches need it (docs/architecture.md §10). Measure a cache used as CMAKE_CXX_COMPILER_LAUNCHER against that: a clean build, a clean build in a second worktree with the cache warm, and an incremental build after touching one header of the renderer. Report disk use. If it pays, let tools/building.py turn it on for new trees and record the decision; if not, record why.",
+      "accept": [
+        "docs/architecture.md §10 has the measurements (machine, commit, generator, times, cache size) for all three cases, with and without the cache",
+        "A decision in docs/crew/decisions/ states what agents' worktrees use from now on and why",
+        "Without the cache's program a build is unchanged (same flags as before)"
+      ]
+    },
+    {
+      "key": "affected-map",
+      "repo": "engine",
+      "role": "tools",
+      "priority": 3,
+      "title": "A finer affected map: suites per subsystem, shards in parallel",
+      "paths": [
+        "crew.json",
+        "tools/crew/gates.py",
+        "tools/tests/test_crew_gates.py"
+      ],
+      "brief": "With suites and shards in the test runner, map each subsystem's sources to its suites in crew.json (`affected`), and let the gate run a rule's test commands side by side within the machine's build slot. Keep the integration gate on the full set.",
+      "accept": [
+        "A change under src/features/<one feature> runs that feature's suites and the suites of what includes it, not everything; the report shows the before and after times of a gate on such a change",
+        "The tests of tools/tests cover the mapping with this repository's crew.json"
+      ]
+    },
+    {
+      "key": "capture",
+      "repo": "engine",
+      "role": "tools",
+      "priority": 2,
+      "title": "Review sheets from the renderer: verify the content harness's capture command",
+      "paths": [
+        "tools/content/rules/model.json",
+        "tools/content/harness.py",
+        "tools/content/examples/**",
+        "tools/tests/test_content.py",
+        "docs/content-harness.md"
+      ],
+      "reads": [
+        "docs/content-harness.md"
+      ],
+      "brief": "`content sheet --capture` has only been run against a stand-in renderer. Run it with a kit's aircli on the example rocks (`crew gpu -- ...`), fix the model rulebook's `capture` command so that every item is framed, lit by a neutral sky and exposed for a mid grey, and make the sheet's pages. A model alone has no ground: decide whether the sheet needs one and say why.",
+      "accept": [
+        "auto: {py} tools/air.py content check tools/content/examples/rocks.spec.json :: the example's manifest is current",
+        "The report names the kit used, the capture time an item and attaches the sheet's path",
+        "human: The sheet of the example rocks shows each rock whole, lit and exposed so that its shape and surface can be judged"
+      ]
+    },
+    {
+      "key": "blender-builder",
+      "repo": "engine",
+      "role": "tools",
+      "priority": 3,
+      "title": "A builder template for Blender in the background, with levels of detail",
+      "paths": [
+        "tools/content/generators/blender/**",
+        "tools/content/examples/**",
+        "tools/tests/test_content_blender.py",
+        "docs/content-harness.md"
+      ],
+      "reads": [
+        "docs/content-harness.md"
+      ],
+      "brief": "Most real models will be made by Blender scripts. Add `tools/content/generators/blender/` with a script that follows the builder contract when run as `{blender} -b -P SCRIPT -- {item} {out}`: it builds or imports a mesh from the item's parameters, applies the rulebook's conventions (pivot, scale, names), makes the class's levels of detail by decimation, and exports `<id>.glb` and `<id>_lodN.glb` with the engine's add-on's extras. An example spec uses it. Its test is skipped where Blender is not installed.",
+      "accept": [
+        "auto: {py} -m unittest discover -s tools/tests -p test_content_blender.py :: builds the example batch with Blender and passes the model rules, levels of detail included",
+        "The same item built twice gives models with the same measurements (triangles, bounds); the report says whether the bytes are equal and, if not, sets the example's builder `deterministic` to false"
+      ]
+    },
+    {
+      "key": "aircli-commands",
+      "repo": "engine",
+      "role": "engine",
+      "priority": 3,
+      "title": "Give each command group of aircli a source file of its own",
+      "paths": [
+        "apps/aircli/**"
+      ],
+      "brief": "apps/aircli/main.cpp holds every command in one file of 4000 lines: two tasks that touch different commands conflict, and an edit of one compiles all. Move the commands into files by group (render and compare, scenes and assets, checks of a subsystem, benchmarks), with the argument parser and the scene options they share in a header of their own, and a table of commands in main.cpp. No option, output or exit code changes.",
+      "accept": [
+        "The usage text lists the same commands and options as before",
+        "No source file of apps/aircli is longer than 1000 lines",
+        "The report shows the build time after an edit of one command, before and after"
+      ]
+    }
+  ]
+}

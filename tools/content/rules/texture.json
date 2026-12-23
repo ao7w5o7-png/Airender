@@ -1,0 +1,86 @@
+{
+  "schema": 1,
+  "kind": "texture",
+  "about": "What every texture set satisfies. A project extends this file ({\"extends\": \"texture\"} in a rulebook of its own) to change classes and levels; an asset never carries an exception of its own.",
+  "conventions": "PNG, JPEG or KTX2. A file's name ends in its role: _basecolor and _emissive hold colour (sRGB), _normal (tangent space, +Y up), _orm (occlusion, roughness, metalness in red, green, blue), _height, _opacity and _mask hold linear data.",
+  "naming": "^[a-z][a-z0-9]*(_[a-z0-9]+)*$",
+  "outputs": [
+    "*.png",
+    "*.jpg",
+    "*.jpeg",
+    "*.ktx2"
+  ],
+  "rules": {
+    "T1": {
+      "level": "error",
+      "text": "Every file is an image that reads, with sides that are powers of two and no larger than the class allows (maxSize)."
+    },
+    "T2": {
+      "level": "error",
+      "text": "Every file's name follows the naming rule and ends in a known role."
+    },
+    "T3": {
+      "level": "error",
+      "text": "The set has every role its class requires (requires), each once, all of one size."
+    },
+    "T4": {
+      "level": "error",
+      "text": "A base colour's mean lies inside the class's range (baseColourRange, 0-255 as stored) and it is not flat (minDeviation)."
+    },
+    "T5": {
+      "level": "error",
+      "text": "A normal map points out of the surface: its mean is near (128, 128, 255) (normalTolerance for red and green, blue above normalMinBlue)."
+    },
+    "T6": {
+      "level": "warning",
+      "text": "Roughness (the green of _orm) has a mean inside the class's range (roughnessRange, 0-255)."
+    }
+  },
+  "classes": {
+    "default": {
+      "maxSize": 2048,
+      "requires": [
+        "basecolor",
+        "normal",
+        "orm"
+      ],
+      "baseColourRange": [
+        30,
+        240
+      ],
+      "minDeviation": 2.0,
+      "normalTolerance": 24,
+      "normalMinBlue": 180,
+      "roughnessRange": [
+        12,
+        255
+      ]
+    },
+    "tiling": {
+      "maxSize": 2048
+    },
+    "hero": {
+      "maxSize": 4096
+    },
+    "decal": {
+      "maxSize": 1024,
+      "requires": [
+        "basecolor",
+        "normal",
+        "orm",
+        "opacity"
+      ]
+    },
+    "interface": {
+      "maxSize": 2048,
+      "requires": [
+        "basecolor"
+      ],
+      "baseColourRange": [
+        0,
+        255
+      ],
+      "minDeviation": 0.0
+    }
+  }
+}

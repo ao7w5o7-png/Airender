@@ -30,37 +30,30 @@ u32 EmissiveInstances(const renderer::SceneDesc& desc)
 
 } // namespace
 
-TEST(Scene_BuiltinScenesValidateAndRender)
+TEST_CASES(Scene_BuiltinScenesValidateAndRender, scenes::BuiltinSceneNames())
 {
     auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
     {
         TaskSystem tasks(2);
         renderer::FeatureRegistry registry;
         renderer::RegisterBuiltinFeatures(registry);
-        for (const std::string& name : scenes::BuiltinSceneNames())
+        // The forest pack's scenes take minutes each where it is fetched (they plant its whole valley): here as
+        // without it, on the procedural world. docs/playbooks/forest.md renders the pack's.
+        std::optional<ScopedEnv> withoutPack;
+        if (testCase.starts_with("woods"))
         {
-            // The forest pack's scenes take minutes each where it is fetched (they plant its whole valley): here as
-            // without it, on the procedural world. docs/playbooks/forest.md renders the pack's.
-            std::optional<ScopedEnv> withoutPack;
-            if (name.starts_with("woods"))
-            {
-                withoutPack.emplace("AIR_SCENE_ASSETS", "no-scene-assets");
-            }
-            std::optional<renderer::SceneDesc> desc = scenes::MakeBuiltinScene(name);
-            EXPECT(desc && renderer::Validate(*desc).empty());
-            if (!desc)
-            {
-                continue;
-            }
-            renderer::Scene scene(*device, std::move(*desc));
-            renderer::FrameRunner runner(*device, tasks, {.width = 32, .height = 18});
-            EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
-            const renderer::FrameResult result = runner.RenderFrame(scene.Get(), scene.Desc().camera);
-            EXPECT(result.validationErrors.empty());
-            // Every scene but the furnace has light: emitters, or the physical sky's sun.
-            const renderer::float3 sun = scene.Get().sky.sunRadiance;
-            EXPECT(scene.Get().lightCount > 0 || sun.x + sun.y + sun.z > 0.0f || name == "furnace");
+            withoutPack.emplace("AIR_SCENE_ASSETS", "no-scene-assets");
         }
+        renderer::SceneDesc desc = BuiltinScene(testCase);
+        EXPECT(renderer::Validate(desc).empty());
+        renderer::Scene scene(*device, std::move(desc));
+        renderer::FrameRunner runner(*device, tasks, {.width = 32, .height = 18});
+        EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
+        const renderer::FrameResult result = runner.RenderFrame(scene.Get(), scene.Desc().camera);
+        EXPECT(result.validationErrors.empty());
+        // Every scene but the furnace has light: emitters, or the physical sky's sun.
+        const renderer::float3 sun = scene.Get().sky.sunRadiance;
+        EXPECT(scene.Get().lightCount > 0 || sun.x + sun.y + sun.z > 0.0f || testCase == "furnace");
     }
     device->WaitIdle();
     EXPECT(device->GetMemoryStats().liveBuffers == 0);

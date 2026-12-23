@@ -14,6 +14,7 @@ jobs:
       - run: sudo ln -sf /usr/bin/clang-format-18 /usr/local/bin/clang-format && sudo ln -sf /usr/bin/clang-tidy-18 /usr/local/bin/clang-tidy && sudo ln -sf /usr/bin/run-clang-tidy-18 /usr/local/bin/run-clang-tidy
       - run: python3 tools/air.py format --check
       - run: python3 tools/air.py layers
+      - run: python3 tools/air.py layout
       - run: CXX=clang++ python3 tools/air.py tidy
 
   linux:
@@ -53,7 +54,8 @@ jobs:
       # (-WX), so shader errors fail CI even though the runner has no GPU.
       - run: cmake -S . -B build -DAIR_RHI_D3D12=ON
       - run: cmake --build build --config Debug --parallel
-      - run: ctest --test-dir build -C Debug --output-on-failure
+      - run: python tools/air.py test
+      - run: python tools/air.py test --suite tools
       - name: List compiled shaders
         shell: bash
         run: ls -la build/shaders/*

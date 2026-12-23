@@ -1,0 +1,16 @@
+{
+  "title": "Vespers in the Mist",
+  "intent": "A medieval sanctuary at the edge of a fogbound city. The room feels occupied a moment ago. Let the viewer notice a place set for someone, then the distance to a dark passage, and finally the silence between them. Suggest unease through scale and partial visibility.",
+  "depth": "Use the near arch or a piece of furniture as a dark frame. Give the middle distance enough grazing light to reveal stone joints, fabric folds and worn timber. Let the far opening dissolve by degrees. Keep one definite edge where the eye should return.",
+  "sources": "High openings admit a broad, cool wash. Lower openings share the same exterior light where their aspect and obstructions agree. Existing flames can hold small pools of amber on faces, metal and wood. Preserve contact shadows beneath furniture. Hide the point of origin of every stand-in beam.",
+  "transmission": "Reserve a faint stained-glass motif for an uninterrupted plane with a credible path through glass. Across shelves, curtains, faces or fine carving, let the material carry the detail. Keep the glass visible and the solid shadow intact. Tint the suspended dust only if the transmitted light survives the distance.",
+  "air": "Keep the foreground air nearly clear. A soft shaft may cross the route and lose its edge as it travels. Let recesses fall away in overlapping planes. Reduce scattering wherever a milky veil obscures depth or a bright knot exposes a lamp.",
+  "finish": "Keep slate blue, muted green, old gold and the local reds of fabric distinct. Hold white balance steady within a cut. Let shadow colour remain legible. Roll bright stone and reflections into the midtones and confine any bloom to genuinely luminous details.",
+  "time": {
+    "07:00": "Raking light picks up one side of the structure. Weak reflected light carries the route.",
+    "12:00": "A shorter, stronger shaft reaches the middle distance. Keep shaded bays and avoid washing the floor white.",
+    "17:00": "The angle turns across the architecture. A warm rim can pick out edges while recesses cool.",
+    "20:00": "Exterior colour lingers in the upper openings. Existing practicals begin to lead the eye.",
+    "00:00": "The room recedes around a few motivated sources. Keep the next threshold readable by silhouette."
+  }
+}

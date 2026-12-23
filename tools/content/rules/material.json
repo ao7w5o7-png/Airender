@@ -1,0 +1,64 @@
+{
+  "schema": 1,
+  "kind": "material",
+  "about": "What every material definition satisfies: physically based values a scene's lighting can rely on. A project extends this file ({\"extends\": \"material\"} in a rulebook of its own) to change classes and levels; an asset never carries an exception of its own.",
+  "conventions": "`<item>.material.json`: {\"name\", \"baseColor\": [r, g, b] linear, \"metallic\", \"roughness\", \"emissive\": [r, g, b], \"textures\": {role: file}}.",
+  "naming": "^[a-z][a-z0-9]*(_[a-z0-9]+)*$",
+  "outputs": [
+    "*.material.json"
+  ],
+  "rules": {
+    "P1": {
+      "level": "error",
+      "text": "The definition reads, is named after its item and follows the naming rule."
+    },
+    "P2": {
+      "level": "error",
+      "text": "Metalness is 0 or 1 (within metallicTolerance): a surface is a metal or it is not. Blends come from a texture."
+    },
+    "P3": {
+      "level": "error",
+      "text": "A dielectric's base colour has a luminance inside baseColourLinear; a metal's is at least metalBaseColourMin."
+    },
+    "P4": {
+      "level": "error",
+      "text": "Roughness is inside the class's range (roughness)."
+    },
+    "P5": {
+      "level": "error",
+      "text": "Every texture the definition names exists next to it and its name ends in the role it is used for."
+    },
+    "P6": {
+      "level": "error",
+      "text": "Only a class that allows it emits light (allowEmissive)."
+    }
+  },
+  "classes": {
+    "default": {
+      "metallicTolerance": 0.02,
+      "baseColourLinear": [
+        0.02,
+        0.9
+      ],
+      "metalBaseColourMin": 0.35,
+      "roughness": [
+        0.045,
+        1.0
+      ],
+      "allowEmissive": false
+    },
+    "emissive": {
+      "allowEmissive": true
+    },
+    "glass": {
+      "baseColourLinear": [
+        0.0,
+        1.0
+      ],
+      "roughness": [
+        0.0,
+        1.0
+      ]
+    }
+  }
+}

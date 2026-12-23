@@ -1,0 +1,110 @@
+{
+  "schema": 1,
+  "kind": "environment",
+  "about": "What every placement and every atmosphere satisfies: worlds dressed by rules, the same on every machine. A project extends this file ({\"extends\": \"environment\"} in a rulebook of its own) to change classes and levels; an asset never carries an exception of its own.",
+  "conventions": "`<item>.placement.json`: {\"cell\": [x, z], \"size\": metres, \"instances\": [{\"model\", \"position\": [x, y, z], \"yaw\": degrees, \"scale\"}]}, positions in metres relative to the cell's corner. `<item>.atmosphere.json`: {\"period\": day|twilight|night, \"sun\": [elevation, azimuth] in degrees, \"ev100\", \"fog\": {\"density\"}, \"clouds\": {\"coverage\"}, \"wind\": metres a second}.",
+  "naming": "^[a-z][a-z0-9]*(_[a-z0-9]+)*$",
+  "outputs": [
+    "*.placement.json",
+    "*.atmosphere.json"
+  ],
+  "rules": {
+    "E1": {
+      "level": "error",
+      "text": "The file reads and is named after its item."
+    },
+    "E2": {
+      "level": "error",
+      "text": "A cell holds no more instances than the class allows (maxInstances)."
+    },
+    "E3": {
+      "level": "error",
+      "text": "Every instance lies inside its cell, names a model of the item's list (models) and has a scale inside the class's range (scale)."
+    },
+    "E4": {
+      "level": "error",
+      "text": "No two instances are closer than the class's spacing in metres (minSpacing)."
+    },
+    "E5": {
+      "level": "error",
+      "text": "An atmosphere's sun, exposure, fog, clouds and wind are inside the class's physical ranges, and its exposure fits its period (ev100)."
+    },
+    "E6": {
+      "level": "warning",
+      "text": "A placement is not empty and uses at least minVariety different models."
+    }
+  },
+  "classes": {
+    "default": {
+      "maxInstances": 20000,
+      "scale": [
+        0.5,
+        2.0
+      ],
+      "minSpacing": 0.0,
+      "minVariety": 1,
+      "sunElevation": {
+        "day": [
+          8,
+          90
+        ],
+        "twilight": [
+          -8,
+          8
+        ],
+        "night": [
+          -90,
+          -8
+        ]
+      },
+      "ev100": {
+        "day": [
+          11,
+          16
+        ],
+        "twilight": [
+          3,
+          12
+        ],
+        "night": [
+          -4,
+          6
+        ]
+      },
+      "fogDensity": [
+        0.0,
+        0.2
+      ],
+      "cloudCoverage": [
+        0.0,
+        1.0
+      ],
+      "wind": [
+        0.0,
+        40.0
+      ]
+    },
+    "scatter": {
+      "minVariety": 2
+    },
+    "scatter.trees": {
+      "maxInstances": 2000,
+      "minSpacing": 1.5,
+      "scale": [
+        0.7,
+        1.4
+      ]
+    },
+    "scatter.rocks": {
+      "maxInstances": 5000,
+      "minSpacing": 0.3
+    },
+    "set": {
+      "maxInstances": 500,
+      "scale": [
+        1.0,
+        1.0
+      ]
+    }
+  }
+}

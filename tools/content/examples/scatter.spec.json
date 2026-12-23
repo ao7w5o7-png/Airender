@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "about": "An example batch: four cells of scattered rocks. A project whose placements are game data gives the spec a `files` folder (content/world/scatter) to keep them in the repository, not the cache.",
+  "kind": "environment",
+  "rulebook": "environment",
+  "class": "scatter.rocks",
+  "builder": {
+    "run": [
+      "{py}",
+      "{content}/generators/scatter.py",
+      "{item}",
+      "{out}"
+    ],
+    "sources": [
+      "{content}/generators/scatter.py"
+    ]
+  },
+  "params": {
+    "size": 64,
+    "models": [
+      "rock_small_00",
+      "rock_small_01",
+      "rock_small_02",
+      "rock_hero"
+    ]
+  },
+  "generate": [
+    {
+      "id": "meadow_cell_{index:02d}",
+      "count": 4,
+      "seed": 4000,
+      "params": {
+        "count": [
+          150,
+          400
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,5 @@
+{
+  "extends": "material",
+  "about": "{{title}}'s rules for the material kind: the engine's, with this project's classes and levels. Add a class here when a family of assets needs numbers of its own.",
+  "classes": {}
+}

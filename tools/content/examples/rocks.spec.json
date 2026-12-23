@@ -1,0 +1,59 @@
+{
+  "schema": 1,
+  "about": "An example batch: one written-out rock and twelve generated from ranges. `python tools/air.py content build tools/content/examples/rocks.spec.json`",
+  "kind": "model",
+  "rulebook": "model",
+  "class": "prop.small",
+  "builder": {
+    "run": [
+      "{py}",
+      "{content}/generators/rock.py",
+      "{item}",
+      "{out}"
+    ],
+    "sources": [
+      "{content}/generators/rock.py",
+      "{content}/noise.py",
+      "{content}/gltf.py",
+      "{content}/images.py"
+    ]
+  },
+  "items": [
+    {
+      "id": "rock_hero",
+      "class": "prop.large",
+      "seed": 7,
+      "params": {
+        "size": 2.4,
+        "detail": 4,
+        "tint": "slate",
+        "texture": 128
+      }
+    }
+  ],
+  "generate": [
+    {
+      "id": "rock_small_{index:02d}",
+      "count": 12,
+      "seed": 100,
+      "params": {
+        "size": [
+          0.2,
+          0.9
+        ],
+        "detail": 2,
+        "tint": {
+          "choice": [
+            "grey",
+            "ochre",
+            "moss"
+          ]
+        },
+        "roughness": [
+          0.55,
+          0.95
+        ]
+      }
+    }
+  ]
+}
