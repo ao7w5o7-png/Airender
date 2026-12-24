@@ -5,12 +5,16 @@
 // random per pixel and frame, whose surfaces are its own's alike (their planes within two of its footprints, their
 // normals within the reuse's angle, the lobe its GI drew from; where none is, the 3 x 3 around its own texel, then the
 // 2 x 2 around it with any sample) and evaluates each at its own surface (its BSDF, its normal map: the full
-// resolution's detail), times the sample's W. No visibility: the texels' surfaces lie within a few pixels of it. The taps' samples are weighed against each other by the balance
-// heuristic over their surfaces' densities at the sample's point (each surface's cosine towards it, x2's cosine back,
-// over the squared distance: a cosine draw in area measure), so that a point one tap's surface reaches and the others
-// do not counts whole from it. What no tap reaches the pixel misses: the near field its own rays would find (a leaf's
-// neighbours), which a canopy showed 5 - 10% darker. Demodulated per lobe and exposed as IndirectReuse.hlsl writes its
-// light (a: the samples' distance), the firefly clamp on the sum.
+// resolution's detail), times the sample's W. No visibility: the texels' surfaces lie within a few pixels of it.
+// A sample far from its texel is reconnected: its light comes from its point (x2). Such samples are weighed against
+// each other by the balance heuristic over the taps' densities at x2 (SampleGeometry), so that a point one tap's
+// surface reaches and the others do not counts whole from it, and none counts more than kMaxGain times what it does at
+// its own texel. A near one (FarShare: a corner's other wall, a leaf's neighbour) is the light its texel sees in that
+// direction, taken along it at the pixel's surface, a plain share of the taps': reconnected, the pixel's distance to x2
+// made a small part of the texel's, and single samples lit dots brighter than anything around them. Accumulating
+// (kIndirectAccumulate) every sample is reconnected and none bounded. What no tap reaches the pixel misses: a canopy
+// showed 5 - 10% darker. Demodulated per lobe and exposed as IndirectReuse.hlsl writes its light (a: the samples'
+// distance), the firefly clamp on the sum.
 //   IndirectReuseConstants: primaryHits, history (StructuredBuffer<IndirectHistory>, this frame's final reservoirs at
 //   the traced size), diffuse / specular (RWTexture2D<float4> at the render size).
 
@@ -24,10 +28,14 @@
 
 #include "IndirectCommon.hlsli"
 #include "IndirectReuse.hlsli"
+#include "ResolveWeight.hlsli"
 
 // A texel's surface counts where its plane lies within kPlaneFootprints of the pixel's footprints and its normal within
 // kNormalThreshold's angle (the reuse's), with the same lobe.
 static const float kPlaneFootprints = 2.0f;
+// The near field of taps on surfaces of any kind (none of the pixel's alike): the 2 x 2 texels' spacing, in the pixel's
+// footprints, not the gap between the surfaces. A thin bar took the light of the wall far behind it.
+static const float kUnlikeReach = 4.0f;
 static const uint kMaxTaps = 9u;
 // The taps: kResolveTaps texels on a spiral around the pixel's centre in the traced image (radii 0.4, 1.4, 2.0 and 2.5
 // texels, golden angles apart), turned at random per pixel and frame.
@@ -45,6 +53,18 @@ struct Resolved
     float distance;
     float weight; // the MIS weights' sum (the distance's mean)
 };
+
+// Adds a sample's light at the pixel's surface by its share (a dark one adds neither light nor distance).
+void AddSample(inout Resolved s, ReusePoint p, float W, float share, float gain, float distance)
+{
+    if (p.target > 0.0f)
+    {
+        s.shaded += share * gain * W * p.value;
+        s.diffuse += share * gain * W * p.diffuse;
+        s.distance += share * distance;
+        s.weight += share;
+    }
+}
 
 struct Tap
 {
@@ -73,6 +93,32 @@ bool TakeTexel(StructuredBuffer<IndirectHistory> reservoirs, IndirectFrame q, in
     t.normal = IndirectReceiverNormal(receiver);
     return !alike || (abs(dot(t.position - r.position, r.ng)) <= kPlaneFootprints * footprint &&
                       dot(t.normal, r.frame.n) >= kNormalThreshold);
+}
+
+// A sample's light on the surface `r` from the direction the sample's own surface (its point and normal) found it in,
+// turned as that surface's normal turns into this one's: EvaluateReuse with the distance and the cosines its W counts.
+ReusePoint EvaluateAlong(Receiver r, bool wholeBsdf, IndirectSample y, float3 position, float3 normal)
+{
+    ReusePoint p = (ReusePoint)0;
+    float3 toX2 = y.position - position;
+    float dist2 = dot(toX2, toX2);
+    if (!(y.W > 0.0f) || !(dist2 > 0.0f))
+    {
+        return p;
+    }
+    float3 wi = toX2 * rsqrt(dist2);
+    float cos2 = -dot(wi, y.normal);
+    float3 turned = normalize(TurnDirection(wi, normal, r.frame.n));
+    if (dot(turned, r.ng) <= 0.0f || !(cos2 > 0.0f))
+    {
+        return p;
+    }
+    BsdfEval e = EvaluateSurfaceBsdf(r.bsdf, r.ngLocal, ToLocal(r.frame, turned));
+    float3 arriving = y.radiance * (cos2 / dist2);
+    p.diffuse = e.fCosDiffuse * arriving;
+    p.value = wholeBsdf ? e.fCos * arriving : p.diffuse;
+    p.target = Luminance(p.value);
+    return p;
 }
 
 [numthreads(8, 8, 1)]
@@ -105,6 +151,7 @@ void Main(uint2 pixel : SV_DispatchThreadID)
         int2 base = int2(floor(centre));
         Tap taps[kMaxTaps];
         uint count = 0u;
+        bool alike = true;
         {
             uint seed = StreamSeed(pixel, f.frameIndex, kStreamResolve);
             float turnSin;
@@ -129,6 +176,7 @@ void Main(uint2 pixel : SV_DispatchThreadID)
         }
         for (uint pass = 0u; pass < 2u && count == 0u; ++pass)
         {
+            alike = pass == 0u;
             uint n = pass == 0u ? 9u : 4u;
             int2 corner = pass == 0u ? int2(pixel / 2u) - 1 : base;
             int width = pass == 0u ? 3 : 2;
@@ -136,7 +184,7 @@ void Main(uint2 pixel : SV_DispatchThreadID)
             {
                 Tap t;
                 if (TakeTexel(reservoirs, q, corner + int2(int(i) % width, int(i) / width), r, wholeBsdf, footprint,
-                              pass == 0u, t))
+                              alike, t))
                 {
                     taps[count++] = t;
                 }
@@ -148,30 +196,38 @@ void Main(uint2 pixel : SV_DispatchThreadID)
         // directions the pixel sees and a neighbour does not (leaves of other tilts, normal maps) went missing: a
         // canopy 5 - 10% darker.
         Resolved s = (Resolved)0;
+        float reach = 0.0f;
+        for (uint k = 0u; k < count && (q.flags & kIndirectAccumulate) == 0u; ++k)
+        {
+            reach = max(reach, length(taps[k].position - r.position));
+        }
+        reach = alike ? reach : min(reach, kUnlikeReach * footprint);
         for (uint i = 0u; i < count; ++i)
         {
             IndirectSample y = UnpackIndirectSample(reservoirs[taps[i].texel].reservoir);
-            ReusePoint p = EvaluateReuse(r, wholeBsdf, y);
-            if (!(p.target > 0.0f))
-            {
-                continue;
-            }
+            float far = FarShare(length(y.position - taps[i].position), reach);
             float own = 0.0f;
             float all = 0.0f;
-            for (uint j = 0u; j < count; ++j)
+            for (uint j = 0u; j < count && far > 0.0f; ++j)
             {
-                float3 toX2 = y.position - taps[j].position;
-                float d2 = max(dot(toX2, toX2), 1e-12f);
-                float3 wi = toX2 * rsqrt(d2);
-                float c = max(dot(taps[j].normal, wi), 0.0f) * max(-dot(y.normal, wi), 0.0f) / d2;
+                float c = SampleGeometry(taps[j].position, taps[j].normal, y.position, y.normal);
                 own = j == i ? c : own;
                 all += c;
             }
-            float m = all > 0.0f ? own / all : 0.0f;
-            s.shaded += m * y.W * p.value;
-            s.diffuse += m * y.W * p.diffuse;
-            s.distance += m * SampleDistance(r, y);
-            s.weight += m;
+            float here = SampleGeometry(r.position, r.frame.n, y.position, y.normal);
+            float2 shares = ResolveShares(far, count, own, all, (q.flags & kIndirectAccumulate) != 0u ? 0.0f : here);
+            // Along its direction: the tap's own light from there, on the pixel's surface turned to the tap's, what a
+            // filter of the light would take, bounded where the distances to the point are not. Then reconnected.
+            float gain = alike ? HorizonGain(dot(r.frame.n, r.ng), dot(taps[i].normal, r.ng)) : 1.0f;
+            if (shares.x > 0.0f)
+            {
+                AddSample(s, EvaluateAlong(r, wholeBsdf, y, taps[i].position, taps[i].normal), y.W, shares.x, gain,
+                          SampleDistance(r, y));
+            }
+            if (shares.y > 0.0f)
+            {
+                AddSample(s, EvaluateReuse(r, wholeBsdf, y), y.W, shares.y, 1.0f, SampleDistance(r, y));
+            }
         }
         if (s.weight > 0.0f)
         {

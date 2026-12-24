@@ -69,7 +69,8 @@ namespace slots
 {
 // Textures (all at the render resolution).
 // RGBA16F, rgb. Alpha is normally 1. A resolved sea tags its surface with -1 minus foam coverage,
-// its refracted bed with 0.5 and the separate mirror layer with -3.
+// its refracted bed with 0.5 and the separate mirror layer with -3. Water shown as a mirror image has -2.75: its light
+// is in the colour alone, and a denoiser leaves it as it is (pathtracer.waterMirror).
 inline constexpr std::string_view kDiffuseAlbedo = "guide.diffuseAlbedo";
 inline constexpr std::string_view kSpecularAlbedo = "guide.specularAlbedo";   // RGBA16F, rgb
 inline constexpr std::string_view kNormalRoughness = "guide.normalRoughness"; // RGBA16F, world normal, a = roughness

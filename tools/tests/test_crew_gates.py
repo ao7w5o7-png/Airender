@@ -179,7 +179,7 @@ class Affected(unittest.TestCase):
         self.assertEqual(self.python("tools/tests/crewtest.py"), crew)
         self.assertEqual(self.python("tools/tests/test_crew_gates.py"), {"test_crew_gates"})
         self.assertEqual(self.python("tools/content/harness.py"), {"test_content", "test_crew_build"})
-        self.assertEqual(self.python("tools/lighting/harness.py"), {"test_lighting"})
+        self.assertEqual(self.python("tools/lighting/harness.py"), {"test_lighting", "test_lighting_fast_camera"})
         self.assertIn("test_dynamic_shadows", self.python("tools/shadows/validate_dynamic.py"))
         self.assertIn("test_shader_registry", self.python("tools/shader_cache.py"))
         self.assertFalse(self.python("tools/clouds/check_overlap.py") & crew)

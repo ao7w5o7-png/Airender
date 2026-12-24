@@ -62,7 +62,9 @@ void Main(uint id : SV_DispatchThreadID)
         beyondMean = float3(beyond.xyz + own.xyz) * (scale / float(count));
         cell.beyond = Fold(cell.beyond, beyondMean, float(count), q.sampleCap, q.minBlend);
     }
-    if (beyond.w != 0u)
+    // Where no hit continues (kIndirectOneBounce) the cell's own rays are its samples of the light beyond.
+    uint samples = (q.flags & kIndirectOneBounce) != 0u ? count : beyond.w;
+    if (samples != 0u)
     {
         // A share of the trained hits sample the light beyond (a continuation), every one the direct light: the frame's
         // means add up to a sample of the total. Frames without continuations leave both means as they were (folding
@@ -70,8 +72,9 @@ void Main(uint id : SV_DispatchThreadID)
         // is the hits' next event estimation plus the emitters the continuations reached (weighed against it by MIS,
         // HitShading.hlsli), each the mean of its own samples: as one sample of the hit that continued, the latter
         // counted as often as a frame folds, which only frames with a continuation do (many_lights' GI 5% too bright).
-        float3 directMean = (float3(direct.xyz) / float(max(direct.w, 1u)) + float3(emitted) / float(beyond.w)) * scale;
-        cell.total = Fold(cell.total, directMean + beyondMean, float(beyond.w), kCacheFastCap, kCacheFastBlend);
+        float3 directMean =
+            (float3(direct.xyz) / float(max(direct.w, 1u)) + float3(emitted) / float(max(beyond.w, 1u))) * scale;
+        cell.total = Fold(cell.total, directMean + beyondMean, float(samples), kCacheFastCap, kCacheFastBlend);
     }
     cells[slot] = cell;
     keys.Store(slot * 8u + 4u, q.cacheFrame);

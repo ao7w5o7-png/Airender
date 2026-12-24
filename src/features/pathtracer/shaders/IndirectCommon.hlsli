@@ -186,11 +186,7 @@ void ContinuationLight(FrameData f, IndirectFrame q, IntegratorParams params, In
     float weighed = pdf * c.continued;
     HitContinuation h = TraceContinuation(params, q, f.camera.position.xyz, OffsetRayOrigin(c.position, ng),
                                           direction, weighed, c.position, c.normal, seed);
-    if (c.slot != kInvalidIndex && CacheAddSample(q, c.slot, kCacheBeyond, h.beyond, f.exposure, seed) &&
-        any(h.emitted > 0.0f))
-    {
-        CacheAddLight(c.slot, kCacheEmitted, h.emitted, f.exposure, seed);
-    }
+    CacheAddContinuation(q, c.slot, h, f.exposure, seed);
     // The emitters and the sun it reached, as often as a hit continues; the light beyond where the cell does not give
     // it.
     float3 light = h.emitted / weighed;

@@ -350,6 +350,127 @@ TEST(WaterRender_SunAtOneEventOfAWalkKeepsTheMean)
     EXPECT(Near(once, every, 0.02, "the sun at one event of a walk"));
 }
 
+// The camera's water surfaces as a denoised frame shows them (ReferenceSettings::waterMirror, kWaterMirrorBodies,
+// docs/architecture.md §8.37): no random choice is left in them, so one sample a pixel gives a level pool's smooth
+// picture, where a path a pixel takes the bed, the water or the sky by chance. Its light is the paths', within the
+// error of the closed forms under the surface (0.3 - 0.9% in clear water and the sea's, 16% too bright in a murky one).
+TEST(WaterRender_MirroredBodyHasNoNoise)
+{
+    TaskSystem tasks(4);
+    const renderer::Material grey{.name = "Grey", .baseColor = {0.5f, 0.5f, 0.5f}, .roughness = 0.9f};
+    struct Case
+    {
+        renderer::WaterKind kind;
+        float pitch;
+    };
+    for (const Case& c : {Case{renderer::WaterKind::Clear, -1.2f}, Case{renderer::WaterKind::Sea, -0.4f}})
+    {
+        renderer::SceneDesc scene =
+            Pool(renderer::MakeWaterMaterial("Water", renderer::MakeWaterMedium(c.kind)), grey, 2.0f);
+        scene.sky = {.physical = true, .sunElevation = 50.0f, .sunAzimuth = 90.0f};
+        renderer::Camera camera;
+        camera.position = {0.0f, 3.0f, 0.0f};
+        camera.pitch = c.pitch;
+        camera.verticalFov = 0.02f;
+        // The pixels' mean luminance, and their standard deviation over it.
+        auto statistics = [](const Image& image)
+        {
+            double sum = 0.0;
+            double squares = 0.0;
+            const u32 count = image.width * image.height;
+            for (u32 i = 0; i < count; ++i)
+            {
+                const float* p = image.At(i % image.width, i / image.width);
+                const double y = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
+                sum += y;
+                squares += y * y;
+            }
+            const double mean = sum / count;
+            return std::pair(mean, std::sqrt(std::max(0.0, squares / count - mean * mean)) / mean);
+        };
+        const u32 samples = 128;
+        pt::ReferenceSettings settings = Settings(tasks, 16, samples, 12);
+        const auto [paths, spread] = statistics(pt::RenderReference(scene, camera, settings));
+        settings.samplesPerPixel = 1;
+        settings.waterMirror = true;
+        const auto [mirrored, noise] = statistics(pt::RenderReference(scene, camera, settings));
+        EXPECT(spread * std::sqrt(double(samples)) > 0.2); // one path a pixel
+        EXPECT(noise < 0.01);
+        EXPECT(Near(mirrored, paths, 0.03, "a mirrored pool's light, pitch " + std::to_string(c.pitch)));
+    }
+}
+
+// A lamp lights a mirrored pool as it does the paths' (WaterLampLight, without the world radiance cache): nothing else
+// shines here, and the mirror ray misses it, so that all the light is what the water and its bed send back. A far one:
+// the closed form lights the bed with the light at the surface, 15% too much from a lamp 8 m above a bed 2 m down.
+TEST(WaterRender_MirroredBodyTakesTheLampsLight)
+{
+    TaskSystem tasks(4);
+    const renderer::Material grey{.name = "Grey", .baseColor = {0.5f, 0.5f, 0.5f}, .roughness = 0.9f};
+    renderer::SceneDesc scene =
+        Pool(renderer::MakeWaterMaterial("Water", renderer::MakeWaterMedium(renderer::WaterKind::Clear)), grey, 2.0f);
+    AddPanel(scene, {.name = "Lamp", .baseColor = {0.0f, 0.0f, 0.0f}, .emissionNits = 28.0f}, {70.0f, 80.0f, -20.0f},
+             80.0f, {0.0f, -1.0f, 0.0f});
+    renderer::Camera camera;
+    camera.position = {0.0f, 3.0f, 0.0f};
+    camera.pitch = -1.2f;
+    camera.verticalFov = 0.02f;
+    pt::ReferenceSettings settings = Settings(tasks, 16, 256, 12);
+    const double paths = Luminance(MeanRgb(pt::RenderReference(scene, camera, settings)));
+    settings.waterMirror = true;
+    const double mirrored = Luminance(MeanRgb(pt::RenderReference(scene, camera, settings)));
+    EXPECT(paths > 0.05);
+    EXPECT(Near(mirrored, paths, 0.05, "a lamp's light on a mirrored pool"));
+}
+
+// What a mirrored surface shows (ReferenceSettings::waterMirror) where nothing solid lies under it or behind it is the
+// paths': through a layer of water seen from below the sky beyond its far side, which once stayed dark; and past the
+// top of a wall that hides a low sun the sky alone, not the glitter the sun would leave there (a mirror ray's sun is as
+// wide as the waves smear it, and reached over the wall).
+TEST(WaterRender_MirrorShowsTheSkyThePathsSee)
+{
+    TaskSystem tasks(4);
+    auto light = [&](const renderer::SceneDesc& scene, const renderer::Camera& camera, bool mirror)
+    {
+        pt::ReferenceSettings settings = Settings(tasks, 16, mirror ? 1 : 256, 12);
+        settings.waterMirror = mirror;
+        return Luminance(MeanRgb(pt::RenderReference(scene, camera, settings)));
+    };
+    renderer::Camera camera;
+    camera.verticalFov = 0.02f;
+
+    renderer::SceneDesc layer = Pool(AbsorbingWater(), kBlack, 0.5f);
+    // (The floor's quad as the water's lower face.)
+    layer.meshes[1] = renderer::MakeQuad("Under", {-100.0f, -0.5f, -100.0f}, {100.0f, -0.5f, -100.0f},
+                                         {100.0f, -0.5f, 100.0f}, {-100.0f, -0.5f, 100.0f}, {0.0f, -1.0f, 0.0f});
+    layer.instances[1].material = 0;
+    layer.sky = {.physical = true, .sunElevation = 50.0f, .sunAzimuth = 90.0f};
+    camera.position = {0.0f, -3.0f, 0.0f};
+    camera.pitch = 0.9f;
+    const double through = light(layer, camera, false);
+    EXPECT(through > 0.0);
+    EXPECT(Near(light(layer, camera, true), through, 0.03, "the sky through a layer of water"));
+
+    renderer::SceneDesc walled = Pool(AbsorbingWater(), kBlack, 40.0f);
+    walled.sky = {.physical = true, .sunElevation = 20.0f, .sunAzimuth = 180.0f};
+    camera.position = {0.0f, 1.0f, 0.0f};
+    camera.pitch = -0.3927f; // 22.5 degrees
+    const double open = light(walled, camera, true);
+    // 10 m past the water the sight meets, 21.5 degrees high from there: over the sun, under the mirror ray.
+    const float z = -1.0f / std::tan(0.3927f) - 10.0f;
+    const float top = 10.0f * std::tan(0.3752f);
+    walled.meshes.push_back(renderer::MakeQuad("Wall", {-50.0f, 0.0f, z}, {50.0f, 0.0f, z}, {50.0f, top, z},
+                                               {-50.0f, top, z}, {0.0f, 0.0f, 1.0f}));
+    renderer::Instance wall;
+    wall.name = "Wall";
+    wall.mesh = 2;
+    wall.material = 1;
+    walled.instances.push_back(wall);
+    const double shaded = light(walled, camera, true);
+    EXPECT(open > 2.0 * shaded); // (the glitter where the sun is seen)
+    EXPECT(Near(shaded, light(walled, camera, false), 0.03, "a mirrored sky over a wall before the sun"));
+}
+
 // A closed body of water (a ball of it under a lamp) has no vertex in its water: nothing to take in straight lines, so
 // the straight lines' mode must agree with blocked shadow rays and with the paths alone. (The surface's vertex once
 // took the lamp through the ball's far side in straight lines, which the far side's vertex then left out: 5 - 8% off.)
@@ -439,7 +560,7 @@ TEST(WaterRender_ScenesRunTheirKernels)
 {
     airtest::Headless h({"pathtracer", "tonemap"});
     h.device->WaitIdle();
-    h.scene = std::make_unique<renderer::Scene>(*h.device, airtest::BuiltinScene("pool"));
+    h.scene = std::make_unique<renderer::Scene>(*h.device, airtest::ClearWaterScene());
     h.camera = h.scene->Desc().camera;
     const renderer::FrameResult accumulating = h.Frame();
     EXPECT(accumulating.validationErrors.empty());
@@ -490,7 +611,7 @@ TEST(WaterRender_ScenesRunTheirKernels)
     EXPECT(airtest::CountLines(volume.commands, "BeginEvent 'PathTracer.WaterCamera'") == 0);
     EXPECT(h.runner->DescribeFeatures().Dump(0).find("\"waterKernels\":false") != std::string::npos);
 
-    renderer::SceneDesc bad = airtest::BuiltinScene("pool");
+    renderer::SceneDesc bad = airtest::ClearWaterScene();
     for (renderer::Material& m : bad.materials)
     {
         if (m.water)
@@ -584,7 +705,7 @@ TEST(WaterRender_ReflectionPathsInAPassOfTheirOwn)
 {
     airtest::Headless h({"pathtracer", "tonemap"});
     h.device->WaitIdle();
-    h.scene = std::make_unique<renderer::Scene>(*h.device, airtest::BuiltinScene("pool"));
+    h.scene = std::make_unique<renderer::Scene>(*h.device, airtest::ClearWaterScene());
     h.camera = h.scene->Desc().camera;
     EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
     EXPECT(h.runner->SetParameter("pathtracer.spp", "1"));
@@ -640,13 +761,13 @@ TEST(WaterRender_HybridDirectLightBesideTheWaterKernel)
 {
     airtest::Headless h({"pathtracer", "tonemap"});
     h.device->WaitIdle();
-    h.scene = std::make_unique<renderer::Scene>(*h.device, airtest::BuiltinScene("pool"));
+    h.scene = std::make_unique<renderer::Scene>(*h.device, airtest::ClearWaterScene());
     h.camera = h.scene->Desc().camera;
     EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
     EXPECT(h.runner->SetParameter("pathtracer.spp", "1"));
     EXPECT(h.runner->SetParameter("pathtracer.raster", "1"));
     EXPECT(h.runner->SetParameter("pathtracer.hybridDirect", "1"));
-    const renderer::Camera under{.position = {0.0f, -2.0f, -9.0f}, .pitch = 0.3f}; // over the fifth step
+    const renderer::Camera under{.position = {0.0f, -2.0f, -9.0f}, .pitch = 0.3f};
     for (const renderer::Camera& camera : {h.camera, under})
     {
         h.camera = camera;
@@ -673,7 +794,7 @@ TEST(WaterRender_HybridDirectLightBesideTheWaterKernel)
 }
 
 // With the hybrid's traced indirect light (pathtracer.hybridIndirect) the camera's paths end at their first vertex in
-// clear water (the pool's), which PathTracer.WaterRefract shades with the world radiance cache (waterRefract,
+// clear water, which PathTracer.WaterRefract shades with the world radiance cache (waterRefract,
 // docs/architecture.md §8.37): as many threads as the water kernel appended after its reflection paths, between the GI
 // and the reflections (which read the frame's light it adds to), before the cache's update folds its training; in mode
 // B (a frame of the hybrid's own, where the water kernel runs for the water's pixels alone, and the reflections read
@@ -684,14 +805,14 @@ TEST(WaterRender_RefractionThroughTheCache)
 {
     airtest::Headless h({"pathtracer", "tonemap"});
     h.device->WaitIdle();
-    h.scene = std::make_unique<renderer::Scene>(*h.device, airtest::BuiltinScene("pool"));
+    h.scene = std::make_unique<renderer::Scene>(*h.device, airtest::ClearWaterScene());
     h.camera = h.scene->Desc().camera;
     EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
     EXPECT(h.runner->SetParameter("pathtracer.spp", "1"));
     EXPECT(h.runner->SetParameter("pathtracer.raster", "1"));
     EXPECT(h.runner->SetParameter("pathtracer.hybridDirect", "1"));
     EXPECT(h.runner->SetParameter("pathtracer.hybridIndirect", "1"));
-    const renderer::Camera under{.position = {0.0f, -2.0f, -9.0f}, .pitch = 0.3f}; // over the fifth step
+    const renderer::Camera under{.position = {0.0f, -2.0f, -9.0f}, .pitch = 0.3f};
     for (const renderer::Camera& camera : {h.camera, under})
     {
         h.camera = camera;

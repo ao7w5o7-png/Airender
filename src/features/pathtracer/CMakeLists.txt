@@ -6,6 +6,7 @@ air_add_feature(NAME pathtracer
         src/TracedIndirect.cpp
         src/Grass.cpp
         src/HybridDirect.cpp
+        src/MirrorFilter.cpp
         src/PathTracer.cpp
         src/PathTracerFeature.cpp
         src/PrimaryRaster.cpp

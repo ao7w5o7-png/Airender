@@ -20,6 +20,7 @@
 #define AIR_PT_HIT_SAMPLE 1 // HitShade's normal and shifts: the samples' x2
 #endif
 #include "IndirectCommon.hlsli"
+#include "TexelSequence.hlsli"
 
 // Queues a continuation for PathTracer.Indirect.Continue (kIndirectDefer; input0 the queue, input1 its dispatch): one
 // atomic per wave on the queue's count, and a thread group more in the dispatch for every kContinueGroup entries. False
@@ -75,6 +76,11 @@ void Main(uint2 id : SV_DispatchThreadID)
     if (r.valid)
     {
         uint seed = StreamSeed(pixel, f.frameIndex, kStreamGi);
+#ifdef AIR_PT_INDIRECT_SAMPLES
+        // For a filter of the reused light. Without the reuse the draws stay independent, as Ray Reconstruction wants
+        // them.
+        float2 u = TexelSequence(id.x, id.y, f.frameIndex);
+#endif
         float roughness = r.bsdf.material.roughness;
         bool rough = roughness >= q.maxRoughness && (q.flags & kIndirectRoughCache) == 0u;
         float3 wiLocal;
@@ -84,7 +90,10 @@ void Main(uint2 id : SV_DispatchThreadID)
         if (rough)
         {
             float uLobe = Rand(seed);
-            BsdfSample bs = SampleSurfaceBsdf(r.bsdf, r.ngLocal, uLobe, Rand2(seed));
+#ifndef AIR_PT_INDIRECT_SAMPLES
+            float2 u = Rand2(seed);
+#endif
+            BsdfSample bs = SampleSurfaceBsdf(r.bsdf, r.ngLocal, uLobe, u);
             wiLocal = bs.valid ? bs.wi : float3(0.0f, 0.0f, -1.0f);
             diffuseWeight = bs.valid ? bs.diffuseWeight : float3(0.0f, 0.0f, 0.0f);
             specularWeight = bs.valid ? bs.weight - bs.diffuseWeight : float3(0.0f, 0.0f, 0.0f);
@@ -96,7 +105,10 @@ void Main(uint2 id : SV_DispatchThreadID)
         }
         else
         {
-            wiLocal = SampleCosineHemisphere(Rand2(seed));
+#ifndef AIR_PT_INDIRECT_SAMPLES
+            float2 u = Rand2(seed);
+#endif
+            wiLocal = SampleCosineHemisphere(u);
             float pdf = wiLocal.z * kInvPi;
 #ifdef AIR_PT_INDIRECT_SAMPLES
             samplePdf = pdf;

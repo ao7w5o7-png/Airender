@@ -163,7 +163,7 @@ float3 SampleWaterPhase(WaterMedium m, float3 direction, float2 u)
 float3 WaterSunDirection(IntegratorParams params, uint medium, AIR_INOUT(uint) seed, AIR_OUT(float3) wiAir,
                          AIR_OUT(float) factor)
 {
-    wiAir = SampleSunDirection(params.sky, Rand2(seed));
+    wiAir = params.sunCentre ? params.sky.sunDirection : SampleSunDirection(params.sky, Rand2(seed));
     float3 wi = WaterRefractedLight(wiAir, WaterUp(), LoadMaterial(medium).waterIor, factor);
     factor = (params.flags & kFlagWaterBlocked) != 0u ? 0.0f : factor;
     return wi;

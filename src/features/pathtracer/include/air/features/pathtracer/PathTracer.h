@@ -155,6 +155,16 @@ struct FogSettings
 inline constexpr u32 kCoatModelRandomWalk = 1;  // the reference: a random walk per evaluation (noisy)
 inline constexpr u32 kCoatModelApproximate = 2; // one bounce through a smooth coat, analytic
 
+// Which water surfaces the camera sees from the air show their mirror image and what lies under them without a random
+// choice, in real time (pathtracer.waterMirror, docs/architecture.md §8.37).
+inline constexpr u32 kWaterMirrorOff = 0;
+// Every water in every frame. Without the traced indirect light (hybridIndirect), whose cache knows better, the open
+// sky lights what the image shows, under a roof too.
+inline constexpr u32 kWaterMirrorAll = 1;
+// Under a denoiser of the surfaces' light by lobe (NRD), which leaves their pixels alone: every water but the sea
+// over a terrain, whose own resolve filters it (ResolveSea), and without the traced indirect light the sea alone.
+inline constexpr u32 kWaterMirrorDenoised = 2;
+
 // The first surface rasterized (docs/architecture.md §8.23, pathtracer.raster): the camera rays' first hits
 // from a visibility buffer (mesh instances by vertex pulling, clustered meshes by mesh shaders at the frame's
 // level of detail), and the sun's light on that surface through cascaded shadow maps whose penumbrae are as
@@ -252,6 +262,10 @@ struct PathTracerSettings
     // split by lobe (slots::kDiffuseSignal ...), and, under real-time volumes, guides that describe the
     // volumes where they hide the surfaces with the frame without them (slots::kColorBeforeTransparency).
     bool signals = false;
+    // Set by the feature (not a parameter): a denoiser takes that light by lobe and shows it (the signals can be there
+    // for the specular rays' lengths alone, and a denoiser of the whole frame, slots::kColorBeforeTransparency, takes a
+    // surface denoiser's place).
+    bool lobeDenoiser = false;
     // Set by the feature (not a parameter): a denoiser takes the specular rays' lengths (slots::kSpecularHitDistance),
     // which the resolve copies from the specular signal (on with it).
     bool specularHitDistance = false;
@@ -362,8 +376,10 @@ struct PathTracerSettings
     // beyond 25 m 0.5 - 1.3% darker by rows, for 0.82 ms less; docs/architecture.md §8.37).
     float waterRoulette = 1.0f;
     float waterBody = 25.0f;
-    // In real time, reflect the camera's ray about the wave normal on split water surfaces. Foam stays diffuse.
-    bool waterMirror = false;
+    // waterMirror (kWaterMirror*): in real time the camera's water surface seen from the air is one mirror ray about
+    // the waves' normal and one refracted ray to what lies under it, each with its share, the water's own light
+    // between them in closed form and the foam diffuse: no random choice, so nothing for a denoiser to do.
+    u32 waterMirror = kWaterMirrorDenoised;
     // seaLobe: the share of the sea's slope variance under a pixel's footprint (the waves it averages away) that its
     // GGX lobe takes as alpha^2 (docs/architecture.md §8.36): GGX's tails see steeper facets at grazing views than the
     // waves' Gaussian slopes do, so that the whole variance darkens the far sea, and a small share narrows the sun's
@@ -388,6 +404,7 @@ class ReSTIR;
 class TracedIndirect;
 class VolumeMarcher;
 class WaterRefract;
+class MirrorFilter;
 class CloudMarcher;
 class PrimaryRaster;
 class Grass;
@@ -445,6 +462,8 @@ public:
     // Whether the last traced frame's first vertices in clear water were PathTracer.WaterRefract's
     // (PathTracerSettings::waterRefract).
     bool UsesWaterRefract() const { return mUsedWaterRefract; }
+    // Whether the last frame showed water without a random choice (PathTracerSettings::waterMirror).
+    bool UsesWaterMirror() const { return mUsedWaterMirror; }
     // Whether the last traced frame's first vertices took the sun alone (PathTracerSettings::sunAlone: an external GI,
     // nothing emitting).
     bool UsesSunAlone() const { return mUsedSunAlone; }
@@ -468,6 +487,9 @@ public:
     // Whether the hybrid GI's last frame resampled its samples (HybridIndirectSettings::reuse as kIndirectReuseAuto
     // chose).
     bool UsesHybridIndirectReuse() const;
+    // The frames' worth of samples it could take from the frame before (HybridIndirectSettings::reuseHistory as
+    // kIndirectReuseHistoryAuto chose; 0: no reuse).
+    u32 GetHybridIndirectReuseHistory() const;
     u32 GetVolumeMarchLights() const;
     // The sun's virtual shadow maps' pages (VirtualShadowStats::active: the last frame used them).
     VirtualShadowStats GetVirtualShadowStats() const;
@@ -534,6 +556,7 @@ private:
     std::unique_ptr<ReSTIR> mReSTIR;
     std::unique_ptr<TracedIndirect> mTracedIndirect;
     std::unique_ptr<WaterRefract> mWaterRefract;
+    std::unique_ptr<MirrorFilter> mMirrorFilter;
     std::unique_ptr<VolumeMarcher> mVolumeMarcher;
     std::unique_ptr<CloudMarcher> mCloudMarcher;
     std::unique_ptr<FroxelFog> mFroxelFog;
@@ -553,6 +576,7 @@ private:
     bool mUsedLayeredKernels = false;
     bool mUsedWaterKernels = false;
     bool mUsedWaterRefract = false;
+    bool mUsedWaterMirror = false;
     bool mUsedSunAlone = false;
     bool mUsedHybridIndirect = false;
     const char* mHybridIndirectReason = "";

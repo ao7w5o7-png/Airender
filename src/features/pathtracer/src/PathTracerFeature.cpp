@@ -393,6 +393,9 @@ public:
         mParameters.Add("indirectAsync", &hybrid.asyncCompute,
                         "Hybrid: the GI rays and the cache's update on the compute queue (off: nothing runs beside "
                         "them, and the queues' hand-overs left the GPU idle)");
+        mParameters.Add("indirectOneBounce", &hybrid.oneBounce,
+                        "Hybrid: the GI's and the reflections' rays end at their first hit, every bounce after it from "
+                        "the cache, whose cells trace rays of their own (off: a share of the hits continues)");
         mParameters.Add("indirectDefer", &hybrid.deferContinuations,
                         "Hybrid GI: the hits' continuations queued and traced together after the GI (inline, a few "
                         "lanes continuing held up whole waves)");
@@ -412,8 +415,9 @@ public:
                         "always",
                         0, kIndirectReuseAlways);
         mParameters.Add("indirectReuseHistory", &hybrid.reuseHistory,
-                        "Hybrid GI reuse: frames' worth of samples the previous frame's reservoirs count at most", 1,
-                        64);
+                        "Hybrid GI reuse: frames' worth of samples the previous frame's reservoirs count at most (0 "
+                        "automatic: 2 where a denoiser takes the light by lobe, 8 elsewhere)",
+                        0, 64);
         mParameters.Add("indirectReuseRounds", &hybrid.reuseRounds,
                         "Hybrid GI reuse: spatial rounds (pixels of 8 x 8 blocks trade samples in pairs; a visibility "
                         "ray per pixel each)",
@@ -431,7 +435,7 @@ public:
                         0.0f, 1000.0f);
         mParameters.Add("indirectCacheRays", &hybrid.cacheOwnRays,
                         "Hybrid GI cache: rays a young cell traces of its own a frame, for its light beyond (0: only "
-                        "the hits' continuations)",
+                        "the hits' continuations, also with indirectOneBounce)",
                         0, 8);
         mParameters.Add("indirectCacheYoung", &hybrid.cacheOwnSamples,
                         "Hybrid GI cache: a cell with fewer samples than this in its slow mean traces its own rays",
@@ -472,8 +476,10 @@ public:
                         "the sky above) instead of the paths through it: biased, cheap; 0 off; accumulating: off",
                         0.0f, 1e5f);
         mParameters.Add("waterMirror", &mSettings.waterMirror,
-                        "Water in real time: mirror the sky and scene about the wave normal on split surfaces, "
-                        "retaining diffuse foam and transmission");
+                        "Water in real time: the surface seen from the air as one mirror ray about the waves' normal "
+                        "and one refracted ray under it, without a random choice: 0 off, 1 all water, 2 under NRD, "
+                        "which leaves its pixels alone (but for the sea over a terrain, which has its own filter)",
+                        kWaterMirrorOff, kWaterMirrorDenoised);
         mParameters.Add("seaLobe", &mSettings.seaLobe,
                         "The sea in real time: the share of the slope variance a pixel's footprint averages away that "
                         "the waves' GGX lobe takes as alpha^2 (less: a brighter far sea and a narrower glitter)",
@@ -703,6 +709,8 @@ public:
                                  context.Consumes(slots::kSpecularHitDistance) || hybrid || fogFroxels);
         live.specularHitDistance = live.guides && context.Consumes(slots::kSpecularHitDistance);
         live.signals = live.guides && (context.Consumes(slots::kDiffuseSignal) || live.specularHitDistance);
+        live.lobeDenoiser = live.guides && context.Consumes(slots::kDiffuseSignal) &&
+                            !context.Consumes(slots::kColorBeforeTransparency);
         live.transparencyGuides = live.guides && context.Consumes(slots::kColorBeforeTransparency);
         live.emissionGuide = live.guides && (context.Consumes(slots::kEmission) || hybrid);
         live.airLightGuide = live.guides && context.Consumes(slots::kAirLight);
@@ -732,6 +740,7 @@ public:
         status["layeredKernels"] = mTracer && mTracer->UsesLayeredKernels(); // AIR_PT_LAYERED
         status["waterKernels"] = mTracer && mTracer->UsesWaterKernels();     // AIR_PT_WATER
         status["waterRefract"] = mTracer && mTracer->UsesWaterRefract();
+        status["waterMirror"] = mTracer && mTracer->UsesWaterMirror();
         status["sunAlone"] = mTracer && mTracer->UsesSunAlone();
         status["cloudMarch"] = mTracer && mTracer->UsesCloudMarch();
         status["cloudNeuralSegments"] = mTracer && mTracer->UsesCloudNeuralSegments();
@@ -740,6 +749,7 @@ public:
         status["hybridIndirectReason"] = std::string(mTracer ? mTracer->GetHybridIndirectReason() : "");
         status["hybridIndirectRate"] = mTracer ? mTracer->GetHybridIndirectRate() : 0u; // the last frame's
         status["hybridIndirectReuse"] = mTracer && mTracer->UsesHybridIndirectReuse();  // the last frame's
+        status["hybridIndirectReuseHistory"] = mTracer ? mTracer->GetHybridIndirectReuseHistory() : 0u;
         // Whether this device can run the hybrid frame (pathtracer.hybrid): "yes", or "no: " and why (the editor
         // starts with it where it can).
         const char* unsupported = mTracer ? mTracer->GetHybridUnsupportedReason() : "no path tracer";

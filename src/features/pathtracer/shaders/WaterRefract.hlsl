@@ -35,10 +35,15 @@ void Main(uint3 id : SV_DispatchThreadID)
     IndirectFrame q = LoadIndirectFrame();
     WaterRefraction r = paths.Load<WaterRefraction>(kWaterBranchesOffset + f.width * f.height * kWaterBranchSize +
                                                     id.x * kWaterRefractSize);
-    uint2 pixel = uint2(r.pixel & 0xFFFFu, (r.pixel >> 16) & 0x3FFFu);
+    uint2 pixel = uint2(r.pixel & 0x7FFFu, (r.pixel >> 16) & 0x3FFFu);
     bool first = (r.pixel & 0x40000000u) != 0u; // the camera's first vertex (the camera in water), else x2
     IntegratorParams params = MakeParams(f);
     params.waterCamera = kInvalidIndex; // (the paths start at their vertex in the water, not at the camera)
+    // Behind a mirrored surface without a random choice: the pixel goes around the denoiser. The kernel left the whole
+    // way to the vertex as its distance, for the footprint of its textures.
+    bool steady = (r.pixel & 0x8000u) != 0u;
+    params.sunCentre = steady;
+    params.pixelSpread = steady ? FrameIntegratorParams(f).pixelSpread : 0.0f;
     uint seed = r.seed;
     float3 eye = f.camera.position.xyz;
     bool lightTree = (first ? 0u : 1u) < params.lightTreeBounces; // (as the kernel chose at that bounce)
@@ -51,7 +56,8 @@ void Main(uint3 id : SV_DispatchThreadID)
     hit.primitive = r.primitive;
     hit.barycentrics = r.barycentrics;
     WaterVertexLight light = WaterVertexShade(params, q, eye, f.exposure, scatters, r.position, hit, r.direction,
-                                              r.medium, r.position.y, lightTree, first, kWaterTrainShare, seed);
+                                              r.medium, r.position.y, lightTree, first, steady, kWaterTrainShare,
+                                              seed);
     float3 sum = (light.direct + light.diffuse + light.specular) * r.weight;
     // The frame's firefly clamp, apart from the rest of the pixel's sample (as the reflection paths take it).
     float keep = FireflyKeep(f, sum);
@@ -66,7 +72,7 @@ void Main(uint3 id : SV_DispatchThreadID)
         float scale = keep * f.exposure / float(max(f.samplesPerPixel, 1u));
         surfaceLight[pixel] = float4(min(shown.rgb + sum * scale, kHalfMax), shown.a);
     }
-    if (g.diffuseSignal != kInvalidIndex)
+    if (g.diffuseSignal != kInvalidIndex && !steady)
     {
         float scale = keep * f.exposure;
         float3 diffuse = light.diffuse;

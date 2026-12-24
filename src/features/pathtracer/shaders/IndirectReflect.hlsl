@@ -16,7 +16,7 @@
 // march's thickness let rays that pass a small bright emitter take its light, and veach_mis' smooth plates drew streaks
 // below each light; its steps passed over many_lights' small lights, whose reflections then lacked their share). Not
 // clamped as fireflies (direct light, as the kernel's) and kept out of the signals: added to the frame's samples
-// through the air in front, times the sample count.
+// through the air in front, times the sample count. Plain water shown as a mirror is IndirectReflectWater.hlsl's.
 //   IndirectConstants: primaryHits, viewDepth, normalRoughness, diffuseAlbedo, emission, light (Texture2D<float4>, the
 //   surfaces' direct light, rgb / a its mean in nits: mode A's frame samples, summed in rgb with their count in a, or
 //   mode B's PathTracer.DirectLight, exposed with the exposure in a), input0 / input1 the GI's diffuse / specular light
@@ -89,6 +89,11 @@ void Main(uint2 pixel : SV_DispatchThreadID, uint index : SV_GroupIndex)
     }
     RWTexture2D<float4> output = ResourceDescriptorHeap[g.output0];
     PrimaryHit h = LoadPrimaryHit(g.primaryHits, pixel.y * f.width + pixel.x);
+    if ((h.flags & kPrimaryHitWater) != 0u)
+    {
+        output[pixel] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
     IntegratorParams params = MakeParams(f);
     Receiver r = LoadReceiver(h, f.camera.position.xyz, params);
     float4 result = float4(0.0f, 0.0f, 0.0f, 0.0f);

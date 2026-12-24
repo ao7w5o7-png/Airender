@@ -49,6 +49,11 @@ void Main(uint3 id : SV_DispatchThreadID)
     {
         return;
     }
+    // Water that no signal carries (Prepare.hlsl leaves it out): the view of the signals shows the frame's there.
+    if (g.view == 1u && diffuseGuide.a < -2.5f)
+    {
+        return;
+    }
     float3 da = max(diffuseGuide.rgb, kNrdAlbedoFloor);
     float3 sa = max(specularAlbedo[id.xy].rgb, kNrdAlbedoFloor);
     float3 diffuse;

@@ -158,6 +158,7 @@ bool HybridSunLight(Surface s, float3 wo, IntegratorParams params, AIR_INOUT(uin
             e = EvaluateSurfaceBsdf(m, woLocal, ToLocal(frame, ng), ToLocal(frame, wi));
         }
     }
+    e.fCos = s.plainWater ? e.fCosDiffuse : e.fCos; // the sun in its mirror image is the image's
     if (!any(e.fCos > 0.0f))
     {
         return false;
@@ -393,6 +394,7 @@ void SurfacePass(uint2 pixel)
         if ((g.flags & kHybridLightSample) != 0u && !water)
         {
             light = HybridLightSample(lit, wo, params, seed, lightDiffuse);
+            light = s.plainWater ? lightDiffuse : light;
         }
         base = (airLater ? float3(0.0f, 0.0f, 0.0f) : air.inscatter) + air.transmittance * (emission + light);
     }
@@ -436,7 +438,7 @@ void SurfacePass(uint2 pixel)
         h.redGreen = f32tof16(guide.baseColor.x) | (f32tof16(guide.baseColor.y) << 16);
         h.blueRoughness = f32tof16(guide.baseColor.z) | (f32tof16(guide.roughness) << 16);
         h.metallic = f32tof16(guide.metallic);
-        h.pad0 = 0u;
+        h.flags = surface && s.plainWater ? kPrimaryHitWater : 0u;
         primaryHits[pixel.y * f.width + pixel.x] = h;
     }
     if (g.diffuseSignal != kInvalidIndex)

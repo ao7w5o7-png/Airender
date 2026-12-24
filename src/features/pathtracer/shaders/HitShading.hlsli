@@ -145,7 +145,7 @@ HitLight HitDirectLight(IntegratorParams params, Surface s, Frame frame, float3 
     if (sunNee)
     {
         float sunPdf = 1.0f / SunSolidAngle(params.sky);
-        float3 wi = SampleSunDirection(params.sky, Rand2(seed));
+        float3 wi = params.sunCentre ? params.sky.sunDirection : SampleSunDirection(params.sky, Rand2(seed));
         float3 wiLocal = ToLocal(frame, wi);
         // Through a thin leaf from behind (Surface::translucency), as TracePath adds it: diffuse transmission, which
         // no continuation samples (weight 1), and not the cell's irradiance (the cache keeps the lit side's light).
@@ -261,32 +261,32 @@ HitContinuation TraceContinuation(IntegratorParams params, IndirectFrame q, floa
     return c;
 }
 
-// Traces a ray from a first surface and shades what it finds. pathRoughness: the regularization the hit's lobes get
-// (IntegratorParams::regularization times the first surface's lobe's roughness, 1 for a diffuse one); trainShare: the
-// probability that the hit trains its cell; eye: the camera's position (the cache's cells grow with the distance from
-// it); exposure: FrameData::exposure.
-HitShade ShadeHit(IntegratorParams params, IndirectFrame q, float3 eye, float exposure, float3 origin,
-                  float3 direction, float pathRoughness, uint flags, float trainShare, AIR_INOUT(uint) seed)
+// The light a cell takes as the light beyond it from a cosine ray that left it with probability 1. With
+// kIndirectOneBounce the emitters and the sun the ray reached are in it, by their weight against next event estimation:
+// no ray of a hit's own carries that part, and what its cell shows (CacheCell::beyond) must.
+float3 CacheBeyond(IndirectFrame q, HitContinuation c)
+{
+    return (q.flags & kIndirectOneBounce) != 0u ? c.beyond + c.emitted : c.beyond;
+}
+
+// Adds the light a hit's continuation brought to its cell `slot` (kInvalidIndex: none).
+void CacheAddContinuation(IndirectFrame q, uint slot, HitContinuation c, float exposure, AIR_INOUT(uint) seed)
+{
+    if (CacheAddSample(q, slot, kCacheBeyond, CacheBeyond(q, c), exposure, seed) && any(c.emitted > 0.0f) &&
+        (q.flags & kIndirectOneBounce) == 0u)
+    {
+        CacheAddLight(slot, kCacheEmitted, c.emitted, exposure, seed);
+    }
+}
+
+// Shades the surface `s` a ray along `direction` found, as ShadeHit has it, without the ray's length and the panes in
+// front. `lit`: direct light the caller found there already (weight 1, `params` without its source), else 0.
+HitShade ShadeSurface(IntegratorParams params, IndirectFrame q, float3 eye, float exposure, Surface s,
+                      float3 direction, HitLight lit, uint flags, float trainShare, AIR_INOUT(uint) seed)
 {
     HitShade r = (HitShade)0;
-    r.distance = kMissReflectionDistance;
-    r.continueSlot = kInvalidIndex;
-    HitInfo hit = TraceClosest(origin, direction, 1u);
-    float3 pass = PaneFilter(params.flags, origin, direction, hit.hit ? hit.t : 1e30f);
-    bool cloudMaps = (params.flags & kFlagCloudMaps) != 0u;
-    if (!hit.hit || (params.clouds.enabled != 0u && origin.y > params.clouds.bottom && !cloudMaps))
-    {
-        Escape escape = EscapeRadiance(params, origin, direction, hit.hit ? hit.t : 1e30f, false, seed);
-        if (!hit.hit || !escape.surface)
-        {
-            r.radiance = escape.rest * pass;
-            return r;
-        }
-    }
     r.hit = true;
-    r.distance = hit.t;
-    Surface s = LoadSurface(hit, direction, params, kSurfaceHit);
-    Regularize(s.material, pathRoughness);
+    r.continueSlot = kInvalidIndex;
 #ifdef AIR_PT_HIT_SAMPLE
     r.normal = s.geometricNormal;
     r.shifts = RoughEnough(s.material.roughness, s.material.metallic);
@@ -312,6 +312,7 @@ HitShade ShadeHit(IntegratorParams params, IndirectFrame q, float3 eye, float ex
     // same): a lane that trains or continues alone holds the others of its wave as long (at rate 1 one hit in 16
     // continues, and 87% of the waves of 32 had one).
     bool cache = (q.flags & kIndirectNoCache) == 0u;
+    bool oneBounce = cache && !deep && (q.flags & kIndirectOneBounce) != 0u;
     float uTrain = WaveReadLaneFirst(Rand(seed));
     float uContinue = WaveReadLaneFirst(Rand(seed));
     bool train = cache && uTrain < trainShare;
@@ -330,19 +331,23 @@ HitShade ShadeHit(IntegratorParams params, IndirectFrame q, float3 eye, float ex
     }
     bool known = cell.beyond.w > 0.0f;
     // A hit that does not train, in a cell that does not know its light yet: a coarser cell's light, where one knows
-    // it, instead of a continuation of its own (kIndirectCoarseFallback).
-    if (cache && !known && !train && !deep && (q.flags & kIndirectCoarseFallback) != 0u)
+    // it, instead of a continuation of its own (kIndirectCoarseFallback); every such hit where none continues.
+    if (cache && !known && (!train || oneBounce) && !deep && (q.flags & kIndirectCoarseFallback) != 0u)
     {
         cell = CacheLookupCoarser(q, s.position, ng, length(s.position - eye), jitter);
         known = cell.beyond.w > 0.0f;
     }
     // Every hit continues where the light beyond must come from the continuation; else a share of the training hits,
-    // for the cache. The probability of a continuation weighs the direct light.
-    bool always = deep || (cache && !known);
-    float continued = always ? 1.0f : (cache ? saturate(trainShare) * q.training : 0.0f);
-    bool continues = always || (train && uContinue < q.training);
+    // for the cache. The probability of a continuation weighs the direct light. With kIndirectOneBounce only a frame
+    // that starts afresh has any (kIndirectFresh): the cells' own rays bring the light beyond, and the emitters' part
+    // that the direct light leaves to a continuation (CacheAddContinuation), as if every hit had one.
+    bool always = deep || (cache && !known && (!oneBounce || (q.flags & kIndirectFresh) != 0u));
+    float continued = always || oneBounce ? 1.0f : (cache ? saturate(trainShare) * q.training : 0.0f);
+    bool continues = always || (train && !oneBounce && uContinue < q.training);
 
     HitLight light = HitDirectLight(params, s, frame, woLocal, ngLocal, ng, rayOrigin, continued, seed);
+    light.reflected += lit.reflected;
+    light.irradiance += lit.irradiance;
     r.radiance += light.reflected;
     if (train)
     {
@@ -377,6 +382,35 @@ HitShade ShadeHit(IntegratorParams params, IndirectFrame q, float3 eye, float ex
             CacheAddSample(q, slot, kCacheBeyond, float3(0.0f, 0.0f, 0.0f), exposure, seed); // below the surface: none
         }
     }
+    return r;
+}
+
+// Traces a ray from a first surface and shades what it finds. pathRoughness: the regularization the hit's lobes get
+// (IntegratorParams::regularization times the first surface's lobe's roughness, 1 for a diffuse one); trainShare: the
+// probability that the hit trains its cell; eye: the camera's position (the cache's cells grow with the distance from
+// it); exposure: FrameData::exposure.
+HitShade ShadeHit(IntegratorParams params, IndirectFrame q, float3 eye, float exposure, float3 origin,
+                  float3 direction, float pathRoughness, uint flags, float trainShare, AIR_INOUT(uint) seed)
+{
+    HitShade r = (HitShade)0;
+    r.distance = kMissReflectionDistance;
+    r.continueSlot = kInvalidIndex;
+    HitInfo hit = TraceClosest(origin, direction, 1u);
+    float3 pass = PaneFilter(params.flags, origin, direction, hit.hit ? hit.t : 1e30f);
+    bool cloudMaps = (params.flags & kFlagCloudMaps) != 0u;
+    if (!hit.hit || (params.clouds.enabled != 0u && origin.y > params.clouds.bottom && !cloudMaps))
+    {
+        Escape escape = EscapeRadiance(params, origin, direction, hit.hit ? hit.t : 1e30f, false, seed);
+        if (!hit.hit || !escape.surface)
+        {
+            r.radiance = escape.rest * pass;
+            return r;
+        }
+    }
+    Surface s = LoadSurface(hit, direction, params, kSurfaceHit);
+    Regularize(s.material, pathRoughness);
+    r = ShadeSurface(params, q, eye, exposure, s, direction, (HitLight)0, flags, trainShare, seed);
+    r.distance = hit.t;
     // Attenuate the segment to the receiver once. The world cache stores light *at*
     // this hit and can be queried from either side of the pane.
     r.radiance *= pass;

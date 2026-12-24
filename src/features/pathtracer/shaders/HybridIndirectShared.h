@@ -73,6 +73,15 @@ AIR_CONST uint kIndirectEmitterMis = 8192u;
 // Sample reuse (HybridIndirectSettings::reuse; the GI's samples: IndirectGiSamples.hlsl): the previous frame's final
 // reservoirs are there to reuse (PathTracer.Indirect.Reuse).
 AIR_CONST uint kIndirectReuseHistory = 16384u;
+// The frames accumulate: the resolve of the half resolution reconnects every sample and bounds none, whose bias would
+// stay (IndirectResolve.hlsl).
+AIR_CONST uint kIndirectAccumulate = 32768u;
+// Rays end at their first hit: its direct light and what its cell knows of the light beyond, which the cells' own rays
+// alone gather (PathTracer.Indirect.CacheTrace: every cell a hit trained traces). With the cache at the hits only.
+AIR_CONST uint kIndirectOneBounce = 65536u;
+// The cache was emptied or the view's history dropped (a start, a change of the scene or the settings): in this frame a
+// hit in a cell that knows nothing continues in spite of kIndirectOneBounce.
+AIR_CONST uint kIndirectFresh = 131072u;
 // IndirectFrame::reuseVisibility: how PathTracer.Indirect.Reuse tests whether a surface sees a sample's x2 for the MIS
 // weights and the samples it moves (IndirectReuse.hlsl). Screen: a march over the frame's depth everywhere, no ray;
 // partner: the spatial partner's sample by a ray, the temporal tests (between a surface's points a frame apart) on the
@@ -150,7 +159,8 @@ struct IndirectFrame
     float3 originShift;
     uint reuseVisibility; // kIndirectReuseVisibility*
     // The cells' own rays (PathTracer.Indirect.CacheTrace): a cell trained this frame whose slow mean holds fewer than
-    // ownSamples samples traces ownRays cosine rays of its own from the point its first trained hit found (0: none).
+    // ownSamples samples traces ownRays cosine rays of its own from the point its first trained hit found (0: none);
+    // with kIndirectOneBounce the others trace by the hits that trained them (IndirectCacheTrace.hlsl).
     uint ownRays;
     float ownSamples;
     // The reuse's outlier filter: a reservoir whose light (its target times W) exceeds this multiple of its 8 x 8

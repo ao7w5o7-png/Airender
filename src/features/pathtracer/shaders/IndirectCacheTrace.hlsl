@@ -8,7 +8,9 @@
 // land in the cell and continue (a share of them): a cell new where the camera turned learned its light from a few over
 // many frames, and its noise showed through every hit that read it; its own rays come at a rate per cell until it knows
 // its light. Only the light beyond: the direct light (with the emitters the continuations reach, weighed against next
-// event estimation by the hits' probability of a continuation) stays the hits'. One thread per listed cell: the
+// event estimation by the hits' probability of a continuation) stays the hits'. Where no hit continues
+// (kIndirectOneBounce) the cells that know their light trace too, by the hits that trained them this frame, and those
+// emitters are in their light beyond (CacheBeyond). One thread per listed cell: the
 // dispatch the training counted (cacheArgs), after every pass that trains, before the update.
 //   IndirectConstants: the cache's buffers (cacheList a ByteAddressBuffer).
 
@@ -18,6 +20,13 @@
 #include "ReSTIRShared.h"
 
 #include "IndirectCommon.hlsli"
+
+// The rays a cell that knows its light traces for every hit that trained it this frame (kIndirectOneBounce), and the
+// most it traces: a cell many hits read brings more of the picture's light. One ray a cell and frame spent as much on
+// cells a single pixel sees (sponza's took 20% longer for the same picture); one every four frames left many_lights'
+// GI 2.5% darker than the continuations had it, its blotches 45% stronger.
+static const float kRaysPerHit = 0.125f;
+static const uint kMaxHitRays = 4u;
 
 [numthreads(kCacheUpdateGroup, 1, 1)]
 void Main(uint id : SV_DispatchThreadID)
@@ -42,20 +51,26 @@ void Main(uint id : SV_DispatchThreadID)
     uint2 key = keys.Load2(slot * 8u);
     CacheCell cell = cells[slot];
     float samples = cell.key == key.x && q.cacheFrame - key.y <= q.maxAge ? cell.beyond.w : 0.0f;
+    FrameData f = LoadFrame();
+    uint seed = StreamSeed(uint2(slot & 0xFFFFu, slot >> 16), f.frameIndex, kStreamCacheTrace);
+    uint rays = q.ownRays;
     if (samples >= q.ownSamples)
+    {
+        float hits = (q.flags & kIndirectOneBounce) != 0u ? float(sums.Load(at + kCacheDirect * 16u + 12u)) : 0.0f;
+        rays = min(uint(hits * kRaysPerHit + Rand(seed)), kMaxHitRays);
+    }
+    if (rays == 0u)
     {
         return;
     }
-    FrameData f = LoadFrame();
     SetIndirectRayFlags(q.flags);
     IntegratorParams params = MakeParams(f);
     float3 position = asfloat(anchor.xyz);
     float3 normal = IndirectUnpackUnit(anchor.w);
     Frame frame = MakeFrame(normal);
     float3 origin = OffsetRayOrigin(position, normal);
-    uint seed = StreamSeed(uint2(slot & 0xFFFFu, slot >> 16), f.frameIndex, kStreamCacheTrace);
     float3 sum = float3(0.0f, 0.0f, 0.0f);
-    for (uint i = 0u; i < q.ownRays; ++i)
+    for (uint i = 0u; i < rays; ++i)
     {
         float3 wLocal = SampleCosineHemisphere(Rand2(seed));
         float pdf = wLocal.z * kInvPi;
@@ -64,11 +79,11 @@ void Main(uint id : SV_DispatchThreadID)
             HitContinuation h =
                 TraceContinuation(params, q, f.camera.position.xyz, origin, ToWorld(frame, wLocal), pdf, position,
                                   normal, seed);
-            sum += clamp(h.beyond * f.exposure, 0.0f, kCacheMaxSample); // as CacheAddLight bounds a sample
+            sum += clamp(CacheBeyond(q, h) * f.exposure, 0.0f, kCacheMaxSample); // as CacheAddLight bounds a sample
         }
     }
     // The cell's own sums, fixed point rounded stochastically (no other thread adds to them: the list holds it once).
     float3 v = sum * kCacheFixedPoint;
     v = select(isnan(v), 0.0f, v);
-    sums.Store4(at + kCacheOwn * 16u, uint4(uint3(floor(v + Rand(seed))), q.ownRays));
+    sums.Store4(at + kCacheOwn * 16u, uint4(uint3(floor(v + Rand(seed))), rays));
 }

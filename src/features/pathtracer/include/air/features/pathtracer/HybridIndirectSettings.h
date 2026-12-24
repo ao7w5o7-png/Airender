@@ -30,6 +30,11 @@ inline constexpr u32 kIndirectReuseAuto = 1;   // in real time, unless DLSS Ray 
 inline constexpr u32 kIndirectReuseAlways = 2; // also under it, and when accumulating (to measure it)
 // HybridIndirectSettings::reuseVisibility's largest value (gpu::kIndirectReuseVisibility*).
 inline constexpr u32 kIndirectReuseVisibilityMax = 2;
+// HybridIndirectSettings::reuseHistory's automatic choice, and what it chooses: the first where a denoiser takes the
+// frame's light by lobe (slots::kDiffuseSignal), the second elsewhere.
+inline constexpr u32 kIndirectReuseHistoryAuto = 0;
+inline constexpr u32 kIndirectReuseHistoryDenoised = 2;
+inline constexpr u32 kIndirectReuseHistoryAlone = 8;
 
 struct HybridIndirectSettings
 {
@@ -92,9 +97,11 @@ struct HybridIndirectSettings
     // correlated blotches that flicker through it, but NRD, TAA alone or no denoiser show as noise. At the full
     // resolution only in frames at rate 1 (above): a camera moving at kIndirectRateAuto's rate 2 pauses it.
     u32 reuse = kIndirectReuseAuto;
-    // Frames' worth of samples the previous frame's reservoirs count at most (their confidence): longer, the light is
-    // smoother but each sample lives longer, which a moving camera shows as crawling blotches.
-    u32 reuseHistory = 8;
+    // Frames' worth of samples the previous frame's reservoirs count at most (their confidence): longer, a frame's
+    // light is smoother, but each sample lives longer, and a denoiser, which averages the frames itself, keeps what
+    // they share as blotches (sponza through NRD: at 2 the blocks of 8 x 8 pixels moved a tenth less than at 8 and lay
+    // a tenth nearer to the reference, at rest; 6% nearer moving; through TAA alone the pixels flickered a third more).
+    u32 reuseHistory = kIndirectReuseHistoryAuto;
     // Spatial rounds: the pixels of 8 x 8 blocks meet in pairs that trade samples, a new pairing a round (each a
     // visibility ray per pixel, reuseVisibility 1 and 2).
     u32 reuseRounds = 1;
@@ -118,6 +125,12 @@ struct HybridIndirectSettings
     // of it, for its light beyond (0: none; the hits' continuations alone).
     u32 cacheOwnRays = 2;
     float cacheOwnSamples = 32.0f;
+    // The GI's and the reflections' rays end at their first hit, its direct light and what its cell knows of the light
+    // beyond: every bounce after it is the cache's, whose cells trace rays of their own, a young one cacheOwnRays a
+    // frame it is hit, the others one for every eight hits. Off: hits continue, all in cells that know nothing and a
+    // share (training) of the others; so do they with cacheOwnRays 0, and where the hits do not read the cache (cache
+    // not kIndirectCacheHit).
+    bool oneBounce = true;
 
     bool operator==(const HybridIndirectSettings&) const = default;
 };

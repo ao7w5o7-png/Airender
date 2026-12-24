@@ -32,6 +32,7 @@
 #include "air/rhi/RHIDevice.h"
 
 #include "HybridIndirectShared.h"
+#include "MirrorFilter.h"
 
 #include <filesystem>
 
@@ -107,12 +108,19 @@ public:
         rdg::TextureRef emission;       // the emission guide (invalid: none)
         rdg::TextureRef diffuseSignal;  // the denoisers' signals (invalid: none)
         rdg::TextureRef specularSignal; // the denoisers' signals (invalid: none)
+        // A denoiser takes the frame's light by lobe (slots::kDiffuseSignal), from these passes or, in mode B, from the
+        // hybrid's composition of their parts: what kIndirectReuseHistoryAuto goes by.
+        bool denoised = false;
         // Mode B (a frame of the hybrid's own): the composite writes the lit frame's parts (Output) for the hybrid's
         // composition instead of adding them to the accumulation and the signals.
         bool exportParts = false;
         // AddLightSamplePass ran this frame: in the lit view the reflections add the emitters their rays reach, weighed
         // against it, to the accumulation (their rays traced, never marched on screen).
         bool emitterMis = false;
+        // The frame's samples, which take the mirror image in plain water (gpu::kWaterMirrorPlain in the frame's data;
+        // invalid: the reflections are every surface's) through `mirrorFilter`. In the lit view of mode B.
+        rdg::TextureRef waterMirror;
+        MirrorFilter* mirrorFilter = nullptr;
         const CloudMarcher* clouds = nullptr;         // its maps, which the rays' misses read (null: none this frame)
         const IndirectCacheUser* cacheUser = nullptr; // passes of others with the cache (null: none)
         u32 view = gpu::kIndirectViewLit;
@@ -151,7 +159,9 @@ public:
     // The GI's rate in the last frame AddPasses added (1, 2 or 4; 0: none yet).
     u32 GetRate() const { return mRate; }
     // Whether the last frame AddPasses added resampled the GI's samples (HybridIndirectSettings::reuse).
-    bool Reuses() const { return mReused; }
+    bool Reuses() const { return mReuseHistory != 0; }
+    // The frames' worth of samples its reservoirs could count from the previous one (reuseHistory; 0: no reuse).
+    u32 GetReuseHistory() const { return mReuseHistory; }
 
 private:
     void AllocateCache(u32 slots);
@@ -166,6 +176,7 @@ private:
     renderer::LazyComputePipeline mContinue;
     renderer::LazyComputePipeline mUpsample;
     renderer::LazyComputePipeline mReflect;
+    renderer::LazyComputePipeline mReflectWater;
     renderer::LazyComputePipeline mCacheUpdate;
     renderer::LazyComputePipeline mCacheTrace;
     renderer::LazyComputePipeline mCacheClear;
@@ -220,7 +231,7 @@ private:
     u32 mReservoirsFrame = 0; // the cache frame that wrote them (0: none)
     float mReservoirsExposure = 0.0f;
     renderer::WorldPosition mReservoirsOrigin;
-    bool mReused = false;
+    u32 mReuseHistory = 0;
 
     // The debug views' accumulation (RGBA32F at the render size), made when a view first runs.
     rhi::TextureHandle mViews;

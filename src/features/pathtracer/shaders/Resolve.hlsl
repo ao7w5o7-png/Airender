@@ -94,6 +94,19 @@ float3 SrgbToLinear(float3 c)
     return select(c <= 0.04045f, c / 12.92f, pow((c + 0.055f) / 1.055f, 2.4f));
 }
 
+// The guides' marks of the sea's pixels (the diffuse albedo's alpha): the separate mirror layer's (-3), and those
+// ResolveSea filters (-1 less their foam). A body of water shown without a random choice (kWaterMirrorGuide) is
+// neither.
+bool MirroredSea(float film)
+{
+    return film < -2.9f;
+}
+
+bool FilteredSea(float film)
+{
+    return film < 0.0f && film > -2.5f;
+}
+
 // Long underwater paths can carry a nearly monochromatic blue weight. Bound
 // their influence on the estimator, not their RGB values. Applying this to
 // the denominator too keeps a uniformly blue surface at its original colour.
@@ -148,8 +161,9 @@ float3 ResolveSea(Texture2D<float4> samples, uint2 pixel, uint2 size, float3 ray
             float3 change = normals[q].xyz - normal;
             float df = other - film;
             float distance = dot(float2(x * x, y * y), falloff);
-            float weight =
-                other < 0.0f ? exp2(-distance - range * dot(change, change) - coverageRange * df * df) : 0.0f;
+            float weight = FilteredSea(other)
+                               ? exp2(-distance - range * dot(change, change) - coverageRange * df * df)
+                               : 0.0f;
             // Rank actual contributions. A very bright ray can dominate even a
             // weakly weighted tap, while a dim neighbour across a crest cannot
             // corroborate a glint on this facet.
@@ -208,7 +222,7 @@ float3 LimitMirrorImpulse(Texture2D<float4> radiance, Texture2D<float4> guide, i
     {
         int2 a = clamp(pixel - axis[i], 0, size - 1);
         int2 b = clamp(pixel + axis[i], 0, size - 1);
-        interior = interior && guide[a].a < 0.f && guide[b].a < 0.f;
+        interior = interior && MirroredSea(guide[a].a) && MirroredSea(guide[b].a);
         float4 u = radiance[a], v = radiance[b];
         float3 pair = .5f * (u.rgb / max(1.f, u.a) + v.rgb / max(1.f, v.a));
         float4 estimate = float4(pair, dot(pair, luma));
@@ -237,7 +251,7 @@ float3 MirrorBackdrop(FrameData f, Texture2D<float4> samples, uint2 pixel)
     {
         int2 q = clamp(int2(pixel) + offsets[i], int2(0, 0), last);
         [branch]
-        if (guide[q].a >= 0.0f)
+        if (!MirroredSea(guide[q].a))
         {
             float4 other = samples[q];
             return other.rgb * (f.exposure / max(other.a, 1.0f));
@@ -282,14 +296,14 @@ void Main(uint3 id : SV_DispatchThreadID)
     {
         Texture2D<float4> guide = ResourceDescriptorHeap[g.seaGuide];
         float film = guide[id.xy].a;
-        mirror = film < 0.0f && g.mirrorSea != kInvalidIndex;
+        mirror = MirroredSea(film) && g.mirrorSea != kInvalidIndex;
         [branch]
         if (mirror)
         {
             value = LimitMirrorImpulse(accumulation, guide, id.xy, int2(f.width, f.height), value);
         }
         [branch]
-        if (film < 0.0f && !mirror)
+        if (FilteredSea(film))
         {
             float3 ray = CameraRayDirection(f.camera, float2(id.xy) + 0.5f + f.jitter, float2(f.width, f.height));
             value = ResolveSea(accumulation, id.xy, uint2(f.width, f.height), ray, value, film);

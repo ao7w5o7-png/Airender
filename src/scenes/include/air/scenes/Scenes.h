@@ -37,10 +37,8 @@ namespace air::scenes
 //                  (Material::coat)
 //   subsurface     marble, jade, skin and wax balls and a thin jade slab against a low sun
 //                  (Material::subsurfaceRadius)
-//   pool           a sunlit pool whose floor steps 0.25, 0.5, 1, 1.5, 2.5 and 4 m below clear water
-//                  (Material::water): the water's colour by depth, refraction, the ripples' reflections
-//   still_sea      a calm sea over a sandy beach, boulders, foam along the waterline: depth, Snell's window
-//                  from below (move the camera under the water), foam
+//   still_sea      a calm sea over a sandy beach, boulders, foam along the waterline (Material::water):
+//                  depth, foam, Snell's window from below (move the camera under the water)
 //   prop_world     a world of cells (World.h): 4 x 4 km of meadow with villages, ruins, stone circles,
 //                  towers, windmills and crags, streamed around the camera
 //   forest         a meadow among oaks and hazels placed by cell on rolling ground (Vegetation.h, the

@@ -161,7 +161,8 @@ Params MakeParams(const SceneTables& tables, const ReferenceSettings& settings, 
     params.maxBounces = settings.maxBounces;
     params.flags = flags | (settings.furnace ? kFlagFurnace : 0u) | (settings.nextEventEstimation ? 0u : kFlagNoNee) |
                    (settings.waterShadows ? 0u : kFlagWaterBlocked) | (settings.hybridDirect ? kFlagHybridDirect : 0u) |
-                   (settings.airShadows ? kFlagAirShadows : 0u) | (settings.waterSunOnce ? kFlagWaterSunOnce : 0u);
+                   (settings.airShadows ? kFlagAirShadows : 0u) | (settings.waterSunOnce ? kFlagWaterSunOnce : 0u) |
+                   (settings.waterMirror ? kFlagWaterSplit : 0u);
     if (std::ranges::any_of(tables.materials, [](const auto& m) { return m.waterIor < 0.0f; }))
     {
         params.flags |= kFlagThinGlass;
@@ -170,6 +171,8 @@ Params MakeParams(const SceneTables& tables, const ReferenceSettings& settings, 
     params.regularization = settings.regularization;
     params.pixelSpread = 0.0f; // the textures at level 0, as accumulating
     params.seaLobe = 0.0f;     // (no footprint: no lobe)
+    params.sunCentre = settings.waterMirror;
+    params.waterMirror = settings.waterMirror ? kWaterMirrorSea | kWaterMirrorBodies : 0u;
     if constexpr (requires { params.rippleWind; })
     {
         // The ripples as the GPU's when it accumulates from its first frame: their clock at its start, the gusts'
@@ -187,7 +190,6 @@ Params MakeParams(const SceneTables& tables, const ReferenceSettings& settings, 
         params.waterCamera = kInvalidIndex; // the air (water kernels: set from the camera by the caller)
         params.waterRoulette = settings.waterRoulette;
         params.waterBody = 0.0f; // (real time only)
-        params.waterMirror = false;
     }
     return params;
 }

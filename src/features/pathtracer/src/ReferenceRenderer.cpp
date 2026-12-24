@@ -130,6 +130,15 @@ Image RenderReference(const renderer::SceneDesc& scene, const renderer::Camera& 
                     kernel.CameraRayDirection(cameraData, float2(float(x) + jx, float(y) + jy), size);
                 Kernel::PathSample sample = kernel.TracePath(camera.position, direction, params, seed);
                 kernel.AddAerialPerspective(params, camera.position, direction, sample, seed);
+                if (settings.waterMirror && sample.mirrored)
+                {
+                    // The mirror ray, as the kernel's TraceWaterBranch.
+                    const Kernel::PathStart start{1u, sample.branchPdf, sample.branchVertex, sample.branchTree,
+                                                  sample.branchMedium};
+                    const Kernel::PathSample mirror =
+                        kernel.TracePathFrom(sample.branchOrigin, sample.branchDirection, params, start, seed);
+                    sample.radiance += sample.branchWeight * mirror.radiance;
+                }
                 sum[0] += sample.radiance.x;
                 sum[1] += sample.radiance.y;
                 sum[2] += sample.radiance.z;

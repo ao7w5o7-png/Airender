@@ -74,8 +74,9 @@ TracedIndirect::~TracedIndirect()
     }
     ReleaseHistory();
     ReleaseReservoirs();
-    for (renderer::LazyComputePipeline* p : {&mGi, &mContinue, &mUpsample, &mReflect, &mCacheUpdate, &mCacheClear,
-                                             &mComposite, &mLight, &mReuse, &mGiSamples, &mContinueSamples})
+    for (renderer::LazyComputePipeline* p :
+         {&mGi, &mContinue, &mUpsample, &mReflect, &mReflectWater, &mCacheUpdate, &mCacheTrace, &mCacheClear,
+          &mComposite, &mLight, &mReuse, &mResolve, &mGiSamples, &mContinueSamples})
     {
         p->Destroy(mDevice);
     }
@@ -89,6 +90,7 @@ void TracedIndirect::Initialize(const std::filesystem::path& shaderDir)
     mUpsample.Load(mDevice, shaderDir, "IndirectUpsample.cs", "PathTracer.Indirect.Upsample",
                    sizeof(gpu::IndirectUpsampleConstants));
     mReflect.Load(mDevice, shaderDir, "IndirectReflect.cs", "PathTracer.Indirect.Reflect", bytes);
+    mReflectWater.Load(mDevice, shaderDir, "IndirectReflectWater.cs", "PathTracer.Indirect.ReflectWater", bytes);
     mCacheUpdate.Load(mDevice, shaderDir, "IndirectCacheUpdate.cs", "PathTracer.Indirect.CacheUpdate", bytes);
     mCacheTrace.Load(mDevice, shaderDir, "IndirectCacheTrace.cs", "PathTracer.Indirect.CacheTrace", bytes);
     mCacheClear.Load(mDevice, shaderDir, "IndirectCacheClear.cs", "PathTracer.Indirect.CacheClear", bytes);
@@ -112,7 +114,7 @@ bool TracedIndirect::IsAvailable() const
     return mGi.IsAvailable() && mContinue.IsAvailable() && mUpsample.IsAvailable() && mReflect.IsAvailable() &&
            mCacheUpdate.IsAvailable() && mCacheClear.IsAvailable() && mComposite.IsAvailable() &&
            mLight.IsAvailable() && mReuse.IsAvailable() && mResolve.IsAvailable() && mGiSamples.IsAvailable() &&
-           mContinueSamples.IsAvailable() && mCacheTrace.IsAvailable();
+           mContinueSamples.IsAvailable() && mCacheTrace.IsAvailable() && mReflectWater.IsAvailable();
 }
 
 void TracedIndirect::AllocateCache(u32 slots)
@@ -295,7 +297,10 @@ TracedIndirect::Output TracedIndirect::AddPasses(rdg::RenderGraph& graph, const 
         mStillFrames = 0;
     }
     const bool reuse = reuseWanted && (half || (autoRate ? !mMoving : settings.rate <= 1));
-    mReused = reuse;
+    mReuseHistory = !reuse                                               ? 0u
+                    : settings.reuseHistory != kIndirectReuseHistoryAuto ? std::min(settings.reuseHistory, 64u)
+                    : frame.denoised                                     ? kIndirectReuseHistoryDenoised
+                                                                         : kIndirectReuseHistoryAlone;
     const bool interleaveWanted = settings.interleave && frame.motionVectors.IsValid() && !frame.accumulating;
     const bool interleaved = interleaveWanted && !reuse;
     const bool keep = autoRate && interleaved && mMoving && !wasMoving;
@@ -324,6 +329,12 @@ TracedIndirect::Output TracedIndirect::AddPasses(rdg::RenderGraph& graph, const 
     }
     const bool reuseHistory =
         reuse && frame.historyValid && !clear && mReservoirsFrame != 0 && mReservoirsFrame + 1 == mCacheFrame;
+    // Rays that end at their first hit need the cells' own rays, and a cache that knows something: in a frame that
+    // starts afresh the hits in cells that know nothing continue (kIndirectFresh). An editor's slider changes the scene
+    // and empties the cache every frame it is dragged.
+    const bool oneBounce = settings.oneBounce && settings.cache == kIndirectCacheHit && settings.cacheOwnRays > 0;
+    const bool fresh = clear || !frame.historyValid;
+    const bool queued = settings.deferContinuations && (!oneBounce || fresh);
     gpu::IndirectFrame q{};
     // The render origin as whole cells of the largest size and the rest, so that the cells are the world's.
     const double step = double(1u << gpu::kCacheMaxLevel);
@@ -337,18 +348,19 @@ TracedIndirect::Output TracedIndirect::AddPasses(rdg::RenderGraph& graph, const 
                     float(frame.origin.z - cellZ * step)};
     q.cellScale = std::max(settings.cellPixels, 0.1f) * 2.0f * std::tan(0.5f * frame.verticalFov) / float(height);
     q.rate = rate;
-    q.flags =
-        (clear ? gpu::kIndirectReset : 0u) | (settings.cache == kIndirectCacheDeep ? gpu::kIndirectCacheDeep : 0u) |
-        (settings.cache == kIndirectCacheOff ? gpu::kIndirectNoCache : 0u) |
-        (settings.roughFromCache ? gpu::kIndirectRoughCache : 0u) | (signals ? gpu::kIndirectSignals : 0u) |
-        (frame.accumulating || settings.screenRoughness <= 0.0f ? gpu::kIndirectNoScreen : 0u) |
-        (frame.resetViews || newViews ? gpu::kIndirectViewReset : 0u) |
-        (settings.twoState >= 1 ? gpu::kIndirectTwoState : 0u) |
-        (settings.twoState == 1 ? gpu::kIndirectTwoStateShadows : 0u) |
-        (settings.coarseFallback ? gpu::kIndirectCoarseFallback : 0u) |
-        (settings.deferContinuations ? gpu::kIndirectDefer : 0u) |
-        (frame.exportParts && !views ? gpu::kIndirectExport : 0u) |
-        (frame.emitterMis && !views ? gpu::kIndirectEmitterMis : 0u) | (reuseHistory ? gpu::kIndirectReuseHistory : 0u);
+    q.flags = (clear ? gpu::kIndirectReset : 0u) |
+              (settings.cache == kIndirectCacheDeep ? gpu::kIndirectCacheDeep : 0u) |
+              (settings.cache == kIndirectCacheOff ? gpu::kIndirectNoCache : 0u) |
+              (settings.roughFromCache ? gpu::kIndirectRoughCache : 0u) | (signals ? gpu::kIndirectSignals : 0u) |
+              (frame.accumulating || settings.screenRoughness <= 0.0f ? gpu::kIndirectNoScreen : 0u) |
+              (frame.resetViews || newViews ? gpu::kIndirectViewReset : 0u) |
+              (settings.twoState >= 1 ? gpu::kIndirectTwoState : 0u) |
+              (settings.twoState == 1 ? gpu::kIndirectTwoStateShadows : 0u) |
+              (settings.coarseFallback ? gpu::kIndirectCoarseFallback : 0u) | (queued ? gpu::kIndirectDefer : 0u) |
+              (oneBounce ? gpu::kIndirectOneBounce : 0u) | (fresh ? gpu::kIndirectFresh : 0u) |
+              (frame.exportParts && !views ? gpu::kIndirectExport : 0u) |
+              (frame.emitterMis && !views ? gpu::kIndirectEmitterMis : 0u) |
+              (reuseHistory ? gpu::kIndirectReuseHistory : 0u) | (frame.accumulating ? gpu::kIndirectAccumulate : 0u);
     q.buckets = slots / gpu::kCacheBucketSlots;
     q.cacheFrame = mCacheFrame;
     q.training = std::clamp(settings.training, 0.0f, 1.0f);
@@ -368,10 +380,10 @@ TracedIndirect::Output TracedIndirect::AddPasses(rdg::RenderGraph& graph, const 
     q.listCapacity = slots;
     // Half the traced texels: 11% of terrain_forest's hits continue with a still camera, 33% moving; a start or a
     // camera that jumped (every hit continues) overflows into the GI's own continuations.
-    q.continueCapacity = settings.deferContinuations ? (traceWidth * traceHeight + 1) / 2 : 0u;
+    q.continueCapacity = queued ? (traceWidth * traceHeight + 1) / 2 : 0u;
     if (reuse)
     {
-        q.reuseHistory = std::clamp(settings.reuseHistory, 1u, 64u);
+        q.reuseHistory = mReuseHistory;
         q.reuseRounds = std::min(settings.reuseRounds, 4u);
         q.reuseVisibility = std::min(settings.reuseVisibility, kIndirectReuseVisibilityMax);
         q.outlierRatio = frame.accumulating ? 0.0f : std::max(settings.reuseOutliers, 0.0f);
@@ -561,7 +573,7 @@ TracedIndirect::Output TracedIndirect::AddPasses(rdg::RenderGraph& graph, const 
     // counted into its dispatch.
     rdg::BufferRef queue;
     rdg::BufferRef queueArgs;
-    if (settings.deferContinuations)
+    if (queued)
     {
         const u32 header[4] = {};
         queue = graph.UploadBuffer({.size = gpu::kContinueHeader + u64(q.continueCapacity) * gpu::kContinueStride,
@@ -900,8 +912,37 @@ TracedIndirect::Output TracedIndirect::AddPasses(rdg::RenderGraph& graph, const 
             });
     }
 
-    // The young cells' own rays, over the frame's list of trained cells, once every pass that trains has run.
-    if (q.ownRays > 0 && q.ownSamples > 0.0f)
+    // The mirror image in plain water, without a random choice, into the frame's samples: the denoisers leave it alone.
+    if (frame.waterMirror.IsValid() && !views)
+    {
+        const rhi::PipelineHandle pipeline = mReflectWater.Get(mDevice);
+        const MirrorFilter::Image image = frame.mirrorFilter->CreateImage(graph, width, height, false);
+        graph.AddPass(
+            "PathTracer.Indirect.ReflectWater", rdg::PassFlags::Compute,
+            [&](rdg::PassBuilder& b)
+            {
+                b.Read(hits, Access::SRVCompute);
+                declareCache(b);
+                b.Write(image.light, Access::UAVCompute);
+                b.Write(image.lobes, Access::UAVCompute);
+            },
+            [=](rdg::PassContext& ctx)
+            {
+                gpu::IndirectConstants c = base;
+                c.primaryHits = ctx.SRV(hits);
+                bindCache(ctx, c);
+                c.output0 = ctx.UAV(image.light);
+                c.output1 = ctx.UAV(image.lobes);
+                ctx.cmd.SetPipeline(pipeline);
+                ctx.cmd.PushConstants(&c, sizeof(c));
+                ctx.cmd.Dispatch(Groups(width, 8), Groups(height, 8), 1);
+            });
+        frame.mirrorFilter->AddPasses(graph, image, frame.waterMirror, {});
+    }
+
+    // The cells' own rays (without kIndirectOneBounce the young ones' alone), over the frame's list of trained cells,
+    // once every pass that trains has run.
+    if (q.ownRays > 0 && (oneBounce || q.ownSamples > 0.0f))
     {
         const rhi::PipelineHandle pipeline = mCacheTrace.Get(mDevice);
         graph.AddPass(

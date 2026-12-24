@@ -103,6 +103,26 @@ Setting a removed value is an error. `CoatModel`'s and `ReferenceSettings::coatM
 The path tracer's status names `layeredKernels` what was `neuralKernels`. `gpu::FrameData` is smaller: rebuild headers
 and shaders together. The learned cloud light is unchanged.
 
+## Water as a mirror image, and the GI's history by the denoiser (2026-12-23)
+
+`PathTracerSettings::waterMirror` is a `u32` (it was a `bool`, off): `kWaterMirrorOff`, `kWaterMirrorAll` (what `true`
+was, and the other waters with the sea) and `kWaterMirrorDenoised`, the new default: where the frame's denoiser takes
+the surfaces' light by lobe (NRD), the water the camera sees from the air is drawn without a random choice and kept
+out of the denoiser (docs/architecture.md §8.37). A denoiser of a game's own that reads `kDiffuseSignal` and
+`kSpecularSignal` leaves pixels alone whose diffuse albedo guide has an alpha of -2.75: their light is in the colour
+already. `pathtracer.waterMirror=0` keeps the old picture. `HybridIndirectSettings::reuseHistory` is automatic by
+default (`kIndirectReuseHistoryAuto`, 0): 2 frames where such a denoiser runs, 8 as before elsewhere. `gpu::FrameData`
+and the water's buffers changed: rebuild headers and shaders together. `SampleWaterMirror` (`WaterBsdf.h`) is gone: no
+path draws between the mirror and the foam any more; `EvaluateWaterFacets` gives what the mirror returns.
+
+## The hybrid's rays bounce once (2026-12-24)
+
+`HybridIndirectSettings::oneBounce` (the struct's new last member, on; `pathtracer.indirectOneBounce`): the GI's and the
+reflections' rays end at their first hit, and the world radiance cache's cells trace rays of their own for every bounce
+after it, also in the cells that know their light, one for every eight hits (docs/architecture.md §8.35). `cacheOwnRays`
+0, or `oneBounce` off, keeps the hits' continuations as they were. `gpu::IndirectFrame::flags` has two new bits: rebuild
+headers and shaders together.
+
 ## The scene's headers, and the built-in scenes in a library of their own
 
 `air/renderer/Scene.h` was taken apart, so that an edit compiles less again. It still includes what it held, but for the
@@ -181,5 +201,11 @@ rough sea surface with w = -2 and a bed seen through it with w = -3. Check `kMot
 reading the extra channels. The interval [-1, 0) remains reserved for the grazing mirror weight.
 Consumers that only need motion in pixels still read xy. The diffuse albedo's RGB remains the
 reflectance guide. Its alpha is 1 on ordinary surfaces, 0.5 for a refracted bed in this mode,
--1 minus foam coverage for the spatially resolved sea, and -3 for the separate mirror layer.
+-1 minus foam coverage for the spatially resolved sea, -2.75 for water shown as a mirror image
+(below) and -3 for the separate mirror layer.
 The guide layouts and the two-channel motion input to ray reconstruction are unchanged.
+
+## The built-in scene `pool` is gone (2026-12-24)
+
+`scenes::MakeBuiltinScene("pool")` finds none. `still_sea` has water a camera can dive into; a scene of one's own gets
+clear water from `MakeWaterMaterial(name, MakeWaterMedium(WaterKind::Clear))`.

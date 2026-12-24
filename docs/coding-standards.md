@@ -126,6 +126,9 @@ Additional rules:
   change is confirmed as intended, run `python3 tools/air.py golden-update` and review the
   `tests/golden/` diff in the PR.
 - Tests must not depend on timing, thread scheduling, or randomness other than fixed seeds.
+- A pass that reads a history, a cache or a denoiser is tested with a camera that moves fast, beside a still one: on
+  the Null backend frames whose camera turns by tens of degrees each, on the GPU `tools/lighting/check_fast_camera.py`
+  (docs/playbooks/rendering.md). What only a fast camera shows passed every test with a still or a slow one.
 - `air_tests [NAME]` runs tests whose names contain the case-sensitive substring `NAME`.
   Add `--suite PREFIX` to select names beginning with a case-sensitive prefix; repeat it to select
   any of several prefixes. The substring and suite filters narrow each other.

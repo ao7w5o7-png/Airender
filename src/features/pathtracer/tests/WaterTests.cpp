@@ -5,6 +5,8 @@
 
 #include "air/features/pathtracer/WaterBsdf.h"
 
+#include "../shaders/MirrorLobe.hlsli"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -241,74 +243,63 @@ TEST(Water_SidesSplitTheIntegral)
     }
 }
 
-TEST(Water_MirrorUsesTheWaveNormalAtEveryRoughness)
+// Rippled water's mirror image without a random choice follows the facets the eye sees: against the integral over the
+// slopes along the sight and across it, each facet by the area it shows the eye, the light they return and the lean of
+// the one that stands for it; and how far their cosines spread around that one's (MirrorLobe.hlsli MirrorSeenShare).
+TEST(Water_MirrorFollowsTheFacetsTheEyeSees)
 {
-    for (float roughness : {0.0f, 0.15f, 0.85f})
+    auto fresnel = [](double cosO)
     {
-        const WaterBsdf w{1.33f, roughness};
-        for (float cosO : {0.01f, 0.5f, 1.0f})
+        const double cosT = std::sqrt(1.0 - (1.0 - cosO * cosO) / (1.33 * 1.33));
+        const double rs = (cosO - 1.33 * cosT) / (cosO + 1.33 * cosT);
+        const double rp = (1.33 * cosO - cosT) / (1.33 * cosO + cosT);
+        return 0.5 * (rs * rs + rp * rp);
+    };
+    for (double variance : {0.0005, 0.005, 0.02, 0.04})
+    {
+        for (double mu : {0.005, 0.05, 0.2, 0.4, 0.95})
         {
-            const Direction wo = FromAngles(cosO, 1.3f);
-            const float cosT = std::sqrt(1.0f - (1.0f - cosO * cosO) / (w.ior * w.ior));
-            const float rs = (cosO - w.ior * cosT) / (cosO + w.ior * cosT);
-            const float rp = (w.ior * cosO - cosT) / (w.ior * cosO + cosT);
-            const float fresnel = 0.5f * (rs * rs + rp * rp);
-            R2 r;
-            for (int i = 0; i < 32; ++i)
+            const double deviation = std::sqrt(0.5 * variance);
+            const double run = std::sqrt(1.0 - mu * mu);
+            double seen = 0.0;
+            double sums[4] = {}; // the light returned, times the slope towards the eye, the cosine, its square
+            for (int i = -500; i <= 500; ++i)
             {
-                r.Next();
-                const auto d = air::pt::SampleWaterMirror(w, wo, float(r.x), float(r.y), float(r.z));
-                EXPECT(d.valid && d.pdf == 0.0f);
-                EXPECT(d.wi[0] == -wo[0] && d.wi[1] == -wo[1] && d.wi[2] == wo[2]);
-                EXPECT(Near(d.weight[0], fresnel, 2e-6f, "mirror Fresnel"));
+                for (int k = -40; k <= 40; ++k)
+                {
+                    const double along = 0.01 * i;
+                    const double across = 0.1 * k;
+                    const double shown = mu + run * along * deviation;
+                    if (shown > 0.0)
+                    {
+                        const double area = std::exp(-0.5 * (along * along + across * across)) * shown;
+                        const double length2 = 1.0 + (along * along + across * across) * deviation * deviation;
+                        const double cosine = shown / std::sqrt(length2);
+                        const double returned = area * fresnel(cosine);
+                        seen += area;
+                        sums[0] += returned;
+                        sums[1] += returned * along * deviation;
+                        sums[2] += returned * cosine;
+                        sums[3] += returned * cosine * cosine;
+                    }
+                }
+            }
+            const auto facets = air::pt::EvaluateWaterFacets(float(mu), float(variance), 1.33f);
+            EXPECT(std::abs(facets.share * seen / sums[0] - 1.0) < 0.03);
+            EXPECT(std::abs(facets.lean - sums[1] / sums[0]) < 0.004);
+            if (mu < 0.5)
+            {
+                const double cosine = sums[2] / sums[0];
+                const double spread = std::sqrt(sums[3] / sums[0] - cosine * cosine);
+                const double share = air::pt::gpu::MirrorSeenShare(float(deviation), float(cosine));
+                EXPECT(std::abs(share * deviation / spread - 1.0) < 0.1);
             }
         }
     }
-}
-
-TEST(Water_MirrorRetainsDiffuseFoamEnergy)
-{
-    for (float foam : {0.08f, 0.5f, 1.0f})
+    for (float mu : {0.01f, 0.3f, 1.0f})
     {
-        const WaterBsdf w{1.33f, 0.3f, foam, {0.77f, 0.85f, 0.97f}};
-        const Direction wo{0, 0, 1};
-        const float normal = (w.ior - 1.0f) / (w.ior + 1.0f);
-        const float delta = (1.0f - foam) * normal * normal;
-        const float diffuse = foam * (0.2126f * w.foamColor[0] + 0.7152f * w.foamColor[1] + 0.0722f * w.foamColor[2]);
-        const float p = diffuse / (diffuse + delta);
-        const auto f = air::pt::SampleWaterMirror(w, wo, 0.0f, 0.27f, 0.41f);
-        EXPECT(f.valid && f.wi[2] > 0.0f);
-        EXPECT(Near(f.pdf, p * f.wi[2] / kPi, 1e-5f, "foam density"));
-        const auto r = air::pt::SampleWaterMirror(w, wo, 0.999999f, 0.27f, 0.41f);
-        EXPECT(r.valid && (r.pdf > 0.0f) == (foam == 1.0f));
-        for (int i = 0; i < 3; ++i)
-        {
-            const float reflected = f.weight[i] * p + r.weight[i] * (1.0f - p);
-            EXPECT(Near(reflected, delta + foam * w.foamColor[i], 1e-5f, "foam and mirror reflectance"));
-        }
-    }
-}
-
-// Undo the sampler's lobe selection to exercise the same unweighted WaterMirrorShare used
-// by the real-time ocean. Foam coverage must attenuate the mirror equally at every angle.
-TEST(Water_MirrorCoverageAtGrazingAngles)
-{
-    for (float cosO : {0.005f, 0.08f, 0.35f, 1.0f})
-    {
-        const Direction wo = FromAngles(cosO, 0.7f);
-        const auto clear = air::pt::SampleWaterMirror(WaterBsdf{1.33f, 0.0f}, wo, 0.5f, 0.3f, 0.7f);
-        for (float foam : {0.03f, 0.45f, 0.93f})
-        {
-            const WaterBsdf w{1.33f, 0.8f, foam, {0.81f, 0.86f, 0.9f}};
-            const auto f = air::pt::SampleWaterMirror(w, wo, 0.0f, 0.3f, 0.7f);
-            const auto r = air::pt::SampleWaterMirror(w, wo, 0.999999f, 0.3f, 0.7f);
-            EXPECT(f.valid && f.pdf > 0.0f && f.wi[2] > 0.0f);
-            EXPECT(r.valid && r.pdf == 0.0f && r.wi == clear.wi);
-            const float p = f.pdf * kPi / f.wi[2];
-            const float mirror = r.weight[0] * (1.0f - p);
-            EXPECT(Near(mirror, (1.0f - foam) * clear.weight[0], 3e-6f, "uncovered mirror"));
-            EXPECT(mirror >= 0.0f && mirror <= 1.0f - foam);
-        }
+        const auto level = air::pt::EvaluateWaterFacets(mu, 0.0f, 1.33f);
+        EXPECT(Near(level.share, float(fresnel(mu)), 1e-4f, "level water's share") && level.lean == 0.0f);
     }
 }
 

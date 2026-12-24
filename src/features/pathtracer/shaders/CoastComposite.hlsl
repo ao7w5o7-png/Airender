@@ -339,8 +339,9 @@ void Main(uint3 id : SV_DispatchThreadID)
     if (g.layer != 0xffffffffu)
     {
         Texture2D<float4> sea = ResourceDescriptorHeap[g.layer];
-        // Rough water carries its mask in the negative diffuse guide alpha.
-        waterHit = g.mirror != 0u ? sea[at].a > 0.f : sea[at].a < 0.f;
+        // Rough water carries its mask in the negative diffuse guide alpha: -1 less its foam (-2.75: other water, shown
+        // as a mirror image).
+        waterHit = g.mirror != 0u ? sea[at].a > 0.f : sea[at].a < 0.f && sea[at].a > -2.5f;
         if (waterHit && range >= 600.f)
         {
             // Continue the unresolved sky lobe to the horizon. Reverting

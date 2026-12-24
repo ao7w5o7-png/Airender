@@ -173,6 +173,22 @@ AIR_CONST float kWaterRefractFreePath = 25.0f;
 AIR_CONST uint kFlagPrimaryHits = 1073741824u;     // 1 << 30
 AIR_CONST float kMissReflectionDistance = 1000.0f; // a reflected ray that leaves the scene, metres
 
+// FrameData::waterMirror (pathtracer.waterMirror, docs/architecture.md §8.37): the water surfaces the camera sees from
+// the air that are shown without a random choice, for a frame whose denoiser leaves them alone: the mirror image one
+// ray finds and the light one refracted ray finds under the surface, each with its share. Bits: the sea's surface,
+// the other bodies of water, that PathTracer.WaterMirror lights the bodies and what the mirror rays meet with the
+// world radiance cache (else the sun and the open sky's mean light do), and the water of plain
+// materials (MaterialData::ripples on a base smoother than kPlainWaterRoughness, opaque), whose mirror image
+// IndirectReflectWater.hlsl adds in a frame of the hybrid's own.
+AIR_CONST uint kWaterMirrorSea = 1u;
+AIR_CONST uint kWaterMirrorBodies = 2u;
+AIR_CONST uint kWaterMirrorCache = 4u;
+AIR_CONST uint kWaterMirrorPlain = 8u;
+AIR_CONST float kPlainWaterRoughness = 0.05f;
+// The guides' mark of a pixel shown so (the diffuse albedo's alpha), which NRD leaves alone; the separate mirror
+// layer's sea has -3 (slots::kMirrorSea), the sea ResolveSea filters -1 less its foam.
+AIR_CONST float kWaterMirrorGuide = -2.75f;
+
 AIR_CONST uint kRasterMaxCascades = 4u;
 
 // The sun's cascaded shadow maps (kFlagRaster): orthographic views along the sun, each over a slice of the
@@ -281,7 +297,7 @@ struct FrameData
     uint fogCount;
     uint fogTable;
     uint fogSunLayer;
-    uint waterMirror; // First split reflection uses the wave normal directly.
+    uint waterMirror; // kWaterMirror*: the water the camera sees shown without a random choice
     float3 fogDrift;
     uint motionDepth;  // motion guide carries view-depth deltas (slots::kMotionDepth)
     RasterData raster; // with kFlagRaster

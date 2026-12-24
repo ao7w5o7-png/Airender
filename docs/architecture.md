@@ -2101,7 +2101,8 @@ and specular indirect light separately, divided by their albedos, with the lengt
 brought it. `TracePath` (with `kFlagSignals`) splits the light its first vertex reflects beyond its
 next event estimation by the diffuse part of the BSDF sample it continued with
 (`BsdfSample::diffuseWeight`), a medium's scattering as diffuse; its own emission, its direct light
-and a miss's sky are in neither. ReSTIR GI splits its shading alike and adds it to the signals, and so
+and a miss's sky are in neither, nor is the water that is shown as a mirror image, without noise
+(`pathtracer.waterMirror`, §8.37). ReSTIR GI splits its shading alike and adds it to the signals, and so
 does probe_gi (§8.21) with its irradiance and specular light, where it finds them on the blackboard.
 The direct light (next event estimation, ReSTIR DI) passed NRD at first: all of it filtered, the
 shadows spread into the lit surfaces around them (edge-stopping by normals and depth does not see a
@@ -5864,20 +5865,20 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
     reflections'), a rougher one from its whole BSDF (the kernel's `SampleSurfaceBsdf`), the light then split by lobe
     as `TracePath` splits it. Each lobe's light is divided by its albedo (as views 16 / 17 divide it) and exposed; a
     holds the ray's length.
-  - `PathTracer.Indirect.Continue` (`indirectDefer`, on): the GI hits' continuations (the rays that train their cells
-    and bring the light beyond a cell that does not know it yet), queued by the GI (an atomic per wave) and traced
-    together by an indirect dispatch. Inline, the few lanes of a wave that continued (11% of terrain_forest's hits with
-    a still camera, 33% moving) held up nearly every wave: deferred, terrain_forest's GI and its continuations take 5.0
-    ms instead of 5.8 with a still camera, 5.8 instead of 6.9 moving, with the same mean. Each adds its light to its
-    texel's outputs as the hit would have (the emitters it reaches weighed against the hit's next event estimation),
-    with a firefly clamp of its own. A queued continuation takes 64 bytes (`IndirectContinuation`, `kContinueStride`):
-    the hit's position and shading normal exact, its direction and geometric normal octahedral, the lobes' factors in
-    half floats. Exact, because the hit's next event estimation chose its emitter there: the light tree's probability
-    of the emitter a continuation reaches, which weighs it against that choice, is evaluated at the same point (from
-    the ray's offset origin it was another point's). The queue is the frame's (transient, aliased by the graph) and
-    holds half the traced texels (`IndirectFrame::continueCapacity`: 28 MiB at 1280 x 720, where an entry of 80 bytes
-    for every texel took 70 MiB); a continuation beyond it is traced by its GI lane at once (a start, a camera that
-    jumped: where every hit continues), so none is lost.
+  - `PathTracer.Indirect.Continue` (`indirectDefer`, on; only with `indirectOneBounce=0`, One bounce below): the GI
+    hits' continuations (the rays that train their cells and bring the light beyond a cell that does not know it yet),
+    queued by the GI (an atomic per wave) and traced together by an indirect dispatch. Inline, the few lanes of a wave
+    that continued (11% of terrain_forest's hits with a still camera, 33% moving) held up nearly every wave: deferred,
+    terrain_forest's GI and its continuations take 5.0 ms instead of 5.8 with a still camera, 5.8 instead of 6.9 moving,
+    with the same mean. Each adds its light to its texel's outputs as the hit would have (the emitters it reaches
+    weighed against the hit's next event estimation), with a firefly clamp of its own. A queued continuation takes 64
+    bytes (`IndirectContinuation`, `kContinueStride`): the hit's position and shading normal exact, its direction and
+    geometric normal octahedral, the lobes' factors in half floats. Exact, because the hit's next event estimation chose
+    its emitter there: the light tree's probability of the emitter a continuation reaches, which weighs it against that
+    choice, is evaluated at the same point (from the ray's offset origin it was another point's). The queue is the
+    frame's (transient, aliased by the graph) and holds half the traced texels (`IndirectFrame::continueCapacity`: 28
+    MiB at 1280 x 720, where an entry of 80 bytes for every texel took 70 MiB); a continuation beyond it is traced by
+    its GI lane at once (a start, a camera that jumped: where every hit continues), so none is lost.
   - `PathTracer.Indirect.Upsample` (rates 2 and 4): every pixel takes the mean of the traced texels of the 3 x 3
     blocks around it, each weighed by how well its surface fits the pixel's (how far it lies from the pixel's plane,
     how its normal leans), each lobe from the texels that estimated it (the diffuse one where their diffuse albedo is,
@@ -5985,6 +5986,23 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
   estimation, beyond, emitters, the cell's own rays) added by atomics, folded by the update pass over the list of the
   cells trained. A cell not trained for `indirectMaxAge` (240) frames is forgotten, and its slot goes to the next new
   cell its bucket gets: nothing sweeps the table.
+- **One bounce** (`indirectOneBounce`, on; with the cache at the hits, `indirectCache=1`, and the cells' own rays): the
+  GI's and the reflections' rays end at their first hit. It takes its direct light and what its cell knows of the light
+  beyond; where the cell knows nothing, the other level's or the next coarser one's (`CacheLookupCoarser`), else none
+  until the next frame. `PathTracer.Indirect.Continue` and its queue do not run. Every bounce after the first is the
+  cache's: the cells the hits trained this frame trace rays of their own (the next paragraph), a young one
+  `indirectCacheRays`, one that knows its light one for every eight hits that trained it (`kRaysPerHit`, four at most:
+  the light many hits read counts for more of the picture), and those rays end in the cache too, so that the bounces add
+  up from frame to frame. The emitters a cell's ray reaches are in its light beyond, weighed against next event
+  estimation, and that is weighed as if every hit had a continuation (`CacheBeyond`): light samples alone lose what a
+  small emitter gives the surface beside it (above). A frame that starts afresh (`kIndirectFresh`: a start, a change of
+  the scene or the settings, which empties the cache) continues its hits in unknown cells as before. The water's walks
+  keep their continuations (§8.37): their cells are not the surfaces'. Against the hits' continuations (still cameras,
+  200 frames, through NRD; the light over the kernel's accumulated picture's): sponza 0.980 (0.979) with the same grain
+  and flicker, many_lights 0.969 (0.944), its 8 x 8 blocks' flicker 0.336 levels (0.343). The GI, its continuations, the
+  cache's passes and the reflections (1920 x 1080 at render scale 0.667, the 10th percentile of 200 frames, RTX 5070)
+  take 0.82 ms (0.88) on sponza, 1.65 (1.80) on forest and 0.33 (0.34) on `pool`: the cells' own rays cost a part of
+  what the continuations did.
 - **The cells' own rays** (`indirectCacheRays` 2, `indirectCacheYoung` 32; `PathTracer.Indirect.CacheTrace`,
   `IndirectCacheTrace.hlsl`): a cell's samples come from the hits that land in it and continue, as many as the pixels it
   covers, so a cell few pixels see (far, grazing) or one new where the camera turned learns its light over many frames,
@@ -6127,7 +6145,8 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
   - Temporal: the pixel's own sample (this frame's ray, below) and the previous frame's final reservoir of its surface:
     in the pixel the motion vectors give, else the first of its 8 neighbours whose reservoir's surface lies at the
     expected distance from the previous eye (within 10%), with a normal within 60 degrees, and drew its sample as this
-    one does (diffuse lobe or whole BSDF), its confidence capped at `indirectReuseHistory` (8) frames, its point moved
+    one does (diffuse lobe or whole BSDF), its confidence capped at `indirectReuseHistory` frames (automatic: 2 where a
+    denoiser takes the light by lobe, 8 elsewhere; Half the resolution through NRD, below), its point moved
     with the render origin, its light with the exposure. The generalized balance heuristic between the two surfaces
     weighs them, as §8.8's temporal pass does: the history keeps each reservoir's surface (`IndirectHistory`, 48 bytes:
     its point and geometric normal besides the reservoir and its receiver word), whose target the weights rebuild with
@@ -6177,6 +6196,11 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
     terrain_forest's frame took 17.4 ms through NRD (11.5 ms at rate 2 without reuse), over 60 Hz's 16.7 ms: a fixed
     `indirectRate=1` chooses that. This is the reuse at the full resolution (`indirectReuseHalf=0`); the default is half
     of it (below), at rest and moving alike.
+  - The rays' directions (`TexelSequence.hlsli`): the two numbers that choose a texel's GI ray come from the R2 sequence
+    (Roberts 2018) along a Hilbert curve through 64 x 64 texels, each frame 288 numbers further on. NRD averages a
+    texel's neighbourhood and its last frames: an even set of directions there, where independent ones left clumps and
+    gaps (`HybridIndirect_GiRaysFillTheirNeighbourhoodEvenly`). The GI without the reuse (Ray Reconstruction's) keeps
+    independent ones.
   - Half the resolution (`indirectReuseHalf`, on): the GI traces one pixel of each 2 x 2 (rate 4, in turn), the reuse
     runs over the traced texels (a texel's surface the pixel traced there this frame; the previous frame's reservoirs
     found through the texel whose block held the pixel the surface was seen in; partners in blocks of 8 x 8 texels) and
@@ -6184,8 +6208,19 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
     every pixel from 4 texels on a spiral around it (0.4 to 2.5 texels out, golden angles apart, turned at random per
     pixel and frame) whose surfaces are alike (planes within two of its footprints, normals and lobes as the reuse's;
     else the 3 x 3 around its own texel, else any of the 2 x 2 around it): each tap's sample evaluated at the pixel's
-    own surface (its BSDF and normal map) times its W, no visibility, the taps weighed against each other by the balance
-    heuristic over their surfaces' densities at the sample's point (a cosine draw in area measure). A quarter of the
+    own surface (its BSDF and normal map) times its W, no visibility. How it moves there depends on how far its point
+    lies (`ResolveWeight.hlsli`). A far one is light from that point: reconnected, the taps weighed against each other
+    by the balance heuristic over their surfaces' densities at the point (a cosine draw in area measure), and counted at
+    most 4 times what it does at its own texel. A near one (nearer than twice the farthest tap's distance, blended over
+    as much again; than 8 of the pixel's footprints where no tap's surface is alike) is light from that direction:
+    taken along it, turned as the one surface's normal turns into the other's, a plain share of the taps', and up to a
+    third more where a normal map tilts the tap's normal further from its surface, which hid that part of its rays.
+    Accumulating, every sample is reconnected and none bounded. Reconnected in real time, the pixel's
+    distance to a point in a corner or among leaves was a small part of its texel's, and the inverse square made single
+    samples dots brighter than anything around them, which NRD keeps: with a moving camera the forest's GI alone showed
+    1130 lone dots a megapixel through NRD, 4.5% of its light in them, and 643 with 1.5% now, and a raw frame's brightest
+    pixel fell from 115 to 14 at the same mean. The floor along a hall's walls, 17 - 19% too bright by the reconnection,
+    is within 3%. A quarter of the
     rays and of the reuse's work: on sponza the GI took 0.37 ms (1.07 at the full resolution), the reuse 0.23 (0.80),
     the resolve 0.40, the frame 4.28 ms (5.12); on terrain_forest 1.01 (3.40), 0.41 (1.45) and 0.55, the frame 10.0 ms
     (12.73; 14.06 with every visibility test traced). The price, measured as above: a pixel that did not
@@ -6210,6 +6245,14 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
     off 4.26%, `fastHistorySigma` 3 4.18%, `phiLuminance` 6 4.45%; REBLUR 2.90% at 30 frames, but darker (§8.14). A
     second spatial round took the bilinear resolve's 5.87% to 5.22% (0.15 ms more on terrain_forest), longer reservoir
     histories made it worse (`indirectReuseHistory` 16: 7.32%; 20 with three rounds 7.68%: slower, larger swings).
+    A shorter one made it better, 2 frames instead of 8: the frames NRD averages then hold samples of their own, not
+    one another's. With it and the even directions, sponza through NRD (frame 200, a still camera, levels of 255
+    against the accumulated reference): the deviation over 24 frames 0.484 to 0.414 by pixels and 0.303 to 0.236 by
+    blocks of 8 x 8, the blocks' error 4.56 to 4.03 (5.77 to 5.35 under a moving camera), the light 1.011 to 0.983. The
+    GI alone, the camera moving, its noise from two runs along one path with other random numbers: sponza 2.44 to 1.70
+    by pixels and 2.20 to 1.49 by blocks, terrain_forest 1.43 to 1.14 and 0.93 to 0.68, Zorah around its pond (without
+    the water) 2.17 to 1.44 and 1.80 to 1.16. Through TAA alone, which averages few frames, 8 stay the default: at 2
+    sponza's pixels deviated 2.64 instead of 2.00 and its blocks 1.67 instead of 1.33.
   - Outliers (`indirectReuseOutliers`, 40): after the temporal step a reservoir whose light (target times W) is more
     than 40 times the mean of its 8 x 8 block's reservoirs with light is emptied, before the spatial round passes it on
     and the history keeps it (never while accumulating; after the boiling filter of other ReSTIR implementations, a
@@ -6769,14 +6812,17 @@ material hook in `LoadSurface` (and `LoadWaterHit` for the shadow rays that cros
   count) shades them between the GI and the reflections, with the world radiance cache bound (`TracedIndirect`'s
   `IndirectCacheUser`; `WaterHitShading.hlsli`): the vertex's next event estimation as the kernel's (straight lines
   through the water and its surface), and the light beyond as `ShadeHit` takes it: x2's cell, which x2 trains, or a
-  continuation where the cell does not know it yet; x1's and a point of the medium's from a continuation every time. A
-  continuation is a walk in the water (`TraceWaterWalk`: free flights with the sun and an emitter at each point where it
-  scatters, the surface's reflection from below, across it the sky or a cached surface above) to the first surface it
-  reaches, x3, which its cell lights (cells of their own, apart from x2's: each learns its light where it is read): its
-  diffuse lobe takes the cell's light, its specular lobe its own next event estimation and the cell's light beyond.
-  Taken whole from the cell, a glossy tile's light had the sun's highlight in every direction (its albedo times the
-  light arriving): the pool's water read 1.9% too bright (2.5% with x2's cells shared, which the camera trains where it
-  sees). The highlight's shadow rays are traced in proportion to its share of x3's light (always from a quarter of it
+  continuation where the cell does not know it yet; x1's and a point of the medium's from a continuation every time. x1
+  draws it from its whole BSDF, and its emitters are weighed against that density: from a cosine, as x2 whose cell
+  learns from it, the rays that chanced on the narrow lobe of the pool's glazed tiles were white dots all over its
+  floor, which NRD kept (`check_fast_camera.py`'s `under-still` 5157 to 2, `under-turn` 785 to 3, `under-flight` 316 to
+  17). A continuation is a walk in the water (`TraceWaterWalk`: free flights with the sun and an emitter at each point
+  where it scatters, the surface's reflection from below, across it the sky or a cached surface above) to the first
+  surface it reaches, x3, which its cell lights (cells of their own, apart from x2's: each learns its light where it is
+  read): its diffuse lobe takes the cell's light, its specular lobe its own next event estimation and the cell's light
+  beyond. Taken whole from the cell, a glossy tile's light had the sun's highlight in every direction (its albedo times
+  the light arriving): the pool's water read 1.9% too bright (2.5% with x2's cells shared, which the camera trains where
+  it sees). The highlight's shadow rays are traced in proportion to its share of x3's light (always from a quarter of it
   on: Russian roulette, the same estimate). Where x3's cell does not know its light (`kWaterLearnedSamples`, 8 samples;
   x2's, 8 of its slow mean's), x3 is shaded as `ShadeHit` shades a hit that continues, which trains its cell (walls the
   camera does not see through the surface learn their light that way), and the walk goes on past it to the first cell
@@ -6838,6 +6884,97 @@ material hook in `LoadSurface` (and `LoadWaterHit` for the shadow rays that cros
   below, the reflection is total outside Snell's window and the dim water's inside it: the path chooses as without the
   split, which took 2.6 ms off `coast`'s frame under the sea (mode B), its mean the same within 0.1% (32 frames, linear,
   against the accumulated reference: x1.0058 against x1.0064) and 295 pixels flickering under DLSS against 219.
+- **A mirror image without a random choice** (`pathtracer.waterMirror`: 2, the default, in real time where a denoiser
+  takes the surfaces' light by lobe, NRD, and for bodies of water with the traced indirect light's cache; 1 in every
+  real-time frame; 0 never): under NRD the water stayed grainy. Its
+  reflection is no signal of NRD's (a history that follows the surface smears an image that moves with the ripples), and
+  TAA averages one random ray a pixel over a few frames only. Where the camera sees water from the air the frame now
+  draws nothing at random, so that nothing is left to denoise: the pixels carry no signal, and the diffuse albedo
+  guide's alpha of -2.75 (`kWaterMirrorGuide`) makes NRD leave them as they are.
+  - The surface (`TracePath`): one ray mirrored about the waves' normal, one refracted under it, each with its share.
+    Of the slopes a pixel averages away the eye sees the facets that face it: `WaterFacets` weighs their Gaussian by the
+    area each shows, for the share of the light that Fresnel returns, and by that light for the facet the ray leaves. A
+    sight 1 degree above water whose slopes vary by 0.05 an axis finds 0.66 of the light and the sky 6 degrees up, where
+    level water returns 0.9 of the horizon. (The accumulated reference weighs no facets of a normal map or of ripples,
+    as `OceanFacetWeight` does the sea's, §8.36, and takes level water for those that face away: its far water is
+    brighter.) The normal map's and the ripples' footprint is four times the pixel's: the finer ones sweep the image of
+    all they mirror over tens of pixels every fraction of a second. The open sea's is twice the pixel's, by the slant of
+    a wave's own face where that turns away from the eye (`MirrorFootprint`): a crest's last pixels had shown a ripple
+    of their own each, a dashed line along it. Its waves hide one another too, so that it returns less than its facets
+    alone say, the share at their cosine's root mean square: away from the glitter it is 1.1 to 1.3 times as bright by
+    rows as its paths through NRD, which lie above the accumulated sea already (1.3 to 1.6 with the facets' share).
+  - Under it (`TraceWaterUnder`): the first thing along Snell's ray that is not water, dimmed by the water's absorption
+    and backscattering (what scatters forwards goes on with the ray), and the light the water sends up, the body's term
+    (`WaterBodyReflectance`), under the light at the surface. In clear water `PathTracer.WaterRefract` lights the bed
+    (above), in other waters the light at the surface does, in closed form. Clear water and the sea's are within 1% of
+    the paths', murky water 16% too bright (`WaterRender_MirroredBodyHasNoNoise`). Past the far side of a closed body
+    lies what the ray meets there, or the sky.
+  - The light at the surface: the sun's centre in a straight line. The sky's, the surroundings' and the lamps' comes
+    from the world radiance cache's cells on the surface, which a ray in a cosine direction and a random point on the
+    emissive triangles from one pixel in 16 train (`WaterSurfaceLight`, `PathTracer.WaterMirror`: the kernel leaves it
+    what the pixel shows of that light, `PackShares`). The lamps' light on the bed comes from the bed's cells as well
+    (`kWaterSteadyCells`). The open sea takes the open sky's mean, and one random point on a lamp a pixel. That mean let
+    a pool in a hall open at one side glow 3 to 6 times as bright as it is; by the cache's light it is within 12%.
+  - What the mirror ray meets (`PathTracer.WaterMirror`, beside `PathTracer.WaterRefract` with the world radiance cache
+    bound; `SteadyShading.hlsli`): lit by the centre of the sun's disc and by the cache's cells around it, blended by
+    their distance instead of picked at random. A quarter of the rays (whole SIMD waves of the shader) train the cells
+    with the reflections' own estimate, which also shows where the cells around hold no more than a sample or two:
+    `ShadeSurface` at the hit the image has, with the sun's light found there (tracing both rays again took 0.08 ms on
+    Zorah's pond). The emissive triangles' light has cells of its own, which the same rays train (`SteadyLampLight`).
+    Where the ripples smear the image over the pixels around, what it shows is taken as rough (0.7 at least, 0.3 where
+    it is sharp): the sun's highlight on gilding, which one ray in hundreds met, was a bright square that flashed.
+    Another wave shows the sky once more, off the facets the ray sees of it, its foam and the light out of the water
+    (`OceanReflectedWater`).
+  - Where the cells know nothing yet, no denoiser smooths what stands in for their light. That was the training's own
+    sample: a camera that turned to a pool met a strip of white dots at the picture's edge. Now the cells of other
+    distances come first (`CacheAround`: twice, half, 4 and 8 times as far), and one training in 8 goes to the cells 8
+    times as large, which reach from what the camera saw into what it turns to (`TrainingDistance`). Where none of them
+    knows the light, the open sky's mean stands in for the frame or two until they learn, on what lies open to the sky
+    straight above (`OpenSkyLight`; without that ray a pool under a roof glowed by it), under water with what the
+    water's surface returns from below (`WaterUnknownLight`); of the lamps' light none does. On `pool` with clouds
+    (1920 x 1080, pixels brighter than all around them for one frame) 48.9 a frame fell to 0 as the camera turned 2.5
+    degrees a frame, and 6.7 to 0 in flight; the strip that comes into view is as bright as before.
+  - The ripples' lobe (`MirrorLobe.hlsli`): one ray a pixel off that facet catches unrelated points of what rippled
+    water mirrors, a grain that moves with the ripples. The slopes the pixel averages away turn its ray by one of 16
+    fixed turns, the same in every frame, a pixel of each 4 x 4 one (in the plane of sight by those the eye sees; a ray
+    turned into the water is mirrored again), and `PathTracer.WaterMirror.Means` averages the image over the 4 x 4
+    pixels around each, as far as the lobe smears the image there (what touches the water keeps its edge). Sixteen turns
+    show an edge 16 times, in steps up to tens of pixels wide, and a small bright thing as squares:
+    `PathTracer.WaterMirror.Filter` takes 12 of those means over half the lobe's width around the pixel (`MirrorTap`;
+    across the sight over less, as the lobe is narrower there), which widens the lobe by 3%, before the share. Both
+    weigh a neighbour by how likely this pixel's own lobe sends a ray where the neighbour's went (`MirrorReuse`,
+    `MirrorTapShare`; the lobes' directions in `PathTracer.WaterMirror.Lobes`): over level water all count alike, and a
+    wave that mirrors another way counts little. Without that weight the ripples the pixels resolve blurred: a lamp's
+    streaks on a pool at night ran together into one white column. No history: nothing trails behind the water. A ray
+    that leaves the scene brings the sky over the whole lobe (`OceanSky`), the sun's disc spread along the sight by
+    twice the slopes and across it by that times the ray's elevation: a low sun's glitter is a path towards it, not a
+    glow around it, and shows only where the water sees the sun, not over the top of a wall before it. A pixel whose own
+    ray leaves keeps that sky, sharp as its wave, and takes from the pixels around it only the share of their rays that
+    met a thing, and its light (`MirrorMean`): the whole mean blurred the open sea's near waves.
+  - Plain water (`Material::ripples` on a base smoother than 0.05: Zorah's ponds) is no medium: in mode B the
+    reflections (§8.35) leave its mirror image to `PathTracer.Indirect.ReflectWater`, by the same shading and filter;
+    the light of its base stays the surfaces', the lamps' in the mirror image is that pass's (ReSTIR DI's samples light
+    the base alone, `Receiver::plainWater`). Water that mirrors other water shows the open sky in it, under a roof too.
+    The sea over a terrain keeps its own resolve (`ResolveSea`, §8.36), and without other water in the scene none of
+    these passes runs.
+  - Measured (1920 x 1080 at render scale 0.667, mode B through `pathtracer,nrd,taa,exposure,tonemap`, the last 8 of 48
+    frames of a still camera, levels of 255) against the paths through NRD (`waterMirror=0`): pixels more than 12 levels
+    off the median of their 3 x 3 fell from 2879 to 242 on `pool`, from 5976 to 43 on `still_sea` and from 31665 to 7223
+    on `ocean`, whose waves have edges of their own; the change from frame to frame in the sixth of the picture's height
+    with the most of it from 0.57 to 0.12 on `pool` and from 1.05 to 0.10 on `still_sea`. The distance to the
+    accumulated picture (1280 x 720, linear, RMS over its mean) fell from 0.056 to 0.050 and from 0.154 to 0.062.
+    `pool`'s light is within 1% of it in every ninth of the height, `still_sea`'s 8% too dark under the horizon (above)
+    and up to 19% too bright 28 - 40 m out, where the reference loses the light of facets that send their ray under the
+    surface (with that light within 4%); the paths' was up to 37% too bright nearer the shore. The mirrored dome in
+    Zorah's pond keeps 0.62 levels of grain (the deviation from its blur over a pixel) instead of 1.39. `pool` at night,
+    lit by five lamps of 4000 nits: 19695 such pixels to 2476, its water 1.4% darker than the accumulated light
+    (the paths' 6%).
+  - Its time (as above, 300 frames, the 10th percentile of the whole frame on an RTX 5070, before and after): `ocean`
+    8.41 to 6.45 ms, `pool` 5.71 to 5.35, `still_sea` 4.63 to 4.14, where it replaces the reflection paths; Zorah's pond
+    7.84 to 8.40, whose reflections were cheap (`PathTracer.Indirect.ReflectWater` 0.64, the other reflections 0.94 to
+    0.61; 0.14 of it is the GI's resolve, §8.35). The filter's two steps take 0.14 to 0.32 ms, all but 0.02 of it on the
+    water's pixels (all that a list of the tiles with water could save); `MirrorReuse`'s weights are half of it on the
+    pond.
 - **The sun at one event** (`pathtracer.waterSunOnce`, real time; accumulating, every event takes it): a walk's
   scattering events in water take the sun in straight lines (above) at one of them, not each its own. Each event draws
   its direction to the sun and weighs it by what it would take unshadowed (the luminance of its throughput times the
@@ -6871,13 +7008,12 @@ material hook in `LoadSurface` (and `LoadWaterHit` for the shadow rays that cros
   sun at every event, the split and the facet weight). What would bring it under are coarser or biased: `--render-scale
   0.5` 12.8 ms, `volumeEvents=2` 18.3 ms and `maxBounces=2` 18.5, both darker (from 21.6 ms, before real time left the
   facet weight out).
-- **Scenes** (test scenes, by name): `pool`, a sunlit pool whose floor steps 0.25, 0.5, 1, 1.5, 2.5 and 4 m below clear
-  water (mosaic tiles, lane lines, rippled surface); `still_sea`, a calm sea over a sandy beach sloping into deep water,
-  boulders, foam along the waterline (shore foam texture's alpha). Zorah's ponds stay still water (`ZorahWater`, rippled:
-  below): as
-  real water (coastal, some 10 - 20 cm over their pale stone) they showed their floors milky through it where the demo's
-  ponds are dark mirrors, for 1.2 ms more a frame (trace 13.3 ms against 12.1 at 1280 x 720, `raster=1`); its fountains
-  are clustered meshes, which the water's instance mask does not reach.
+- **Scenes** (a test scene, by name): `still_sea`, a calm sea over a sandy beach sloping into deep water,
+  boulders, foam along the waterline (shore foam texture's alpha). The pool of this chapter's figures (`pool`: tiles in
+  steps 0.25 to 4 m below clear water) was removed on 2026-12-24. Zorah's ponds stay still water (`ZorahWater`,
+  rippled: below): as real water (coastal, some 10 - 20 cm over their pale stone) they showed their floors milky through
+  it where the demo's ponds are dark mirrors, for 1.2 ms more a frame (trace 13.3 ms against 12.1 at 1280 x 720,
+  `raster=1`); its fountains are clustered meshes, which the water's instance mask does not reach.
 - **Checks**: the GPU's accumulated images against `aircli reference` on the same camera (the same code): means within
   0.1% (the pool 0.5948 against 0.5950, the still sea, both seen from under water, the white furnace 0.1784 above the
   water and 0.3007 against 0.3008 under the pool's rippled surface). A white furnace is 0.18 above the water and 0.18 x

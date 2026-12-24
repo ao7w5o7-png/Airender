@@ -150,37 +150,40 @@ float WaterMirrorShare(WaterSurface w, float cosO)
     return (1.0f - w.foam) * FrDielectric(cosO, w.ior);
 }
 
-// Above the water, the split mirror branch draws either a diffuse foam ray or one exact reflection.
-// Only foam has a density in solid angle. The delta sample carries its Fresnel weight and has pdf zero,
-// signalling that an emitter reached by that ray cannot also be sampled by a direct light connection.
-float WaterMirrorPdf(WaterSurface w, float3 wo, float3 wi)
+// What rippled water mirrors towards an eye that sees its averaged surface at the cosine `mu`, the slopes averaged
+// away a Gaussian of `variance` over both axes. x: the share of the light the interface returns; y: how far the facet
+// that stands for that light leans towards the eye, as a slope. Every facet counts by the area it shows the eye, for the
+// lean by the light it returns too. A grazing sight sees the facets that face it: they mirror the sky well above the
+// horizon, and return less of it than level water.
+float2 WaterFacets(float mu, float variance, float ior)
 {
-    return WaterSideFoamProbability(w, wo, true) * max(wi.z, 0.0f) * kInvPi;
+    const uint kSlopes = 8u; // a midpoint rule over those it sees, up to 3 deviations: the share within 2%
+    mu = max(mu, 1e-3f);
+    float run = sqrt(saturate(1.0f - mu * mu));
+    float deviation = sqrt(0.5f * variance);
+    float first = max(-mu / max(run * deviation, 1e-6f), -3.0f);
+    float width = (3.0f - first) / float(kSlopes);
+    float seen = 0.0f;
+    float light = 0.0f;
+    float lean = 0.0f;
+    for (uint i = 0u; i < kSlopes; ++i)
+    {
+        float x = first + (float(i) + 0.5f) * width;
+        float slope = x * deviation;
+        float area = exp(-0.5f * x * x) * (mu + run * slope);
+        float returned = area * FrDielectric((mu + run * slope) / sqrt(1.0f + slope * slope), ior);
+        seen += area;
+        light += returned;
+        lean += returned * slope;
+    }
+    return float2(light / seen, lean / light);
 }
 
-BsdfSample SampleWaterMirror(WaterSurface w, float3 wo, float uLobe, float2 u)
+// The normal `up` leaning towards wo by `slope`.
+float3 WaterLeaningNormal(float3 up, float3 wo, float slope)
 {
-    BsdfSample s = InvalidBsdfSample();
-    if (wo.z <= 0.0f)
-    {
-        return s;
-    }
-    float foam = WaterSideFoamProbability(w, wo, true);
-    if (foam >= 1.0f || uLobe < foam)
-    {
-        s.wi = SampleCosineHemisphere(u);
-        s.weight = w.foamColor * (w.foam / foam);
-        s.diffuseWeight = s.weight;
-        s.pdf = WaterMirrorPdf(w, wo, s.wi);
-        s.valid = s.pdf > 0.0f;
-    }
-    else
-    {
-        s.wi = float3(-wo.x, -wo.y, wo.z);
-        s.weight = WaterMirrorShare(w, wo.z) / (1.0f - foam);
-        s.valid = true;
-    }
-    return s;
+    float3 along = wo - up * dot(wo, up);
+    return normalize(up + along * (slope / max(length(along), 1e-3f)));
 }
 
 // The solid angle pdf of SampleWaterSide drawing wi.

@@ -10,9 +10,11 @@
   surfaces' indirect light split by lobe, TAA for edges and the direct light; nrd needs D3D12). Indirect light added at the
   first surface must also add its lobe split to `kDiffuseSignal` / `kSpecularSignal` (as ReSTIR GI
   does), or NRD leaves it noisy. Direct light: only the diffuse part of the emissive triangles' goes to
-  them (`pathtracer.denoiseDirect`, on); the sun's and specular direct light stay out (NRD washed out
-  sharp shadows and highlights). The editor's ReSTIR DI / GI checkboxes switch them for comparison. Energy is part of correctness: check the mean of 32 real-time frames against an
-  accumulated reference, in real lighting and in the white furnace (`--set pathtracer.furnace=1`;
+  them (`pathtracer.denoiseDirect`, on); the sun's and specular direct light stay out (NRD washed out sharp shadows and
+  highlights). Water seen from the air carries no signal: it is drawn without noise, and NRD leaves it alone
+  (`pathtracer.waterMirror`, §8.37). The editor's ReSTIR DI / GI checkboxes switch them for comparison. Energy is part
+  of correctness: check the mean of 32 real-time frames against an accumulated reference, in real lighting and in the
+  white furnace (`--set pathtracer.furnace=1`;
   docs/architecture.md §8.14 "Energy"); a filter that clips or clamps noisy samples loses light.
   Two real-time defaults fight noise at its source, not after it: textures filtered over the pixel's footprint
   (`pathtracer.textureFilter`: mips, normal maps' spread as roughness; §8.15) and path regularization

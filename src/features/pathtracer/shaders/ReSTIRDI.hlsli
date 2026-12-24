@@ -68,6 +68,7 @@ LightPoint EvaluateLightPoint(Receiver r, LightTriangle light, float2 b)
     }
     BsdfEval e = EvaluateSurfaceBsdf(r.bsdf, r.ngLocal, ToLocal(r.frame, lp.wi));
     lp.bsdfPdf = e.pdf;
+    e.fCos = r.plainWater ? e.fCosDiffuse : e.fCos;
     lp.contribution = e.fCos * light.radiance * (lp.cosLight / dist2);
     lp.diffuse = e.fCosDiffuse * light.radiance * (lp.cosLight / dist2);
     return lp;

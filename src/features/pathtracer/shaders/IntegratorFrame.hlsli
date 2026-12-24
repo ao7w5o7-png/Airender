@@ -41,9 +41,10 @@ IntegratorParams FrameIntegratorParams(FrameData f)
     params.rippleDrift = f.rippleDrift;
     params.rippleGusts = f.rippleGusts;
     params.rippleScale = f.rippleScale;
+    params.waterMirror = f.waterMirror;
+    params.sunCentre = false;
 #if AIR_PT_WATER
     params.waterCamera = kInvalidIndex;
-    params.waterMirror = f.waterMirror != 0u;
 #endif
     return params;
 }

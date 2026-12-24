@@ -4,9 +4,10 @@
 // into the first surfaces' direct light. Its diffuse part counts whole (the GI's rays leave the emitters out); its
 // specular part is weighed against the pixel's reflection ray (IndirectCommon.hlsli's LightSampleSpecularWeight: the
 // power heuristic, 0 for a mirror, 1 where no ray goes), which adds the emitters it reaches with the other weight
-// (IndirectReflect.hlsl). Through the air and the cloud layer in front, times the frame's sample count, into the
-// frame's samples; its diffuse part, exposed, into the diffuse signal where the emitters' diffuse light goes to the
-// denoisers (kFlagDirectSignals). One thread per pixel.
+// (IndirectReflect.hlsl; a plain water's mirror image shows them whole, IndirectReflectWater.hlsl). Through the air and
+// the cloud layer in front, times the frame's sample count, into the frame's samples; its diffuse part, exposed, into
+// the diffuse signal where the emitters' diffuse light goes to the denoisers (kFlagDirectSignals). One thread per
+// pixel.
 //   IndirectConstants: primaryHits, light (the frame's samples: RWTexture2D<float4>), diffuseSignal
 //   (RWTexture2D<float4>, kInvalidIndex: none); the IndirectFrame's maxRoughness.
 
@@ -69,8 +70,8 @@ void Main(uint2 pixel : SV_DispatchThreadID)
     float3 diffuseAlbedo;
     float3 specularAlbedo;
     GuideAlbedos(r.bsdf.material, r.bsdf.wo.z, diffuseAlbedo, specularAlbedo);
-    float specularWeight =
-        LightSampleSpecularWeight(r, ReflectionKind(r, q, specularAlbedo), wiLocal, lightPdf);
+    uint kind = (h.flags & kPrimaryHitWater) != 0u ? kReflectionMirror : ReflectionKind(r, q, specularAlbedo);
+    float specularWeight = LightSampleSpecularWeight(r, kind, wiLocal, lightPdf);
     float3 diffuse = e.fCosDiffuse * arriving;
     float3 reflected = diffuse + (e.fCos - e.fCosDiffuse) * arriving * specularWeight;
     float3 through = InFront(f, pixel, h.distance);

@@ -11,6 +11,7 @@
 #include "air/renderer/FrameRunner.h"
 #include "air/renderer/RenderFeature.h"
 #include "air/renderer/Scene.h"
+#include "air/renderer/Water.h"
 #include "air/scenes/Scenes.h"
 
 #include <algorithm>
@@ -96,6 +97,28 @@ inline air::renderer::SceneDesc BuiltinScene(std::string_view name)
     std::optional<air::renderer::SceneDesc> scene = air::scenes::MakeBuiltinScene(name);
     AIR_CHECK(scene.has_value(), "no built-in scene '{}'", name);
     return std::move(*scene);
+}
+
+// Level clear water 4 m deep over a grey floor in daylight, its surface at y = 0 and its camera above it.
+inline air::renderer::SceneDesc ClearWaterScene()
+{
+    using namespace air::renderer;
+    SceneDesc desc;
+    desc.name = "clear_water_test";
+    desc.materials.push_back(MakeWaterMaterial("Water", MakeWaterMedium(WaterKind::Clear), 0.02f));
+    desc.materials.push_back({.name = "Floor", .baseColor = {0.5f, 0.5f, 0.5f}, .roughness = 0.3f});
+    for (const float y : {0.0f, -4.0f})
+    {
+        Instance instance;
+        instance.name = y < 0.0f ? "Floor" : "Water";
+        instance.mesh = instance.material = air::u32(desc.meshes.size() == 0 ? 0 : 1);
+        desc.meshes.push_back(MakeQuad(instance.name, {-20.0f, y, 20.0f}, {20.0f, y, 20.0f}, {20.0f, y, -20.0f},
+                                       {-20.0f, y, -20.0f}, {0.0f, 1.0f, 0.0f}));
+        desc.instances.push_back(instance);
+    }
+    desc.sky = {.physical = true, .sunElevation = 55.0f, .sunAzimuth = 30.0f};
+    desc.camera = {.position = {0.0f, 1.9f, 2.6f}, .pitch = -0.35f};
+    return desc;
 }
 
 // A forest of two models on a ground quad: a box of bark, and the box with a cross of two quads of foliage; the second

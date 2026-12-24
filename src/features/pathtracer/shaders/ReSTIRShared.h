@@ -18,6 +18,9 @@ AIR_CONST uint kReSTIRSignals = 8u;  // and its split by lobe to the denoiser si
 AIR_CONST uint kReSTIRMaxSpatialSamples = 16u;
 AIR_CONST uint kReSTIRMaxLight = 0xFFFFFFu; // light indices have 24 bits in a reservoir
 
+// PrimaryHit::flags: a plain water's surface, shown as a mirror (PathTracerShared.h's kWaterMirrorPlain).
+AIR_CONST uint kPrimaryHitWater = 1u;
+
 // The first surface a pixel's camera ray hit, as PathTracer.Trace found it (its first sample). The
 // ReSTIR passes rebuild the surface's geometry from it with the integrator's LoadSurface and take its
 // shading normal and material as stored, after the textures: they shade what the path tracer shades
@@ -33,7 +36,7 @@ struct PrimaryHit
     uint redGreen;
     uint blueRoughness;
     uint metallic;
-    uint pad0;
+    uint flags; // kPrimaryHit*
 };
 
 // One light sample and its resampling state: a point on an emissive triangle (light-list entry and

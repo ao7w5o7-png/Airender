@@ -116,7 +116,6 @@ constexpr BuiltinScene kBuiltinScenes[] = {
     {"textured", MakeTextured, true},
     {"coated", MakeCoated, true},
     {"subsurface", MakeSubsurface, true},
-    {"pool", MakePool, true},
     {"still_sea", MakeStillSea, true},
     {"prop_world", [] { return MakePropWorld(); }, false},
     {"terrain", MakeTerrain, true},

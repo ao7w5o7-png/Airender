@@ -27,6 +27,8 @@
 #ifndef AIR_PT_WATER_HIT_SHADING_HLSLI
 #define AIR_PT_WATER_HIT_SHADING_HLSLI
 
+#include "SteadyShading.hlsli"
+
 // The most segments of a path in the water (between the points where it scatters and the reflections off the surface
 // from below); Russian roulette ends a walk in the water long before, as the kernel's walks end.
 static const uint kWaterPathSegments = 64u;
@@ -48,20 +50,16 @@ static const float kWaterHighlightShare = 0.25f;
 // a young cell's light is right on average: the threshold keeps the few first samples' noise from showing as blotches.
 static const float kWaterLearnedSamples = 8.0f;
 
-// The cells of surfaces in the water have keys of their own, the air's (CacheKeyAt's) hashed again, each part from its
-// own (a bucket's cells keep fingerprints independent of it): a cell across the water line mixed the light above it,
-// the GI's, with the water's (the pool's walls under the sunlit coping read some 10% too bright, and the floor they
-// light 3%).
-static const uint kWaterCameraCells = 0x57415452u; // x2's: trained and read where the camera sees them
-static const uint kWaterPathCells = 0x57505448u;   // the paths' ends': trained and read where the paths reach them
+// The least roughness of a surface a walk in the water meets (TraceWaterWalk) from water shown without a random choice
+// (`steady`). A diffuse surface or a point of the water sent the walk there: the sun's highlight on a glazed tile,
+// which one walk in hundreds met, lit the whole cell it trained, a soft bright spot on the pool's floor that faded over
+// a second.
+static const float kWaterWalkRoughness = 0.5f;
 
-CacheKey WaterCacheKey(IndirectFrame q, CacheKey air, uint salt)
-{
-    CacheKey k;
-    k.bucket = Pcg(air.bucket ^ salt) & (q.buckets - 1u);
-    k.fingerprint = Pcg(air.fingerprint ^ salt) | 1u;
-    return k;
-}
+// The salts of the water's cells' keys (WaterCacheKey).
+static const uint kWaterCameraCells = 0x57415452u; // x2's: trained and read where the camera sees them
+static const uint kWaterSteadyCells = 0x57535459u; // x2's shown without a random choice: `beyond` has the lamps' light
+static const uint kWaterPathCells = 0x57505448u;   // the paths' ends': trained and read where the paths reach them
 
 // CacheLookup's cell, with the water's keys (`salt`; 0: the air's, CacheKeyAt's): of the two levels the jitter picks
 // between, the first whose light the cache has learned (kWaterLearnedSamples), else none (0 samples).
@@ -104,12 +102,14 @@ struct WaterVertexLight
 };
 
 // A surface's next event estimation in water: what it reflects towards wo (`diffuse`: the emitters' part through its
-// diffuse lobe) and its irradiance / pi (the cache's `direct` sample).
+// diffuse lobe; `sun`: the sun's part) and its irradiance / pi (the cache's `direct` sample; `lamps`: the emitters').
 struct WaterDirectLight
 {
     float3 reflected;
     float3 diffuse;
+    float3 sun;
     float3 irradiance;
+    float3 lamps;
 };
 
 // A point of the medium's next event estimation, as the kernel's: one emissive triangle (MIS against the phase
@@ -152,17 +152,19 @@ float3 WaterPointDirectLight(IntegratorParams params, uint medium, WaterMedium w
 
 // A surface's next event estimation in the water `medium`, as the water kernel's vertices in water take it: one
 // emissive triangle (the light tree at the surface, or the alias table) and the sun, each through the water and across
-// its surface in straight lines (WaterShadow, WaterSun). An emitter in the same water is weighed against a cosine
-// continuation taken with probability `continued` (0: weight 1); one across the surface and the sun are not: no
-// continuation reaches them in a straight line.
+// its surface in straight lines (WaterShadow, WaterSun). An emitter in the same water is weighed against a
+// continuation taken with probability `continued` (0: weight 1), drawn from the whole BSDF (`whole`) or a cosine; one
+// across the surface and the sun are not: no continuation reaches them in a straight line.
 WaterDirectLight WaterHitDirectLight(IntegratorParams params, uint medium, Surface s, Frame frame, float3 woLocal,
                                      float3 ngLocal, float3 ng, float3 ns, float3 rayOrigin, bool lightTree,
-                                     float continued, AIR_INOUT(uint) seed)
+                                     float continued, bool whole, AIR_INOUT(uint) seed)
 {
     WaterDirectLight h;
     h.reflected = float3(0.0f, 0.0f, 0.0f);
     h.diffuse = float3(0.0f, 0.0f, 0.0f);
+    h.sun = float3(0.0f, 0.0f, 0.0f);
     h.irradiance = float3(0.0f, 0.0f, 0.0f);
+    h.lamps = float3(0.0f, 0.0f, 0.0f);
     if ((params.flags & (kFlagNoNee | kFlagFurnace)) != 0u)
     {
         return h;
@@ -182,11 +184,13 @@ WaterDirectLight WaterHitDirectLight(IntegratorParams params, uint medium, Surfa
                 bool crossed;
                 float3 pass = WaterShadow(params, medium, rayOrigin, wi, wi, dist * (1.0f - 1e-4f), true, crossed);
                 float cosine = max(wiLocal.z, 0.0f);
-                float weight = crossed ? 1.0f : PowerHeuristic(lightPdf, continued * cosine * kInvPi);
+                float density = whole ? e.pdf : cosine * kInvPi;
+                float weight = crossed ? 1.0f : PowerHeuristic(lightPdf, continued * density);
                 float3 arriving = emitter.radiance * pass * (weight / lightPdf);
-                h.reflected += e.fCos * arriving;
-                h.diffuse += e.fCosDiffuse * arriving;
-                h.irradiance += arriving * (cosine * kInvPi);
+                h.reflected = e.fCos * arriving;
+                h.diffuse = e.fCosDiffuse * arriving;
+                h.lamps = arriving * (cosine * kInvPi);
+                h.irradiance = h.lamps;
             }
         }
     }
@@ -197,7 +201,8 @@ WaterDirectLight WaterHitDirectLight(IntegratorParams params, uint medium, Surfa
         if (any(sun) && dot(wi, ng) > 0.0f)
         {
             float3 wiLocal = ToLocal(frame, wi);
-            h.reflected += EvaluateSurfaceBsdf(s.material, woLocal, ngLocal, wiLocal).fCos * sun;
+            h.sun = EvaluateSurfaceBsdf(s.material, woLocal, ngLocal, wiLocal).fCos * sun;
+            h.reflected += h.sun;
             h.irradiance += sun * (max(wiLocal.z, 0.0f) * kInvPi);
         }
     }
@@ -312,7 +317,18 @@ float3 WaterLightAbove(IntegratorParams params, IndirectFrame q, float3 eye, flo
     float3 rayOrigin = OffsetRayOrigin(s.position, ng);
     HitLight direct = HitDirectLight(params, s, frame, woLocal, ngLocal, ng, rayOrigin, 1.0f, seed);
     uint slot = CacheInsert(q, CacheKeyAt(q, s.position, ng, distance, Rand3(seed)));
-    CacheAddSample(q, slot, kCacheDirect, direct.irradiance, exposure, seed);
+    if ((q.flags & kIndirectOneBounce) != 0u)
+    {
+        CacheAddDirect(q, slot, direct.irradiance, exposure, s.position, ng, seed);
+        if (known)
+        {
+            return cached; // (the cell's own rays find the light beyond)
+        }
+    }
+    else
+    {
+        CacheAddSample(q, slot, kCacheDirect, direct.irradiance, exposure, seed);
+    }
     float3 wcLocal = SampleCosineHemisphere(Rand2(seed));
     float pdf = wcLocal.z * kInvPi;
     float3 wc = ToWorld(frame, wcLocal);
@@ -322,10 +338,7 @@ float3 WaterLightAbove(IntegratorParams params, IndirectFrame q, float3 eye, flo
         return known ? cached : direct.reflected;
     }
     HitContinuation c = TraceContinuation(params, q, eye, rayOrigin, wc, pdf, s.position, ns, seed);
-    if (CacheAddSample(q, slot, kCacheBeyond, c.beyond, exposure, seed) && any(c.emitted > 0.0f))
-    {
-        CacheAddLight(slot, kCacheEmitted, c.emitted, exposure, seed);
-    }
+    CacheAddContinuation(q, slot, c, exposure, seed);
     if (known)
     {
         return cached;
@@ -354,7 +367,7 @@ struct WaterWalk
 };
 
 WaterWalk TraceWaterWalk(IntegratorParams params, IndirectFrame q, float3 eye, float exposure, uint medium,
-                         float3 origin, float3 direction, float pdf, float3 x, float3 n, bool lightTree,
+                         float3 origin, float3 direction, float pdf, float3 x, float3 n, bool lightTree, bool steady,
                          AIR_INOUT(uint) seed)
 {
     bool nee = params.lightCount > 0u && (params.flags & (kFlagNoNee | kFlagFurnace)) == 0u;
@@ -513,6 +526,10 @@ WaterWalk TraceWaterWalk(IntegratorParams params, IndirectFrame q, float3 eye, f
                 light += weight * s.emission * mis;
             }
         }
+        if (steady)
+        {
+            Regularize(s.material, kWaterWalkRoughness);
+        }
         // A surface in the water: x3, which ends the first leg, or a vertex past it. Lit by its cell where the cache
         // knows its light (its diffuse lobe by the cell's light, its specular lobe by its highlight and the cell's
         // light beyond), else shaded as ShadeHit shades a hit that continues: past x3 the walk goes on until it
@@ -556,7 +573,8 @@ WaterWalk TraceWaterWalk(IntegratorParams params, IndirectFrame q, float3 eye, f
             }
         }
         WaterDirectLight direct =
-            WaterHitDirectLight(params, medium, s, frame, woLocal, ngLocal, ng, ns, rayOrigin, tree, 1.0f, seed);
+            WaterHitDirectLight(params, medium, s, frame, woLocal, ngLocal, ng, ns, rayOrigin, tree, 1.0f, false,
+                                seed);
         if (trains)
         {
             CacheKey x3Key = WaterCacheKey(q, CacheKeyAt(q, s.position, ng, distance, Rand3(seed)), kWaterPathCells);
@@ -638,6 +656,17 @@ WaterWalk TraceWaterWalk(IntegratorParams params, IndirectFrame q, float3 eye, f
     return first;
 }
 
+// The light beyond (irradiance / pi) on a surface in water of the given albedo at `origin`, the sun's on it `sun`,
+// where no cell knows it: the open sky's mean through the water's surface, where nothing but water lies straight above
+// (a pool under a roof glowed by it), and what of all the light there that surface returns from below (as
+// WaterBodyReflectance has it over a bed). For the frame or two until the cells learn.
+float3 WaterUnknownLight(IntegratorParams params, uint medium, float3 origin, float3 sun, float3 albedo)
+{
+    bool crossed;
+    float3 open = WaterShadow(params, medium, origin, WaterUp(), WaterUp(), 1e30f, false, crossed);
+    return (0.934f * open * params.sky.meanRadiance + sun) / (1.0f - 0.46f * saturate(albedo)) - sun;
+}
+
 // What the vertex in the water a camera's path ended at (WaterRefract.hlsl's record: `scatters`, a point of the medium
 // at `position`, else the surface `hit`, reached along `direction`) sends back along that ray: its next event
 // estimation (the kernel's, through the water and across its surface in straight lines) and the light beyond it. A
@@ -647,10 +676,14 @@ WaterWalk TraceWaterWalk(IntegratorParams params, IndirectFrame q, float3 eye, f
 // camera's first surface (the camera in water), shaded with its details as the kernel's first surfaces are, its light
 // beyond from a continuation every time, which reads the cache where it ends (as the GI's rays from the first surfaces
 // do): its own cell is neither read nor trained. lightTree: whether the vertex's next event estimation chooses emitters
-// with the light tree.
+// with the light tree. `steady`: a surface behind water shown without a random choice, its light the sun's and what the
+// cells around it know, the lamps' with it (kWaterSteadyCells), which only the vertices that train them sample. No
+// denoiser smooths it: a random sample shown where no cell knew the light was a white dot, and a camera that turned or
+// flew over a pool met a strip of them (WaterUnknownLight stands in).
 WaterVertexLight WaterVertexShade(IntegratorParams params, IndirectFrame q, float3 eye, float exposure, bool scatters,
                                   float3 position, HitInfo hit, float3 direction, uint medium, float pathRoughness,
-                                  bool lightTree, bool first, float trainShare, AIR_INOUT(uint) seed)
+                                  bool lightTree, bool first, bool steady, float trainShare,
+                                  AIR_INOUT(uint) seed)
 {
     WaterVertexLight r;
     r.direct = float3(0.0f, 0.0f, 0.0f);
@@ -661,6 +694,7 @@ WaterVertexLight WaterVertexShade(IntegratorParams params, IndirectFrame q, floa
     // tracing it, and what the vertex makes of the light it brings, by lobe, per unit (its BSDF over the density).
     bool continues = true;
     bool always = true; // the light beyond comes from the continuation (else from the cell, which it trains)
+    bool shows = true;  // what its random samples find counts at the pixel (`steady`: only in its cells)
     float3 origin = position;
     float3 wc = direction;
     float pdf = 1.0f;
@@ -671,6 +705,7 @@ WaterVertexLight WaterVertexShade(IntegratorParams params, IndirectFrame q, floa
     float3 specularWeight = float3(0.0f, 0.0f, 0.0f);
     bool train = false;
     uint slot = kInvalidIndex;
+    float3 lamps = float3(0.0f, 0.0f, 0.0f); // the emitters' light that goes into the cell's `beyond` (`steady`)
     if (scatters)
     {
         WaterMedium water = LoadWaterMedium(medium, (params.flags & kFlagFurnace) != 0u);
@@ -682,7 +717,7 @@ WaterVertexLight WaterVertexShade(IntegratorParams params, IndirectFrame q, floa
     }
     else
     {
-        Surface s = LoadSurface(hit, direction, params, first ? kSurfaceDetail : kSurfaceCoarse);
+        Surface s = LoadSurface(hit, direction, params, first || steady ? kSurfaceDetail : kSurfaceCoarse);
         Regularize(s.material, pathRoughness);
         float3 ng = s.geometricNormal;
         float3 wo = -direction;
@@ -691,7 +726,7 @@ WaterVertexLight WaterVertexShade(IntegratorParams params, IndirectFrame q, floa
         float3 woLocal = ToLocal(frame, wo);
         float3 ngLocal = ToLocal(frame, ng);
         float3 rayOrigin = OffsetRayOrigin(s.position, ng);
-        bool deep = first || (q.flags & kIndirectCacheDeep) != 0u;
+        bool deep = first || (!steady && (q.flags & kIndirectCacheDeep) != 0u);
         bool cache = !first && (q.flags & kIndirectNoCache) == 0u;
         // The wave's choices, as ShadeHit makes them (every lane's probabilities stay the same).
         float uTrain = WaveReadLaneFirst(Rand(seed));
@@ -700,8 +735,10 @@ WaterVertexLight WaterVertexShade(IntegratorParams params, IndirectFrame q, floa
         CacheCell cell = (CacheCell)0;
         if (cache)
         {
-            CacheKey air = CacheKeyAt(q, s.position, ng, length(s.position - eye), Rand3(seed));
-            CacheKey key = WaterCacheKey(q, air, kWaterCameraCells);
+            float distance = length(s.position - eye);
+            distance = steady && train ? TrainingDistance(distance, seed) : distance;
+            CacheKey air = CacheKeyAt(q, s.position, ng, distance, Rand3(seed));
+            CacheKey key = WaterCacheKey(q, air, steady ? kWaterSteadyCells : kWaterCameraCells);
             slot = train ? CacheInsert(q, key) : CacheFind(key);
             if (slot != kInvalidIndex)
             {
@@ -709,36 +746,68 @@ WaterVertexLight WaterVertexShade(IntegratorParams params, IndirectFrame q, floa
             }
         }
         bool known = cell.beyond.w >= kWaterLearnedSamples;
-        always = deep || (cache && !known);
-        continued = always ? 1.0f : (cache ? saturate(trainShare) * q.training : 0.0f);
-        continues = always || (train && uContinue < q.training);
-        WaterDirectLight light =
-            WaterHitDirectLight(params, medium, s, frame, woLocal, ngLocal, ng, ns, rayOrigin, lightTree, continued,
-                                seed);
-        r.direct = light.reflected;
+        float3 beyond = cell.beyond.xyz;
+        if (steady && cache)
+        {
+            float4 around = CacheAround(q, s.position, ng, length(s.position - eye), kWaterSteadyCells);
+            known = around.a > 0.0f;
+            beyond = around.rgb;
+        }
+        shows = !steady || !cache;
+        always = shows && (deep || (cache && !known));
+        float training = steady && !known ? 1.0f : q.training;
+        continued = always ? 1.0f : (cache ? saturate(trainShare) * training : 0.0f);
+        continues = always || (train && uContinue < training);
+        IntegratorParams lit = params;
+        lit.lightCount = shows || continues ? params.lightCount : 0u;
+        WaterDirectLight light = WaterHitDirectLight(lit, medium, s, frame, woLocal, ngLocal, ng, ns, rayOrigin,
+                                                     lightTree, shows ? continued : 0.0f, first, seed);
+        r.direct = shows ? light.reflected : light.sun;
         r.directDiffuse = light.diffuse;
+        lamps = steady ? light.lamps : lamps;
         if (train)
         {
             CacheAddSample(q, slot, kCacheDirect, light.irradiance, exposure, seed);
         }
-        if (!deep && known)
+        if (!deep && (known || !shows))
         {
             float3 diffuseAlbedo;
             float3 specularAlbedo;
             GuideAlbedos(s.material, saturate(woLocal.z), diffuseAlbedo, specularAlbedo);
-            r.diffuse = diffuseAlbedo * cell.beyond.xyz;
-            r.specular = specularAlbedo * cell.beyond.xyz;
+            if (!known)
+            {
+                beyond = WaterUnknownLight(params, medium, rayOrigin, light.irradiance - light.lamps,
+                                           diffuseAlbedo + specularAlbedo);
+            }
+            r.diffuse = diffuseAlbedo * beyond;
+            r.specular = specularAlbedo * beyond;
         }
         if (continues)
         {
-            float3 wcLocal = SampleCosineHemisphere(Rand2(seed));
-            pdf = wcLocal.z * kInvPi;
+            // The camera's first surface draws from its whole BSDF: a cosine ray that chanced on the narrow lobe of a
+            // glazed tile weighed a hundred times the others, white dots all over a pool's floor that no denoiser took
+            // out. The others draw a cosine, which is what their cells learn from.
+            float3 wcLocal;
+            if (first)
+            {
+                float uLobe = Rand(seed);
+                BsdfSample bs = SampleSurfaceBsdf(s.material, woLocal, ngLocal, uLobe, Rand2(seed));
+                wcLocal = bs.wi;
+                pdf = bs.valid ? bs.pdf : 0.0f;
+                diffuseWeight = bs.diffuseWeight;
+                specularWeight = bs.weight - bs.diffuseWeight;
+            }
+            else
+            {
+                wcLocal = SampleCosineHemisphere(Rand2(seed));
+                pdf = wcLocal.z * kInvPi;
+                BsdfEval e = EvaluateSurfaceBsdf(s.material, woLocal, ngLocal, wcLocal);
+                diffuseWeight = pdf > 0.0f ? e.fCosDiffuse / pdf : float3(0.0f, 0.0f, 0.0f);
+                specularWeight = pdf > 0.0f ? (e.fCos - e.fCosDiffuse) / pdf : float3(0.0f, 0.0f, 0.0f);
+            }
             wc = ToWorld(frame, wcLocal);
             if (pdf > 0.0f && dot(wc, ng) > 0.0f)
             {
-                BsdfEval e = EvaluateSurfaceBsdf(s.material, woLocal, ngLocal, wcLocal);
-                diffuseWeight = e.fCosDiffuse / pdf;
-                specularWeight = (e.fCos - e.fCosDiffuse) / pdf;
                 origin = rayOrigin;
                 x = s.position;
                 n = ns;
@@ -748,7 +817,7 @@ WaterVertexLight WaterVertexShade(IntegratorParams params, IndirectFrame q, floa
                 continues = false;
                 if (train)
                 {
-                    CacheAddSample(q, slot, kCacheBeyond, float3(0.0f, 0.0f, 0.0f), exposure, seed); // below it
+                    CacheAddSample(q, slot, kCacheBeyond, lamps, exposure, seed); // below it
                 }
             }
         }
@@ -756,15 +825,19 @@ WaterVertexLight WaterVertexShade(IntegratorParams params, IndirectFrame q, floa
     if (continues)
     {
         WaterWalk walk = TraceWaterWalk(params, q, eye, exposure, medium, origin, wc, pdf * continued, x, n, lightTree,
-                                        seed);
+                                        steady, seed);
         // The emitters it reached as often as the vertex continues (their part of the light beyond the vertex, as the
         // kernel's signals take it); the rest where the cell does not give it.
         float3 brought = walk.emitted / continued + (always ? walk.beyond : float3(0.0f, 0.0f, 0.0f));
+        brought = shows ? brought : float3(0.0f, 0.0f, 0.0f);
         r.diffuse += diffuseWeight * brought;
         r.specular += specularWeight * brought;
-        if (train && CacheAddSample(q, slot, kCacheBeyond, walk.beyond, exposure, seed) && any(walk.emitted > 0.0f))
+        // The emitters it reached count where next event estimation was weighed against it.
+        float3 emitted = shows ? walk.emitted : float3(0.0f, 0.0f, 0.0f);
+        float3 beyond = walk.beyond + lamps + (steady ? emitted : float3(0.0f, 0.0f, 0.0f));
+        if (train && CacheAddSample(q, slot, kCacheBeyond, beyond, exposure, seed) && !steady && any(emitted > 0.0f))
         {
-            CacheAddLight(slot, kCacheEmitted, walk.emitted, exposure, seed);
+            CacheAddLight(slot, kCacheEmitted, emitted, exposure, seed);
         }
     }
     return r;

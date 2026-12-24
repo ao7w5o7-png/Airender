@@ -34,6 +34,9 @@ struct ReferenceSettings
     // The paths as under the hybrid frame's direct light (kFlagHybridDirect, §8.34), for tests: without the sun's light
     // at the first surface, which the hybrid's passes add, but where the camera sees water or is in it (§8.37).
     bool hybridDirect = false;
+    // The camera's water surfaces without a random choice, as pathtracer.waterMirror shows them to a denoiser (§8.37):
+    // the mirror ray, and what Snell's ray meets under the surface.
+    bool waterMirror = false;
     bool furnace = false;
     // true: radiance * camera exposure, comparable with the pathtracer feature's output.
     // false: radiance in nits.

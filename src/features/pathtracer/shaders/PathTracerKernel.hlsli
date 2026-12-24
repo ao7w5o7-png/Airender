@@ -538,6 +538,7 @@ void AddCloudLayer(FrameData f, float2 uv, AIR_INOUT(PathSample) s)
     s.skyRadiance *= clouds.a;
 #if AIR_PT_WATER
     s.branchWeight *= clouds.a;  // a reflection path traced after (TraceWaterBranch, AppendWaterBranch)
+    s.branchDiffuse *= clouds.a;
     s.refractWeight *= clouds.a; // a vertex in the water shaded after (AppendWaterRefraction)
 #endif
 }
@@ -605,7 +606,8 @@ void TraceWaterBranch(FrameData f, IntegratorParams params, AIR_INOUT(PathSample
 // clouds in front of the surface let through (AddAerialPerspective and AddCloudLayer scaled it).
 void AppendWaterBranch(FrameData f, PathSample s, uint2 pixel, uint seed)
 {
-    bool append = any(s.branchWeight > 0.0f);
+    bool cached = s.mirrored && (f.waterMirror & kWaterMirrorCache) != 0u;
+    bool append = any(s.branchWeight > 0.0f) || (cached && any(s.branchDiffuse > 0.0f));
     uint count = WaveActiveCountBits(append);
     if (count == 0u)
     {
@@ -626,7 +628,7 @@ void AppendWaterBranch(FrameData f, PathSample s, uint2 pixel, uint seed)
         b.origin = s.branchOrigin;
         b.pdf = s.branchPdf;
         b.direction = s.branchDirection;
-        b.medium = s.branchMedium;
+        b.medium = cached ? PackShares(s.branchDiffuse) : s.branchMedium;
         b.weight = s.branchWeight;
         b.pixel = pixel.x | (pixel.y << 16) | (s.branchTree ? 0x80000000u : 0u);
         b.vertex = s.branchVertex;
@@ -660,7 +662,7 @@ void AppendWaterRefraction(FrameData f, PathSample s, uint2 pixel, uint seed)
         WaterRefraction r;
         r.direction = s.refractDirection;
         r.pixel = pixel.x | (pixel.y << 16) | (s.refractScatters ? 0x80000000u : 0u) |
-                  (s.refractFirst ? 0x40000000u : 0u);
+                  (s.refractFirst ? 0x40000000u : 0u) | (s.mirrored ? 0x8000u : 0u);
         r.weight = s.refractWeight;
         r.seed = Pcg(seed ^ 0x52465241u);
         r.position = s.refractScatters ? s.refractPosition : float3(s.refractHit.t, s.refractRoughness, 0.0f);
@@ -681,6 +683,10 @@ static WaterBranch gWaterBranch; // the path this thread traces (PathTracerWater
 // PathTracer.WaterBranch: the reflection path the trace left at this pixel, its light added to the pixel's samples.
 void TraceDeferredWaterBranch(FrameData f, IntegratorParams params, uint2 pixel)
 {
+    if ((f.waterMirror & kWaterMirrorCache) != 0u && gWaterBranch.pdf <= kOceanMirrorBranch)
+    {
+        return; // PathTracer.WaterMirror's
+    }
     uint seed = gWaterBranch.seed;
     PathSample b = TraceWaterBranchPath(params, gWaterBranch.origin, gWaterBranch.direction, gWaterBranch.pdf,
                                         gWaterBranch.vertex, (gWaterBranch.pixel & 0x80000000u) != 0u,
@@ -834,7 +840,7 @@ void TracePixel(uint2 pixel)
         h.redGreen = f32tof16(first.material.baseColor.x) | (f32tof16(first.material.baseColor.y) << 16);
         h.blueRoughness = f32tof16(first.material.baseColor.z) | (f32tof16(first.material.roughness) << 16);
         h.metallic = f32tof16(first.material.metallic);
-        h.pad0 = 0u;
+        h.flags = 0u;
         primaryHits[pixel.y * f.width + pixel.x] = h;
     }
 #if AIR_PT_RESTIR_GI
@@ -891,6 +897,9 @@ void TracePixel(uint2 pixel)
         bool lobeView = f.debugView == kDebugGiIrradiance || f.debugView == kDebugGiSpecular; // white, see above
         float guideAlpha = 1.0f;
         float sea = 0.0f;
+#if AIR_PT_WATER
+        guideAlpha = first.mirrored ? kWaterMirrorGuide : 1.0f; // no denoiser's
+#endif
         specularAlbedo[pixel] = float4(lobeView ? float3(1.0f, 1.0f, 1.0f) : first.specularAlbedo, 1.0f);
         normalRoughness[pixel] = float4(first.normal, first.material.roughness);
         if (g.emission != kInvalidIndex)
@@ -926,7 +935,7 @@ void TracePixel(uint2 pixel)
                 // Keep the bed's lobes in NRD but distinguish them from exposed sand.
                 if ((f.flags & kFlagSeaResolve) != 0u && first.water && params.waterCamera == kInvalidIndex)
                 {
-                    if (f.waterMirror != 0u)
+                    if ((f.waterMirror & kWaterMirrorSea) != 0u)
                     {
                         guideAlpha = -3.0f;
                     }

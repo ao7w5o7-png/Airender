@@ -25,8 +25,12 @@
   loses light in some regions only: half the resolution's resolve loses the near field, canopies 5 - 10%), a moving
   camera's last frame at `indirectRate=1` against the reference at its `finalCamera`, and judge its noise through
   `pathtracer,nrd,taa,exposure,tonemap` and `pathtracer,taa,exposure,tonemap` (flicker, trails after a stop; at half
-  the resolution NRD accumulates twice as long, `slots::kSignalSampleRate`, and `indirectReuseOutliers` empties a
-  block's outlier reservoirs, which NRD widened into squares after a disocclusion). The cache's young cells trace rays
-  of their own (`indirectCacheRays`, `indirectCacheYoung`; §8.35).
+  the resolution NRD accumulates twice as long, `slots::kSignalSampleRate`; a long `indirectReuseHistory` makes the
+  frames it averages share samples, which stay as blotches; and `indirectReuseOutliers` empties a
+  block's outlier reservoirs, which NRD widened into squares after a disocclusion). The GI's and the
+  reflections' rays end at their first hit, and the cache's cells trace rays of their own for every bounce after it
+  (`indirectOneBounce`, `indirectCacheRays`, `indirectCacheYoung`; §8.35): judge a change to either by the light of a
+  still picture against the kernel's accumulated one (`hybrid=0 accumulate=1`) by the first frames after a start and by
+  `tools/lighting/check_fast_camera.py` (docs/playbooks/rendering.md).
   Judge its cost by the frame: on the compute queue (`indirectAsync=1`) the passes' times looked alike, but the
   hand-overs left the GPU idle (the GI waits for the kernel, the reflections for the GI).

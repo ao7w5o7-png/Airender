@@ -22,7 +22,6 @@ SceneDesc MakeTextured();
 SceneDesc MakeCoated();
 SceneDesc MakeSubsurface();
 // The water's (WaterScenes.cpp, docs/architecture.md §8.37).
-SceneDesc MakePool();
 SceneDesc MakeStillSea();
 // The terrain's (TerrainScenes.cpp, docs/architecture.md §8.30).
 SceneDesc MakeTerrain();

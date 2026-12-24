@@ -122,6 +122,29 @@ bool HasClearWater(const renderer::GpuScene& scene)
                                });
 }
 
+// Whether some material of the scene is plain water (LoadSurface's Surface::plainWater), which the water kernels leave
+// to the hybrid.
+bool HasPlainWater(const renderer::GpuScene& scene)
+{
+    return scene.desc != nullptr &&
+           std::ranges::any_of(scene.desc->materials, [](const renderer::Material& m)
+                               { return !m.water && m.ripples > 0.0f && m.roughness < gpu::kPlainWaterRoughness; });
+}
+
+// Whether the scene has water besides its sea.
+bool HasWaterBodies(const renderer::GpuScene& scene)
+{
+    const renderer::SceneDesc* desc = scene.desc;
+    for (size_t i = 0; desc != nullptr && i < desc->materials.size(); ++i)
+    {
+        if (desc->materials[i].water && !(desc->sea.enabled && i == size_t(desc->sea.material)))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool IsDisplayDebugView(u32 view)
 {
     return view != gpu::kDebugNone && view != gpu::kDebugDirect && view != gpu::kDebugIndirect &&
@@ -300,6 +323,8 @@ bool PathTracer::Initialize(const std::filesystem::path& shaderDir)
     mTracedIndirect->Initialize(shaderDir);
     mWaterRefract = std::make_unique<WaterRefract>(mDevice);
     mWaterRefract->Initialize(shaderDir);
+    mMirrorFilter = std::make_unique<MirrorFilter>(mDevice);
+    mMirrorFilter->Initialize(shaderDir);
     mRaster = std::make_unique<PrimaryRaster>(mDevice);
     mRaster->Initialize(shaderDir);
     mGrass = std::make_unique<Grass>(mDevice);
@@ -344,6 +369,11 @@ u32 PathTracer::GetHybridIndirectRate() const
 bool PathTracer::UsesHybridIndirectReuse() const
 {
     return mTracedIndirect && mTracedIndirect->Reuses();
+}
+
+u32 PathTracer::GetHybridIndirectReuseHistory() const
+{
+    return mTracedIndirect ? mTracedIndirect->GetReuseHistory() : 0u;
 }
 
 u32 PathTracer::GetFogFroxels(u32 axis) const
@@ -763,12 +793,41 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     const bool litWater = mUsedWaterKernels && waterSplit && !mSettings.accumulate && mSettings.guides && spp > 0 &&
                           view == gpu::kDebugNone && !mSettings.furnace;
     const bool terrainSea = scene.desc && scene.desc->sea.enabled && scene.desc->terrain && !scene.desc->firstMoverWake;
-    const bool seaResolve = litWater && !mSettings.waterMirror && scene.desc &&
-                            (scene.desc->firstMoverWake || terrainSea) && !mSettings.transparencyGuides && !march &&
-                            spp == 1;
+    const bool mirrorAll = mSettings.waterMirror == kWaterMirrorAll;
+    const bool seaResolve = litWater && !mirrorAll && scene.desc && (scene.desc->firstMoverWake || terrainSea) &&
+                            !mSettings.transparencyGuides && !march && spp == 1;
     const bool separateSea =
-        litWater && mSettings.waterMirror && mSettings.separateMirrorSea && scene.desc && scene.desc->sea.enabled;
+        litWater && mirrorAll && mSettings.separateMirrorSea && scene.desc && scene.desc->sea.enabled;
     mUsedMirrorSea = separateSea;
+    // The water shown without a random choice (PathTracerSettings::waterMirror); what its mirror rays meet shaded with
+    // the world radiance cache where the reflection paths go to their own pass and the traced indirect light runs.
+    const bool lobesDenoised = signals && mSettings.lobeDenoiser;
+    const bool mirrorDenoised = mSettings.waterMirror == kWaterMirrorDenoised && lobesDenoised && !lobeView;
+    u32 waterMirror = 0;
+    if (!mSettings.accumulate && !mSettings.furnace && (mirrorAll || mirrorDenoised))
+    {
+        const bool filters = hybridIndirect && mMirrorFilter->IsAvailable();
+        if (mUsedWaterKernels && waterSplit)
+        {
+            // Without the cache the open sky would light a body and what it mirrors, under a roof too: its light stays
+            // the paths' there, unless the setting asks for every frame.
+            const bool cached = deferWater && filters && mWaterRefract->IsMirrorAvailable();
+            const bool bodies = (cached || mirrorAll) && HasWaterBodies(scene);
+            const bool sea = !seaResolve && scene.desc && scene.desc->sea.enabled;
+            waterMirror = (bodies ? gpu::kWaterMirrorBodies : 0u) | (sea ? gpu::kWaterMirrorSea : 0u);
+            waterMirror |= cached && waterMirror != 0u ? gpu::kWaterMirrorCache : 0u;
+        }
+        // Plain water's reflections are the hybrid's, in a frame of its own.
+        if (hybridOwn && filters && view == gpu::kDebugNone && HasPlainWater(scene))
+        {
+            waterMirror |= gpu::kWaterMirrorPlain;
+        }
+    }
+    const bool cachedMirror = (waterMirror & gpu::kWaterMirrorCache) != 0u;
+    if (spp > 0)
+    {
+        mUsedWaterMirror = waterMirror != 0u;
+    }
     blackboard.SetValue(slots::kSignalView, signals && lobeView ? (view == gpu::kDebugGiIrradiance ? 1.0 : 2.0) : 0.0);
     frame.flags =
         (mResetPending ? gpu::kFlagReset : 0u) | (mSettings.furnace ? gpu::kFlagFurnace : 0u) |
@@ -827,7 +886,7 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     frame.regularization = regularize ? mSettings.regularizeShare : 0.0f;
     frame.waterRoulette = mSettings.accumulate ? 4.0f : mSettings.waterRoulette;
     frame.waterBody = mSettings.accumulate ? 0.0f : mSettings.waterBody;
-    frame.waterMirror = !mSettings.accumulate && waterSplit && mSettings.waterMirror ? 1u : 0u;
+    frame.waterMirror = waterMirror;
     frame.seaLobe = mSettings.seaLobe;
     renderer::Wind wind = scene.desc ? scene.desc->dynamics.wind : renderer::Wind{};
     if (coast.time >= 0 && scene.desc && scene.desc->coast.enabled > 0.f && scene.desc->sea.enabled &&
@@ -1307,7 +1366,9 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
                 ctx.cmd.PushConstants(&constants, sizeof(constants));
                 ctx.cmd.DispatchRays(width, height, 1);
             });
-        if (waterBranches.IsValid())
+        // (Mirror rays alone, which PathTracer.WaterMirror shades: none for this pass.)
+        const bool mirrorsOnly = cachedMirror && !seaResolve;
+        if (waterBranches.IsValid() && !mirrorsOnly)
         {
             // The reflection paths the water kernel left, one thread each (as many as it appended), their light added
             // to their pixels' samples before ReSTIR's passes add the direct light.
@@ -1370,8 +1431,11 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
             indirect.emission = emissionGuide;
             indirect.diffuseSignal = parts ? rdg::TextureRef{} : diffuseSignal;
             indirect.specularSignal = parts ? rdg::TextureRef{} : specularSignal;
+            indirect.denoised = lobesDenoised;
             indirect.exportParts = parts;
             indirect.emitterMis = indirectLight;
+            indirect.waterMirror = parts && (waterMirror & gpu::kWaterMirrorPlain) != 0u ? target : rdg::TextureRef{};
+            indirect.mirrorFilter = mMirrorFilter.get();
             indirect.clouds = cloudMarch ? mCloudMarcher.get() : nullptr;
             indirect.view = view == gpu::kDebugHybridGi         ? gpu::kIndirectViewGi
                             : view == gpu::kDebugHybridSpecular ? gpu::kIndirectViewSpecular
@@ -1391,13 +1455,18 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
         const auto addIndirect = [&](rdg::TextureRef surfaceLight, bool parts)
         {
             TracedIndirect::Frame indirect = indirectFrame(surfaceLight, parts);
-            if (waterRefract)
+            mMirrorFilter->SetFrame(frame.samplesPerPixel, frame.exposure, frame.camera, frame.jitter);
+            if (waterRefract || cachedMirror)
             {
-                // The camera's paths at their first vertex in clear water, shaded with the cache (WaterRefract.h):
-                // their light where the water kernel wrote the pixel's (in mode B the frame the hybrid composes, and
-                // the direct light the reflections' screen hits read), their lobes into the denoisers' signals in
-                // either mode.
-                mWaterRefract->SetFrame({.paths = waterBranches,
+                // The mirror rays of the water shown so, and the camera's paths at their first vertex in clear water,
+                // shaded with the cache (WaterRefract.h): their light where the water kernel wrote the pixel's (in mode
+                // B the frame the hybrid composes, and the direct light the reflections' screen hits read), the paths'
+                // lobes into the denoisers' signals in either mode.
+                mWaterRefract->SetFrame({.mirrors = cachedMirror ? mMirrorFilter.get() : nullptr,
+                                         .refracts = waterRefract,
+                                         .width = width,
+                                         .height = height,
+                                         .paths = waterBranches,
                                          .accumulation = parts ? target : accumulation,
                                          .surfaceLight = parts ? surfaceLight : rdg::TextureRef{},
                                          .diffuseSignal = diffuseSignal,

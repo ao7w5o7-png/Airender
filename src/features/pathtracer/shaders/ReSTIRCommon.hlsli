@@ -145,6 +145,7 @@ struct Receiver
     Frame frame;    // around the shading normal the BSDF uses
     float3 ngLocal; // ng in that frame (EvaluateSurfaceBsdf)
     BsdfContext bsdf;
+    bool plainWater; // its mirror image is PathTracer.Indirect.ReflectWater's, the lamps in it too (kPrimaryHitWater)
 };
 
 // The first surface's material as Trace stored it (PrimaryHit::redGreen, blueRoughness, metallic);
@@ -199,6 +200,7 @@ Receiver LoadReceiver(PrimaryHit h, float3 eye, IntegratorParams params)
     r.frame = MakeFrame(ns);
     r.ngLocal = ToLocal(r.frame, r.ng);
     r.bsdf = PrepareBsdf(s.material, ToLocal(r.frame, wo));
+    r.plainWater = (h.flags & kPrimaryHitWater) != 0u;
     return r;
 }
 
