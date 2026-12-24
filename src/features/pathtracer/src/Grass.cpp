@@ -76,7 +76,7 @@ void PlaceGusts(const renderer::WindClock& clock, const renderer::WorldPosition&
 
 } // namespace
 
-Grass::Grass(rhi::Device& device) : mDevice(device), mSunShadows(device) {}
+Grass::Grass(rhi::Device& device) : mDevice(device) {}
 
 Grass::~Grass()
 {
@@ -106,7 +106,6 @@ void Grass::Initialize(const std::filesystem::path& shaderDir)
     mCull.Load(mDevice, shaderDir, "GrassCull.cs", "Grass.Cull", sizeof(gpu::GrassCullConstants));
     mSurfaces.Load(mDevice, shaderDir, "GrassSurfaces.cs", "Grass.Surfaces", sizeof(gpu::GrassSurfaceConstants));
     mLight.Load(mDevice, shaderDir, "GrassLight.cs", "Grass.Light", sizeof(gpu::GrassLightConstants));
-    mSunShadows.Initialize(shaderDir);
     rhi::GraphicsPipelineDesc desc;
     desc.colorFormats = {rhi::Format::RG32_UINT};
     desc.depthFormat = rhi::Format::D32_FLOAT;
@@ -755,30 +754,12 @@ Grass::Output Grass::AddPasses(rdg::RenderGraph& graph, const PrimaryRaster::Out
     return out;
 }
 
-void Grass::AddLight(rdg::RenderGraph& graph, const renderer::GpuScene& scene, const renderer::Blackboard& blackboard,
-                     const PrimaryRaster::Output& raster, const RasterSettings& settings, const gpu::FrameData& frame,
-                     u32 frameData, u32 frameSlot, Output& out)
+void Grass::AddLight(rdg::RenderGraph& graph, const PrimaryRaster::Output& raster, const VirtualShadowMaps::Output& sun,
+                     const gpu::FrameData& frame, u32 frameData, u32 frameSlot, Output& out)
 {
     AIR_CHECK(out.records.IsValid() && raster.depth.IsValid(), "Grass.Light: no grass was drawn");
     const u32 width = frame.width;
     const u32 height = frame.height;
-    // Shadows of trees on grass are soft, and the grass breaks up their edges: texels twice as wide as the pixels'
-    // footprints do (four times fewer pages), and no rays along them.
-    RasterSettings soft = settings;
-    soft.traceShadowEdges = false;
-    VirtualShadowMaps::Output sun;
-    const hlsl::float3& radiance = frame.sky.sunRadiance;
-    if (radiance.x + radiance.y + radiance.z > 0.0f)
-    {
-        soft.virtualShadowPages = std::max(settings.virtualShadowPages / 2, 64u);
-        soft.virtualShadowLodBias = settings.virtualShadowLodBias + 1.0f;
-        sun = mSunShadows.AddPasses(graph, scene, blackboard, frame.camera, width, height, raster.depth, frame.sky,
-                                    soft, raster.clusterCutouts, out.records, true);
-    }
-    else
-    {
-        mSunShadows.SetInactive();
-    }
     out.light = graph.CreateTexture({.format = rhi::Format::R16_FLOAT,
                                      .width = width,
                                      .height = height,
@@ -822,11 +803,6 @@ void Grass::AddLight(rdg::RenderGraph& graph, const renderer::GpuScene& scene, c
             ctx.cmd.PushConstants(&c, sizeof(c));
             ctx.cmd.Dispatch((width + 7) / 8, (height + 7) / 8, 1);
         });
-}
-
-void Grass::ReleaseLight()
-{
-    mSunShadows.SetInactive();
 }
 
 void Grass::DeclareReads(rdg::PassBuilder& builder, const Output& output)

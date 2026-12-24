@@ -332,6 +332,8 @@ bool PathTracer::Initialize(const std::filesystem::path& shaderDir)
     mRaster->Initialize(shaderDir);
     mGrass = std::make_unique<Grass>(mDevice);
     mGrass->Initialize(shaderDir);
+    mSunShadows = std::make_unique<VirtualShadowMaps>(mDevice);
+    mSunShadows->Initialize(shaderDir);
     mHybrid = std::make_unique<HybridDirect>(mDevice);
     mHybrid->Initialize(shaderDir);
 
@@ -401,7 +403,8 @@ u32 PathTracer::GetVolumeMarchLights() const
 
 VirtualShadowStats PathTracer::GetVirtualShadowStats() const
 {
-    return mRaster ? mRaster->GetVirtualShadowStats() : VirtualShadowStats{};
+    const VirtualShadowStats hybrid = mSunShadows ? mSunShadows->GetStats() : VirtualShadowStats{};
+    return hybrid.active || !mRaster ? hybrid : mRaster->GetVirtualShadowStats();
 }
 
 const char* PathTracer::GetHybridUnsupportedReason() const
@@ -928,30 +931,49 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
 
     PrimaryRaster::Output rasterOutput;
     Grass::Output grassOutput;
+    VirtualShadowMaps::Output sunMaps; // the hybrid's
+    const bool sunShines = hlsl::dot(frame.sky.sunRadiance, hlsl::float3(1.0f)) > 0.0f;
+    const bool hybridMaps = hybrid && raster && sunShines && mSettings.raster.sunShadowMaps &&
+                            mSettings.raster.virtualShadows && mSunShadows->IsAvailable();
     // Sampling may restart while earlier GPU frames are still using the upload ring.
     const u32 slot = mFrameIndex++ % mFrameRingSize;
     frame.grass = {};
     frame.grass.sway = air::gpu::kInvalidIndex;
     if (raster)
     {
-        // Under the hybrid's direct light nothing reads the sun's shadow maps: its rays see the sun.
+        // The hybrid's direct light has maps of its own (below), which what moves by itself casts into too.
         RasterSettings rasterSettings = mSettings.raster;
         rasterSettings.sunShadowMaps = rasterSettings.sunShadowMaps && !hybrid;
         const PrimaryRaster::Sway sway = mGrass->BeginFrame(graph, scene, blackboard, mSettings.grass, frame);
         rasterOutput = mRaster->AddPasses(graph, scene, blackboard, frame.camera, frame.jitter, mSettings.width,
                                           mSettings.height, frame.sky, rasterSettings, frame.raster,
-                                          glassPipeline.IsValid(), sway, frame.grass.enabled != 0);
+                                          glassPipeline.IsValid(), sway, frame.grass.enabled != 0 || hybridMaps);
         grassOutput = mGrass->AddPasses(graph, rasterOutput, mDevice.GetBindlessSRV(mFrameRing), slot, frame);
         // The debug views show the rays' light.
-        if (hybrid && mSettings.grass.rasterLight && grassOutput.records.IsValid() && view == gpu::kDebugNone)
+        const bool grassLight =
+            hybrid && mSettings.grass.rasterLight && grassOutput.records.IsValid() && view == gpu::kDebugNone;
+        if (hybridMaps || (grassLight && sunShines))
         {
-            mGrass->AddLight(graph, scene, blackboard, rasterOutput, mSettings.raster, frame,
-                             mDevice.GetBindlessSRV(mFrameRing), slot, grassOutput);
+            RasterSettings maps = mSettings.raster;
+            maps.traceShadowEdges = false;
+            maps.virtualShadowPages = hybridMaps ? maps.virtualShadowPages : std::max(maps.virtualShadowPages / 2, 64u);
+            sunMaps = mSunShadows->AddPasses(graph, scene, blackboard, frame.camera, mSettings.width, mSettings.height,
+                                             rasterOutput.depth, frame.sky, maps, rasterOutput.clusterCutouts,
+                                             {.grass = grassOutput.records,
+                                              .grassReads = grassLight,
+                                              .othersRead = hybridMaps,
+                                              .movers = true,
+                                              .omitPanes = glassPipeline.IsValid()});
+        }
+        if (grassLight)
+        {
+            mGrass->AddLight(graph, rasterOutput, sunMaps, frame, mDevice.GetBindlessSRV(mFrameRing), slot,
+                             grassOutput);
         }
     }
-    if (!grassOutput.light.IsValid())
+    if (!sunMaps.IsValid())
     {
-        mGrass->ReleaseLight();
+        mSunShadows->SetInactive();
     }
 
     auto* ring = static_cast<gpu::FrameData*>(mDevice.GetMappedPointer(mFrameRing));
@@ -1252,6 +1274,7 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
             hybridFrame.maxHistory = std::max(mSettings.hybrid.history, 1u);
             hybridFrame.filter = std::max(mSettings.hybrid.filter, 0.0f);
             hybridFrame.grassShadows = mSettings.hybrid.grassShadows;
+            hybridFrame.sunMaps = hybridMaps ? sunMaps : VirtualShadowMaps::Output{};
             hybridFrame.grassCache = hybridOwn && hybridIndirect;
             hybridFrame.waterCamera = waterCamera; // (PathTracer.WaterCamera runs before HybridSurfaces)
             hybridFrame.showDirect = view == gpu::kDebugHybridDirect;

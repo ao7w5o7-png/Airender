@@ -32,9 +32,10 @@
   other passes read. So a change of the grass compiles its own six shaders only, as long as it leaves `GrassShared.h`,
   `GrassRecord.hlsli`, `GrassLeaves.hlsli` and `GrassSurface.hlsli` alone (those are in every kernel: ten minutes).
   - Its light in the hybrid frame needs no rays (`Grass.Light`, `Grass.Indirect`; architecture.md §8.31).
-    `--set pathtracer.grassRasterLight=0` lights it by the frame's rays: the reference for its brightness (compare the
-    linear means of some 16 frames by bands of the image, in the open and under trees; `kGrassThrownBack` is what the
-    sward gives back). Noise: a still camera, `--wind 0`, `pathtracer,nrd,taa,exposure,tonemap`, the deviation of each
+    `--set pathtracer.grassRasterLight=0` lights it by the frame's rays, also with `rasterShadows=1`: the reference
+    for its brightness (compare the linear means of some 16 frames by bands of the image, in the open and under trees;
+    `kGrassThrownBack` is what the sward gives back). Noise: a still camera, `--wind 0`,
+    `pathtracer,nrd,taa,exposure,tonemap`, the deviation of each
     pixel over 16 frames. What flickers there is TAA's or the contact march's, not the light's.
   - Far and near must agree: render one view with `grassRadius` 250 and 20 and compare the ground's means by distance;
     a ring where the blades end is a mismatch of `GrassCanopy` with what the blades show.

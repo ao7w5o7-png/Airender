@@ -70,7 +70,8 @@ public:
         // RGBA32_UINT, GrassRecord.hlsli: what each pixel shows of the grass; invalid: no grass this frame.
         rdg::TextureRef records;
         PrimaryRaster::Sway sway; // BeginFrame's
-        // R16_FLOAT (GrassLight.hlsl): the sun's share that reaches the records' surfaces; invalid: rays find it.
+        // R16_FLOAT (GrassLight.hlsl): the sun's share that reaches the records' surfaces, less than 0 where rays must
+        // find it (no map knows, or no grass); invalid: rays find it everywhere.
         rdg::TextureRef light;
         std::array<rdg::TextureRef, 2> ground; // what GrassGroundAt reads (GrassGround.hlsli)
     };
@@ -82,13 +83,10 @@ public:
     // `frameSlot` of the StructuredBuffer `frameData`.
     Output AddPasses(rdg::RenderGraph& graph, const PrimaryRaster::Output& raster, u32 frameData, u32 frameSlot,
                      const gpu::FrameData& frame);
-    // Adds the grass's raster light to `out` (AddPasses'): the sun's shadow maps of what stands around it, of the size
-    // and budget `settings` gives.
-    void AddLight(rdg::RenderGraph& graph, const renderer::GpuScene& scene, const renderer::Blackboard& blackboard,
-                  const PrimaryRaster::Output& raster, const RasterSettings& settings, const gpu::FrameData& frame,
-                  u32 frameData, u32 frameSlot, Output& out);
-    // A frame without it: its maps' memory goes.
-    void ReleaseLight();
+    // Adds the grass's raster light to `out` (AddPasses') from the sun's shadow maps (made for its pixels too:
+    // VirtualShadowMaps::Grass; invalid: no sun).
+    void AddLight(rdg::RenderGraph& graph, const PrimaryRaster::Output& raster, const VirtualShadowMaps::Output& sun,
+                  const gpu::FrameData& frame, u32 frameData, u32 frameSlot, Output& out);
     // What the passes that load the camera's hits declare reading.
     static void DeclareReads(rdg::PassBuilder& builder, const Output& output);
 
@@ -119,7 +117,6 @@ private:
     renderer::LazyComputePipeline mCull;
     renderer::LazyComputePipeline mSurfaces;
     renderer::LazyComputePipeline mLight;
-    VirtualShadowMaps mSunShadows;
     renderer::LazyGraphicsPipeline mBlades;
     renderer::LazyGraphicsPipeline mPlants;
     rhi::TextureHandle mGroundHeight;

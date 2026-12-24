@@ -8,7 +8,10 @@
 //                                    kernel's functions: the sun's light were nothing in its way, where its shadow rays
 //                                    start, the filters' guides; in a frame of the hybrid's own also what the kernel's
 //                                    first vertex writes (guides, primary hits, signals) and the frame's samples
-//   PathTracer.HybridSunRays         Compute: rays across the sun's disc (every pixel, or one of each 2 x 2 in turn)
+//   VirtualShadow.Light              Compute: with Frame::sunMaps, how much of the sun's disc every pixel sees by the
+//                                    sun's virtual shadow maps, soft over its penumbra
+//   PathTracer.HybridSunRays         Compute: rays across the sun's disc (every pixel, or one of each 2 x 2 in turn),
+//                                    none where the maps know
 //   PathTracer.HybridShadowTemporal  Compute: the visibility accumulated along the surfaces' motion
 //   PathTracer.HybridShadowFilter    Compute x 2: filtered over the surface as far as the penumbra reaches
 //   PathTracer.HybridAirRays         Compute: in a frame of the hybrid's own under pathtracer.airShadows, where the air
@@ -31,6 +34,7 @@
 
 #include "Grass.h"
 #include "PathTracerShared.h"
+#include "VirtualShadowMaps.h"
 #include "VolumeMarcher.h"
 
 #include <array>
@@ -62,8 +66,8 @@ public:
     HybridDirect(const HybridDirect&) = delete;
     HybridDirect& operator=(const HybridDirect&) = delete;
 
-    // Loads HybridGrassSky.cs, HybridSurfaces*.cs, HybridSunRays.cs, HybridShadowTemporal.cs, HybridShadowFilter.cs,
-    // HybridAirRays.cs, HybridAirTemporal.cs and HybridCompose.cs.
+    // Loads HybridGrassSky.cs, HybridSurfaces*.cs, VirtualShadowLight.cs, HybridSunRays.cs, HybridShadowTemporal.cs,
+    // HybridShadowFilter.cs, HybridAirRays.cs, HybridAirTemporal.cs and HybridCompose.cs.
     void Initialize(const std::filesystem::path& shaderDir);
     bool IsAvailable() const;
 
@@ -85,8 +89,10 @@ public:
         float sunTanRadius = 0.0f;  // tan of the sun disc's angular radius
         float pixelScale = 0.0f;    // pixels per metre at 1 m of view depth
         bool grassShadows = true;   // under grass: the blades' contact shadows
-        bool grassCache = false;    // with ownFrame and Grass::Output::light: Grass.Indirect lights the grass
-        bool showDirect = false;    // debug view kDebugHybridDirect: the direct light's texture replaces the samples
+        // The sun's virtual shadow maps for every first surface; invalid: rays find what it sees.
+        VirtualShadowMaps::Output sunMaps;
+        bool grassCache = false; // with ownFrame and Grass::Output::light: Grass.Indirect lights the grass
+        bool showDirect = false; // debug view kDebugHybridDirect: the direct light's texture replaces the samples
         // With ownFrame: the air's light in front of the surfaces where the air is lit (kFlagAirShadows), measured by
         // the hybrid's passes over cells of airCell pixels on a side (1, 2 or 4), kept over airFrames frames while the
         // camera stands still and airMovingFrames while it moves; false: the tables' light whole, as the surfaces take.
@@ -154,6 +160,7 @@ private:
     renderer::LazyComputePipeline mSurfacePipeline;
     renderer::LazyComputePipeline mSurfaceLayeredPipeline;
     renderer::LazyComputePipeline mSurfaceVolumePipeline;
+    renderer::LazyComputePipeline mMapPipeline;
     renderer::LazyComputePipeline mRayPipeline;
     renderer::LazyComputePipeline mTemporalPipeline;
     renderer::LazyComputePipeline mFilterPipeline;

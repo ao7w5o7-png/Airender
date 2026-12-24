@@ -65,7 +65,7 @@ struct HybridSurfaceConstants
     // (rgb, nits, through the air and the clouds in front of it).
     uint sunLight;
     // RWTexture2D<float4>: where the sun's shadow rays start (xyz, off the side of the surface the sun lights), w 1
-    // where they are wanted, 2 where grassLight has the answer (0: no sun there, or the sky).
+    // where the sun reaches it (0: no sun there, or the sky).
     uint rayOrigins;
     uint depth;  // RWTexture2D<float>: view depth (kHybridSkyDepth: the sky)
     uint normal; // RWTexture2D<float2>: the geometric normal facing the camera, octahedral (HybridOctEncode)
@@ -90,10 +90,7 @@ struct HybridSurfaceConstants
     uint waterCamera;
     uint grassRecords; // Texture2D<uint4>: what the pixels show of the raster grass (GrassRecord.hlsli); kInvalidIndex:
                        // none
-    // The grass's raster light (GrassSettings::rasterLight), Texture2D<float>: the sun's share (GrassLight.hlsl)
-    // instead of shadow rays; kInvalidIndex: the rays'.
-    uint grassLight;
-    uint grassSky; // Grass.Sky: RWStructuredBuffer<GrassSkyLight>
+    uint grassSky;     // Grass.Sky: RWStructuredBuffer<GrassSkyLight>
 };
 
 // The light of the open sky for the raster grass (GrassSky.hlsli), nits.
@@ -126,7 +123,26 @@ struct HybridRayConstants
     // Texture2D<uint2> PrimaryRaster's visibility buffer; kInvalidIndex: no grass.
     uint depth;
     uint rasterVisibility;
-    uint grassLight; // Texture2D<float>: the sun's share where rayOrigins.w is 2 (GrassLight.hlsl); else kInvalidIndex
+    // Texture2D<float>: the sun's share as its shadow maps have it (VirtualShadowLight.hlsl; GrassLight.hlsl's alone
+    // where only the grass has any), less than 0 where rays must tell; kInvalidIndex: they do everywhere.
+    uint shares;
+};
+
+// VirtualShadow.Light: the sun's share of every first surface, from its virtual shadow maps.
+struct VirtualShadowLightConstants
+{
+    uint frameData;
+    uint frameSlot;
+    uint sunShadows; // VirtualShadowMaps::Output
+    uint sunShadowOffset;
+    uint rayOrigins; // Texture2D<float4>, Texture2D<float>, Texture2D<float2>: HybridSurfaces'
+    uint depth;
+    uint normal;
+    // Texture2D<uint4>: the raster grass's records, kInvalidIndex: none; Texture2D<float>: its shares
+    // (GrassLight.hlsl), kInvalidIndex: rays find them.
+    uint grassRecords;
+    uint grassLight;
+    uint shares; // RWTexture2D<float>
 };
 
 // PathTracer.HybridShadowTemporal: last frame's visibility along the surfaces' motion, and this frame's rays.
@@ -345,6 +361,7 @@ AIR_INLINE float HybridRoundToHalf(float x, float u)
 #ifdef __cplusplus
 static_assert(sizeof(HybridSurfaceConstants) <= 128, "push constants are limited to 128 bytes");
 static_assert(sizeof(HybridRayConstants) <= 128, "push constants are limited to 128 bytes");
+static_assert(sizeof(VirtualShadowLightConstants) <= 128, "push constants are limited to 128 bytes");
 static_assert(sizeof(HybridTemporalConstants) <= 128, "push constants are limited to 128 bytes");
 static_assert(sizeof(HybridFilterConstants) <= 128, "push constants are limited to 128 bytes");
 static_assert(sizeof(HybridAirConstants) <= 128, "push constants are limited to 128 bytes");

@@ -178,8 +178,10 @@ struct RasterSettings
     // With mesh shaders: the mesh instances drawn as meshlets, culled with the clusters on the GPU (frustum and depth
     // pyramid; RasterMeshlets.h); the image does not change. Off: by vertex pulling, culled on the CPU by their boxes.
     bool meshlets = true;
-    bool sunShadowMaps = true; // false: the sun's shadows at the first surface are traced
-    u32 cascades = 4;          // 1 .. gpu::kRasterMaxCascades
+    // The sun's shadows at the first surface from shadow maps; false: they are traced. In the hybrid frame
+    // (HybridSettings::direct) the maps are the virtual ones or none, and it traces no edges (traceShadowEdges).
+    bool sunShadowMaps = true;
+    u32 cascades = 4; // 1 .. gpu::kRasterMaxCascades
     u32 shadowResolution = 2048;
     float shadowDistance = 150.0f;    // metres of view distance the maps cover; beyond, the shadows are traced
     float shadowFilterRadius = 30.0f; // metres: the farthest blocker a penumbra is searched for
@@ -189,10 +191,10 @@ struct RasterSettings
     // The sun's maps as virtual shadow maps (docs/architecture.md §8.32): clipmap levels of pages around the
     // camera, rendered where the receivers need them and the casters changed, cached otherwise. Off: the cascades.
     bool virtualShadows = true;
-    u32 virtualShadowPages = 2048;          // the pool's physical pages (128 x 128 texels each)
-    u32 virtualShadowBudget = 384;          // pages a frame renders at most; the others in the next frames
-    float virtualShadowLodBias = 0.0f;      // log2 of the texels per pixel footprint: positive is coarser
-    float virtualShadowCutTolerance = 6.0f; // texels of a level a changed cluster must move to make its pages dirty
+    u32 virtualShadowPages = 2048;           // the pool's physical pages (128 x 128 texels each)
+    u32 virtualShadowBudget = 384;           // pages a frame renders at most; the others in the next frames
+    float virtualShadowLodBias = 0.0f;       // log2 of the texels per pixel footprint: positive is coarser
+    float virtualShadowCutTolerance = 24.0f; // texels of a level a changed cluster must move to make its pages dirty
     bool operator==(const RasterSettings&) const = default;
 };
 
@@ -415,6 +417,7 @@ class MirrorFilter;
 class CloudMarcher;
 class PrimaryRaster;
 class Grass;
+class VirtualShadowMaps;
 class GrassIndirect;
 class HybridDirect;
 class FroxelFog;
@@ -575,6 +578,8 @@ private:
     double mFogTravelZ = 0.0;
     std::unique_ptr<PrimaryRaster> mRaster;
     std::unique_ptr<Grass> mGrass;
+    // The hybrid frame's sun shadows: of every first surface, or (its other surfaces' traced) of the raster grass.
+    std::unique_ptr<VirtualShadowMaps> mSunShadows;
     std::unique_ptr<HybridDirect> mHybrid;
     HybridStatus mHybridStatus;
     bool mUsedVolumeMarch = false;

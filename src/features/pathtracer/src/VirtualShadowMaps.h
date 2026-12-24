@@ -101,15 +101,24 @@ public:
         u32 dataOffset = 0;
         bool IsValid() const { return atlas.IsValid(); }
     };
+    // Who reads the maps, and what casts into them.
+    struct Use
+    {
+        // The raster grass's records (RGBA32_UINT, GrassRecord.hlsli: not 0 where a pixel shows it), whose pixels read
+        // the maps with another footprint (VsmReceiverDepth); invalid: none.
+        rdg::TextureRef grass;
+        bool grassReads = true; // off: its pixels need no pages (rays find their sun)
+        bool othersRead = true; // off: only its pixels do
+        // What the dynamics and the animation move casts too, blown leaves aside, and the pages under it are rendered
+        // again while it moves; off, the caller traces it (kSunShadowUncovered's rays, kInstanceMaskMovers).
+        bool movers = false;
+        bool omitPanes = false; // panes of the glass layer (renderer::IsLayerPane) cast nothing: it takes their share
+    };
     // The frame's passes for the camera's visibility depth (its reversed infinite depth, `width` x `height`), under
-    // a sun (sky.sunRadiance > 0); clusterCutouts: some clustered mesh has clusters of cutout materials. `receivers`
-    // (RGBA32_UINT, the same size): only its pixels that are not 0 need pages; invalid: all that show a surface.
-    // `movers`: what the dynamics and the animation move casts too, blown leaves aside, and the pages under it are
-    // rendered again while it moves; without, the caller traces it (kSunShadowUncovered's rays, kInstanceMaskMovers).
+    // a sun (sky.sunRadiance > 0); clusterCutouts: some clustered mesh has clusters of cutout materials.
     Output AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& scene, const renderer::Blackboard& blackboard,
                      const gpu::CameraData& camera, u32 width, u32 height, rdg::TextureRef depth,
-                     const air::gpu::SkyData& sky, const RasterSettings& settings, bool clusterCutouts,
-                     rdg::TextureRef receivers = {}, bool movers = false);
+                     const air::gpu::SkyData& sky, const RasterSettings& settings, bool clusterCutouts, const Use& use);
     // What the trace declares reading.
     static void DeclareReads(rdg::PassBuilder& builder, const Output& output);
 
@@ -120,7 +129,7 @@ public:
 
 private:
     auto GraphicsPipelines() { return std::array{&mClear, &mDraw, &mDrawCutout}; }
-    void UpdateChunks(const renderer::GpuScene& scene, bool movers);
+    void UpdateChunks(const renderer::GpuScene& scene, const Use& use);
     void ReadStats();
     void Release();
 
@@ -153,6 +162,8 @@ private:
     rhi::Access mChunkAccess = rhi::Access::None;
     u64 mChunkBytes = 0;
     u64 mChunksVersion = ~0ull;
+    bool mChunksMovers = false; // Use::movers and omitPanes when they were made
+    bool mChunksOmitPanes = false;
     bool mChunksMove = false; // some are an instance's that moves (kVsmChunkMoving)
     // Where the pages show those chunks (gpu::VirtualShadowPlace each), as of GpuScene::castersVersion.
     rhi::BufferHandle mPlaces;

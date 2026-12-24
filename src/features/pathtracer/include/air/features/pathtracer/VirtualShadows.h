@@ -8,6 +8,11 @@
 
 #include <memory>
 
+namespace air::renderer
+{
+struct SceneDesc;
+}
+
 namespace air::pt
 {
 
@@ -34,6 +39,7 @@ struct VirtualShadowStats
     bool pairOverflow = false; // the draws did not fit: the frame's renders were dropped, the budget halved
     u32 wide = 0;              // casters and new clusters too wide to walk a level's pages: walked a list instead
     u32 budget = 0;            // pages a frame may render
+    u32 meshCasters = 0;       // the groups of triangles of the meshes that cast (this frame's, not read back)
     u64 renderedTotal = 0;     // pages rendered since the cache began
     u32 resets = 0;            // times the cache began again (another sun, scene or pool)
     u64 memoryBytes = 0;       // the atlas, the state and the draw lists
@@ -97,5 +103,9 @@ private:
     struct State;
     std::unique_ptr<State> mState;
 };
+
+// Whether a mesh instance casts into the maps. What moves by itself does with `movers`, blown leaves never: the pages
+// under them would be rendered again every frame. With `omitPanes` the panes of the glass layer do not.
+bool CastsVirtualShadow(const renderer::SceneDesc& desc, u32 instance, bool movers, bool omitPanes);
 
 } // namespace air::pt

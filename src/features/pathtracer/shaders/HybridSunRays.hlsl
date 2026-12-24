@@ -6,7 +6,7 @@
 // filters size the penumbra by it). For some rays it is a farther blocker's, nearly all of them in the umbra, which is
 // not filtered: the nearest hit changed no penumbra measurably and cost up to a fifth more (docs/architecture.md
 // §8.34). Grass blades are in no TLAS: what the camera sees of them stops a short march in screen space (GrassContact).
-// Under the grass's raster light its pixels send no rays: their share comes from shadow maps (GrassLight.hlsl).
+// Where the sun's shadow maps know a pixel's share (VirtualShadowLight.hlsl, GrassLight.hlsl) it sends no rays.
 // Writes the share of the rays that reach the sun and the mean distance of the others' hits; -1 where no ray is wanted
 // (the sky, a side the sun does not light).
 
@@ -149,12 +149,12 @@ void Main(uint2 id : SV_DispatchThreadID)
     }
     // At rate 2 a pixel traces every fourth frame: its own count of them runs the sequence.
     float2 shift = HybridDiscShift(pixel, g.rate == 2u ? f.frameIndex / 4u : f.frameIndex);
-    // The maps' soft shadows (HybridSurfaces), where they know (GrassLight.hlsl).
+    // The maps' soft shadows, where they know.
     float share = -1.0f;
-    if (origin.w == 2.0f)
+    if (g.shares != kInvalidIndex)
     {
-        Texture2D<float> grassLight = ResourceDescriptorHeap[g.grassLight];
-        share = grassLight[pixel];
+        Texture2D<float> shares = ResourceDescriptorHeap[g.shares];
+        share = shares[pixel];
     }
     uint rays = share >= 0.0f ? 0u : g.rays;
     uint visible = 0u;

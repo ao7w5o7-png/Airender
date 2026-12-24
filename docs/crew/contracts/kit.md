@@ -266,3 +266,6 @@ Changed:
   parts reach as they are posed.
 - `Validate` refuses a scene with a mesh that has a vertex over 100,000 km from its origin, or none at all (not a
   number): such a one is not seen, and makes every ray near its mesh many times as long.
+- `RasterSettings::sunShadowMaps` (`pathtracer.rasterShadows`, on) holds for the hybrid frame too: its first surfaces take
+  the sun's shadows from virtual shadow maps, whose edges are filtered, not traced, and into which characters and balls
+  cast, blown leaves not. Off: rays, as before. `virtualShadowCutTolerance` is 24 texels, not 6.

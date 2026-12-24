@@ -1230,7 +1230,7 @@ PrimaryRaster::Output PrimaryRaster::AddPasses(rdg::RenderGraph& graph, const re
     if (virtualShadows)
     {
         out.virtualShadows = mVirtualShadows->AddPasses(graph, scene, blackboard, camera, width, height, depth, sky,
-                                                        settings, clusterCutouts);
+                                                        settings, clusterCutouts, {});
     }
     else
     {

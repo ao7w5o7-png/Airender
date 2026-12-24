@@ -327,7 +327,7 @@ void SurfacePass(uint2 pixel)
             {
                 sun *= TracePanes(origin, params.sky.sunDirection, 1e30f, f.flags).transmission;
             }
-            rayOrigin = float4(origin, s.grass != 0u && g.grassLight != kInvalidIndex ? 2.0f : 1.0f);
+            rayOrigin = float4(origin, 1.0f);
         }
         viewDepth = hit.t * dot(direction, f.camera.forward.xyz);
         // Motion: the camera's, and a moving instance's own (InstanceData::previousToWorld) or a grass blade's in the

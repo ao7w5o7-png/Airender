@@ -2,8 +2,9 @@
 
 #include "air/core/Assert.h"
 #include "air/core/Profiler.h"
+#include "air/renderer/Glass.h"
 
-#include "VirtualShadowPages.hlsli"
+#include "VirtualShadowReceivers.hlsli"
 
 #include <algorithm>
 #include <bit>
@@ -250,29 +251,40 @@ bool VirtualShadowMaps::IsAvailable() const
            mDrawCutout.IsAvailable();
 }
 
-void VirtualShadowMaps::UpdateChunks(const renderer::GpuScene& scene, bool movers)
+bool CastsVirtualShadow(const renderer::SceneDesc& desc, u32 instance, bool movers, bool omitPanes)
+{
+    const bool leaf =
+        instance >= desc.dynamics.firstLeaf && instance - desc.dynamics.firstLeaf < desc.dynamics.leafCount;
+    if (desc.IsDynamic(instance) && (!movers || leaf))
+    {
+        return false;
+    }
+    return !omitPanes || !renderer::IsLayerPane(desc.materials[desc.instances[instance].material]);
+}
+
+void VirtualShadowMaps::UpdateChunks(const renderer::GpuScene& scene, const Use& use)
 {
     const renderer::SceneDesc& desc = *scene.desc;
-    if (scene.serial == mChunksScene && scene.version == mChunksVersion)
+    if (scene.serial == mChunksScene && scene.version == mChunksVersion && use.movers == mChunksMovers &&
+        use.omitPanes == mChunksOmitPanes)
     {
         return;
     }
     AIR_PROFILE_SCOPE("VirtualShadows.Chunks");
     mChunksScene = scene.serial;
     mChunksVersion = scene.version;
+    mChunksMovers = use.movers;
+    mChunksOmitPanes = use.omitPanes;
     mChunksUploaded = false;
     mChunks.clear();
     mChunksMove = false;
     for (u32 i = 0; i < u32(desc.instances.size()); ++i)
     {
-        // What the dynamics move casts no pages (PrimaryRaster traces the sun's rays against it) unless asked for
-        // (`movers`), blown leaves never: the pages under them would be rendered again every frame.
         const renderer::Instance& instance = desc.instances[i];
         const renderer::Mesh& mesh = desc.meshes[instance.mesh];
         const u32 triangles = u32(mesh.indices.size() / 3);
         const bool moving = desc.IsDynamic(i);
-        const bool leaf = i >= desc.dynamics.firstLeaf && i - desc.dynamics.firstLeaf < desc.dynamics.leafCount;
-        if ((moving && (!movers || leaf)) || triangles == 0)
+        if (triangles == 0 || !CastsVirtualShadow(desc, i, use.movers, use.omitPanes))
         {
             continue;
         }
@@ -341,7 +353,7 @@ VirtualShadowMaps::Output VirtualShadowMaps::AddPasses(rdg::RenderGraph& graph, 
                                                        const gpu::CameraData& camera, u32 width, u32 height,
                                                        rdg::TextureRef depth, const air::gpu::SkyData& sky,
                                                        const RasterSettings& settings, bool clusterCutouts,
-                                                       rdg::TextureRef receivers, bool movers)
+                                                       const Use& use)
 {
     namespace slots = renderer::slots;
     AIR_PROFILE_SCOPE("VirtualShadows.AddPasses");
@@ -434,7 +446,7 @@ VirtualShadowMaps::Output VirtualShadowMaps::AddPasses(rdg::RenderGraph& graph, 
         }
     }
 
-    UpdateChunks(scene, movers);
+    UpdateChunks(scene, use);
     // The chunks' boxes are in the description's coordinates, the GPU's positions relative to the render origin
     // (docs/architecture.md §8.29): uploaded again whenever the two part.
     const float3 chunkOffset = scene.DescriptionToGpu();
@@ -496,8 +508,8 @@ VirtualShadowMaps::Output VirtualShadowMaps::AddPasses(rdg::RenderGraph& graph, 
     }
     const double depthRange = std::max(mDepthHi - mDepthLo, 1.0);
 
-    // Every page starts again with another sun, scene or depth range, or after frames without the cache (its
-    // pages missed what changed meanwhile, its cluster bits are not last frame's).
+    // Every page starts again with another sun, scene, depth range or kind of casters, or after frames without the
+    // cache (its pages missed what changed meanwhile, its cluster bits are not last frame's).
     std::vector<u32>& key = mScratchKey;
     key.clear();
     key.reserve(kKeyWords);
@@ -506,6 +518,7 @@ VirtualShadowMaps::Output VirtualShadowMaps::AddPasses(rdg::RenderGraph& graph, 
     AddKey(key, std::bit_cast<u64>(mDepthHi));
     AddKey(key, scene.version);
     AddKey(key, scene.serial); // (not its description's address: the next scene may have it)
+    AddKey(key, u64((use.movers ? 1u : 0u) | (use.omitPanes ? 2u : 0u)));
     const u64 deviceFrame = mDevice.GetFrameIndex();
     if (key != mKey || deviceFrame != mLastDeviceFrame + 1)
     {
@@ -576,11 +589,13 @@ VirtualShadowMaps::Output VirtualShadowMaps::AddPasses(rdg::RenderGraph& graph, 
     // A frame that reads what a frame which found nothing to do read (counted from its first frame, read back a few
     // frames late) would find nothing either: it adds no passes, and the pages stay as they are. Only the camera's
     // jitter moves its depth meanwhile, by less than a pixel, which the marks' margin (kVsmMarkTexels) covers. Where
-    // movers cast (`movers`) the frames in which they stand are idle too. Without, they are no casters (their shadows
-    // are traced), so no page they could change is kept; they only hide and uncover receivers, which read the pages
-    // their neighbours marked (the marks reach 19 texels, 9.5 - 19 pixels' footprints at the receiver's level and twice
-    // that at the next) and where those miss one, a coarser level's or the sun's rays (kSunShadowUncovered): never a
-    // wrong page, at most a coarser one.
+    // movers cast (Use::movers) the frames in which they stand are idle too. Without, they are no casters (their
+    // shadows are traced), so no page they could change is kept; they only hide and uncover receivers, which read the
+    // pages their neighbours marked (the marks reach 19 texels, 9.5 - 19 pixels' footprints at the receiver's level and
+    // twice that at the next) and where those miss one, a coarser level's or the sun's rays (kSunShadowUncovered):
+    // never a wrong page, at most a coarser one.
+    const u32 receivers =
+        (use.grassReads ? 0u : gpu::kVsmFlagSkipGrass) | (use.othersRead ? 0u : gpu::kVsmFlagSkipOthers);
     std::vector<u32>& frameKey = mScratchKey;
     frameKey.clear();
     frameKey.reserve(kKeyWords);
@@ -591,7 +606,8 @@ VirtualShadowMaps::Output VirtualShadowMaps::AddPasses(rdg::RenderGraph& graph, 
     AddKey(frameKey, u64(width) | (u64(height) << 32));
     AddKey(frameKey, scene.geometryVersion);
     AddKey(frameKey, mChunksMove ? scene.castersVersion : 0);
-    AddKey(frameKey, u64(settings.traceShadowEdges ? 1u : 0u) | (u64(budget) << 32));
+    AddKey(frameKey, u64((settings.traceShadowEdges ? 1u : 0u) | receivers | (use.grass.IsValid() ? 8u : 0u)) |
+                         (u64(budget) << 32));
     if (reset || frameKey != mFrameKey)
     {
         mFrameKey.swap(frameKey);
@@ -669,6 +685,7 @@ VirtualShadowMaps::Output VirtualShadowMaps::AddPasses(rdg::RenderGraph& graph, 
     mStats.idle = idle;
     mStats.levels = levels;
     mStats.poolPages = poolPages;
+    mStats.meshCasters = chunkCount;
     mStats.memoryBytes =
         layout.bytes + u64(mAtlasWidth) * mAtlasHeight * 4 + u64(mPairCapacity) * 8 + mChunkBytes + mPlacesBytes;
     Output out;
@@ -687,7 +704,7 @@ VirtualShadowMaps::Output VirtualShadowMaps::AddPasses(rdg::RenderGraph& graph, 
     base.pairs = air::gpu::kInvalidIndex;
     base.args = air::gpu::kInvalidIndex;
     ++mPassFrames;
-    base.flags = compare ? gpu::kVsmFlagChanges : 0u;
+    base.flags = (compare ? gpu::kVsmFlagChanges : 0u) | receivers;
     base.depth = air::gpu::kInvalidIndex;
     base.width = width;
     base.height = height;
@@ -831,14 +848,15 @@ VirtualShadowMaps::Output VirtualShadowMaps::AddPasses(rdg::RenderGraph& graph, 
     // The pages the receivers need (and the frame's counters cleared, by its first group).
     {
         const rhi::PipelineHandle pipeline = mMark.Get(mDevice);
+        const rdg::TextureRef records = use.grass;
         graph.AddPass(
             "VirtualShadow.Mark", rdg::PassFlags::Compute,
             [&](rdg::PassBuilder& b)
             {
                 b.Read(depth, Access::SRVCompute);
-                if (receivers.IsValid())
+                if (records.IsValid())
                 {
-                    b.Read(receivers, Access::SRVCompute);
+                    b.Read(records, Access::SRVCompute);
                 }
                 b.Write(state, Access::UAVCompute);
             },
@@ -847,7 +865,7 @@ VirtualShadowMaps::Output VirtualShadowMaps::AddPasses(rdg::RenderGraph& graph, 
                 gpu::VirtualShadowConstants c = base;
                 c.state = ctx.UAV(state);
                 c.depth = ctx.SRV(depth);
-                c.receivers = receivers.IsValid() ? ctx.SRV(receivers) : air::gpu::kInvalidIndex;
+                c.receivers = records.IsValid() ? ctx.SRV(records) : air::gpu::kInvalidIndex;
                 ctx.cmd.SetPipeline(pipeline);
                 ctx.cmd.PushConstants(&c, sizeof(c));
                 ctx.cmd.Dispatch((width + 7) / 8, (height + 7) / 8, 1);

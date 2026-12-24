@@ -1,8 +1,8 @@
 // Grass.Light (docs/architecture.md §8.31): how much of the sun reaches what the pixels show of the raster
 // grass (its blades, its plants, the ground under them) past everything that stands around it, from virtual shadow maps
 // (§8.32), without rays. What the grass itself keeps from it is in the records (GrassSurfaces.hlsl) and found by a march
-// through the frame (HybridSunRays.hlsl): the blades cast into no map. 1 where no grass is, negative where no map says
-// (kSunShadowUncovered: a view's first frames, whose pages take more than one to render): the sun's rays do there.
+// through the frame (HybridSunRays.hlsl): the blades cast into no map. Negative where no grass is, and where no map says
+// (kSunShadowUncovered: a view's first frames, whose pages take more than one to render): others find it there.
 #include "air/renderer/shader/SceneShared.h"
 #include "GrassFrameShared.h"
 #include "PathTracerShared.h"
@@ -14,6 +14,7 @@ SamplerState gLinearWrap : register(s2);
 #include "GrassGround.hlsli"
 #include "GrassRecord.hlsli"
 #include "RasterShadows.hlsli"
+#include "VirtualShadowReceivers.hlsli"
 #include "VirtualShadowSample.hlsli"
 
 [numthreads(8, 8, 1)]
@@ -27,7 +28,7 @@ void Main(uint2 pixel : SV_DispatchThreadID)
     }
     RWTexture2D<float> light = ResourceDescriptorHeap[g.light];
     Texture2D<uint4> records = ResourceDescriptorHeap[g.records];
-    float share = 1.0f;
+    float share = kSunShadowUncovered;
     [branch]
     if (any(records[pixel] != 0u))
     {
@@ -38,6 +39,7 @@ void Main(uint2 pixel : SV_DispatchThreadID)
         float3 p = f.camera.position.xyz + direction * (viewDepth / max(dot(direction, f.camera.forward.xyz), 1e-3f));
         // The maps' kernels compare against the receiver's plane: the ground's, a blade stands on it and casts nothing.
         float3 n = GrassGroundAt(d, p.xz).normal;
+        share = 1.0f; // (no sun)
         if (g.sunShadows != kInvalidIndex)
         {
             // The lookup keeps casters off a receiver by as much as the casters' cut and the camera's may lie apart, for
@@ -49,7 +51,8 @@ void Main(uint2 pixel : SV_DispatchThreadID)
                 VirtualShadowData maps = VsmLookupData(g.sunShadows, g.sunShadowOffset);
                 p -= maps.toSun.xyz * (maps.casterError * length(p - maps.anchor.xyz));
             }
-            share = VirtualShadowVisibility(g.sunShadows, g.sunShadowOffset, p, n, viewDepth, pixel, f.frameIndex);
+            share = VirtualShadowVisibility(g.sunShadows, g.sunShadowOffset, p, n, VsmReceiverDepth(viewDepth, true), pixel,
+                                            f.frameIndex);
         }
     }
     light[pixel] = share;

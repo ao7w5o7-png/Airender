@@ -41,6 +41,7 @@ json::Value DescribeVirtualShadows(const VirtualShadowStats& s)
     v["pairOverflow"] = s.pairOverflow;
     v["wide"] = s.wide;
     v["budget"] = s.budget;
+    v["meshCasters"] = s.meshCasters;
     v["renderedTotal"] = s.renderedTotal;
     v["resets"] = s.resets;
     v["memoryBytes"] = s.memoryBytes;
@@ -264,8 +265,10 @@ public:
         mParameters.Add("rasterMeshlets", &mSettings.raster.meshlets,
                         "With raster: draw the mesh instances as meshlets culled on the GPU like the clusters (same "
                         "image); off: by vertex pulling, culled on the CPU");
-        mParameters.Add("rasterShadows", &mSettings.raster.sunShadowMaps,
-                        "With raster: the sun's shadows at the first surface from shadow maps (off: traced)");
+        mParameters.Add(
+            "rasterShadows", &mSettings.raster.sunShadowMaps,
+            "With raster: the sun's shadows at the first surface from shadow maps (off: traced); in the hybrid "
+            "frame from the virtual ones");
         mParameters.Add("shadowCascades", &mSettings.raster.cascades, "Shadow map cascades over the view distance", 1,
                         gpu::kRasterMaxCascades);
         mParameters.Add("shadowResolution", &mSettings.raster.shadowResolution, "Texels along a shadow cascade's side",
@@ -277,7 +280,7 @@ public:
                         "Metres: the farthest blocker whose penumbra the shadow filter searches for", 0.0f, 1000.0f);
         mParameters.Add("shadowEdges", &mSettings.raster.traceShadowEdges,
                         "With raster shadows: trace the points the maps' filter finds partly lit (a shadow's edges, "
-                        "else steps of the maps' texels); off: the filter's value");
+                        "else steps of the maps' texels); off, and in the hybrid frame: the filter's value");
         mParameters.Add("virtualShadows", &mSettings.raster.virtualShadows,
                         "With raster shadows: virtual shadow maps (clipmap levels of pages around the camera, "
                         "rendered where the receivers need them and the casters changed, cached otherwise) instead "
@@ -654,7 +657,7 @@ public:
                         "detail (blue the original triangles, to red 8 levels coarser), 20 triangles, 21 the sun's "
                         "virtual shadow pages (the level read, blue the finest; rendered this frame bright, missing "
                         "magenta), 22 alpha tests of the camera ray and its ray to the sun / debugScale (raw: opacity "
-                        "micromaps' gain), 23 the hybrid's sun visibility (denoised), 24 its rays this frame, "
+                        "micromaps' gain), 23 the hybrid's sun visibility (denoised), 24 this frame's before it, "
                         "25 the hybrid's direct light alone (with emission and the sky; without hybridDirect the "
                         "paths'), 26 / 27 the traced GI / specular light (pathtracer.hybridIndirect; 16 / 17 show "
                         "their references), 28 where its specular light came from (green the screen, blue a traced "

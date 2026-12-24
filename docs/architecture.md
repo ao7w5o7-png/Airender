@@ -5226,8 +5226,9 @@ micromaps on their cut out clusters) and stream with a world's cells (§8.29) ov
   other by a march through the frame (§8.34).
 - **Light without rays** (`pathtracer.grassRasterLight`, on; the hybrid frame of §8.34; `GrassLight.hlsl`,
   `GrassIndirect.hlsl`): the pixels of the grass and of the ground under it send no rays, neither to the sun nor for the GI, and hand
-  nothing to a denoiser. The trees', shrubs', rocks' and slopes' shadows on it come from virtual shadow maps of its own
-  (half of `virtualShadowPages`, texels twice as wide as elsewhere: soft shadows on blades hide no more), its own blades'
+  nothing to a denoiser. The trees', shrubs', rocks' and slopes' shadows on it come from the hybrid frame's virtual shadow
+  maps (§8.34; read with texels twice as wide as elsewhere, `VsmReceiverDepth`: soft shadows on blades hide no more;
+  where rays take the other surfaces' sun, of half `virtualShadowPages` and for its pixels alone), its own blades'
   from the march through the frame; the blades cast into no map, which wind would redraw every frame. So they need none
   of the distance the lookup keeps between casters and surfaces that cast themselves (the cuts' errors, 0.4 m at 60 m in
   `landscape`), which took the shade of shrubs from the grass at their feet: a far bank was 48% brighter than by rays,
@@ -5245,7 +5246,8 @@ micromaps on their cut out clusters) and stream with a world's cells (§8.29) ov
   (`GrassIndirectLight`), the sward around adds what it throws back, and the open sky stands in where no cell
   had room in the cache. Such pixels are marked (`kPrimaryHitCacheLit`): the GI, its reuse and the reflections leave them out, and
   without lamps they go around NRD as noiseless ones do (`kNoiselessGuide`); lamps light them through ReSTIR DI as they
-  do everything else. Off, or in a debug view: the frame's rays, which see no blades.
+  do everything else. Off, or in a debug view: the frame's rays, which see no blades (the sun's too, whatever
+  `rasterShadows` says).
 - **Beyond the last blade** the ground itself is shaded as the sward seen from its top: a half space of leaves whose
   light and sight fade alike with depth (`GrassCanopy`, single scattering), over the same maps' heights, colours,
   heads and wind, taken over as the blades thin out (`GrassBladesShare`), so that a grassland goes on to the horizon
@@ -5508,8 +5510,9 @@ list, culling and what the lookup may read; compiled as HLSL by the passes and a
 (the model: the passes' steps in their order over the same state words on the CPU, for tests; the report's
 counts), `shaders/VirtualShadow*.hlsl` (the passes, thin over that code), `VirtualShadowPages.hlsli` (page
 arithmetic and where a lookup reads, shared with the CPU), `VirtualShadowSample.hlsli` (the lookup),
-`VirtualShadowShared.h`. The raster grass keeps a set of its own for the hybrid frame (§8.31), whose pages only its
-pixels ask for (`receivers`) and into which what moves by itself casts too (`movers`: characters, by
+`VirtualShadowShared.h`. The hybrid frame has a set of its own (§8.34; the raster grass among its receivers, whose
+pixels ask for coarser pages: `VirtualShadowMaps::Use`, `VirtualShadowReceivers.hlsli`), into which what moves by itself
+casts too (`movers`: characters, by
 the sphere around each part as its joints pose it (`GpuScene::posedInstances`), the dynamics' balls, never blown
 leaves). Where its pages show each of them is kept (`VirtualShadowPlace`: place, turn and pose), and one found
 elsewhere makes the pages under both places dirty. A kept place, not the instance's transform of the frame before: a
@@ -5520,7 +5523,7 @@ have moved (`GpuScene::castersVersion`), which can be idle like any other.
 |---|---|
 | `VirtualShadow.Reset` | when the cache starts again: the page table, the pool's free list, the cluster bits |
 | `VirtualShadow.Shift` | frames the render origin moved (§8.29): where the camera was when each page was rendered follows the GPU's positions |
-| `VirtualShadow.Moving` | with `movers` (the raster grass, §8.31), frames in which some may have moved: a thread per 64 triangles of what moves by itself, one per skinned part: the rendered pages under where they show it and under where it is, dirty |
+| `VirtualShadow.Moving` | with `movers` (the hybrid frame, §8.34), frames in which some may have moved: a thread per 64 triangles of what moves by itself, one per skinned part: the rendered pages under where they show it and under where it is, dirty |
 | `VirtualShadow.Mark` | a thread per pixel of the visibility depth: the pages its lookup reads, from its footprint's level to the blocker search's, set in a bit array (a wave sets a page once) |
 | `VirtualShadow.Changes` | frames that compare the shadow cut: its new clusters, and the terrain cut's new slots (§8.30), make the rendered pages under them dirty (one wider than 4096 pages of a level walks the pool's pages for it) |
 | `VirtualShadow.Casting` | frames where streamed instances began or stopped casting (§8.29): the rendered pages under their boxes dirty in every level |
@@ -5549,7 +5552,8 @@ have moved (`GpuScene::castersVersion`), which can be idle like any other.
 - **Cache**: a page is rendered when it is needed and missing, and again when dirty; the oldest pages not needed
   are evicted when the pool runs short. Another sun direction, scene version, depth range or pool, or a frame
   without the cache, starts it again. Mesh instances change only with the scene's version; the dynamics' leaves and
-  balls are not drawn (their shadows are traced, as with the cascades, §8.28). Clustered geometry (§8.22): in
+  balls are not drawn into the kernel's maps (their shadows are traced, as with the cascades, §8.28); into the hybrid
+  frame's the balls and characters are (`Use::movers`). Clustered geometry (§8.22): in
   frames where the shadow cut may differ (the camera moved or turned, `geometryVersion`, the cut's error scale)
   each of its clusters sets two bits (hashes of instance, slot and group) in a bit array of 16 bits per cluster of
   the list's room; a cluster whose bits were not both set in the last compared frame's array is new. Its own sphere
@@ -5557,8 +5561,11 @@ have moved (`GpuScene::castersVersion`), which can be idle like any other.
   is several times wider and dirtied 2.7 times the pages; a copy of their own, measured by a pass of theirs, cost 32
   MiB and 0.05 - 0.09 ms a moving frame for the same image), grown by its group's error (what it replaced lies within
   it), makes the rendered pages under it dirty in the levels whose texels are at most that error over
-  `virtualShadowCutTolerance` (6 texels): where the change shows. Removed clusters need no test: the new ones
-  cover what they covered within that error. A page drawn from an earlier cut keeps its bias right: the cut's error
+  `virtualShadowCutTolerance` (24 texels): where the change shows. Removed clusters need no test: the new ones
+  cover what they covered within that error. At 6 texels a walk through `landscape` (0.05 m and 0.1 degrees a frame)
+  drew 97 pages and 141,577 pairs a frame again and the hybrid's sun took 11.1 ms, at 24 texels 4 pages, 1973 pairs
+  and 0.84 ms, for a picture as far from the rays' (its trees 11.1% brighter against 10.9%); without a limit 0.75 ms,
+  but 17.2%. A page drawn from an earlier cut keeps its bias right: the cut's error
   and the camera's position when it was drawn are stored with it. What a streamed instance (§8.29) stops casting
   leaves no new cluster behind: the scene lists the instances given a slot or giving it back, dropped or shown again
   (a cell's instances coming and going, an HLOD taking their place or leaving it) with their boxes over every level of
@@ -5580,7 +5587,7 @@ have moved (`GpuScene::castersVersion`), which can be idle like any other.
   whose counters showed nothing rendered, deferred, dirtied or missing adds no passes (`virtualShadows.idle`); a
   frame whose streamed instances began or stopped casting, or whose render origin moved, is never idle. Only
   the camera's jitter moves the depth meanwhile, by less than a pixel, which the marks' margin covers. The dynamics'
-  movers (`motionVersion`, Zorah's leaves in the wind) keep frames idle: they are no casters, so no page they could
+  movers (`motionVersion`, Zorah's leaves in the wind) keep frames idle where they cast nothing: they are no casters, so no page they could
   change is kept, and a receiver they uncover reads the pages its neighbours marked (the marks reach 19 texels,
   9.5 - 19 pixels' footprints at its level and twice that at the next), else a coarser level's or the sun's rays:
   never a wrong page, at most a coarser one. On `zorah_courtyard` (wind 4 m/s, a still camera) 117 of 120 frames
@@ -5750,8 +5757,9 @@ Files: `rhi/RHIFileReads.h` (the reader and the codec), `src/rhi/src/d3d12/D3D12
 
 `pathtracer.hybridDirect` (off; real time over the rasterized first surface, §8.23, D3D12 with ray queries) takes the
 first surface's direct light from the path tracer's next event estimation and computes it over the rasterized
-surfaces instead, deferred: the sun analytic over its disc, without noise, times its visibility, which rays across
-the disc measure and filters denoise as visibility; the emissive triangles' light stays ReSTIR DI's (§8.7). The
+surfaces instead, deferred: the sun analytic over its disc, without noise, times its visibility, which the virtual
+shadow maps (§8.32) know, or (`rasterShadows=0`) rays across the disc measure and filters denoise as visibility; the
+emissive triangles' light stays ReSTIR DI's (§8.7). The
 indirect light stays the paths' (ReSTIR GI) unless `hybridIndirect` (§8.35) takes it: the kernel
 then computes the first surface's emission and triangles' light alone, this the sun's over it, and §8.35's passes the
 indirect light, each part once. `pathtracer.hybrid` is the preset, the editor's default where the device can run it: in
@@ -5770,7 +5778,8 @@ defaults leave it off: tests, golden snapshots and the reference comparisons rel
 | Pass | What it does |
 |---|---|
 | `PathTracer.HybridSurfaces` | a thread per pixel: the camera ray's hit from the visibility buffer (`RasterHit`, traced where it is empty) and its surface (`LoadSurface`, the kernel's); the sun's light were nothing in its way, where its rays start, the filters' guides (view depth, the geometric normal, motion along the instance's own motion); in a frame of its own also what the kernel's first vertex writes |
-| `PathTracer.HybridSunRays` | `hybridSunRays` (1) rays per pixel across the sun's disc, accept-first-hit against the whole TLAS (cutouts, clustered cuts, the terrain, movers), and under grass a march through the frame for the blades' contact shadows (under its raster light, §8.31, the share of its shadow maps, and rays only where no page is ready); the fraction that saw the sun and the blockers' mean distance |
+| `VirtualShadow.Light` | with `rasterShadows`: how much of the sun's disc each surface sees by the virtual shadow maps, soft over its penumbra (the grass's pixels: `Grass.Light`, §8.31); less than 0 where no page is ready |
+| `PathTracer.HybridSunRays` | where the maps do not know, or without them everywhere: `hybridSunRays` (1) rays per pixel across the sun's disc, accept-first-hit against the whole TLAS (cutouts, clustered cuts, the terrain, movers); under grass a march through the frame for the blades' contact shadows; the fraction that saw the sun and the blockers' mean distance |
 | `PathTracer.HybridShadowTemporal` | the visibility accumulated along the surfaces' motion (a pixel at rest: over its footprint), its rays weighed by their samples' sun light; a history this frame's rays around the pixel depart from is clamped to them |
 | `PathTracer.HybridShadowFilter` | two passes: a disc over the surface as wide as the penumbra, taps weighed by how far their visibility is from the pixel's |
 | `PathTracer.HybridAirRays` | in a frame of its own under `airShadows` (§8.9): one pixel of each cell of `hybridAirCell` x `hybridAirCell` (4) pixels a frame, in turn, draws a point along its camera ray and traces the air's two rays from there, to the sun's disc (through the clouds' shadow) and to the sky |
@@ -5794,6 +5803,23 @@ defaults leave it off: tests, golden snapshots and the reference comparisons rel
   peak and energy, but GGX's tails of the widened width, 4.6 - 10 times the convolution's light beyond two radii at
   water's roughness (a halo about the glints) and 1.3 to 2 times at 0.05. Points facing away from the sun get none and
   trace no ray; nor do the water kernel's pixels (water surfaces, every pixel with the camera in the water; §8.37).
+- **The sun's maps** (`rasterShadows`, on, with `virtualShadows`): one set of virtual shadow maps for every first
+  surface of the frame, `PathTracer`'s own beside the kernel's (`PrimaryRaster`'s, whose edges and movers rays take):
+  what moves by itself (characters, thrown balls) casts into it, and a shadow's edges are the filter's, not traced, so
+  that no pixel sends a ray once its pages are there. What a lookup misses beside a surface (casters nearer than its
+  bias: a texel and a half of the search's level and the cuts' errors, 0.4 m at 60 m in `landscape`, which took a
+  canopy's own shade from it and opened gaps under what stands on the ground), `VirtualShadow.Light` looks for in the
+  frame (`VsmLookupBand`): a march through its depth over that distance, longer under a low sun, 16 steps at most (others every
+  frame where they leave pixels out),
+  from where the depth shows the surface (a plant the wind sways is lit where it rests). What it meets counts as 0.1 m
+  deep or two pixels, more where the camera sees the surface at a slant, not as the whole bias: a tree metres in front
+  of a far wall would shade it by its outline. It has to lie a quarter of a pixel above the surface's plane, or the
+  surface would shade itself where the texels' centres lie beside the march. Leaves lit from behind get none (the
+  depth shows the leaf itself before all behind it). The raster grass reads the same maps a level coarser
+  (`VsmReceiverDepth`); with its raster light off it is left to the rays. The panes of the glass layer cast nothing
+  (it filters the sun through them). Blown leaves cast into no map (their pages would be drawn again every frame) and
+  so throw no shadow here. With `rasterShadows=0` the rays take the sun, and the grass alone keeps maps, of half the
+  pages.
 - **Visibility, not light**: the rays measure only whether the sun is seen (a Fibonacci lattice over the disc, shifted
   per pixel and frame); only that fraction is filtered, so the textures, normal detail and highlights the light shows
   stay sharp, and NRD and DLSS see a frame whose shadows are already smooth. The shift is an R2 sequence over the
@@ -5933,8 +5959,18 @@ defaults leave it off: tests, golden snapshots and the reference comparisons rel
   settings that change the image, never on `geometryVersion` (streaming, the dynamics: the taps' tests decide per
   pixel, a changed cut with the strict test); a moved render origin (§8.29) moves last frame's camera with it, so the
   history follows. A frame without the hybrid lets it go.
-- **Shadow maps**: under `hybridDirect` the raster renders none for the sun (nothing reads them). For comparison:
-  `hybridDirect=0` gives the virtual shadow maps (§8.32), `hybridDirect=0 rasterShadows=0` the kernel's rays.
+- **For comparison**: `rasterShadows=0` gives the hybrid's rays; `hybridDirect=0` the kernel's virtual shadow maps, whose
+  edges it traces (§8.32), `hybridDirect=0 rasterShadows=0` the kernel's rays. The costs and the accuracy below are the
+  hybrid's rays' (`rasterShadows=0`) unless they say otherwise.
+- **The maps against the rays** (a 5070, 1920 x 1080 at 0.67, NRD; medians of one run each, moving by 0.05 m and 0.1
+  degrees a frame): the sun's passes, `VirtualShadow.*` and the hybrid's rays and filters, take in `landscape` 0.51 ms
+  at rest (rays 0.90) and 0.84 moving (1.02), in `terrain_forest` 0.46 (0.62) and 1.11 (1.20), moving in `coast` 0.56
+  (0.53), in `sponza` 0.40 (0.24) and in `prop_world` 0.54 (0.25): the maps are the cheaper the more leaves a ray
+  would test, and the dearer where it tests none. They hold 193 MiB in `landscape` (124 for the grass alone). The
+  pictures' mean light is the rays' within 0.1% in `sponza`, `prop_world` (also under a sun 10 degrees high), `glass`
+  and `sunset`, 1.3% darker in `terrain_forest` and 0.7% brighter in `landscape`, where 11.5% of the pixels differ by
+  more than 16 of 255: a canopy's leaves shade each other less finely (trees in the middle distance 9% brighter).
+  Neither flickers more than the other there, still or in the wind, and `check_fast_camera.py` finds the same of both.
 - **Queues**: the passes run on the graphics queue. On the compute queue ahead of the trace (§5.4), the trace waited
   for all of them (a submission waits for the other queue at its start, and the visibility buffer's handover from the
   raster's state counts as the change of the compute submission that takes it, which the trace's read of the buffer
@@ -6012,9 +6048,10 @@ defaults leave it off: tests, golden snapshots and the reference comparisons rel
   says whether the kernel ran, `lightSample` whether the surface pass drew the triangles' light sample (a frame of its
   own without ReSTIR DI, where §8.35's `PathTracer.Indirect.Light` does not), `historyResets` how often the visibility
   started again.
-- **Debug views**: 23 the visibility the frame takes (denoised), 24 this frame's rays before denoising (black where a
-  pixel traced none: rate 2, or no sun on its side); both are display views (unjittered; a .pfm holds them decoded
-  from sRGB: encode it again), and the mean of view 24 over frames is view 23's reference. 25 the first surface's
+- **Debug views**: 23 the visibility the frame takes (denoised), 24 what this frame found before denoising: its rays'
+  (black where a pixel traced none: rate 2, or no sun on its side) or, with `rasterShadows`, the maps' shares; both
+  are display views (unjittered; a .pfm holds them decoded from sRGB: encode it again), and with `rasterShadows=0` the
+  mean of view 24 over frames is view 23's reference. 25 the first surface's
   direct light alone, in a frame of the hybrid's own (emission, the sky seen, the sun, the triangles), read back from
   `PathTracer.DirectLight` as the indirect light's passes read it (rgb / a): its reference
   is an accumulated view 0 minus an accumulated view 15 (the light reflected of the sky and other surfaces).

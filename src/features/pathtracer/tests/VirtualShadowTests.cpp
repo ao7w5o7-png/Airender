@@ -3,12 +3,13 @@
 // invalidated and drawn, and what the lookup reads), and the passes on the Null backend (validation, pipelines, idle
 // frames, the cascades as the alternative).
 
-#include "../shaders/VirtualShadowShared.h"
+#include "../shaders/VirtualShadowReceivers.hlsli"
 #include "TestHelpers.h"
 
 #include "air/features/pathtracer/VirtualShadows.h"
 #include "air/renderer/ClusterGeometry.h"
 #include "air/renderer/Dynamics.h"
+#include "air/renderer/Glass.h"
 #include "air/scenes/Scenes.h"
 
 #include <algorithm>
@@ -525,6 +526,98 @@ TEST(VirtualShadow_PlacesTheBoxOfWhatMoves)
         hi = hlsl::max(hi, w);
     }
     EXPECT(hlsl::length(placed - half - lo) < 1e-5f && hlsl::length(placed + half - hi) < 1e-5f);
+}
+
+// The hybrid frame's glass layer filters the sun through its panes itself: in the maps they would be boards. What moves
+// casts where the rays do not look for it, but for blown leaves.
+TEST(VirtualShadow_PanesAndLeavesCastNothing)
+{
+    renderer::SceneDesc desc;
+    desc.meshes.push_back(renderer::MakeBox("Box", {1.0f, 1.0f, 1.0f}));
+    desc.materials.resize(2);
+    EXPECT(renderer::SetThinGlass(desc.materials[1]));
+    desc.instances.push_back({.name = "Wall", .mesh = 0, .material = 0});
+    desc.instances.push_back({.name = "Window", .mesh = 0, .material = 1});
+    desc.instances.push_back({.name = "Walker", .mesh = 0, .material = 0});
+    desc.instances.push_back({.name = "Leaf", .mesh = 0, .material = 0});
+    desc.firstMover = 2;
+    desc.moverCount = 1;
+    desc.dynamics.firstLeaf = 3;
+    desc.dynamics.leafCount = 1;
+    const auto casts = [&](bool movers, bool omitPanes)
+    {
+        std::string out;
+        for (u32 i = 0; i < 4; ++i)
+        {
+            out += pt::CastsVirtualShadow(desc, i, movers, omitPanes) ? '1' : '0';
+        }
+        return out;
+    };
+    EXPECT(casts(false, false) == "1100"); // the kernel's maps: rays take the movers
+    EXPECT(casts(true, true) == "1010");   // the hybrid's with a glass layer
+    EXPECT(casts(true, false) == "1110");  // and without one: a window stops the sun as it stops the rays
+}
+
+// The pixels that ask for pages, and the footprint they are asked and read with.
+TEST(VirtualShadow_ReceiversReadWhatTheyMark)
+{
+    EXPECT(pt::gpu::VsmReceives(0u, true) && pt::gpu::VsmReceives(0u, false));
+    EXPECT(!pt::gpu::VsmReceives(pt::gpu::kVsmFlagSkipGrass, true));
+    EXPECT(pt::gpu::VsmReceives(pt::gpu::kVsmFlagSkipGrass | pt::gpu::kVsmFlagChanges, false));
+    EXPECT(pt::gpu::VsmReceives(pt::gpu::kVsmFlagSkipOthers, true));
+    EXPECT(!pt::gpu::VsmReceives(pt::gpu::kVsmFlagSkipOthers, false));
+    EXPECT((pt::gpu::kVsmFlagChanges & (pt::gpu::kVsmFlagSkipGrass | pt::gpu::kVsmFlagSkipOthers)) == 0u);
+    // The grass a level coarser than what stands beside it, everywhere.
+    for (float z = 1.0f; z < 1000.0f; z *= 1.37f)
+    {
+        const auto level = [&](bool grass)
+        { return pt::gpu::VsmFootprintLevel(pt::gpu::VsmReceiverDepth(z, grass) * 1e-3f, 1e-4f, 0.0f, 16u); };
+        EXPECT(level(true) == level(false) + 1u);
+    }
+}
+
+// The march beside the surfaces (VirtualShadowLight.hlsl) reaches what a lookup's bias misses, and takes nothing for
+// solid that is not.
+TEST(VirtualShadow_BandReachesWhatTheBiasMisses)
+{
+    // 1080 rows over 60 degrees; clusters whose cuts lie 5 mm a metre apart; the finest texel a millimetre.
+    pt::gpu::VirtualShadowData d{};
+    d.anchor.w = 2.0f * std::tan(0.5236f) / 1080.0f;
+    d.right.w = 0.001f;
+    d.levels = 16u;
+    d.searchLevel = 4u;
+    const float texel = pt::gpu::VsmTexel(d.right.w, d.searchLevel);
+
+    // A roof's tile, a step as high as the lookup starts above the surface, under a sun 8 degrees over the roof: its
+    // shade is seven times as long as it is high. Reaching no farther than the bias, the march left the roof without.
+    const float low = std::sin(0.14f);
+    EXPECT(pt::gpu::VsmLookupBand(d, 8.0f, low, 0.5f, 8.0f).reach >= 1.5f * texel / low * 0.999f);
+    EXPECT(pt::gpu::VsmLookupBand(d, 8.0f, 0.0f, 0.5f, 8.0f).reach < 1.0f); // not without end along the surface
+
+    // Under any sun the march ends no nearer than the lookup begins: a texel and a half towards the sun from a start a
+    // texel and a half off the surface. Shorter, a caster between the two threw no shadow.
+    for (float sun = 1.0f; sun > 0.0f; sun -= 0.05f)
+    {
+        EXPECT(pt::gpu::VsmLookupBand(d, 8.0f, sun, 0.5f, 8.0f).reach >= 1.5f * texel * (1.0f + sun) * 0.999f);
+    }
+
+    // What the cuts lie apart is reached too, also from a page as old as its level allows.
+    d.casterError = 0.005f;
+    EXPECT(pt::gpu::VsmLookupBand(d, 60.0f, 1.0f, 0.5f, 60.0f).reach >= 2.0f * 0.005f * 60.0f);
+
+    // A table's leg, seen 2 cm behind its front, stops the sun 2 m away.
+    EXPECT(pt::gpu::VsmBandStops(pt::gpu::VsmLookupBand(d, 2.0f, 0.7f, 0.5f, 2.0f), 0.02f, 0.05f));
+    // So does the next row of tiles, no higher than a pixel 25 m away: seen at a slant, its edge hides 8 cm.
+    const float pixel = 25.0f * d.anchor.w;
+    const pt::gpu::VsmBand roof = pt::gpu::VsmLookupBand(d, 25.0f, low, 0.35f, 25.0f);
+    EXPECT(pt::gpu::VsmBandStops(roof, 0.08f, pixel));
+    // The roof itself does not, whose texels' centres lie up to a pixel beside the march and as much nearer.
+    EXPECT(!pt::gpu::VsmBandStops(roof, pixel, 0.0f) && !pt::gpu::VsmBandStops(roof, pixel, 0.1f * pixel));
+    // A trunk 2 m in front of a wall 300 m away does not, though the cuts may lie 3 m apart there: the maps know it.
+    const pt::gpu::VsmBand wall = pt::gpu::VsmLookupBand(d, 300.0f, 0.7f, 0.8f, 300.0f);
+    EXPECT(wall.reach > 2.0f && !pt::gpu::VsmBandStops(wall, 2.0f, 2.0f));
+    // Nor what lies behind the point.
+    EXPECT(!pt::gpu::VsmBandStops(wall, 0.0f, 2.0f) && !pt::gpu::VsmBandStops(wall, -0.1f, 2.0f));
 }
 
 TEST(VirtualShadow_PassesRunHeadless)
