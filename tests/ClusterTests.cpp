@@ -1096,6 +1096,36 @@ TEST(Cluster_SceneStreamsAndBuildsItsTlasHeadless)
     device->WaitIdle();
 }
 
+// A scene may ask for coarser clustered meshes than others (SceneDesc::clusterLodScale), on top of what the user sets.
+TEST(Cluster_SceneScalesItsLevelOfDetailHeadless)
+{
+    const auto cut = [](float scale, float pixels)
+    {
+        renderer::SceneDesc desc = ClusteredCornellBox();
+        desc.clusterLodScale = scale;
+        auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
+        float angle = 0.0f;
+        {
+            TaskSystem tasks(2);
+            renderer::FeatureRegistry registry;
+            renderer::RegisterBuiltinFeatures(registry);
+            renderer::Scene scene(*device, std::move(desc),
+                                  {.lodPixels = pixels, .geometryBytes = 8u << 20, .clasBytes = 8u << 20});
+            renderer::FrameRunner runner(*device, tasks, {.width = 32, .height = 18});
+            EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
+            scene.Update();
+            EXPECT(runner.RenderFrame(scene.Get(), scene.Desc().camera).validationErrors.empty());
+            angle = scene.GetClusterStats().cutAngle;
+        }
+        device->WaitIdle();
+        return angle;
+    };
+    const float plain = cut(1.0f, 1.0f);
+    EXPECT(plain > 0.0f);
+    EXPECT(std::abs(cut(2.0f, 1.0f) / plain - 2.0f) < 1e-4f);
+    EXPECT(std::abs(cut(2.0f, 3.0f) / plain - 6.0f) < 1e-4f);
+}
+
 // A moving camera changes the instances' cluster BLAS, never which instances the TLAS holds: it refits the TLAS between
 // builds anew (ClusterSettings::tlasRefits), at most that many in a row, but builds it anew until the coarse BLAS is
 // built (instances without picks have no BLAS before it) and in a frame that builds it.
@@ -1749,35 +1779,34 @@ TEST(Cluster_RasterDrawsTheCutInTwoPassesHeadless)
         EXPECT(spheresWritten);
         camera.position.x += 0.1f; // the shadow maps follow the camera
         renderer::FrameResult result = render();
-        for (const char* pass : {"] PathTracer.RasterCull (", "] PathTracer.RasterCullLate ("})
+        for (const char* pass : {"] Raster.Cull (", "] Raster.CullLate ("})
         {
             EXPECT(passText(result.graphText, pass).find("read  Clusters.SlotSpheres as SRVCompute") !=
                    std::string::npos);
         }
         for (const char* pass :
-             {"] PathTracer.RasterCullArgs (", "] PathTracer.RasterCull (", "] PathTracer.RasterArgs (",
-              "] PathTracer.Visibility (", "] PathTracer.RasterHzb (", "] PathTracer.RasterCullLate (",
-              "] PathTracer.RasterArgsLate (", "] PathTracer.VisibilityLate (", "] PathTracer.SunShadows ("})
+             {"] Raster.CullArgs (", "] Raster.Cull (", "] Raster.Args (", "] Raster.Visibility (", "] Raster.Hzb (",
+              "] Raster.CullLate (", "] Raster.ArgsLate (", "] Raster.VisibilityLate (", "] ShadowCascades.Render ("})
         {
             EXPECT(result.graphText.find(pass) != std::string::npos);
         }
         // The camera's clusters that split in halves, two thread groups each, and the others whole, from the list's two
         // ends (RasterShared.h, kRasterCounts): their own groups launched.
-        EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'PathTracer.VisibilityHalves'"));
-        EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'PathTracer.VisibilityClusters'"));
-        EXPECT(DispatchMeshAfter(result.commands, "PathTracer.VisibilityHalves") !=
-               DispatchMeshAfter(result.commands, "PathTracer.VisibilityClusters"));
-        EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'PathTracer.SunShadowsClusters'"));
-        EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'PathTracer.RasterHzb'"));
+        EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'Raster.VisibilityHalves'"));
+        EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'Raster.VisibilityClusters'"));
+        EXPECT(DispatchMeshAfter(result.commands, "Raster.VisibilityHalves") !=
+               DispatchMeshAfter(result.commands, "Raster.VisibilityClusters"));
+        EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'ShadowCascades.Clusters'"));
+        EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'Raster.Hzb'"));
         EXPECT(ContainsLine(result.commands, "DispatchMeshIndirect"));
-        EXPECT(ContainsLine(result.commands, "DispatchIndirect buf 'PathTracer.RasterArgs'"));
+        EXPECT(ContainsLine(result.commands, "DispatchIndirect buf 'Raster.Args'"));
 
         // Without occlusion culling one pass draws the camera's clusters.
         EXPECT(runner.SetParameter("pathtracer.rasterOcclusion", "0"));
         result = render();
-        EXPECT(result.graphText.find("] PathTracer.Visibility (") != std::string::npos);
-        EXPECT(result.graphText.find("] PathTracer.RasterHzb (") == std::string::npos);
-        EXPECT(result.graphText.find("] PathTracer.VisibilityLate (") == std::string::npos);
+        EXPECT(result.graphText.find("] Raster.Visibility (") != std::string::npos);
+        EXPECT(result.graphText.find("] Raster.Hzb (") == std::string::npos);
+        EXPECT(result.graphText.find("] Raster.VisibilityLate (") == std::string::npos);
     }
     device->WaitIdle();
 }

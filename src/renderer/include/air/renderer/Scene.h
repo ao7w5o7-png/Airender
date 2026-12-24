@@ -138,6 +138,10 @@ public:
     void SetWalker(bool on, std::optional<float3> eyes = std::nullopt);
     void SetTimeStep(float seconds);
     bool Throw(float3 position, float3 velocity, float radius);
+    // What presses the grass and the plants on the ground down (docs/architecture.md §8.31) besides the dynamics'
+    // bodies and the limbs of the scene's figures, which the scene adds itself: capsules (a wheel, an animal's legs, a
+    // blast), from the next frame until set again. Relative to the render origin, like the camera.
+    void SetGroundPressers(std::span<const gpu::Collider> pressers);
     DynamicsStats GetDynamicsStats() const;
     // The forest's instances as the GPU last reported them (none without a forest managed on the GPU).
     std::optional<ForestStats> GetForestStats() const;
@@ -179,9 +183,11 @@ private:
     std::unique_ptr<UploadQueue> mUploads;
     SceneDesc mDesc;
     GpuScene mGpu;
+    std::vector<gpu::Collider> mGroundPressers; // SetGroundPressers
     std::vector<GpuMesh> mMeshes;
     std::vector<rhi::TextureHandle> mTextures;  // colour, surface and normal spread per set
     std::vector<rhi::BufferHandle> mPlantCards; // per SceneDesc::plantCards entry: its table (PlantCardTableWords)
+    std::vector<rhi::BufferHandle> mFlows;      // per SceneDesc::flows entry: its table (FlowMapWords)
     rhi::BufferHandle mForestPlants;            // the forest's tables (ForestShared.h)
     rhi::BufferHandle mForestParts;
     rhi::BufferHandle mForestBones;

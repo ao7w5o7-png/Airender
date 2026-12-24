@@ -5,6 +5,8 @@ add_library(air_scenes
     src/FileScenes.cpp
     src/FogScenes.cpp
     src/ForestScenes.cpp
+    src/GrasslandScene.cpp
+    src/LandscapeScene.cpp
     src/LilyPads.cpp
     src/OceanScenes.cpp
     src/PropWorld.cpp

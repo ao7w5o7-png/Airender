@@ -45,7 +45,7 @@ HitInfo TraceClosest(float3 origin, float3 direction, uint bounce)
     return hit;
 }
 
-#define AIR_PT_GRASS 1 // the primary hits may be grass blades (GrassShared.h)
+#include "GrassRecord.hlsli"
 #include "Integrator.hlsli"
 #include "IntegratorFrame.hlsli"
 
@@ -84,6 +84,14 @@ PrimaryHit LoadPrimaryHit(uint buffer, uint index)
 {
     StructuredBuffer<PrimaryHit> hits = ResourceDescriptorHeap[buffer];
     return hits[index];
+}
+
+// The same for the indirect light's passes: no surface where Grass.Indirect adds it (kPrimaryHitCacheLit).
+PrimaryHit LoadLitHit(uint buffer, uint index)
+{
+    PrimaryHit h = LoadPrimaryHit(buffer, index);
+    h.instance = (h.flags & kPrimaryHitCacheLit) != 0u ? kInvalidIndex : h.instance;
+    return h;
 }
 
 // Whether a surface (b) is close enough to another (a) in normal and distance to the same eye to
@@ -145,6 +153,7 @@ struct Receiver
     Frame frame;    // around the shading normal the BSDF uses
     float3 ngLocal; // ng in that frame (EvaluateSurfaceBsdf)
     BsdfContext bsdf;
+    float translucency; // a thin leaf's (Surface::translucency; not a raster blade's, whose colour holds the sky's light)
     bool plainWater; // its mirror image is PathTracer.Indirect.ReflectWater's, the lamps in it too (kPrimaryHitWater)
 };
 
@@ -156,6 +165,7 @@ BsdfMaterial DecodeMaterial(PrimaryHit h)
     m.baseColor = float3(f16tof32(h.redGreen), f16tof32(h.redGreen >> 16), f16tof32(h.blueRoughness));
     m.roughness = f16tof32(h.blueRoughness >> 16);
     m.metallic = f16tof32(h.metallic);
+    m.specularCut = f16tof32(h.metallic >> 16);
     return m;
 }
 
@@ -167,16 +177,27 @@ Receiver LoadReceiver(PrimaryHit h, float3 eye, IntegratorParams params)
     {
         return r;
     }
-    HitInfo hit;
-    hit.hit = true;
-    hit.t = h.distance;
-    hit.instance = h.instance;
-    hit.primitive = h.primitive;
-    hit.barycentrics = h.barycentrics;
     // The geometry from LoadSurface, the shading normal and the material as Trace stored them.
-    // LoadSurface orients the normals against a ray, unknown here: orient them towards the eye (the
-    // stored shading normal is on the side of the geometric normal, as LoadSurface keeps it).
-    Surface s = LoadSurface(hit, float3(0.0f, 0.0f, 0.0f), params, kSurfaceGeometry);
+    // LoadSurface orients the normals against a ray, and gives a card's material on the side it meets: the stored
+    // shading normal is on that side, as LoadSurface keeps it. The normals are then oriented towards the eye.
+    Surface s = (Surface)0;
+    if (IsGrassHit(h.instance))
+    {
+        // The raster grass is no scene instance: its point is its offset from the eye, its face the shading normal.
+        s.position = eye + GrassHitOffset(h.primitive, h.barycentrics);
+        s.geometricNormal = DecodeNormal(h.normalAndRoughness);
+        s.material.coat = kCoatNone;
+    }
+    else
+    {
+        HitInfo hit;
+        hit.hit = true;
+        hit.t = h.distance;
+        hit.instance = h.instance;
+        hit.primitive = h.primitive;
+        hit.barycentrics = h.barycentrics;
+        s = LoadSurface(hit, -DecodeNormal(h.normalAndRoughness), params, kSurfaceGeometry);
+    }
     float3 toEye = eye - s.position;
     if (dot(s.geometricNormal, toEye) < 0.0f)
     {
@@ -191,6 +212,7 @@ Receiver LoadReceiver(PrimaryHit h, float3 eye, IntegratorParams params)
     s.material.baseColor = stored.baseColor;
     s.material.roughness = stored.roughness;
     s.material.metallic = stored.metallic;
+    s.material.specularCut = stored.specularCut;
     float3 wo = normalize(toEye);
     float3 ns = dot(s.shadingNormal, wo) > 0.0f ? s.shadingNormal : s.geometricNormal;
     r.valid = true;
@@ -200,6 +222,7 @@ Receiver LoadReceiver(PrimaryHit h, float3 eye, IntegratorParams params)
     r.frame = MakeFrame(ns);
     r.ngLocal = ToLocal(r.frame, r.ng);
     r.bsdf = PrepareBsdf(s.material, ToLocal(r.frame, wo));
+    r.translucency = s.translucency;
     r.plainWater = (h.flags & kPrimaryHitWater) != 0u;
     return r;
 }

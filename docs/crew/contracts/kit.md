@@ -209,3 +209,60 @@ The guide layouts and the two-channel motion input to ray reconstruction are unc
 
 `scenes::MakeBuiltinScene("pool")` finds none. `still_sea` has water a camera can dive into; a scene of one's own gets
 clear water from `MakeWaterMaterial(name, MakeWaterMedium(WaterKind::Clear))`.
+
+## What grows on a scene's ground
+
+`SceneDesc::groundCover` (`renderer/GroundCover.h`) says what grass a scene grows and which plants stand in it, wherever
+a material lets it (`Material::grass`). A scene that leaves it alone keeps the grass it had.
+`pt::GrassSettings::density`, `height` and `width` (`pathtracer.grassDensity`, `grassHeight`, `grassWidth`) are 0 now:
+the scene's own. Set above 0 they hold as before. `radius` reaches 250 m instead of 45 by default, at most 800; the
+ground beyond is shaded as the sward. `plants` (`pathtracer.grassPlants`) leaves the plants out.
+`Scene::SetGroundPressers` takes capsules that press the plants down, for what a game moves itself; the limbs of the
+scene's figures and the dynamics' bodies need no call. They hold until they are set again and keep their places in the
+world when the render origin moves. `GpuScene::serial` tells one scene of the process from every other: whoever keeps
+something for a scene over frames compares it, not `GpuScene::desc`, whose address the next scene may have.
+
+HLSL callers of `TerrainVirtualTexture` (`shader/TerrainSample.hlsli`) pass a last argument, `out float grass`: the
+grass layer's share of the ground there. The virtual texture's third normal channel holds it where it held an occlusion
+that nothing read. It is baked at run time: rebuilding the shaders is enough.
+
+## Running water, swaying plants and other makers' plants
+
+New, nothing to change in a caller:
+
+- `renderer/River.h` solves the flow of a river from its bed and adds it to a scene (`AddRiver`); `renderer/FlowMap.h`,
+  `Material::flow` and `SceneDesc::flows` give any water material a current. `Material::flow` is `kNoFlow` by default.
+- `ClusterInstance::sway` (`PlantSway`, `PlantGive`) lets a clustered plant move in the wind; all instances of one plant
+  need the same foot in the world.
+- `ClusterImportOptions::leafCards` gives the cut out parts of a file that marks none the levels of leaf cards, and
+  `maxTextureSize` bounds its textures (1024, as before).
+
+Changed:
+
+- Both glTF imports read `EXT_mesh_gpu_instancing` (an instance a place, where they made one), the factor of
+  `KHR_materials_specular` and `KHR_materials_diffuse_transmission`; a clear coat over a dielectric of specular factor 0
+  becomes a plain dielectric of the coat's roughness instead of a coat. A model without these extensions comes out as
+  before, but for the colours under its cut-outs:
+- The texels a cut-out or blended texture hides take the colour of the opaque ones around them, in every imported file
+  (`FillUnderCutout`): the black that many files keep there no longer darkens the edges of leaves in the distance.
+- Thin leaves let the sky's and the bounced light through as well as the sun's (`Material::translucency`): what lies in
+  their shade is lighter than it was.
+- `kRayMaskStatic` has a bit more, `kInstanceMaskSways`: the mask of clustered instances whose `PlantSway::Moves()`. A
+  ray with `kInstanceMaskStatic` alone, or with it and `kInstanceMaskFoliage`, passes them by. An instance that is
+  foliage as well keeps `kInstanceMaskFoliage`.
+- Leaf cards of more than two triangles are thinned level by level before they are paired (`LeafLevelsVersion`). The
+  caches that hold such cards are built again at their first load; those of plain quads and of all other files stay
+  valid.
+- `MaterialData` has 176 bytes (`flow` at its end): rebuild the shaders with the headers.
+- `GrassSettings::rasterLight` (`pathtracer.grassRasterLight`, on): in the hybrid frame the raster grass is lit by shadow
+  maps and the world radiance cache; off, by the frame's rays as before.
+- The motion guide's w (`slots::kMotionDepth`) can be 2: thin geometry whose depth tells no occlusion (blades, leaves that
+  sway), moving or not. Who tests `w > 0` for an object that moves by itself takes 0 < w < 1.5 now.
+  `slots::kThinMotion` is 1 in frames that may hold such geometry.
+- Passes of the raster frame are named after what they do: `PathTracer.Raster*` and `PathTracer.Visibility*` are
+  `Raster.*`, `PathTracer.VirtualShadow*` are `VirtualShadow.*`, `PathTracer.SunShadows` is `ShadowCascades.Render`. Who
+  reads timings by name takes the new ones.
+- `GpuScene::castersVersion` and `GpuScene::posedInstances` tell a renderer when what casts moved, and how far a figure's
+  parts reach as they are posed.
+- `Validate` refuses a scene with a mesh that has a vertex over 100,000 km from its origin, or none at all (not a
+  number): such a one is not seen, and makes every ray near its mesh many times as long.

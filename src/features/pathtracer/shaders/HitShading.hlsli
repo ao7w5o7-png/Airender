@@ -59,8 +59,8 @@ struct HitShade
     // The continuation the hit asks for instead of tracing it (radiance leaves out what it brings; the caller makes it
     // an IndirectContinuation): TraceContinuation's arguments (its origin is the hit's point moved off the surface
     // along the geometric normal), the BSDF's cosine-weighted value in its direction, the probability that the hit
-    // continued (its weight against next event estimation), whether the light beyond comes from it (the cell does not
-    // know its own) and the cell it trains (kInvalidIndex: none).
+    // continued (its weight against next event estimation), kContinue* (whether the light beyond comes from it, the cell
+    // not knowing its own) and the cell it trains (kInvalidIndex: none).
     bool continues;
     float3 continuePosition;
     float3 continueGeometricNormal;
@@ -68,7 +68,7 @@ struct HitShade
     float3 continueNormal;
     float3 continueWeight;
     float continued;
-    bool continueBeyond;
+    uint continueFlags;
     uint continueSlot;
 };
 
@@ -179,6 +179,14 @@ HitLight HitDirectLight(IntegratorParams params, Surface s, Frame frame, float3 
     return h;
 }
 
+// What comes through a thin leaf of the light beyond, taken to be as much behind it as its cell knows on this side.
+float3 CachedThroughLeaf(Surface s, CacheCell cell)
+{
+    return s.translucency > 0.0f && cell.beyond.w > 0.0f
+               ? LeafTransmittance(s.material, s.translucency, 2.0f / 3.0f) * cell.beyond.xyz
+               : float3(0.0f, 0.0f, 0.0f);
+}
+
 // The cached light a surface reflects: its albedos times its cell's fast total (CacheCell; CacheLookup: the other
 // level's cell where its own does not know it yet), 0 where neither knows it.
 float3 CachedReflection(IndirectFrame q, Surface s, float3 direction, float3 eye, AIR_INOUT(uint) seed)
@@ -191,7 +199,7 @@ float3 CachedReflection(IndirectFrame q, Surface s, float3 direction, float3 eye
     float3 diffuse;
     float3 specular;
     GuideAlbedos(s.material, saturate(dot(s.shadingNormal, -direction)), diffuse, specular);
-    return (diffuse + specular) * cell.total.xyz;
+    return (diffuse + specular) * cell.total.xyz + CachedThroughLeaf(s, cell);
 }
 
 // The light of the cell at p where its own (CacheKeyAt's jitter u, the same) does not know it yet: the cell at the
@@ -218,6 +226,20 @@ CacheCell CacheLookupCoarser(IndirectFrame q, float3 p, float3 n, float distance
         }
     }
     return cell;
+}
+
+// The weight of the emitter `lightIndex` that a ray of density `pdf` from the hit at x2 (normal n2) meets at `distance`
+// with cosine `lightCos` there, against that hit's light sampling: whole where it samples none.
+float HitEmitterWeight(IntegratorParams params, uint lightIndex, float pdf, float3 x2, float3 n2, float distance,
+                       float lightCos)
+{
+    if (params.lightCount == 0u || (params.flags & (kFlagNoNee | kFlagFurnace)) != 0u)
+    {
+        return 1.0f;
+    }
+    LightTriangle light = LoadLight(lightIndex);
+    float pmf = 1u < params.lightTreeBounces ? LightTreePmf(lightIndex, x2, n2) : light.probability;
+    return PowerHeuristic(pdf, LightPdf(pmf, light.area, distance, lightCos));
 }
 
 // A cosine continuation from the hit at x2 (normal n2, the shading normal) along `direction`; `pdf`: its density times
@@ -247,14 +269,8 @@ HitContinuation TraceContinuation(IntegratorParams params, IndirectFrame q, floa
     Surface s = LoadSurface(hit, direction, params, kSurfaceHit);
     if (any(s.emission))
     {
-        float weight = 1.0f;
-        bool useNee = params.lightCount > 0u && (params.flags & (kFlagNoNee | kFlagFurnace)) == 0u;
-        if (useNee)
-        {
-            LightTriangle light = LoadLight(s.lightIndex);
-            float pmf = 1u < params.lightTreeBounces ? LightTreePmf(s.lightIndex, x2, n2) : light.probability;
-            weight = PowerHeuristic(pdf, LightPdf(pmf, light.area, hit.t, dot(-direction, s.geometricNormal)));
-        }
+        float weight =
+            HitEmitterWeight(params, s.lightIndex, pdf, x2, n2, hit.t, dot(-direction, s.geometricNormal));
         c.emitted = pass * s.emission * weight;
     }
     c.beyond = pass * CachedReflection(q, s, direction, eye, seed);
@@ -272,8 +288,7 @@ float3 CacheBeyond(IndirectFrame q, HitContinuation c)
 // Adds the light a hit's continuation brought to its cell `slot` (kInvalidIndex: none).
 void CacheAddContinuation(IndirectFrame q, uint slot, HitContinuation c, float exposure, AIR_INOUT(uint) seed)
 {
-    if (CacheAddSample(q, slot, kCacheBeyond, CacheBeyond(q, c), exposure, seed) && any(c.emitted > 0.0f) &&
-        (q.flags & kIndirectOneBounce) == 0u)
+    if (CacheAddSample(q, slot, kCacheBeyond, CacheBeyond(q, c), exposure, seed) && any(c.emitted > 0.0f))
     {
         CacheAddLight(slot, kCacheEmitted, c.emitted, exposure, seed);
     }
@@ -358,7 +373,7 @@ HitShade ShadeSurface(IntegratorParams params, IndirectFrame q, float3 eye, floa
         float3 diffuse;
         float3 specular;
         GuideAlbedos(s.material, saturate(woLocal.z), diffuse, specular);
-        r.radiance += (diffuse + specular) * cell.beyond.xyz;
+        r.radiance += (diffuse + specular) * cell.beyond.xyz + CachedThroughLeaf(s, cell);
     }
     if (continues)
     {
@@ -373,8 +388,16 @@ HitShade ShadeSurface(IntegratorParams params, IndirectFrame q, float3 eye, floa
             r.continueDirection = wc;
             r.continueNormal = ns;
             r.continueWeight = EvaluateSurfaceBsdf(s.material, woLocal, ngLocal, wcLocal).fCos;
+            r.continueFlags = always ? kContinueBeyond : 0u;
+            if (s.translucency > 0.0f)
+            {
+                // As above: behind a thin leaf it is taken to be as light as on this side.
+                float3 through = LeafTransmittance(s.material, s.translucency, wcLocal.z) * pdf;
+                r.continueWeight += through;
+                float share = Luminance(through) / max(Luminance(r.continueWeight), 1e-30f);
+                r.continueFlags |= uint(saturate(share) * 255.0f + 0.5f) << kContinueLeafShift;
+            }
             r.continued = continued;
-            r.continueBeyond = always;
             r.continueSlot = train ? slot : kInvalidIndex;
         }
         else if (train)

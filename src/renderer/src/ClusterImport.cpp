@@ -13,6 +13,7 @@
 #include "GltfMaterials.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -265,15 +266,15 @@ struct MeshJob
 };
 
 // `textured`: per material of the file (one more for primitives without one), 1 for one that samples textures, whose
-// parts keep their texture coordinates.
-void BuildMeshJob(const cgltf_data& data, std::span<const u8> textured, MeshJob& job)
+// parts keep their texture coordinates. `allLeafCards`: ClusterImportOptions::leafCards.
+void BuildMeshJob(const cgltf_data& data, std::span<const u8> textured, bool allLeafCards, MeshJob& job)
 {
     const cgltf_mesh& mesh = data.meshes[job.mesh];
     std::vector<std::vector<float3>> positions(mesh.primitives_count);
     std::vector<std::vector<hlsl::float2>> uvs(mesh.primitives_count);
     std::vector<std::vector<u32>> indices(mesh.primitives_count);
     std::vector<ClusterMeshPart> parts;
-    const bool leafCards = detail::GltfLeafCards(data, mesh);
+    const bool leafCards = allLeafCards || detail::GltfLeafCards(data, mesh);
     for (size_t p = 0; p < mesh.primitives_count; ++p)
     {
         const cgltf_primitive& prim = mesh.primitives[p];
@@ -336,11 +337,11 @@ void BuildMeshJob(const cgltf_data& data, std::span<const u8> textured, MeshJob&
 
 // BuildMeshJob, its failures in the job: out of memory (other meshes in flight hold it) to try again, anything
 // else an error. A task's exception would only be logged, its mesh left empty in the cache.
-void RunMeshJob(const cgltf_data& data, std::span<const u8> textured, MeshJob& job)
+void RunMeshJob(const cgltf_data& data, std::span<const u8> textured, bool allLeafCards, MeshJob& job)
 {
     try
     {
-        BuildMeshJob(data, textured, job);
+        BuildMeshJob(data, textured, allLeafCards, job);
         StoreClusterGroups(job.result, job.geometry); // compressed on the build's tasks, not the writer's thread
     }
     catch (const std::bad_alloc&)
@@ -358,8 +359,8 @@ void RunMeshJob(const cgltf_data& data, std::span<const u8> textured, MeshJob& j
 }
 
 // Clusters every mesh into the cache file at `cachePath`.
-bool BuildCache(const cgltf_data& data, std::span<const u8> textured, const std::filesystem::path& cachePath,
-                u64 fingerprint, u64 budget, std::string* error)
+bool BuildCache(const cgltf_data& data, std::span<const u8> textured, bool allLeafCards,
+                const std::filesystem::path& cachePath, u64 fingerprint, u64 budget, std::string* error)
 {
     const u32 meshCount = u32(data.meshes_count);
     std::vector<MeshJob> jobs(meshCount);
@@ -427,8 +428,8 @@ bool BuildCache(const cgltf_data& data, std::span<const u8> textured, const std:
             inFlight += job->triangles;
             ++running;
             handles[job->mesh] = tasks.Launch(
-                "Clusters.BuildMesh", [&data, textured, job] { RunMeshJob(data, textured, *job); }, {},
-                TaskPriority::Normal);
+                "Clusters.BuildMesh", [&data, textured, allLeafCards, job]
+                { RunMeshJob(data, textured, allLeafCards, *job); }, {}, TaskPriority::Normal);
         }
         // Collect what finished (in any order) and write it.
         bool progressed = false;
@@ -587,7 +588,7 @@ std::optional<ImportedClusters> ImportClusteredModel(SceneDesc& scene, const std
     else
     {
         std::string problem;
-        if (!detail::AddGltfMaterials(scene, *data, file, {}, &problem))
+        if (!detail::AddGltfMaterials(scene, *data, file, {.maxTextureSize = options.maxTextureSize}, &problem))
         {
             return fail(problem);
         }
@@ -601,6 +602,15 @@ std::optional<ImportedClusters> ImportClusteredModel(SceneDesc& scene, const std
     {
         textured[i] = scene.materials[materialBase + i].textures != kNoTextures ? 1 : 0;
         fingerprint = Mix(fingerprint, textured[i]); // which parts the clusters give texture coordinates
+    }
+    bool leafCards = options.leafCards;
+    for (size_t m = 0; m < data->meshes_count && !leafCards; ++m)
+    {
+        leafCards = detail::GltfLeafCards(*data, data->meshes[m]);
+    }
+    if (leafCards)
+    {
+        fingerprint = Mix(fingerprint, (u64(kLeafLevelsVersion) << 1) | (options.leafCards ? 1u : 0u));
     }
 
     std::filesystem::path cachePath = options.cache;
@@ -626,7 +636,7 @@ std::optional<ImportedClusters> ImportClusteredModel(SceneDesc& scene, const std
             MeshJob job;
             job.mesh = m;
             const auto start = std::chrono::steady_clock::now();
-            RunMeshJob(*data, textured, job);
+            RunMeshJob(*data, textured, options.leafCards, job);
             if (job.outOfMemory)
             {
                 return fail(std::format("mesh {}: out of memory", m));
@@ -675,8 +685,8 @@ std::optional<ImportedClusters> ImportClusteredModel(SceneDesc& scene, const std
     if (!geometry)
     {
         AIR_LOG(Info, "Clusters", "no usable cluster cache ({}): building it", problem);
-        if (!BuildCache(*data, textured, cachePath, fingerprint, std::max<u64>(options.buildTriangleBudget, 1),
-                        &problem))
+        if (!BuildCache(*data, textured, options.leafCards, cachePath, fingerprint,
+                        std::max<u64>(options.buildTriangleBudget, 1), &problem))
         {
             return fail(problem);
         }
@@ -693,7 +703,7 @@ std::optional<ImportedClusters> ImportClusteredModel(SceneDesc& scene, const std
                                 data->meshes_count));
     }
 
-    // Instances: one per node with a mesh.
+    // Instances: one per node with a mesh, or as many as it draws (EXT_mesh_gpu_instancing).
     imported.firstInstance = u32(scene.clusterInstances.size());
     imported.boundsMin = float3(1e30f);
     imported.boundsMax = float3(-1e30f);
@@ -704,44 +714,45 @@ std::optional<ImportedClusters> ImportClusteredModel(SceneDesc& scene, const std
         {
             continue;
         }
-        float world[16];
-        cgltf_node_transform_world(&node, world);
-        float local[3][4];
-        for (int r = 0; r < 3; ++r)
-        {
-            for (int c = 0; c < 4; ++c)
-            {
-                local[r][c] = world[c * 4 + r]; // column-major
-            }
-        }
         ClusterInstance instance;
         instance.name = node.name ? node.name : std::format("Node{}", n);
         instance.mesh = u32(node.mesh - data->meshes);
         instance.materialBase = materialBase;
-        for (int r = 0; r < 3; ++r)
-        {
-            for (int c = 0; c < 4; ++c)
-            {
-                instance.transform[r][c] =
-                    options.transform[r][0] * local[0][c] + options.transform[r][1] * local[1][c] +
-                    options.transform[r][2] * local[2][c] + (c == 3 ? options.transform[r][3] : 0.0f);
-            }
-        }
         const ClusteredMesh& mesh = geometry->meshes[instance.mesh];
         if (mesh.groups.empty())
         {
             continue;
         }
-        for (int corner = 0; corner < 8; ++corner)
+        std::vector<std::array<float, 16>> places;
+        const auto decode = [](const cgltf_buffer_view& view, std::vector<u8>& bytes, std::string* why)
+        { return !ViewBytes(&view, bytes, why).empty(); };
+        if (!detail::GltfPlaces(node, places, &problem, decode))
         {
-            const float3 p((corner & 1) ? mesh.boundsMax.x : mesh.boundsMin.x,
-                           (corner & 2) ? mesh.boundsMax.y : mesh.boundsMin.y,
-                           (corner & 4) ? mesh.boundsMax.z : mesh.boundsMin.z);
-            const float3 w = TransformPoint(instance.transform, p);
-            imported.boundsMin = hlsl::min(imported.boundsMin, w);
-            imported.boundsMax = hlsl::max(imported.boundsMax, w);
+            scene.clusterInstances.resize(imported.firstInstance);
+            return fail(std::format("{}: {}", path, problem));
         }
-        scene.clusterInstances.push_back(std::move(instance));
+        for (const std::array<float, 16>& world : places) // column-major
+        {
+            for (size_t r = 0; r < 3; ++r)
+            {
+                for (size_t c = 0; c < 4; ++c)
+                {
+                    instance.transform[r][c] =
+                        options.transform[r][0] * world[c * 4] + options.transform[r][1] * world[c * 4 + 1] +
+                        options.transform[r][2] * world[c * 4 + 2] + (c == 3 ? options.transform[r][3] : 0.0f);
+                }
+            }
+            for (int corner = 0; corner < 8; ++corner)
+            {
+                const float3 p((corner & 1) ? mesh.boundsMax.x : mesh.boundsMin.x,
+                               (corner & 2) ? mesh.boundsMax.y : mesh.boundsMin.y,
+                               (corner & 4) ? mesh.boundsMax.z : mesh.boundsMin.z);
+                const float3 w = TransformPoint(instance.transform, p);
+                imported.boundsMin = hlsl::min(imported.boundsMin, w);
+                imported.boundsMax = hlsl::max(imported.boundsMax, w);
+            }
+            scene.clusterInstances.push_back(instance);
+        }
     }
     imported.instanceCount = u32(scene.clusterInstances.size()) - imported.firstInstance;
     scene.clusterGeometry = std::move(geometry);

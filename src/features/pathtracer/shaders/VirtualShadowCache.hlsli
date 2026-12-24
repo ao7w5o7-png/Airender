@@ -162,16 +162,6 @@ AIR_INLINE void VsmMarkReceiver(VirtualShadowData d, bool surface, float2 positi
     }
 }
 
-AIR_INLINE uint VsmHash(uint x)
-{
-    x ^= x >> 16u;
-    x *= 0x7feb352du;
-    x ^= x >> 15u;
-    x *= 0x846ca68bu;
-    x ^= x >> 16u;
-    return x;
-}
-
 AIR_INLINE bool VsmBitSet(uint offset, uint bit)
 {
     return ((VsmLoad(offset + (bit >> 5u) * 4u) >> (bit & 31u)) & 1u) != 0u;

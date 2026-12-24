@@ -2,6 +2,7 @@
 
 #include "air/core/Assert.h"
 #include "air/features/pathtracer/Bsdf.h"
+#include "air/renderer/FlowMap.h"
 #include "air/renderer/PlantCards.h"
 
 #include <algorithm>
@@ -178,10 +179,15 @@ SceneTables BuildSceneTables(const renderer::SceneDesc& scene)
     {
         tables.plantCards.push_back(renderer::PlantCardTableWords(*cards));
     }
+    for (const std::shared_ptr<const renderer::FlowMap>& flow : scene.flows)
+    {
+        tables.flows.push_back(renderer::FlowMapWords(*flow));
+    }
     for (const renderer::Material& m : scene.materials)
     {
         tables.materials.push_back(m.ToGpu());
         tables.materials.back().plantCards = m.plantCards < tables.plantCards.size() ? m.plantCards : kInvalidIndex;
+        tables.materials.back().flow = m.flow < tables.flows.size() ? m.flow : kInvalidIndex;
     }
     for (const renderer::MaterialTextures& t : scene.textureSets)
     {

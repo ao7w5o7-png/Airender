@@ -44,3 +44,9 @@
   from frame to frame: a lattice of longer waves sliding over all of it looked too fast) and their look beside the
   photographs (a uniform grain under rounded patches, perfect mirrors between, looked unnatural; centimetre ripples over
   a metre-long swell, two scales apart, looked too fine and too coarse at once).
+- Running water (docs/architecture.md §8.43, `renderer/River.h`; the `landscape` scene's brook): `SolveRiver` logs what
+  comes in and what leaves (they must agree within some percent: else give it more `seconds`), the fastest current and
+  how long it took; `River_*` tests hold its flow against formulas. Judge its waves beside photographs of brooks as
+  shallow and as fast, close (5 - 20 cm apart, crests across the current, still where they stand) and moving
+  (`--sim-step 0.0167`: what drifts goes at the water's speed, no pulse every second), and the lake's far end, where
+  only the wind's ripples may be left. Accumulated frames hold the clock still.

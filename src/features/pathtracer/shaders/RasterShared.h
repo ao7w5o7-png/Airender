@@ -127,6 +127,8 @@ struct RasterCullConstants
     uint meshletFirst;
     uint meshletCapacity;
     uint spheres; // StructuredBuffer<float4>: per slot its cluster's sphere (slots::kClusterSlotSpheres); else groups'
+    uint sway;    // ByteAddressBuffer: what the clustered plants sway by (GrassData::sway); kInvalidIndex: they rest
+    uint swayOffset;
 };
 
 // RasterHzb.hlsl: one mip of the depth pyramid.
@@ -161,6 +163,8 @@ struct RasterDrawConstants
     // RasterClusters.hlsl: StructuredBuffer<ClusterSlotData>, the cut's slots (slots::kClusterSlots); kInvalidIndex
     // without clustered meshes.
     uint slots;
+    uint sway; // the camera's clusters: as RasterCullConstants' (kInvalidIndex: plants rest)
+    uint swayOffset;
 };
 
 // RasterDrawConstants::entries (kRasterCounts): from the list's start, its opaque materials' (a cascade's clusters,
@@ -171,9 +175,9 @@ AIR_CONST uint kRasterEntriesCutouts = 1u;
 AIR_CONST uint kRasterEntriesWhole = 2u;
 #ifdef __cplusplus
 static_assert(sizeof(RasterView) == 176);
-static_assert(sizeof(RasterCullConstants) == 100);
+static_assert(sizeof(RasterCullConstants) == 108);
 static_assert(sizeof(RasterHzbConstants) == 32);
-static_assert(sizeof(RasterDrawConstants) == 116);
+static_assert(sizeof(RasterDrawConstants) == 124);
 static_assert(sizeof(RasterMeshlet) == 32);
 } // namespace air::pt::gpu
 #endif

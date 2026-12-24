@@ -8,6 +8,7 @@
 #include "meshoptimizer.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <numeric>
@@ -314,17 +315,38 @@ bool LeafCardLevels::Build(std::span<const float3> positions, std::span<const fl
             const u32 aggregates = u32(mCards.size());
             const u32 vertices = u32(mPositions.size());
             float error = 0.0f;
-            for (size_t i = 0; i < pairs.size(); ++i)
+            if (Thin(cards, 0.5f * limit, error))
             {
-                const auto [a, b] = pairs[i];
-                if (b != kNone && pairErrors[i] > limit)
+                for (size_t i = 0; i < cards.size(); ++i)
                 {
-                    Aggregate(a, kNone);
-                    Aggregate(b, kNone);
-                    continue;
+                    const Thinned& t = mThinned[i];
+                    if (t.cornerCount == 0)
+                    {
+                        Aggregate(cards[i], kNone);
+                        continue;
+                    }
+                    Card thin = mCards[cards[i]];
+                    thin.firstCorner = u32(mCorners.size());
+                    thin.cornerCount = t.cornerCount;
+                    thin.vertexCount =
+                        AddCorners(mThinCorners, t.firstCorner, t.cornerCount, t.centre, t.scale, thin.centre);
+                    mCards.push_back(thin);
                 }
-                Aggregate(a, b);
-                error = std::max(error, pairErrors[i]);
+            }
+            else
+            {
+                for (size_t i = 0; i < pairs.size(); ++i)
+                {
+                    const auto [a, b] = pairs[i];
+                    if (b != kNone && pairErrors[i] > limit)
+                    {
+                        Aggregate(a, kNone);
+                        Aggregate(b, kNone);
+                        continue;
+                    }
+                    Aggregate(a, b);
+                    error = std::max(error, pairErrors[i]);
+                }
             }
             group.simplified.error = std::max(group.simplified.error, error);
             // The sphere holds the aggregates too, which reach past the cards they replace.
@@ -452,9 +474,15 @@ float LeafCardLevels::PairError(u32 first, u32 second)
     {
         mScratch.push_back(centre + (mPositions[mCorners[a.firstCorner + i]] - a.centre) * scale);
     }
+    const Card* const both[] = {&a, &b};
+    return Deviation(both);
+}
+
+float LeafCardLevels::Deviation(std::span<const Card* const> cards) const
+{
     // The cards it stands for: their vertices from it.
     float error = 0.0f;
-    for (const Card* card : {&a, &b})
+    for (const Card* card : cards)
     {
         for (u32 i = 0; i < card->originCount; ++i)
         {
@@ -476,7 +504,7 @@ float LeafCardLevels::PairError(u32 first, u32 second)
              {p0, p1, p2, (p0 + p1 + p2) * (1.0f / 3.0f), (p0 + p1) * 0.5f, (p1 + p2) * 0.5f, (p2 + p0) * 0.5f})
         {
             float nearest = std::numeric_limits<float>::max();
-            for (const Card* card : {&a, &b})
+            for (const Card* card : cards)
             {
                 for (u32 i = 0; i < card->originCount && nearest > error; ++i)
                 {
@@ -487,6 +515,147 @@ float LeafCardLevels::PairError(u32 first, u32 second)
         }
     }
     return error;
+}
+
+bool LeafCardLevels::Thin(std::span<const u32> cards, float pairError, float& error)
+{
+    mThinned.clear();
+    mThinCorners.clear();
+    mThinErrors.clear();
+    u32 before = 0;
+    u32 after = 0;
+    for (const u32 card : cards)
+    {
+        mThinned.push_back(ThinCard(card));
+        const Thinned& t = mThinned.back();
+        before += mCards[card].cornerCount;
+        after += t.cornerCount > 0 ? t.cornerCount : mCards[card].cornerCount;
+        if (t.cornerCount > 0)
+        {
+            mThinErrors.push_back(t.error);
+        }
+    }
+    if (mThinErrors.empty() || 4 * after > 3 * before)
+    {
+        return false;
+    }
+    const size_t median = mThinErrors.size() / 2;
+    std::nth_element(mThinErrors.begin(), mThinErrors.begin() + std::ptrdiff_t(median), mThinErrors.end());
+    const float typical = mThinErrors[median];
+    if (typical > pairError)
+    {
+        return false;
+    }
+    // As with the pairs: one that would move far beside the others stays as it is.
+    error = 0.0f;
+    for (Thinned& t : mThinned)
+    {
+        if (t.error > 2.0f * typical)
+        {
+            t.cornerCount = 0;
+        }
+        else if (t.cornerCount > 0)
+        {
+            error = std::max(error, t.error);
+        }
+    }
+    return true;
+}
+
+LeafCardLevels::Thinned LeafCardLevels::ThinCard(u32 index)
+{
+    const Card& card = mCards[index];
+    Thinned out;
+    if (card.cornerCount <= 6 || !(card.area > 0.0f))
+    {
+        return out;
+    }
+    std::array<u32, kCardMaxVertices> sources;
+    std::array<float3, kCardMaxVertices> points;
+    std::array<u32, 3 * kCardMaxTriangles> corners;
+    std::array<u32, 3 * kCardMaxTriangles> kept;
+    u32 vertices = 0;
+    for (u32 i = 0; i < card.cornerCount; ++i)
+    {
+        const u32 source = mCorners[card.firstCorner + i];
+        const u32 v = u32(std::find(sources.begin(), sources.begin() + vertices, source) - sources.begin());
+        if (v == vertices)
+        {
+            sources[v] = source;
+            points[v] = mPositions[source];
+            ++vertices;
+        }
+        corners[i] = v;
+    }
+    const size_t target = std::max<size_t>(6, card.cornerCount / 6 * 3);
+    const size_t count = meshopt_simplify(kept.data(), corners.data(), card.cornerCount, &points[0].x, vertices,
+                                          sizeof(float3), target, std::numeric_limits<float>::max());
+    float area = 0.0f;
+    float3 weighted(0.0f);
+    for (size_t t = 0; t + 2 < count; t += 3)
+    {
+        const float3 a = points[kept[t]];
+        const float3 b = points[kept[t + 1]];
+        const float3 c = points[kept[t + 2]];
+        const float size = 0.5f * hlsl::length(hlsl::cross(b - a, c - a));
+        area += size;
+        weighted = weighted + (a + b + c) * (size / 3.0f);
+    }
+    if (count == 0 || count >= card.cornerCount || !(area > 0.25f * card.area))
+    {
+        return out; // it does not get smaller, or little of it would be left
+    }
+    out.firstCorner = u32(mThinCorners.size());
+    out.cornerCount = u32(count);
+    out.scale = std::sqrt(card.area / area);
+    out.centre = weighted / area;
+    mScratch.clear();
+    for (size_t i = 0; i < count; ++i)
+    {
+        mThinCorners.push_back(sources[kept[i]]);
+        mScratch.push_back(card.centre + (points[kept[i]] - out.centre) * out.scale);
+    }
+    const Card* const own[] = {&card};
+    out.error = Deviation(own);
+    return out;
+}
+
+u32 LeafCardLevels::AddCorners(const std::vector<u32>& source, u32 first, u32 count, float3 from, float scale,
+                               float3 to)
+{
+    mVertexMap.clear();
+    for (u32 i = 0; i < count; ++i)
+    {
+        const u32 old = source[first + i];
+        u32 v = kNone;
+        for (const auto& [before, after] : mVertexMap)
+        {
+            if (before == old)
+            {
+                v = after;
+                break;
+            }
+        }
+        if (v == kNone)
+        {
+            v = u32(mPositions.size());
+            const float3 p = to + (mPositions[old] - from) * scale;
+            mPositions.push_back(p);
+            if (!mNormals.empty())
+            {
+                const float3 n = mNormals[old];
+                mNormals.push_back(n);
+            }
+            if (!mUvs.empty())
+            {
+                const hlsl::float2 uv = mUvs[old];
+                mUvs.push_back(uv);
+            }
+            mVertexMap.emplace_back(old, v);
+        }
+        mCorners.push_back(v);
+    }
+    return u32(mVertexMap.size());
 }
 
 void LeafCardLevels::Aggregate(u32 first, u32 second)
@@ -525,38 +694,7 @@ void LeafCardLevels::Aggregate(u32 first, u32 second)
             mOrigins.push_back(origin);
         }
     }
-    mVertexMap.clear();
-    for (u32 i = 0; i < a.cornerCount; ++i)
-    {
-        const u32 old = mCorners[a.firstCorner + i];
-        u32 v = kNone;
-        for (const auto& [from, to] : mVertexMap)
-        {
-            if (from == old)
-            {
-                v = to;
-                break;
-            }
-        }
-        if (v == kNone)
-        {
-            v = u32(mPositions.size());
-            const float3 p = centre + (mPositions[old] - a.centre) * scale;
-            mPositions.push_back(p);
-            if (!mNormals.empty())
-            {
-                const float3 n = mNormals[old];
-                mNormals.push_back(n);
-            }
-            if (!mUvs.empty())
-            {
-                const hlsl::float2 uv = mUvs[old];
-                mUvs.push_back(uv);
-            }
-            mVertexMap.emplace_back(old, v);
-        }
-        mCorners.push_back(v);
-    }
+    AddCorners(mCorners, a.firstCorner, a.cornerCount, a.centre, scale, centre);
     mCards.push_back(c);
 }
 

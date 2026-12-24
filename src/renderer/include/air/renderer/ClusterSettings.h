@@ -158,6 +158,7 @@ struct ClusterStats
     // the groups the last feedback needed would take at the scale that frame used (or of maxSelected its picks).
     float lodScale = 1.0f;
     float neededFill = 0.0f;
+    float cutAngle = 0.0f; // the camera's (ClusterLodAngles::view), with that scale and SceneDesc::clusterLodScale
     // While the camera moves (ClusterSettings::motionLod): the errors below which the streaming's requests leave
     // groups out, from its translation (metres, across its direction) and from its rotation (pixels of the render
     // height); 0 for a still camera.

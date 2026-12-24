@@ -42,7 +42,13 @@ void Main(uint3 id : SV_DispatchThreadID)
             float2 at = n.previous * size - 0.5f;
             float2 corner = floor(at);
             float4 taps = previous.GatherRed(gLinearClamp, (corner + 1.0f) / size);
-            if (g.motionDepth == kSeaMotionDepth)
+            n.thin = n.thin || (!n.passed && StaysThin(taps, at - corner, n.rest));
+            if (n.thin)
+            {
+                // (Before water too, which the next jitter shows between the blades.)
+                taps = ThinHistory(taps, range);
+            }
+            else if ((g.motionDepth & kSeaMotionDepth) != 0u)
             {
                 taps = HistoryOnSurface(taps, n.water);
                 // At grazing angles successive jittered rays can hit different crests.
@@ -55,8 +61,10 @@ void Main(uint3 id : SV_DispatchThreadID)
             }
             reuse = HistoryVisible(taps, at - corner, range);
         }
-        if (g.motionDepth == kSeaMotionDepth)
+        if ((g.motionDepth & kSeaMotionDepth) != 0u)
             depth = CoastalDepth(depth, n.water);
+        if (g.motionDepth != 0u)
+            depth = ThinDepth(depth, n.thin);
         // The second pass shares this decision without repeating the projection and four depth tests.
         result[id.xy] = reuse ? depth : -depth;
     }

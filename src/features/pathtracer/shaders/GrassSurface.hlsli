@@ -1,64 +1,72 @@
-// A grass blade's hit as the integrator's Surface (Integrator.hlsli LoadSurface, with AIR_PT_GRASS): the blade's
-// triangle made again from its ids (GrassBlade.hlsli), two-sided, coloured along the blade, letting the sun through
-// (Surface::translucency). The including shader's `g` has the frame's FrameData (frameData, frameSlot).
+// The raster grass in the integrator (AIR_PT_GRASS, docs/architecture.md §8.31): what a camera ray's first hit shows of
+// it, from the pixel's record (gGrass, RasterHit.hlsli). The including shader's `g` has `frameData` and `frameSlot`.
 #ifndef AIR_PT_GRASS_SURFACE_HLSLI
 #define AIR_PT_GRASS_SURFACE_HLSLI
 
-#include "GrassBlade.hlsli"
+static float3 gGrassSoil; // the ground's own look under the sward (GrassOverGround)
+static float gGrassSoilRoughness;
 
-GrassData LoadGrassData()
+// A blade's or a plant's surface: two-sided, letting the sun through (Surface::translucency).
+Surface LoadGrassSurface(HitInfo hit)
 {
     StructuredBuffer<FrameData> frames = ResourceDescriptorHeap[g.frameData];
-    return frames[g.frameSlot].grass;
-}
-
-Surface LoadGrassSurface(HitInfo hit, float3 rayDirection)
-{
-    GrassData d = LoadGrassData();
-    float3 p[3];
-    float3 n[3];
-    float2 uv[3];
-    GrassBlade blade;
-    GrassTriangle(d, hit.instance, hit.primitive, false, p, n, uv, blade);
-    float b1 = hit.barycentrics.x;
-    float b2 = hit.barycentrics.y;
-    float b0 = 1.0f - b1 - b2;
-
     Surface s = (Surface)0;
-    s.position = p[0] * b0 + p[1] * b1 + p[2] * b2;
-    float2 at = uv[0] * b0 + uv[1] * b1 + uv[2] * b2;
-    // The blade's face where the hit lies along its curve, smooth over its triangles, is the geometric normal too
-    // (rays never meet blades, so no ray leaves one into its own triangles): with the triangles' planes, the sun's
-    // side flipped from one triangle to the next where a blade arches, lighting one from the front and the next from
-    // behind. Seen from behind, the face turns; the shading normal leans out towards the nearer edge on either side.
-    float t = saturate(at.y);
-    float3 along = 2.0f * (1.0f - t) * (blade.control - blade.root) + 2.0f * t * (blade.tip - blade.control);
-    float3 ng = cross(blade.side, along);
-    ng = dot(ng, ng) > 1e-20f ? normalize(ng) : float3(0.0f, 1.0f, 0.0f);
-    ng = dot(ng, rayDirection) > 0.0f ? -ng : ng;
-    float3 ns = normalize(ng + blade.side * (0.3f * (2.0f * saturate(at.x) - 1.0f)));
-    s.geometricNormal = ng;
-    s.shadingNormal = ns;
-    s.emission = float3(0.0f, 0.0f, 0.0f);
+    s.position = frames[g.frameSlot].camera.position.xyz + GrassHitOffset(hit.primitive, hit.barycentrics);
+    s.geometricNormal = gGrass.normal;
+    s.shadingNormal = gGrass.normal;
     s.lightIndex = kInvalidIndex;
-    s.material.baseColor = GrassBladeColor(blade, at);
-    s.material.roughness = blade.roughness;
-    s.material.metallic = 0.0f;
+    s.material.baseColor = gGrass.color;
+    s.material.roughness = gGrass.roughness;
+    s.material.specularCut = 1.0f - gGrass.open * gGrass.mirror; // deep in the sward it mirrors other leaves, no sky
     s.material.coat = kCoatNone;
-    s.translucency = d.translucency;
+    s.translucency = gGrass.translucency;
+    s.grass = kSurfaceGrassLeaf;
     return s;
 }
 
-// Where a hit point of a blade was the frame before (motion vectors).
-float3 GrassPreviousPosition(uint instance, uint primitive, float2 barycentrics)
+// The ground under the sward, a pixel's first surface: darker between the blades, and where they are missing for the
+// distance, the sward. Shallow water over it, within the ground's tolerance, stays water.
+void GrassOverGround(inout Surface s)
 {
-    GrassData d = LoadGrassData();
-    float3 p[3];
-    float3 n[3];
-    float2 uv[3];
-    GrassBlade blade;
-    GrassTriangle(d, instance, primitive, true, p, n, uv, blade);
-    return p[0] * (1.0f - barycentrics.x - barycentrics.y) + p[1] * barycentrics.x + p[2] * barycentrics.y;
+    if (!gGrass.ground || s.waterIor > 0.0f)
+    {
+        return;
+    }
+    s.grass = kSurfaceGrassGround;
+    gGrassSoil = s.material.baseColor * gGrass.open;
+    gGrassSoilRoughness = s.material.roughness;
+    s.material.baseColor = lerp(gGrassSoil, gGrass.color, gGrass.canopy);
+    s.material.roughness = lerp(s.material.roughness, max(gGrass.roughness, 0.8f), gGrass.canopy);
+    s.material.metallic *= 1.0f - gGrass.canopy;
+    // Half of a sward's leaves' mirror light finds its way out.
+    s.material.specularCut =
+        lerp(1.0f - (1.0f - s.material.specularCut) * gGrass.open, 1.0f - 0.5f * gGrass.mirror, gGrass.canopy);
+    float3 n = normalize(lerp(s.shadingNormal, gGrass.normal, gGrass.canopy));
+    s.shadingNormal = dot(n, s.geometricNormal) > 0.0f ? n : s.shadingNormal;
+}
+
+// The material whose BSDF GrassSun takes as `plain`: the soil's own, not mixed with the sward's.
+BsdfMaterial GrassPlainMaterial(Surface s)
+{
+    BsdfMaterial m = s.material;
+    if (s.grass == kSurfaceGrassGround)
+    {
+        m.baseColor = gGrassSoil;
+        m.roughness = gGrassSoilRoughness;
+    }
+    return m;
+}
+
+// The sun's light a surface with grass reflects towards wo from wi, times the cosine: `plain` (what its BSDF, or a
+// leaf's transmission, makes of it) as far as it is a surface of its own, the mean of its leaves as far as it is not,
+// in the shade of the plants around.
+float3 GrassSun(Surface s, float3 plain, float3 wo, float3 wi)
+{
+    float gloss = GrassGloss(gGrass.roughness);
+    float3 mean = s.grass == kSurfaceGrassGround
+                      ? GrassCanopy(gGrass.color, gGrass.translucency, gloss, s.shadingNormal, wo, wi)
+                      : GrassLeaves(gGrass.color, gGrass.translucency, gloss * gGrass.open, wo, wi);
+    return lerp(plain, mean, gGrass.canopy) * gGrass.sunlit;
 }
 
 #endif

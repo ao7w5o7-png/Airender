@@ -45,17 +45,97 @@ FigureScene::FigureScene(Scene& owner)
         rig.model.assign(rig.pose.Model().begin(), rig.pose.Model().end());
         FromMatrix(rig.pose.Transform(), scene.instances[f.FirstInstance()].transform);
         rig.built = rig.model;
+        FindLimbs(i);
         mStats.joints += u32(rig.model.size());
         for (u32 j = 0; j < f.InstanceCount(); ++j)
         {
             CreatePart(i, f.FirstInstance() + j, scratchSize);
         }
+        BoundParts(i);
         Move(f.FirstInstance());
     }
     mScratch = mDevice.CreateBuffer({.size = std::max<u64>(scratchSize, 256),
                                      .usage = BufferUsage::UnorderedAccess,
                                      .debugName = "Figures.Scratch"});
     AIR_CHECK(mScratch.IsValid(), "could not allocate figure scratch");
+}
+
+void FigureScene::FindLimbs(u32 figure)
+{
+    // The lengths between joints that hang below half the hips' height, wherever the skeleton names them: shins and
+    // feet, an animal's legs. As thick as such legs are for their length.
+    const auto& scene = mOwner.mDesc;
+    auto& rig = mRigs[figure];
+    const Skeleton& skeleton = scene.skeletons[scene.figures[figure].skeleton];
+    const auto world = ToMatrix(scene.instances[scene.figures[figure].FirstInstance()].transform);
+    std::vector<float> heights(rig.model.size());
+    for (size_t j = 0; j < rig.model.size(); ++j)
+    {
+        heights[j] = Translation(Mul(world, rig.model[j])).y;
+    }
+    if (heights.empty())
+    {
+        return;
+    }
+    const float ground = *std::ranges::min_element(heights);
+    const float hips = skeleton.hips != kNoJoint ? heights[skeleton.hips] : *std::ranges::max_element(heights);
+    for (u32 j = 0; j < u32(heights.size()); ++j)
+    {
+        const u32 parent = skeleton.parents[j];
+        if (parent != kNoJoint && heights[j] - ground < 0.3f * (hips - ground) &&
+            heights[parent] - ground < 0.65f * (hips - ground))
+        {
+            rig.limbs.push_back({parent, j, 0.08f * (hips - ground)});
+        }
+    }
+}
+
+void FigureScene::BoundParts(u32 figure)
+{
+    const auto& scene = mOwner.mDesc;
+    const auto& rig = mRigs[figure];
+    for (u32 j = 0; j < scene.figures[figure].InstanceCount(); ++j)
+    {
+        const Part& part = mParts[rig.firstPart + j];
+        auto& posed = mOwner.mGpu.posedInstances[rig.firstPart + j];
+        posed.sphere = PosedBounds(scene.skins[scene.meshes[part.mesh].skin], part.reach, rig.model);
+        ++posed.pose;
+    }
+}
+
+void FigureScene::AddPressers(const FrameContext& context)
+{
+    constexpr float kReach = 40.0f; // metres around the camera: about what the grass's map of them covers
+    constexpr size_t kMost = 64;
+    auto& out = mOwner.mGpu.pressers;
+    out = mOwner.mGroundPressers;
+    const auto& scene = mOwner.mDesc;
+    const float3 toGpu = (scene.origin - context.scene.origin).ToFloat();
+    const float seconds = context.scene.timeStep;
+    for (u32 i = 0; i < mRigs.size(); ++i)
+    {
+        auto& rig = mRigs[i];
+        const auto world = ToMatrix(scene.instances[scene.figures[i].FirstInstance()].transform);
+        if (rig.limbs.empty() || Distance(Translation(world) + toGpu, context.camera.position) > kReach)
+        {
+            rig.limbsBefore.clear();
+            continue;
+        }
+        const bool moved = rig.limbsBefore.size() == rig.limbs.size() && seconds > 0.0f;
+        rig.limbsBefore.resize(rig.limbs.size());
+        for (size_t l = 0; l < rig.limbs.size() && out.size() < kMost; ++l)
+        {
+            const Limb& limb = rig.limbs[l];
+            const float3 end = Translation(Mul(world, rig.model[limb.to]));
+            gpu::Collider c{};
+            c.a = Translation(Mul(world, rig.model[limb.from])) + toGpu;
+            c.b = end + toGpu;
+            c.radius = limb.radius;
+            c.velocity = moved ? (end - rig.limbsBefore[l]) * (1.0f / seconds) : float3(0.0f);
+            out.push_back(c);
+            rig.limbsBefore[l] = end;
+        }
+    }
 }
 
 void FigureScene::CreatePart(u32 figure, u32 instance, u64& scratchSize)
@@ -79,6 +159,8 @@ void FigureScene::CreatePart(u32 figure, u32 instance, u64& scratchSize)
     mByInstance[instance] = u32(mParts.size());
     auto& part = mParts.emplace_back(Part{.rig = figure, .mesh = id});
     const Skin& skin = scene.skins[mesh.skin];
+    part.reach = JointReach(mesh.vertices, mesh.influences, skin);
+    mOwner.mGpu.posedInstances.push_back({.instance = instance});
     const auto found = std::ranges::find(rig.palettes, mesh.skin, &Palette::skin);
     part.palette = u32(found - rig.palettes.begin());
     if (found == rig.palettes.end())
@@ -284,6 +366,7 @@ bool FigureScene::Prepare(FrameContext& context, const std::filesystem::path& sh
         const u32 i = mUpdates[index];
         auto& rig = mRigs[i];
         Evaluate(i);
+        BoundParts(i);
         rig.dirty = false;
         const auto& scene = mOwner.mDesc;
         const auto& f = scene.figures[i];
@@ -350,6 +433,7 @@ bool FigureScene::Prepare(FrameContext& context, const std::filesystem::path& sh
         if (mRigs[part.rig].changed)
             mBuilds.push_back(part.build);
     }
+    AddPressers(context);
     s.cpuMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     return !mBuilds.empty();
 }

@@ -111,7 +111,8 @@ public:
         }
         if (mDepthReject)
         {
-            return {slots::kMotionVectors, slots::kViewDepth, slots::kMotionDepth, slots::kSeaMotion};
+            return {slots::kMotionVectors, slots::kViewDepth, slots::kMotionDepth, slots::kSeaMotion,
+                    slots::kThinMotion};
         }
         return {slots::kMotionVectors};
     }
@@ -123,6 +124,7 @@ public:
         status["cameraMoved"] = mCameraMoved;
         status["depthHistory"] = mDepthValid;
         status["motionDepth"] = mMotionDepth;
+        status["thinGeometry"] = mThin;
         return status;
     }
 
@@ -194,7 +196,9 @@ public:
         renderer::FollowOrigin(mPreviousCamera, mPreviousOrigin, context.scene.origin);
         mCameraMoved = history && !(context.camera == mPreviousCamera);
         c.cameraMoved = mCameraMoved ? 1.0f : 0.0f;
-        c.motionDepth = sea ? gpu::kSeaMotionDepth : (mMotionDepth ? 1u : 0u);
+        mThin = mMotionDepth && context.blackboard.GetValue(slots::kThinMotion) != 0.0;
+        c.motionDepth = (mMotionDepth ? gpu::kMotionDepthGuide : 0u) | (sea ? gpu::kSeaMotionDepth : 0u) |
+                        (mThin ? gpu::kThinMotionDepth : 0u);
         c.previousZ =
             gpu::PreviousViewAxis(context.camera, mPreviousCamera, float(mRenderWidth) / float(mRenderHeight));
         mPreviousCamera = context.camera;
@@ -328,6 +332,7 @@ private:
     bool mFiltered = false;
     bool mCameraMoved = false;
     bool mMotionDepth = false;
+    bool mThin = false; // the frame may hold geometry finer than its pixels (slots::kThinMotion)
     bool mSeaHistory = false;
 };
 

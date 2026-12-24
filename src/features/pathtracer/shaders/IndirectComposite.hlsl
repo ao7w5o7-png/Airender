@@ -26,7 +26,7 @@ void Main(uint2 pixel : SV_DispatchThreadID)
     }
     Texture2D<float4> diffuseIn = ResourceDescriptorHeap[g.input0];
     Texture2D<float4> specularIn = ResourceDescriptorHeap[g.input1];
-    PrimaryHit h = LoadPrimaryHit(g.primaryHits, pixel.y * f.width + pixel.x);
+    PrimaryHit h = LoadLitHit(g.primaryHits, pixel.y * f.width + pixel.x);
     float4 diffuse = diffuseIn.Load(int3(pixel, 0));
     float4 specular = specularIn.Load(int3(pixel, 0));
     if (q.view != kIndirectViewLit)

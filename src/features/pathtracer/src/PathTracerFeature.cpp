@@ -235,17 +235,30 @@ public:
                         "Rasterize the first surface (a visibility buffer; clustered meshes by mesh shaders) and "
                         "light it by the sun through cascaded shadow maps; the rest of each path is traced");
         mParameters.Add("grass", &mSettings.grass.enabled,
-                        "With raster: grass blades around the camera on the materials that grow it");
-        mParameters.Add("grassDensity", &mSettings.grass.density, "Grass blades per square metre", 0.0f, 1020.0f);
-        mParameters.Add("grassHeight", &mSettings.grass.height, "Metres: the mean grass blade's height", 0.02f, 2.0f);
-        mParameters.Add("grassWidth", &mSettings.grass.width, "Metres: the mean grass blade's width", 0.001f, 0.05f);
-        mParameters.Add("grassRadius", &mSettings.grass.radius, "Metres of grass around the camera", 1.0f, 49.0f);
+                        "With raster: grass around the camera on the materials that grow it");
+        mParameters.Add("grassPlants", &mSettings.grass.plants,
+                        "With grass: the seed heads, flowers, herbs and shrubs the scene grows in it");
+        mParameters.Add("plantSway", &mSettings.grass.sway,
+                        "With raster: the scene's clustered plants that can sway in the wind do (renderer::PlantSway)");
+        mParameters.Add("grassDensity", &mSettings.grass.density, "Grass blades per square metre (0: the scene's)",
+                        0.0f, 2040.0f);
+        mParameters.Add("grassHeight", &mSettings.grass.height,
+                        "Metres: the mean grass blade's height (0: the scene's)", 0.0f, 2.0f);
+        mParameters.Add("grassWidth", &mSettings.grass.width, "Metres: the mean grass blade's width (0: the scene's)",
+                        0.0f, 0.05f);
+        mParameters.Add("grassRadius", &mSettings.grass.radius,
+                        "Metres of grass blades around the camera; beyond, the ground is shaded as the sward", 1.0f,
+                        800.0f);
         mParameters.Add("grassFullDistance", &mSettings.grass.fullDistance,
-                        "Metres: all grass blades within, beyond fewer and wider ones", 0.5f, 49.0f);
+                        "Metres: all grass blades within, beyond fewer and wider ones", 0.5f, 50.0f);
         mParameters.Add("grassTranslucency", &mSettings.grass.translucency,
                         "The share of the sun's light through a grass blade", 0.0f, 1.0f);
         mParameters.Add("grassStiffness", &mSettings.grass.stiffness,
                         "Metres of a grass blade's tip per metre of blade per m/s of wind", 0.0f, 0.5f);
+        mParameters.Add(
+            "grassRasterLight", &mSettings.grass.rasterLight,
+            "With hybrid: light the grass by the sun's shadow maps and the world radiance cache, without rays "
+            "of its own or noise; off: by the frame's rays");
         mParameters.Add("rasterOcclusion", &mSettings.raster.occlusionCulling,
                         "With raster: skip the clusters behind the depth of those drawn first (same image)");
         mParameters.Add("rasterMeshlets", &mSettings.raster.meshlets,

@@ -1897,15 +1897,13 @@ TEST(Ocean_RasterDrawsTheCutOnNull)
         {
             const renderer::FrameResult r = h.Frame();
             EXPECT(r.validationErrors.empty());
-            EXPECT(SeaHasPass(r.graphText, "PathTracer.Visibility"));
-            EXPECT(SeaPassBlock(r.graphText, "PathTracer.RasterCull").find("ocean.Ocean.DrawList") !=
-                   std::string::npos);
+            EXPECT(SeaHasPass(r.graphText, "Raster.Visibility"));
+            EXPECT(SeaPassBlock(r.graphText, "Raster.Cull").find("ocean.Ocean.DrawList") != std::string::npos);
             // Its cull's dispatch over the entries its cut holds (kRasterCullSea).
-            EXPECT(SeaPassBlock(r.graphText, "PathTracer.RasterCullArgs").find("ocean.Ocean.DrawCount") !=
-                   std::string::npos);
+            EXPECT(SeaPassBlock(r.graphText, "Raster.CullArgs").find("ocean.Ocean.DrawCount") != std::string::npos);
             // Its clusters split in halves (81 vertices): two thread groups each.
-            EXPECT(ContainsLine(r.commands, "SetPipeline pipeline 'PathTracer.VisibilityHalves'"));
-            EXPECT(ContainsLine(r.commands, "SetPipeline pipeline 'PathTracer.VisibilityClusters'"));
+            EXPECT(ContainsLine(r.commands, "SetPipeline pipeline 'Raster.VisibilityHalves'"));
+            EXPECT(ContainsLine(r.commands, "SetPipeline pipeline 'Raster.VisibilityClusters'"));
         }
     }
 }

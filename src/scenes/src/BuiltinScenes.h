@@ -45,6 +45,8 @@ SceneDesc MakeWoodsVista();
 SceneDesc MakeWoodsGallery();
 SceneDesc MakeWoodsLods();
 SceneDesc MakeWoodsLodsFull();
+// The open grassland (GrasslandScene.cpp, docs/architecture.md §8.31).
+SceneDesc MakeGrassland();
 // The fog's (FogScenes.cpp, docs/architecture.md §8.38).
 SceneDesc MakeForestFog();
 SceneDesc MakeFogFluid();

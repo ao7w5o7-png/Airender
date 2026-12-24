@@ -57,7 +57,6 @@ struct [raypayload] Payload
 #define AIR_PT_SUN_VISIBILITY 1 // ours reads the shadow maps of a rasterized first surface
 #include "SceneAccess.hlsli"
 #include "SkinnedMotion.hlsli"
-#include "GrassBlade.hlsli"
 
 // The rasterized first surface (kFlagRaster), set by TracePixel: the camera ray's hit comes from the
 // visibility buffer, and the sun lights that surface through its shadow maps.
@@ -302,6 +301,10 @@ float3 ClusterDebugValue(uint view, PathSample s)
         return float3(0.0f, 0.0f, 0.0f);
     }
     float light = 0.4f + 0.6f * saturate(0.5f + 0.5f * dot(s.normal, float3(0.37f, 0.84f, 0.4f)));
+    if (IsGrassHit(s.instance))
+    {
+        return float3(0.2f, 0.5f, 0.15f) * light; // no cluster's
+    }
     InstanceData instance = LoadInstance(s.instance);
     float3 color = float3(0.5f, 0.5f, 0.5f);
     if (view == kDebugTriangles)
@@ -354,6 +357,10 @@ float3 OceanDebugValue(uint view, PathSample s)
         return float3(0.0f, 0.0f, 0.0f);
     }
     float light = 0.4f + 0.6f * saturate(0.5f + 0.5f * dot(s.normal, float3(0.37f, 0.84f, 0.4f)));
+    if (IsGrassHit(s.instance))
+    {
+        return float3(0.5f, 0.5f, 0.5f) * light;
+    }
     InstanceData instance = LoadInstance(s.instance);
     if ((instance.flags & kInstanceOcean) == 0u)
     {
@@ -472,7 +479,7 @@ bool IsWaterPixel(FrameData f, float3 direction)
         return true;
     }
     HitInfo hit = TraceClosest(f.camera.position.xyz, direction, 0u);
-    if (!hit.hit)
+    if (!hit.hit || IsGrassHit(hit.instance))
     {
         return false;
     }
@@ -839,7 +846,7 @@ void TracePixel(uint2 pixel)
         h.distance = first.hitDistance;
         h.redGreen = f32tof16(first.material.baseColor.x) | (f32tof16(first.material.baseColor.y) << 16);
         h.blueRoughness = f32tof16(first.material.baseColor.z) | (f32tof16(first.material.roughness) << 16);
-        h.metallic = f32tof16(first.material.metallic);
+        h.metallic = f32tof16(first.material.metallic) | (f32tof16(first.material.specularCut) << 16);
         h.flags = 0u;
         primaryHits[pixel.y * f.width + pixel.x] = h;
     }
@@ -898,7 +905,7 @@ void TracePixel(uint2 pixel)
         float guideAlpha = 1.0f;
         float sea = 0.0f;
 #if AIR_PT_WATER
-        guideAlpha = first.mirrored ? kWaterMirrorGuide : 1.0f; // no denoiser's
+        guideAlpha = first.mirrored ? kNoiselessGuide : 1.0f; // no denoiser's
 #endif
         specularAlbedo[pixel] = float4(lobeView ? float3(1.0f, 1.0f, 1.0f) : first.specularAlbedo, 1.0f);
         normalRoughness[pixel] = float4(first.normal, first.material.roughness);
@@ -911,16 +918,22 @@ void TracePixel(uint2 pixel)
         float z = first.hit ? first.hitDistance * dot(direction, f.camera.forward.xyz) : 65504.0f;
         viewDepth[pixel] = first.hit ? z : CloudGuideDepth(f, pixel, direction, z);
         bool moving = false;
+        bool thin = first.hit && gRasterPrimary && (gGrass.plant || gGrass.ground); // blades finer than pixels
         // Motion: the camera's, and a moving instance's own (a leaf in the wind: where its point was in the frame
         // before, InstanceData::previousToWorld). Misses reproject their direction.
         float3 previousPosition = first.position;
         if (first.hit && IsGrassHit(first.instance))
         {
-            previousPosition = GrassPreviousPosition(first.instance, first.primitive, first.barycentrics);
+            previousPosition = first.position + gGrass.moved;
         }
         else if (first.hit)
         {
             InstanceData moved = LoadInstance(first.instance);
+            if ((moved.flags & kInstanceSways) != 0u)
+            {
+                previousPosition = first.position + gPlantBefore; // (first.position: where it rests, RasterHit)
+                thin = true;
+            }
             if ((moved.flags & kInstanceMoving) != 0u)
             {
                 moving = true;
@@ -957,7 +970,7 @@ void TracePixel(uint2 pixel)
         }
         float priorZ = dot(previousPosition - f.previousCamera.position.xyz, f.previousCamera.forward.xyz);
         StoreMotion(g.motionVectors, pixel, f.motionDepth, previousPixel - firstPixel, first.hit ? priorZ - z : 0.0f,
-                    moving, sea);
+                    moving, sea, thin);
         diffuseAlbedo[pixel] = float4(lobeView ? float3(1.0f, 1.0f, 1.0f) : first.diffuseAlbedo, guideAlpha);
     }
 }

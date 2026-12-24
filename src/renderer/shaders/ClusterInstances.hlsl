@@ -36,7 +36,9 @@ void Main(uint3 id : SV_DispatchThreadID)
     descs.Store4(at + 32u, asuint(instance.objectToWorld2));
     // InstanceID (24 bits) | mask << 24, hit group offset (24 bits) | flags << 24 (cull disable, force opaque but for
     // an instance with cutouts: its CLAS say which clusters are opaque).
-    uint mask = (instance.flags & kClusterInstanceFoliage) != 0u ? kInstanceMaskFoliage : kInstanceMaskStatic;
+    uint mask = (instance.flags & kClusterInstanceFoliage) != 0u ? kInstanceMaskFoliage
+                : (instance.flags & kClusterInstanceSways) != 0u ? kInstanceMaskSways
+                                                                   : kInstanceMaskStatic;
     if ((instance.flags & kClusterInstanceHidden) != 0u) // an empty or dropped slot of streamed instances: inactive
     {
         mask = 0u;

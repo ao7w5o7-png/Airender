@@ -69,19 +69,23 @@ namespace slots
 {
 // Textures (all at the render resolution).
 // RGBA16F, rgb. Alpha is normally 1. A resolved sea tags its surface with -1 minus foam coverage,
-// its refracted bed with 0.5 and the separate mirror layer with -3. Water shown as a mirror image has -2.75: its light
-// is in the colour alone, and a denoiser leaves it as it is (pathtracer.waterMirror).
+// its refracted bed with 0.5 and the separate mirror layer with -3. Water shown as a mirror image and
+// the raster grass under its own light have -2.75: their light is in the colour alone, and a denoiser leaves it as it
+// is (pathtracer.waterMirror, pathtracer.grassRasterLight).
 inline constexpr std::string_view kDiffuseAlbedo = "guide.diffuseAlbedo";
 inline constexpr std::string_view kSpecularAlbedo = "guide.specularAlbedo";   // RGBA16F, rgb
 inline constexpr std::string_view kNormalRoughness = "guide.normalRoughness"; // RGBA16F, world normal, a = roughness
 inline constexpr std::string_view kViewDepth = "guide.viewDepth";             // R32F, metres along the view axis
 inline constexpr std::string_view kMotionVectors = "guide.motionVectors";     // xy: previous - current, pixels
-// 1: RGBA16F with z = previous - current view depth in metres and w = 1 on moving instances.
+// 1: RGBA16F with z = previous - current view depth in metres and w = 1 on moving instances, 2 on geometry finer than
+// the pixels (raster grass and the ground under it, leaves that sway), whose depth changes with every jitter.
 // In [-1,0), w is the negated grazing mirror weight. Other surfaces have w = 0 except as below.
 // 0 or absent: RG16F, including the Ray Reconstruction input and auxiliary cameras.
 inline constexpr std::string_view kMotionDepth = "guide.motionDepth";
 // 1 with kMotionDepth when w also distinguishes rough sea (-2) and a bed seen through it (-3).
 inline constexpr std::string_view kSeaMotion = "guide.seaMotion";
+// 1 with kMotionDepth in frames that may hold such geometry (w = 2): the others need not look for it.
+inline constexpr std::string_view kThinMotion = "guide.thinMotion";
 // RGBA16F, like sceneColor: the frame before transparent media (real-time volumes) were laid over it.
 // Consumed by a denoiser of the whole frame, which also wants the guides to describe those media where
 // they hide the surfaces.

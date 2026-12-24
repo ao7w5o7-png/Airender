@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <iterator>
 
 namespace air::renderer
 {
@@ -133,6 +134,159 @@ float CellEdge(float u, float v, int columns, int rows, float shift, int& cell)
     const float fy = (v * float(rows) - row) / float(rows);
     return std::min(std::min(fx, 1.0f / float(columns) - fx), std::min(fy, 1.0f / float(rows) - fy));
 }
+
+// A patch of ground made by what chance lays on it, the higher over the lower. Heights and sizes in metres.
+class LaidGround
+{
+public:
+    // `metres` across, repeating. `bare(u, v, height)`: the ground's own colour, and its height.
+    template <typename Bare>
+    LaidGround(u32 size, float metres, const Bare& bare)
+        : mSize(int(size)), mMetres(metres), mHeight(size_t(size) * size), mColor(mHeight.size()), mKind(mHeight.size())
+    {
+        for (int y = 0; y < mSize; ++y)
+        {
+            for (int x = 0; x < mSize; ++x)
+            {
+                const size_t i = Index(x, y);
+                mColor[i] = bare((float(x) + 0.5f) / float(size), (float(y) + 0.5f) / float(size), mHeight[i]);
+            }
+        }
+    }
+
+    // Lumps `smallest` to `largest` across, the number of those above a size falling as its power `falloff`.
+    struct Lumps
+    {
+        int count = 0;
+        float smallest = 0.01f;
+        float largest = 0.1f;
+        float falloff = 1.0f;
+        float thinnest = 0.62f; // their width, of their length
+        float broadest = 0.95f;
+        float low = -0.006f; // their middles lie between these heights, less a tenth of their half length
+        float high = 0.004f;
+        float rise = 0.62f; // of their half width: how far they stand up
+        u8 kind = 1;
+        u32 seed = 0;
+    };
+
+    // `tone(random)`: a lump's colour, from random(7) on (each its own draw, 0 - 1).
+    template <typename Tone> void Lay(const Lumps& lumps, const Tone& tone)
+    {
+        const float texel = mMetres / float(mSize);
+        for (int k = 0; k < lumps.count; ++k)
+        {
+            const auto random = [&](int which) { return Hash(k, which, lumps.seed); };
+            const float share = (float(k) + 0.5f) / float(lumps.count);
+            const float ratio = std::pow(lumps.smallest / lumps.largest, lumps.falloff);
+            const float a = 0.5f * lumps.smallest * std::pow(1.0f - share * (1.0f - ratio), -1.0f / lumps.falloff);
+            const float b = a * (lumps.thinnest + (lumps.broadest - lumps.thinnest) * random(0));
+            const float turn = 3.14159265f * random(1);
+            const float c = std::cos(turn);
+            const float s = std::sin(turn);
+            const float cx = mMetres * random(2);
+            const float cy = mMetres * random(3);
+            const float base = lumps.low + (lumps.high - lumps.low) * random(4) - 0.1f * a;
+            const float corners = 2.0f + 0.9f * random(5); // 2: an ellipse, more: squarer
+            const float3 color = tone(random);
+            const int reach = int(std::ceil(a / texel)) + 1;
+            const int middleX = int(cx / texel);
+            const int middleY = int(cy / texel);
+            for (int y = middleY - reach; y <= middleY + reach; ++y)
+            {
+                for (int x = middleX - reach; x <= middleX + reach; ++x)
+                {
+                    const float dx = (float(x) + 0.5f) * texel - cx;
+                    const float dy = (float(y) + 0.5f) * texel - cy;
+                    const float d = std::pow(std::pow(std::abs(dx * c + dy * s) / a, corners) +
+                                                 std::pow(std::abs(dy * c - dx * s) / b, corners),
+                                             1.0f / corners);
+                    const float h = base + lumps.rise * b * std::sqrt(std::max(1.0f - std::pow(d, 2.4f), 0.0f));
+                    const size_t i = Index(x, y);
+                    if (d < 1.0f && h > mHeight[i])
+                    {
+                        mHeight[i] = h;
+                        mColor[i] = color;
+                        mKind[i] = lumps.kind;
+                    }
+                }
+            }
+        }
+    }
+
+    // When all of it lies: takes the mean height round about each place, `radius` either way.
+    void Settle(float radius)
+    {
+        const int reach = std::max(int(std::lround(radius * float(mSize) / mMetres)), 1);
+        std::vector<float> rows(mHeight.size());
+        mMean.resize(mHeight.size());
+        const auto blur = [&](const std::vector<float>& from, std::vector<float>& to, int dx, int dy)
+        {
+            for (int y = 0; y < mSize; ++y)
+            {
+                for (int x = 0; x < mSize; ++x)
+                {
+                    float sum = 0.0f;
+                    for (int k = -reach; k <= reach; ++k)
+                    {
+                        sum += from[Index(x + k * dx, y + k * dy)];
+                    }
+                    to[Index(x, y)] = sum / float(2 * reach + 1);
+                }
+            }
+        };
+        blur(mHeight, rows, 1, 0);
+        blur(rows, mMean, 0, 1);
+    }
+
+    // Its height and colour there, the darker the deeper it lies between its neighbours: none of the light `deep`
+    // below.
+    Texel At(float u, float v, float deep) const
+    {
+        const size_t i = Index(int(u * float(mSize)), int(v * float(mSize)));
+        Texel t;
+        t.height = mHeight[i] / mMetres;
+        t.color = mColor[i] * std::clamp(1.0f + (mHeight[i] - mMean[i]) / deep, 0.35f, 1.1f);
+        return t;
+    }
+
+    // Of the lump that lies on top there; 0: the bare ground.
+    u8 Kind(float u, float v) const { return mKind[Index(int(u * float(mSize)), int(v * float(mSize)))]; }
+
+private:
+    size_t Index(int x, int y) const
+    {
+        const auto wrap = [&](int i) { return size_t(i < 0 ? i + mSize : i >= mSize ? i - mSize : i); };
+        return wrap(y) * size_t(mSize) + wrap(x);
+    }
+
+    int mSize;
+    float mMetres;
+    std::vector<float> mHeight;
+    std::vector<float3> mColor;
+    std::vector<u8> mKind;
+    std::vector<float> mMean;
+};
+
+// A stream's pebble: grey, brown, sandy, dark or white.
+constexpr auto PebbleTone = [](const auto& random)
+{
+    struct Kind
+    {
+        float share; // up to and with this one
+        float3 color;
+    };
+    constexpr Kind kKinds[] = {{0.24f, {0.32f, 0.31f, 0.29f}},   {0.44f, {0.36f, 0.33f, 0.28f}},
+                               {0.64f, {0.27f, 0.215f, 0.155f}}, {0.72f, {0.40f, 0.32f, 0.20f}},
+                               {0.84f, {0.14f, 0.145f, 0.15f}},  {0.87f, {0.44f, 0.42f, 0.38f}},
+                               {0.97f, {0.30f, 0.25f, 0.21f}},   {1.0f, {0.24f, 0.25f, 0.24f}}};
+    const Kind* own = kKinds;
+    while (own->share < random(6) && own + 1 != std::end(kKinds))
+    {
+        ++own;
+    }
+    return own->color * (0.6f + 0.5f * random(7)) * float3(0.95f + 0.1f * random(8), 1.0f, 0.93f + 0.12f * random(9));
+};
 
 } // namespace
 
@@ -298,6 +452,111 @@ MaterialTextures MakeRockTextures(u32 size)
                      t.color = t.color + (float3(0.16f, 0.2f, 0.09f) - t.color) * (0.7f * algae);
                      t.color *= 0.6f + 0.4f * SmoothStep(0.0f, 0.05f, crack);
                      t.roughness = 0.7f + 0.25f * Fbm(u, v, 16, 3, 239u) - 0.15f * algae;
+                     return t;
+                 });
+}
+
+MaterialTextures MakeGravelTextures(u32 size)
+{
+    // Two metres of a stream's bed: pebbles of 1 to 10 cm, the small ones far more often, where chance lays them in
+    // grit; what lies deep between them is dark.
+    constexpr float3 kGrit(0.23f, 0.185f, 0.13f);
+    LaidGround ground(size, 2.0f,
+                      [&](float u, float v, float& height)
+                      {
+                          height = -0.004f + 0.006f * (Fbm(u, v, 8, 3, 601u) - 0.5f) +
+                                   0.0025f * (Fbm(u, v, 256, 2, 607u) - 0.5f);
+                          return kGrit * (0.55f + 0.9f * Fbm(u, v, 64, 3, 613u));
+                      });
+    ground.Lay({.count = 9000, .smallest = 0.011f, .largest = 0.1f, .falloff = 1.15f, .seed = 617u}, PebbleTone);
+    ground.Settle(0.009f);
+    return Build("Gravel", size,
+                 [&](float u, float v)
+                 {
+                     Texel t = ground.At(u, v, 0.01f);
+                     t.roughness = 0.85f;
+                     if (ground.Kind(u, v) != 0)
+                     {
+                         const float vein = std::clamp((Fbm(u, v, 24, 4, 619u) - 0.55f) * 8.0f, 0.0f, 1.0f);
+                         t.color *= (0.8f + 0.4f * Fbm(u, v, 256, 2, 631u)) * (1.0f - 0.25f * vein);
+                         t.roughness = 0.6f + 0.15f * vein;
+                     }
+                     return t;
+                 });
+}
+
+MaterialTextures MakeSoilTextures(u32 size)
+{
+    // Two metres of damp earth: crumbs of it up to 5 cm across, small stones, brown leaves and last year's stalks.
+    constexpr float3 kEarth(0.088f, 0.062f, 0.04f);
+    LaidGround ground(size, 2.0f,
+                      [&](float u, float v, float& height)
+                      {
+                          height = -0.004f + 0.03f * (Fbm(u, v, 5, 5, 641u) - 0.5f) +
+                                   0.004f * (Fbm(u, v, 200, 2, 643u) - 0.5f);
+                          return kEarth * (0.45f + 0.9f * Fbm(u, v, 48, 4, 647u));
+                      });
+    ground.Lay({.count = 9000, .smallest = 0.006f, .largest = 0.05f, .falloff = 1.3f, .rise = 0.45f, .seed = 653u},
+               [&](const auto& random) {
+                   return kEarth * (0.6f + 0.95f * random(7)) *
+                          float3(0.95f + 0.12f * random(8), 1.0f, 0.9f + 0.15f * random(9));
+               });
+    ground.Lay({.count = 420, .smallest = 0.008f, .largest = 0.045f, .falloff = 1.3f, .kind = 2, .seed = 659u},
+               [](const auto& random) { return PebbleTone(random) * 0.6f; });
+    ground.Lay({.count = 90,
+                .smallest = 0.02f,
+                .largest = 0.055f,
+                .falloff = 0.5f,
+                .thinnest = 0.4f,
+                .broadest = 0.65f,
+                .low = 0.004f,
+                .high = 0.012f,
+                .rise = 0.12f,
+                .seed = 661u},
+               [](const auto& random) { return float3(0.11f, 0.068f, 0.036f) * (0.4f + 1.1f * random(7)); });
+    ground.Lay({.count = 1100,
+                .smallest = 0.012f,
+                .largest = 0.1f,
+                .falloff = 0.6f,
+                .thinnest = 0.025f,
+                .broadest = 0.06f,
+                .low = 0.002f,
+                .high = 0.012f,
+                .rise = 0.8f,
+                .seed = 673u},
+               [](const auto& random) { return float3(0.27f, 0.2f, 0.1f) * (0.3f + 0.9f * random(7)); });
+    ground.Settle(0.012f);
+    return Build("Soil", size,
+                 [&](float u, float v)
+                 {
+                     Texel t = ground.At(u, v, 0.014f);
+                     t.color *= 0.8f + 0.4f * Fbm(u, v, 256, 2, 677u);
+                     t.roughness = ground.Kind(u, v) == 2 ? 0.7f : 0.88f;
+                     return t;
+                 });
+}
+
+MaterialTextures MakeStoneTextures(u32 size)
+{
+    return Build("Stone", size,
+                 [](float u, float v)
+                 {
+                     // Grey to brown and dark to light over a quarter of the texture, mottled and speckled within,
+                     // here and there a vein.
+                     const float tone = SmoothStep(0.34f, 0.66f, Fbm(u, v, 3, 3, 241u));
+                     const float brown = SmoothStep(0.42f, 0.58f, Fbm(u, v, 2, 3, 251u));
+                     const float mottle = SmoothStep(0.3f, 0.7f, Fbm(u, v, 14, 4, 253u));
+                     const float grain = Fbm(u, v, 128, 2, 257u);
+                     const float line = std::abs(Fbm(u, v, 3, 4, 263u) - 0.5f);
+                     const float vein =
+                         SmoothStep(0.52f, 0.62f, Fbm(u, v, 2, 2, 269u)) * (1.0f - SmoothStep(0.0f, 0.012f, line));
+                     Texel t;
+                     t.height = 0.008f * Fbm(u, v, 4, 6, 271u) + 0.0006f * grain;
+                     const float3 grey(0.235f, 0.23f, 0.215f);
+                     t.color = grey + (float3(0.24f, 0.185f, 0.13f) - grey) * brown;
+                     t.color *= (0.45f + 0.95f * tone) * (0.72f + 0.5f * mottle) * (0.6f + 0.8f * grain);
+                     t.color = t.color + (float3(0.4f, 0.39f, 0.36f) - t.color) * (0.4f * vein);
+                     t.roughness = 0.6f + 0.25f * mottle;
                      return t;
                  });
 }

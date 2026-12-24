@@ -88,7 +88,7 @@ void Main(uint2 pixel : SV_DispatchThreadID, uint index : SV_GroupIndex)
         return;
     }
     RWTexture2D<float4> output = ResourceDescriptorHeap[g.output0];
-    PrimaryHit h = LoadPrimaryHit(g.primaryHits, pixel.y * f.width + pixel.x);
+    PrimaryHit h = LoadLitHit(g.primaryHits, pixel.y * f.width + pixel.x);
     if ((h.flags & kPrimaryHitWater) != 0u)
     {
         output[pixel] = float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -117,7 +117,7 @@ void Main(uint2 pixel : SV_DispatchThreadID, uint index : SV_GroupIndex)
                 // The light arriving at the surface but its direct light (irradiance / pi), as the cache keeps it.
                 float distance = length(r.position - f.camera.position.xyz);
                 CacheCell cell = CacheLookup(q, r.position, r.ng, distance, Rand3(seed));
-                result = float4(cell.beyond.xyz * f.exposure, 0.0f);
+                result = float4(CacheBeyondEmitters(cell) * f.exposure, 0.0f); // (its light sample is whole)
                 source = kSourceCache;
             }
             else
@@ -200,7 +200,7 @@ void Main(uint2 pixel : SV_DispatchThreadID, uint index : SV_GroupIndex)
                         float3 factor = weight * ((1.0f - screen) * s.continueWeight);
                         IndirectPackFactors(c, float3(0.0f, 0.0f, 0.0f), factor,
                                             float3(0.2126f, 0.7152f, 0.0722f) * specularAlbedo * factor,
-                                            s.continueBeyond ? kContinueBeyond : 0u);
+                                            s.continueFlags);
                         pending = c;
                         traces = true;
                     }

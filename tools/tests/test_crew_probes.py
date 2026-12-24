@@ -118,7 +118,7 @@ class Reading(unittest.TestCase):
         self.assertEqual(probes.select(self.REPORT, "frames.*.gpu.frameMs"), [30.0, 10.0, 11.0])
         self.assertEqual(probes.select(self.REPORT, "frames.*.gpu.scopes[name=Trace].ms"), [8.0, 9.0, 7.0])
         self.assertEqual(probes.select(self.REPORT, "frames.*.gpu.scopes[name=Tonemap].ms"), [0.1])
-        dotted = {"scopes": [{"name": "PathTracer.Trace", "ms": 8.2}, {"name": "PathTracer.Visibility", "ms": 1.0}]}
+        dotted = {"scopes": [{"name": "PathTracer.Trace", "ms": 8.2}, {"name": "Raster.Visibility", "ms": 1.0}]}
         self.assertEqual(probes.select(dotted, "scopes[name=PathTracer.Trace].ms"), [8.2])
         self.assertEqual(probes.select(self.REPORT, "frames.*.memory.pools.*.usedBytes"), [10, 30, 12])
         self.assertEqual(probes.select(self.REPORT, "frames.*.absent.value"), [])

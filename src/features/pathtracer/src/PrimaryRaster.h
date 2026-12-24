@@ -6,18 +6,18 @@
 // disc casts, PCSS). Shading stays the path tracer's: the trace kernel continues from the rasterized hit
 // (kFlagRaster, PathTracerKernel.hlsli), so a frame differs from a traced one only by its sun shadows.
 // Each frame, before PathTracer.Trace:
-//   PathTracer.RasterCull      Compute: the camera's cut of the clusters (slots::kClusterDrawList, the same as
+//   Raster.Cull      Compute: the camera's cut of the clusters (slots::kClusterDrawList, the same as
 //                              the TLAS's) into its view, those behind last frame's depth pyramid deferred; the
 //                              shadow cut (kClusterShadowDrawList) into the cascades it touches
-//   PathTracer.RasterArgs      Compute: the views' mesh dispatches
-//   PathTracer.Visibility      Raster: the mesh instances (meshlets culled as the clusters, RasterMeshlets.h; without
+//   Raster.Args      Compute: the views' mesh dispatches
+//   Raster.Visibility      Raster: the mesh instances (meshlets culled as the clusters, RasterMeshlets.h; without
 //                              mesh shaders by vertex pulling, culled on the CPU) and the clusters (mesh shaders)
 //                              into ids (RG32_UINT) and depth, with the rays' jitter
-//   PathTracer.RasterHzb       Compute, a pass per mip: the depth's pyramid (rasterOcclusion; so are the next 3)
-//   PathTracer.RasterCullLate  Compute: the deferred clusters it does not hide into the late list
-//   PathTracer.RasterArgsLate  Compute: its mesh dispatch
-//   PathTracer.VisibilityLate  Raster: those clusters, into the same targets
-//   PathTracer.SunShadows      Raster: the instances and clusters, depth only, into one layer per cascade (only
+//   Raster.Hzb       Compute, a pass per mip: the depth's pyramid (rasterOcclusion; so are the next 3)
+//   Raster.CullLate  Compute: the deferred clusters it does not hide into the late list
+//   Raster.ArgsLate  Compute: its mesh dispatch
+//   Raster.VisibilityLate  Raster: those clusters, into the same targets
+//   ShadowCascades.Render      Raster: the instances and clusters, depth only, into one layer per cascade (only
 //                              when the maps change)
 // or, with RasterSettings::virtualShadows, the virtual shadow maps' passes instead (VirtualShadowMaps.h).
 
@@ -67,13 +67,31 @@ public:
         // the visibility buffer afterwards (the grass, Grass.h).
         rdg::TextureRef depth;
         hlsl::float4 clip[4] = {};
+        float nearPlane = 0.0f; // metres: a depth is this over its view depth
+        // The depth pyramid of what the early pass drew (with occlusion culling; else invalid): mip m's texels the
+        // farthest depth of 2^(m + 1) x 2^(m + 1) pixels.
+        rdg::TextureRef hzb;
+        u32 hzbSrv = 0;
+        u32 hzbMips = 0;
+        bool clusterCutouts = false; // some of the clusters and the terrain drawn are of cutout materials
+    };
+    // What the scene's clustered plants sway by this frame (PlantSway.hlsli; Grass::BeginFrame makes it): the
+    // GrassFrame in a buffer and the maps it names.
+    struct Sway
+    {
+        u32 frame = air::gpu::kInvalidIndex; // kInvalidIndex: they rest
+        u32 offset = 0;
+        rdg::TextureRef windMap;
+        rdg::TextureRef trampleMap;
+        bool IsValid() const { return frame != air::gpu::kInvalidIndex; }
     };
     // This frame's passes for the trace's camera (with its jitter, in pixels from the centre, and its size)
-    // under the frame's sky (no sun: no shadow maps); fills `raster` (FrameData::raster).
+    // under the frame's sky (no sun: no shadow maps); fills `raster` (FrameData::raster). `depthRead`: a pass after
+    // these reads the depth as a texture (the grass's surfaces).
     Output AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& scene, const renderer::Blackboard& blackboard,
                      const gpu::CameraData& camera, hlsl::float2 jitter, u32 width, u32 height,
                      const air::gpu::SkyData& sky, const RasterSettings& settings, gpu::RasterData& raster,
-                     bool omitPanes);
+                     bool omitPanes, const Sway& sway, bool depthRead);
     // What PathTracer.Trace declares reading.
     static void DeclareReads(rdg::PassBuilder& builder, const Output& output);
 

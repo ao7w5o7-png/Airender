@@ -296,7 +296,9 @@ TracedIndirect::Output TracedIndirect::AddPasses(rdg::RenderGraph& graph, const 
         mMoving = false;
         mStillFrames = 0;
     }
-    const bool reuse = reuseWanted && (half || (autoRate ? !mMoving : settings.rate <= 1));
+    const bool canReuse =
+        reuseWanted && (half || autoRate || settings.rate <= 1); // but while a moving camera pauses it
+    const bool reuse = canReuse && (half || !mMoving);
     mReuseHistory = !reuse                                               ? 0u
                     : settings.reuseHistory != kIndirectReuseHistoryAuto ? std::min(settings.reuseHistory, 64u)
                     : frame.denoised                                     ? kIndirectReuseHistoryDenoised
@@ -348,19 +350,19 @@ TracedIndirect::Output TracedIndirect::AddPasses(rdg::RenderGraph& graph, const 
                     float(frame.origin.z - cellZ * step)};
     q.cellScale = std::max(settings.cellPixels, 0.1f) * 2.0f * std::tan(0.5f * frame.verticalFov) / float(height);
     q.rate = rate;
-    q.flags = (clear ? gpu::kIndirectReset : 0u) |
-              (settings.cache == kIndirectCacheDeep ? gpu::kIndirectCacheDeep : 0u) |
-              (settings.cache == kIndirectCacheOff ? gpu::kIndirectNoCache : 0u) |
-              (settings.roughFromCache ? gpu::kIndirectRoughCache : 0u) | (signals ? gpu::kIndirectSignals : 0u) |
-              (frame.accumulating || settings.screenRoughness <= 0.0f ? gpu::kIndirectNoScreen : 0u) |
-              (frame.resetViews || newViews ? gpu::kIndirectViewReset : 0u) |
-              (settings.twoState >= 1 ? gpu::kIndirectTwoState : 0u) |
-              (settings.twoState == 1 ? gpu::kIndirectTwoStateShadows : 0u) |
-              (settings.coarseFallback ? gpu::kIndirectCoarseFallback : 0u) | (queued ? gpu::kIndirectDefer : 0u) |
-              (oneBounce ? gpu::kIndirectOneBounce : 0u) | (fresh ? gpu::kIndirectFresh : 0u) |
-              (frame.exportParts && !views ? gpu::kIndirectExport : 0u) |
-              (frame.emitterMis && !views ? gpu::kIndirectEmitterMis : 0u) |
-              (reuseHistory ? gpu::kIndirectReuseHistory : 0u) | (frame.accumulating ? gpu::kIndirectAccumulate : 0u);
+    q.flags =
+        (clear ? gpu::kIndirectReset : 0u) | (settings.cache == kIndirectCacheDeep ? gpu::kIndirectCacheDeep : 0u) |
+        (settings.cache == kIndirectCacheOff ? gpu::kIndirectNoCache : 0u) | (canReuse ? gpu::kIndirectNoLeaves : 0u) |
+        (settings.roughFromCache ? gpu::kIndirectRoughCache : 0u) | (signals ? gpu::kIndirectSignals : 0u) |
+        (frame.accumulating || settings.screenRoughness <= 0.0f ? gpu::kIndirectNoScreen : 0u) |
+        (frame.resetViews || newViews ? gpu::kIndirectViewReset : 0u) |
+        (settings.twoState >= 1 ? gpu::kIndirectTwoState : 0u) |
+        (settings.twoState == 1 ? gpu::kIndirectTwoStateShadows : 0u) |
+        (settings.coarseFallback ? gpu::kIndirectCoarseFallback : 0u) | (queued ? gpu::kIndirectDefer : 0u) |
+        (oneBounce ? gpu::kIndirectOneBounce : 0u) | (fresh ? gpu::kIndirectFresh : 0u) |
+        (frame.exportParts && !views ? gpu::kIndirectExport : 0u) |
+        (frame.emitterMis && !views ? gpu::kIndirectEmitterMis : 0u) |
+        (reuseHistory ? gpu::kIndirectReuseHistory : 0u) | (frame.accumulating ? gpu::kIndirectAccumulate : 0u);
     q.buckets = slots / gpu::kCacheBucketSlots;
     q.cacheFrame = mCacheFrame;
     q.training = std::clamp(settings.training, 0.0f, 1.0f);
@@ -411,41 +413,49 @@ TracedIndirect::Output TracedIndirect::AddPasses(rdg::RenderGraph& graph, const 
     mSumsAccess = kKeysRest;
     // The cells the frame trains (a count, then a slot each) and the update's dispatch, counted as they come.
     const u32 zero = 0;
-    const rdg::BufferRef list =
-        graph.UploadBuffer({.size = 4 + u64(slots) * 4,
-                            .usage = rhi::BufferUsage::UnorderedAccess | rhi::BufferUsage::ShaderResource,
-                            .debugName = "PathTracer.Indirect.CacheList"},
-                           &zero, sizeof(zero));
     const u32 noGroups[3] = {0, 1, 1};
-    const rdg::BufferRef args =
-        graph.UploadBuffer({.size = sizeof(noGroups),
-                            .usage = rhi::BufferUsage::UnorderedAccess | rhi::BufferUsage::Indirect,
-                            .debugName = "PathTracer.Indirect.CacheArgs"},
-                           noGroups, sizeof(noGroups));
+    struct Trained
+    {
+        rdg::BufferRef list;
+        rdg::BufferRef args;
+    };
+    auto startList = [&]
+    {
+        return Trained{
+            graph.UploadBuffer({.size = 4 + u64(slots) * 4,
+                                .usage = rhi::BufferUsage::UnorderedAccess | rhi::BufferUsage::ShaderResource,
+                                .debugName = "PathTracer.Indirect.CacheList"},
+                               &zero, sizeof(zero)),
+            graph.UploadBuffer({.size = sizeof(noGroups),
+                                .usage = rhi::BufferUsage::UnorderedAccess | rhi::BufferUsage::Indirect,
+                                .debugName = "PathTracer.Indirect.CacheArgs"},
+                               noGroups, sizeof(noGroups))};
+    };
+    Trained trained = startList();
 
     const CloudMarcher* clouds = frame.clouds;
     const rdg::PassFlags async =
         settings.asyncCompute ? rdg::PassFlags::Compute | rdg::PassFlags::AsyncCompute : rdg::PassFlags::Compute;
     // The cache's buffers as the passes that read and train it bind them.
-    auto declareCache = [=](rdg::PassBuilder& b)
+    auto declareCache = [=](rdg::PassBuilder& b, const Trained& into)
     {
         b.Read(cells, Access::SRVCompute);
         b.Write(keys, Access::UAVCompute);
         b.Write(sums, Access::UAVCompute);
-        b.Write(list, Access::UAVCompute);
-        b.Write(args, Access::UAVCompute);
+        b.Write(into.list, Access::UAVCompute);
+        b.Write(into.args, Access::UAVCompute);
         if (clouds)
         {
             clouds->DeclareReads(b);
         }
     };
-    auto bindCache = [=](rdg::PassContext& ctx, gpu::IndirectConstants& c)
+    auto bindCache = [=](rdg::PassContext& ctx, gpu::IndirectConstants& c, const Trained& into)
     {
         c.cacheKeys = ctx.UAV(keys);
         c.cacheCells = ctx.SRV(cells);
         c.cacheSums = ctx.UAV(sums);
-        c.cacheList = ctx.UAV(list);
-        c.cacheArgs = ctx.UAV(args);
+        c.cacheList = ctx.UAV(into.list);
+        c.cacheArgs = ctx.UAV(into.args);
     };
     auto texture = [&](u32 w, u32 h, const char* name)
     {
@@ -593,7 +603,7 @@ TracedIndirect::Output TracedIndirect::AddPasses(rdg::RenderGraph& graph, const 
             [&](rdg::PassBuilder& b)
             {
                 b.Read(hits, Access::SRVCompute);
-                declareCache(b);
+                declareCache(b, trained);
                 declareTraced(b);
                 if (queue.IsValid())
                 {
@@ -605,7 +615,7 @@ TracedIndirect::Output TracedIndirect::AddPasses(rdg::RenderGraph& graph, const 
             {
                 gpu::IndirectConstants c = base;
                 c.primaryHits = ctx.SRV(hits);
-                bindCache(ctx, c);
+                bindCache(ctx, c, trained);
                 bindTraced(ctx, c);
                 if (queue.IsValid())
                 {
@@ -626,14 +636,14 @@ TracedIndirect::Output TracedIndirect::AddPasses(rdg::RenderGraph& graph, const 
             {
                 b.Read(queue, Access::SRVCompute);
                 b.Read(queueArgs, Access::IndirectArgs);
-                declareCache(b);
+                declareCache(b, trained);
                 declareTraced(b);
             },
             [=](rdg::PassContext& ctx)
             {
                 gpu::IndirectConstants c = base;
                 c.input0 = ctx.SRV(queue);
-                bindCache(ctx, c);
+                bindCache(ctx, c, trained);
                 bindTraced(ctx, c);
                 ctx.cmd.SetPipeline(pipeline);
                 ctx.cmd.PushConstants(&c, sizeof(c));
@@ -774,6 +784,7 @@ TracedIndirect::Output TracedIndirect::AddPasses(rdg::RenderGraph& graph, const 
                 b.Read(depth, Access::SRVCompute);
                 b.Read(normals, Access::SRVCompute);
                 b.Read(diffuseAlbedo, Access::SRVCompute);
+                b.Read(hits, Access::SRVCompute);
                 b.Write(outDiffuse, Access::UAVCompute);
                 b.Write(outSpecular, Access::UAVCompute);
                 if (historyDiffuse.IsValid())
@@ -800,6 +811,7 @@ TracedIndirect::Output TracedIndirect::AddPasses(rdg::RenderGraph& graph, const 
                 c.viewDepth = ctx.SRV(depth);
                 c.normalRoughness = ctx.SRV(normals);
                 c.diffuseAlbedo = ctx.SRV(diffuseAlbedo);
+                c.primaryHits = ctx.SRV(hits);
                 c.tracedDiffuse = ctx.SRV(tracedDiffuse);
                 c.tracedSpecular = ctx.SRV(tracedSpecular);
                 c.diffuse = ctx.UAV(outDiffuse);
@@ -835,6 +847,7 @@ TracedIndirect::Output TracedIndirect::AddPasses(rdg::RenderGraph& graph, const 
                 b.Read(depth, Access::SRVCompute);
                 b.Read(normals, Access::SRVCompute);
                 b.Read(diffuseAlbedo, Access::SRVCompute);
+                b.Read(hits, Access::SRVCompute);
                 b.Write(keptDiffuse, Access::UAVCompute);
                 b.Write(keptSpecular, Access::UAVCompute);
                 b.Write(keptSurface, Access::UAVCompute);
@@ -846,6 +859,7 @@ TracedIndirect::Output TracedIndirect::AddPasses(rdg::RenderGraph& graph, const 
                 c.viewDepth = ctx.SRV(depth);
                 c.normalRoughness = ctx.SRV(normals);
                 c.diffuseAlbedo = ctx.SRV(diffuseAlbedo);
+                c.primaryHits = ctx.SRV(hits);
                 c.tracedDiffuse = ctx.SRV(tracedDiffuse);
                 c.tracedSpecular = ctx.SRV(tracedSpecular);
                 c.diffuse = ctx.UAV(keptDiffuse);
@@ -856,9 +870,90 @@ TracedIndirect::Output TracedIndirect::AddPasses(rdg::RenderGraph& graph, const 
             });
     }
 
-    if (frame.cacheUser)
+    // The cache takes what `from` lists: the own rays of the cells that are young, asked for or (with
+    // kIndirectOneBounce) trained, whose hits train onto `into`, then the update, both on the compute queue.
+    auto addCacheUpdate = [&](const char* traceName, const char* updateName, const Trained& from, const Trained& into)
     {
-        frame.cacheUser->AddPasses(graph, {base, keys, cells, sums, list, args});
+        if ((q.ownRays > 0 && (oneBounce || q.ownSamples > 0.0f)) || into.list.IsValid())
+        {
+            const rhi::PipelineHandle pipeline = mCacheTrace.Get(mDevice);
+            graph.AddPass(
+                traceName, async,
+                [&](rdg::PassBuilder& b)
+                {
+                    b.Read(from.list, Access::SRVCompute);
+                    b.Read(from.args, Access::IndirectArgs);
+                    b.Read(cells, Access::SRVCompute);
+                    b.Write(keys, Access::UAVCompute);
+                    b.Write(sums, Access::UAVCompute);
+                    if (into.list.IsValid())
+                    {
+                        b.Write(into.list, Access::UAVCompute);
+                        b.Write(into.args, Access::UAVCompute);
+                    }
+                    if (clouds)
+                    {
+                        clouds->DeclareReads(b);
+                    }
+                },
+                [=](rdg::PassContext& ctx)
+                {
+                    gpu::IndirectConstants c = base;
+                    c.input0 = ctx.SRV(from.list);
+                    c.cacheKeys = ctx.UAV(keys);
+                    c.cacheCells = ctx.SRV(cells);
+                    c.cacheSums = ctx.UAV(sums);
+                    c.cacheList = into.list.IsValid() ? ctx.UAV(into.list) : air::gpu::kInvalidIndex;
+                    c.cacheArgs = into.args.IsValid() ? ctx.UAV(into.args) : air::gpu::kInvalidIndex;
+                    ctx.cmd.SetPipeline(pipeline);
+                    ctx.cmd.PushConstants(&c, sizeof(c));
+                    ctx.cmd.DispatchIndirect(ctx.Get(from.args), 0);
+                });
+        }
+        const rhi::PipelineHandle pipeline = mCacheUpdate.Get(mDevice);
+        graph.AddPass(
+            updateName, async,
+            [&](rdg::PassBuilder& b)
+            {
+                b.Read(from.list, Access::SRVCompute);
+                b.Read(from.args, Access::IndirectArgs);
+                b.Write(keys, Access::UAVCompute);
+                b.Write(cells, Access::UAVCompute);
+                b.Write(sums, Access::UAVCompute);
+            },
+            [=](rdg::PassContext& ctx)
+            {
+                gpu::IndirectConstants c = base;
+                c.cacheList = ctx.SRV(from.list);
+                c.cacheKeys = ctx.UAV(keys);
+                c.cacheCells = ctx.UAV(cells);
+                c.cacheSums = ctx.UAV(sums);
+                ctx.cmd.SetPipeline(pipeline);
+                ctx.cmd.PushConstants(&c, sizeof(c));
+                ctx.cmd.DispatchIndirect(ctx.Get(from.args), 0);
+            });
+    };
+    // What the users ask for (the raster grass's light) the cells learn at once: a cell that knew nothing before this
+    // frame, all of them where the cache began again (another sun), would else show a stand-in for its light.
+    if (frame.asksCache && settings.cache != kIndirectCacheOff)
+    {
+        for (const IndirectCacheUser* user : frame.cacheUsers)
+        {
+            if (user != nullptr)
+            {
+                user->AddAsks(graph, {base, keys, cells, sums, trained.list, trained.args});
+            }
+        }
+        const Trained next = startList();
+        addCacheUpdate("PathTracer.Indirect.AskedTrace", "PathTracer.Indirect.AskedUpdate", trained, next);
+        trained = next;
+    }
+    for (const IndirectCacheUser* user : frame.cacheUsers)
+    {
+        if (user != nullptr)
+        {
+            user->AddPasses(graph, {base, keys, cells, sums, trained.list, trained.args});
+        }
     }
 
     // Reflections: the screen first, rays where it has no answer; rough surfaces take the GI's specular light.
@@ -876,7 +971,7 @@ TracedIndirect::Output TracedIndirect::AddPasses(rdg::RenderGraph& graph, const 
             [&](rdg::PassBuilder& b)
             {
                 b.Read(hits, Access::SRVCompute);
-                declareCache(b);
+                declareCache(b, trained);
                 for (rdg::TextureRef t :
                      {depth, normals, diffuseAlbedo, emission, surfaceLight, airLight, diffuse, giSpecular})
                 {
@@ -895,7 +990,7 @@ TracedIndirect::Output TracedIndirect::AddPasses(rdg::RenderGraph& graph, const 
             {
                 gpu::IndirectConstants c = base;
                 c.primaryHits = ctx.SRV(hits);
-                bindCache(ctx, c);
+                bindCache(ctx, c, trained);
                 c.viewDepth = ctx.SRV(depth);
                 c.normalRoughness = ctx.SRV(normals);
                 c.diffuseAlbedo = ctx.SRV(diffuseAlbedo);
@@ -922,7 +1017,7 @@ TracedIndirect::Output TracedIndirect::AddPasses(rdg::RenderGraph& graph, const 
             [&](rdg::PassBuilder& b)
             {
                 b.Read(hits, Access::SRVCompute);
-                declareCache(b);
+                declareCache(b, trained);
                 b.Write(image.light, Access::UAVCompute);
                 b.Write(image.lobes, Access::UAVCompute);
             },
@@ -930,7 +1025,7 @@ TracedIndirect::Output TracedIndirect::AddPasses(rdg::RenderGraph& graph, const 
             {
                 gpu::IndirectConstants c = base;
                 c.primaryHits = ctx.SRV(hits);
-                bindCache(ctx, c);
+                bindCache(ctx, c, trained);
                 c.output0 = ctx.UAV(image.light);
                 c.output1 = ctx.UAV(image.lobes);
                 ctx.cmd.SetPipeline(pipeline);
@@ -940,63 +1035,8 @@ TracedIndirect::Output TracedIndirect::AddPasses(rdg::RenderGraph& graph, const 
         frame.mirrorFilter->AddPasses(graph, image, frame.waterMirror, {});
     }
 
-    // The cells' own rays (without kIndirectOneBounce the young ones' alone), over the frame's list of trained cells,
-    // once every pass that trains has run.
-    if (q.ownRays > 0 && (oneBounce || q.ownSamples > 0.0f))
-    {
-        const rhi::PipelineHandle pipeline = mCacheTrace.Get(mDevice);
-        graph.AddPass(
-            "PathTracer.Indirect.CacheTrace", async,
-            [&](rdg::PassBuilder& b)
-            {
-                b.Read(list, Access::SRVCompute);
-                b.Read(args, Access::IndirectArgs);
-                b.Read(cells, Access::SRVCompute);
-                b.Write(keys, Access::UAVCompute);
-                b.Write(sums, Access::UAVCompute);
-                if (clouds)
-                {
-                    clouds->DeclareReads(b);
-                }
-            },
-            [=](rdg::PassContext& ctx)
-            {
-                gpu::IndirectConstants c = base;
-                c.cacheList = ctx.SRV(list);
-                c.cacheKeys = ctx.UAV(keys);
-                c.cacheCells = ctx.SRV(cells);
-                c.cacheSums = ctx.UAV(sums);
-                ctx.cmd.SetPipeline(pipeline);
-                ctx.cmd.PushConstants(&c, sizeof(c));
-                ctx.cmd.DispatchIndirect(ctx.Get(args), 0);
-            });
-    }
-
-    // The cache takes the frame's training: on the compute queue, while the frame goes on without it.
-    {
-        const rhi::PipelineHandle pipeline = mCacheUpdate.Get(mDevice);
-        graph.AddPass(
-            "PathTracer.Indirect.CacheUpdate", async,
-            [&](rdg::PassBuilder& b)
-            {
-                b.Read(list, Access::SRVCompute);
-                b.Read(args, Access::IndirectArgs);
-                b.Write(keys, Access::UAVCompute);
-                b.Write(cells, Access::UAVCompute);
-                b.Write(sums, Access::UAVCompute);
-            },
-            [=](rdg::PassContext& ctx)
-            {
-                gpu::IndirectConstants c = base;
-                c.cacheList = ctx.SRV(list);
-                c.cacheKeys = ctx.UAV(keys);
-                c.cacheCells = ctx.UAV(cells);
-                c.cacheSums = ctx.UAV(sums);
-                ctx.cmd.SetPipeline(pipeline);
-                ctx.cmd.PushConstants(&c, sizeof(c));
-                ctx.cmd.DispatchIndirect(ctx.Get(args), 0);
-            });
-    }
+    // What every pass since trained.
+    addCacheUpdate("PathTracer.Indirect.CacheTrace", "PathTracer.Indirect.CacheUpdate", trained, {});
 
     // Both lobes into the frame (or a debug view).
     rdg::TextureRef viewSums;

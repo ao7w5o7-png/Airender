@@ -23,12 +23,20 @@
 #include "air/renderer/shader/SceneShared.h"
 #include "HybridIndirectShared.h"
 #include "PathTracerShared.h"
+#include "ReSTIRShared.h"
 
 [[vk::push_constant]] ConstantBuffer<IndirectUpsampleConstants> g : register(b0);
 
 #include "Camera.hlsli"
 #include "IndirectMotion.hlsli"
 #include "IndirectPixels.hlsli"
+
+// Whether the traced light left the pixel out (raster grass, LoadLitHit): it neither gets nor gives any.
+bool CacheLit(FrameData f, uint2 pixel)
+{
+    StructuredBuffer<PrimaryHit> hits = ResourceDescriptorHeap[g.primaryHits];
+    return (hits[pixel.y * f.width + pixel.x].flags & kPrimaryHitCacheLit) != 0u;
+}
 
 [numthreads(8, 8, 1)]
 void Main(uint2 pixel : SV_DispatchThreadID)
@@ -64,7 +72,7 @@ void Main(uint2 pixel : SV_DispatchThreadID)
     uint2 to = keep ? own : pixel;
     float z = depth.Load(int3(pixel, 0));
     float4 nr = normalRoughness.Load(int3(pixel, 0));
-    if (!(z > 0.0f && z < kIndirectSkyDepth) || dot(nr.xyz, nr.xyz) <= 0.0f)
+    if (!(z > 0.0f && z < kIndirectSkyDepth) || dot(nr.xyz, nr.xyz) <= 0.0f || CacheLit(f, pixel))
     {
         if (interleaved && tracedHere)
         {
@@ -171,7 +179,7 @@ void Main(uint2 pixel : SV_DispatchThreadID)
             uint2 traced = TracedPixel(uint2(texel), q.rate, f.frameIndex, f.width, f.height);
             float zq = depth.Load(int3(traced, 0));
             float4 nrq = normalRoughness.Load(int3(traced, 0));
-            if (!(zq > 0.0f && zq < kIndirectSkyDepth) || dot(nrq.xyz, nrq.xyz) <= 0.0f)
+            if (!(zq > 0.0f && zq < kIndirectSkyDepth) || dot(nrq.xyz, nrq.xyz) <= 0.0f || CacheLit(f, traced))
             {
                 continue;
             }

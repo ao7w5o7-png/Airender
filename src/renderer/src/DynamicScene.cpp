@@ -37,9 +37,11 @@ constexpr hlsl::float3 kDetailMargin{24.0f, 6.0f, 24.0f};
 
 DynamicScene::DynamicScene(rhi::Device& device, const SceneDesc& desc, std::span<const u8> regularDescs,
                            std::span<const gpu::InstanceData> initial, rhi::BufferHandle instances,
-                           rhi::AccelStructHandle tlas, ClusterScene* clusters, u64* motionVersion, u32 tlasRefits)
-    : mDevice(device), mClusters(clusters), mMotionVersion(motionVersion), mInstances(instances), mTlas(tlas),
-      mRegularCount(u32(regularDescs.size() / rhi::kTlasInstanceBytes)), mTlasRefits(tlasRefits)
+                           rhi::AccelStructHandle tlas, ClusterScene* clusters, u64* motionVersion, u64* castersVersion,
+                           u32 tlasRefits)
+    : mDevice(device), mClusters(clusters), mMotionVersion(motionVersion), mCastersVersion(castersVersion),
+      mInstances(instances), mTlas(tlas), mRegularCount(u32(regularDescs.size() / rhi::kTlasInstanceBytes)),
+      mTlasRefits(tlasRefits)
 {
     if (desc.moverCount > 0)
     {
@@ -454,6 +456,10 @@ void DynamicScene::AddFramePasses(FrameContext& context, const std::filesystem::
     {
         mMovingUntil = frame + mDevice.GetFramesInFlight() + 1;
     }
+    if (!mThrows.empty() || ballsAwake)
+    {
+        mBallsMoveUntil = frame + mDevice.GetFramesInFlight() + 1;
+    }
     const bool moving = steps && frame <= mMovingUntil;
     const bool run = steps || (ready && mMovedLast);
     mStarted = mStarted || ready;
@@ -824,6 +830,10 @@ void DynamicScene::AddFramePasses(FrameContext& context, const std::filesystem::
     if (moving || mMoversDirty)
     {
         ++*mMotionVersion;
+    }
+    if (mMoversDirty || (steps && frame <= mBallsMoveUntil))
+    {
+        ++*mCastersVersion;
     }
     if (uploadMovers)
     {

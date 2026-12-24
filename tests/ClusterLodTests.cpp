@@ -316,7 +316,8 @@ TEST(Cluster_LevelOfDetailCoarsensToFitThePools)
     }
     EXPECT(scale == 1.0f);
 
-    // The pools: as set, or from the budget (45%, evenly, 2 - 6 GiB in all), or the old sizes without one.
+    // The pools: as set, or from the budget (45%, evenly, less of a small one, 1.5 - 6 GiB in all), or the old sizes
+    // without one.
     renderer::ClusterSettings set;
     set.geometryBytes = 100ull << 20;
     set.clasBytes = 200ull << 20;
@@ -325,7 +326,9 @@ TEST(Cluster_LevelOfDetailCoarsensToFitThePools)
     EXPECT(twelve.geometryBytes == twelve.clasBytes && twelve.geometryBytes > (2500ull << 20) &&
            twelve.geometryBytes < (2700ull << 20));
     EXPECT(renderer::ClusterPoolBytes({}, 64ull << 30).geometryBytes == (3ull << 30));
-    EXPECT(renderer::ClusterPoolBytes({}, 2ull << 30).clasBytes == (1ull << 30));
+    EXPECT(renderer::ClusterPoolBytes({}, 2ull << 30).clasBytes == (3ull << 28));
+    const renderer::ClusterPoolSizes six = renderer::ClusterPoolBytes({}, 6ull << 30);
+    EXPECT(six.geometryBytes > (1000ull << 20) && six.geometryBytes < (1100ull << 20)); // where 45% would be 1382 MiB
     EXPECT(renderer::ClusterPoolBytes({}, 0).geometryBytes == (1792ull << 20));
 }
 

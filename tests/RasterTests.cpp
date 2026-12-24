@@ -48,30 +48,30 @@ TEST(Raster_MeshesDrawWithTheSunsShadowMapsHeadless)
 
     renderer::FrameResult frame = h.Frame();
     EXPECT(frame.validationErrors.empty());
-    EXPECT(HasPass(frame.graphText, "PathTracer.Visibility"));
-    EXPECT(HasPass(frame.graphText, "PathTracer.SunShadows"));
-    EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.VisibilityInstances'"));
-    EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.SunShadowsInstances'"));
+    EXPECT(HasPass(frame.graphText, "Raster.Visibility"));
+    EXPECT(HasPass(frame.graphText, "ShadowCascades.Render"));
+    EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'Raster.VisibilityInstances'"));
+    EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'ShadowCascades.Instances'"));
     // Without clusters there is nothing to cull on the GPU, nor a second pass.
-    EXPECT(!HasPass(frame.graphText, "PathTracer.RasterCull"));
-    EXPECT(!HasPass(frame.graphText, "PathTracer.VisibilityLate"));
+    EXPECT(!HasPass(frame.graphText, "Raster.Cull"));
+    EXPECT(!HasPass(frame.graphText, "Raster.VisibilityLate"));
 
     // The maps are kept while what they show stays; a camera that moves renders them again.
     frame = h.Frame();
     EXPECT(frame.validationErrors.empty());
-    EXPECT(HasPass(frame.graphText, "PathTracer.Visibility"));
-    EXPECT(!HasPass(frame.graphText, "PathTracer.SunShadows"));
+    EXPECT(HasPass(frame.graphText, "Raster.Visibility"));
+    EXPECT(!HasPass(frame.graphText, "ShadowCascades.Render"));
     h.camera.position.x += 0.5f;
     frame = h.Frame();
     EXPECT(frame.validationErrors.empty());
-    EXPECT(HasPass(frame.graphText, "PathTracer.SunShadows"));
+    EXPECT(HasPass(frame.graphText, "ShadowCascades.Render"));
 
     // Whether the edges are traced is part of the maps' data (their cascades' scale): switching it is a
     // change the cache sees.
     EXPECT(h.runner->SetParameter("pathtracer.shadowEdges", "0"));
     frame = h.Frame();
     EXPECT(frame.validationErrors.empty());
-    EXPECT(HasPass(frame.graphText, "PathTracer.SunShadows"));
+    EXPECT(HasPass(frame.graphText, "ShadowCascades.Render"));
     EXPECT(h.runner->SetParameter("pathtracer.shadowEdges", "1"));
 
     // Traced sun shadows: no maps.
@@ -79,22 +79,22 @@ TEST(Raster_MeshesDrawWithTheSunsShadowMapsHeadless)
     h.camera.position.x -= 0.5f;
     frame = h.Frame();
     EXPECT(frame.validationErrors.empty());
-    EXPECT(HasPass(frame.graphText, "PathTracer.Visibility"));
-    EXPECT(!HasPass(frame.graphText, "PathTracer.SunShadows"));
+    EXPECT(HasPass(frame.graphText, "Raster.Visibility"));
+    EXPECT(!HasPass(frame.graphText, "ShadowCascades.Render"));
 
     // Accumulating renders the same passes (the frame's jitter moves the visibility's pixels).
     EXPECT(h.runner->SetParameter("pathtracer.accumulate", "1"));
     EXPECT(h.runner->SetParameter("pathtracer.rasterShadows", "1"));
     frame = h.Frame();
     EXPECT(frame.validationErrors.empty());
-    EXPECT(HasPass(frame.graphText, "PathTracer.Visibility"));
-    EXPECT(HasPass(frame.graphText, "PathTracer.SunShadows"));
+    EXPECT(HasPass(frame.graphText, "Raster.Visibility"));
+    EXPECT(HasPass(frame.graphText, "ShadowCascades.Render"));
 
     // Off: the first surface is traced again.
     EXPECT(h.runner->SetParameter("pathtracer.raster", "0"));
     frame = h.Frame();
     EXPECT(frame.validationErrors.empty());
-    EXPECT(!HasPass(frame.graphText, "PathTracer.Visibility"));
+    EXPECT(!HasPass(frame.graphText, "Raster.Visibility"));
 }
 
 // With mesh shaders the mesh instances are meshlets (RasterMeshlets.h), culled on the GPU like the clusters (their
@@ -123,18 +123,18 @@ TEST(Raster_MeshInstancesDrawAsMeshletsHeadless)
 
     renderer::FrameResult frame = h.Frame();
     EXPECT(frame.validationErrors.empty());
-    EXPECT(HasPass(frame.graphText, "PathTracer.RasterCull"));
-    EXPECT(HasPass(frame.graphText, "PathTracer.VisibilityLate"));
-    EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.VisibilityMeshlets'"));
-    EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.VisibilityMeshletsCutout'"));
-    EXPECT(!ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.VisibilityInstances'"));
+    EXPECT(HasPass(frame.graphText, "Raster.Cull"));
+    EXPECT(HasPass(frame.graphText, "Raster.VisibilityLate"));
+    EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'Raster.VisibilityMeshlets'"));
+    EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'Raster.VisibilityMeshletsCutout'"));
+    EXPECT(!ContainsLine(frame.commands, "SetPipeline pipeline 'Raster.VisibilityInstances'"));
     // The cutouts in their own half of the list, their own groups launched from their own arguments.
-    const std::string opaqueDraw = DispatchMeshAfter(frame.commands, "PathTracer.VisibilityMeshlets");
-    const std::string cutoutDraw = DispatchMeshAfter(frame.commands, "PathTracer.VisibilityMeshletsCutout");
+    const std::string opaqueDraw = DispatchMeshAfter(frame.commands, "Raster.VisibilityMeshlets");
+    const std::string cutoutDraw = DispatchMeshAfter(frame.commands, "Raster.VisibilityMeshletsCutout");
     EXPECT(!opaqueDraw.empty() && !cutoutDraw.empty() && opaqueDraw != cutoutDraw);
-    EXPECT(!ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.VisibilityClusters'"));
-    EXPECT(!ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.VisibilityHalves'"));
-    EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.SunShadowsInstances'"));
+    EXPECT(!ContainsLine(frame.commands, "SetPipeline pipeline 'Raster.VisibilityClusters'"));
+    EXPECT(!ContainsLine(frame.commands, "SetPipeline pipeline 'Raster.VisibilityHalves'"));
+    EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'ShadowCascades.Instances'"));
     frame = h.Frame(); // the early pass culls by the last frame's pyramid
     EXPECT(frame.validationErrors.empty());
     EXPECT(h.runner->SetParameter("pathtracer.virtualShadows", "1"));
@@ -143,13 +143,13 @@ TEST(Raster_MeshInstancesDrawAsMeshletsHeadless)
     EXPECT(h.runner->SetParameter("pathtracer.rasterOcclusion", "0")); // one pass, the frustum only
     frame = h.Frame();
     EXPECT(frame.validationErrors.empty());
-    EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.VisibilityMeshlets'"));
-    EXPECT(!HasPass(frame.graphText, "PathTracer.VisibilityLate"));
+    EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'Raster.VisibilityMeshlets'"));
+    EXPECT(!HasPass(frame.graphText, "Raster.VisibilityLate"));
 
     // Off: by vertex pulling again.
     EXPECT(h.runner->SetParameter("pathtracer.rasterMeshlets", "0"));
     frame = h.Frame();
     EXPECT(frame.validationErrors.empty());
-    EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.VisibilityInstances'"));
-    EXPECT(!ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.VisibilityMeshlets'"));
+    EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'Raster.VisibilityInstances'"));
+    EXPECT(!ContainsLine(frame.commands, "SetPipeline pipeline 'Raster.VisibilityMeshlets'"));
 }

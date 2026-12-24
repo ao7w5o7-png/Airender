@@ -20,6 +20,9 @@ AIR_CONST uint kReSTIRMaxLight = 0xFFFFFFu; // light indices have 24 bits in a r
 
 // PrimaryHit::flags: a plain water's surface, shown as a mirror (PathTracerShared.h's kWaterMirrorPlain).
 AIR_CONST uint kPrimaryHitWater = 1u;
+// Raster grass that takes its indirect light from the world radiance cache (Grass.Indirect): the indirect
+// light's other passes leave it out (LoadLitHit), the lamps' do not.
+AIR_CONST uint kPrimaryHitCacheLit = 2u;
 
 // The first surface a pixel's camera ray hit, as PathTracer.Trace found it (its first sample). The
 // ReSTIR passes rebuild the surface's geometry from it with the integrator's LoadSurface and take its
@@ -32,7 +35,8 @@ struct PrimaryHit
     float2 barycentrics;
     uint normalAndRoughness; // shading normal, octahedral 12 + 12 bits snorm; roughness in bits 24-31
     float distance;          // from the eye
-    // The BSDF's material in float16: base colour red and green, blue and roughness, metallic (bits 0-15).
+    // The BSDF's material in float16: base colour red and green, blue and roughness, metallic (bits 0-15) and
+    // specularCut (bits 16-31).
     uint redGreen;
     uint blueRoughness;
     uint metallic;

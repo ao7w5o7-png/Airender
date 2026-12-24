@@ -5,6 +5,8 @@ air_add_feature(NAME pathtracer
         src/FroxelFog.cpp
         src/TracedIndirect.cpp
         src/Grass.cpp
+        src/GrassIndirect.cpp
+        src/GrassPlants.cpp
         src/HybridDirect.cpp
         src/MirrorFilter.cpp
         src/PathTracer.cpp
@@ -25,6 +27,7 @@ air_add_feature(NAME pathtracer
         tests/BsdfTests.cpp
         tests/CoatTests.cpp
         tests/FogTests.cpp
+        tests/GrassTests.cpp
         tests/HybridIndirectTests.cpp
         tests/HybridTests.cpp
         tests/IntegratorTests.cpp

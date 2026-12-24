@@ -3,6 +3,7 @@
 #include "air/core/Assert.h"
 #include "air/core/Log.h"
 #include "air/core/Profiler.h"
+#include "air/renderer/FlowMap.h"
 #include "air/renderer/Glass.h"
 #include "air/renderer/OpacityMicromaps.h"
 #include "air/renderer/PlantCards.h"
@@ -22,6 +23,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -335,6 +337,8 @@ Scene::Scene(rhi::Device& device, SceneDesc desc, const ClusterSettings& cluster
     : mDevice(device), mUploads(std::make_unique<UploadQueue>(device)), mDesc(std::move(desc)),
       mClusterSettings(clusters), mTerrainSettings(terrain)
 {
+    static std::atomic<u64> sScenes{0};
+    mGpu.serial = ++sScenes;
     const std::string problem = Validate(mDesc);
     AIR_CHECK(problem.empty(), "scene '{}': {}", mDesc.name, problem);
     // A multi-level figure currently uses its finest CPU snapshot.
@@ -458,6 +462,10 @@ Scene::~Scene()
     {
         mDevice.DestroyBuffer(buffer);
     }
+    for (rhi::BufferHandle buffer : mFlows)
+    {
+        mDevice.DestroyBuffer(buffer);
+    }
     mDevice.DestroyBuffer(mGpu.textureSetTable);
     mDevice.DestroyBuffer(mInstances);
     if (mGpu.tlas.IsValid())
@@ -533,19 +541,28 @@ void Scene::UploadTextures()
     for (size_t setIndex = 0; setIndex < mDesc.textureSets.size(); ++setIndex)
     {
         const MaterialTextures& t = mDesc.textureSets[setIndex];
-        // A texture with all its levels: level 0 and the levels after it, of the set's size halved each.
+        // A texture with all its levels: level 0 and the levels after it, of the set's size halved each. One that is
+        // the same everywhere is a single texel: a material with nothing but a base colour would else spend more on
+        // its flat normals and constant roughness (5 bytes a texel) than on the colour (4).
         auto bytes = [](const auto& v)
         { return std::span(reinterpret_cast<const u8*>(v.data()), v.size() * sizeof(v[0])); };
-        auto makeMips = [&](std::span<const u8> first, const auto& rest, rhi::Format format, const char* kind)
+        auto makeMips = [&](const auto& first, const auto& rest, bool uniform, rhi::Format format, const char* kind)
         {
-            std::vector<std::span<const u8>> levels{first};
-            for (const auto& level : rest)
+            std::vector<std::span<const u8>> levels{bytes(first)};
+            if (uniform)
             {
-                levels.push_back(bytes(level));
+                levels.front() = levels.front().first(sizeof(first[0]));
+            }
+            else
+            {
+                for (const auto& level : rest)
+                {
+                    levels.push_back(bytes(level));
+                }
             }
             const rhi::TextureHandle texture = UploadTexture({.format = format,
-                                                              .width = t.width,
-                                                              .height = t.height,
+                                                              .width = uniform ? 1u : t.width,
+                                                              .height = uniform ? 1u : t.height,
                                                               .mipLevels = u32(levels.size()),
                                                               .usage = rhi::TextureUsage::ShaderResource,
                                                               .debugName = std::format("{}.{}", t.name, kind)},
@@ -560,10 +577,13 @@ void Scene::UploadTextures()
         };
         const MaterialTextureMips& m = mips[setIndex];
         gpu::TextureSetData& data = table[setIndex];
-        data.color = makeMips(bytes(t.color), m.color, rhi::Format::RGBA8_SRGB, "Color");
-        data.surface = makeMips(bytes(t.surface), m.surface, rhi::Format::RGBA8_UNORM, "Surface");
+        auto uniform = [](const std::vector<u32>& texels)
+        { return std::ranges::all_of(texels, [&](u32 texel) { return texel == texels.front(); }); };
+        const bool plain = uniform(t.surface); // its normals are all one, so they spread nowhere either
+        data.color = makeMips(t.color, m.color, uniform(t.color), rhi::Format::RGBA8_SRGB, "Color");
+        data.surface = makeMips(t.surface, m.surface, plain, rhi::Format::RGBA8_UNORM, "Surface");
         data.spread =
-            makeMips(bytes(m.spread.front()), std::span(m.spread).subspan(1), rhi::Format::R8_UNORM, "Spread");
+            makeMips(m.spread.front(), std::span(m.spread).subspan(1), plain, rhi::Format::R8_UNORM, "Spread");
     }
     mGpu.textureSetTable = UploadBuffer({.stride = sizeof(gpu::TextureSetData),
                                          .usage = BufferUsage::ShaderResource,
@@ -593,6 +613,12 @@ void Scene::Upload()
         mPlantCards.push_back(uploadBuffer(words.data(), words.size() * sizeof(u32), 0, // stride 0: a raw view
                                            BufferUsage::ShaderResource | BufferUsage::Immutable,
                                            mDesc.name + ".PlantCards"));
+    }
+    for (const std::shared_ptr<const FlowMap>& flow : mDesc.flows)
+    {
+        const std::vector<u32> words = FlowMapWords(*flow);
+        mFlows.push_back(uploadBuffer(words.data(), words.size() * sizeof(u32), 0,
+                                      BufferUsage::ShaderResource | BufferUsage::Immutable, mDesc.name + ".Flow"));
     }
     // The cut out meshes' opacity micromaps (OpacityMicromaps.h), where the device has them.
     if (mDevice.GetCapabilities().opacityMicromaps)
@@ -831,6 +857,7 @@ void Scene::Upload()
         mClusters = std::make_unique<ClusterScene>(mDevice, mDesc, mClusterSettings, u32(mDesc.instances.size()),
                                                    regular, mGpu.tlas, partitions, &mGpu.geometryVersion, streaming,
                                                    mClusterMicromaps.get());
+        mClusters->ReportSway(&mGpu.streamedPlantsSway);
         mGpu.clustered = true;
         for (u32 i = 0; i < mDesc.clusterInstances.size(); ++i)
         {
@@ -922,8 +949,9 @@ void Scene::Upload()
     mGpu.instances = mInstances;
     if (dynamic)
     {
-        mDynamics = std::make_unique<DynamicScene>(mDevice, mDesc, regular, instances, mInstances, mGpu.tlas,
-                                                   mClusters.get(), &mGpu.motionVersion, mClusterSettings.tlasRefits);
+        mDynamics =
+            std::make_unique<DynamicScene>(mDevice, mDesc, regular, instances, mInstances, mGpu.tlas, mClusters.get(),
+                                           &mGpu.motionVersion, &mGpu.castersVersion, mClusterSettings.tlasRefits);
         mDynamics->SetFigures(mFigures.get());
         mGpu.framePasses = mDynamics.get(); // it runs the clustered meshes' passes after its own
         mGpu.movers = dynamics.leafCount > 0 || mDesc.moverCount > 0;
@@ -1259,6 +1287,14 @@ void Scene::MoveOrigin(const WorldPosition& origin)
     {
         mFluids->SetOrigin(mOrigin);
     }
+    for (std::vector<gpu::Collider>* pressers : {&mGroundPressers, &mGpu.pressers})
+    {
+        for (gpu::Collider& c : *pressers) // they hold where they were set until set again
+        {
+            c.a = c.a - shift;
+            c.b = c.b - shift;
+        }
+    }
     mGpu.boundsMin = (WorldPosition{} + mBoundsMin - mOrigin).ToFloat();
     mGpu.boundsMax = (WorldPosition{} + mBoundsMax - mOrigin).ToFloat();
     // The regular instances' data and TLAS instances, every clustered instance's transform and the world's cells, all
@@ -1378,6 +1414,12 @@ void Scene::SetWalker(bool on, std::optional<float3> eyes)
     {
         mDynamics->SetWalker(on, eyes);
     }
+}
+
+void Scene::SetGroundPressers(std::span<const gpu::Collider> pressers)
+{
+    mGroundPressers.assign(pressers.begin(), pressers.end());
+    mGpu.pressers = mGroundPressers; // (FigureScene adds its figures' limbs every frame)
 }
 
 void Scene::SetTimeStep(float seconds)
@@ -1743,6 +1785,10 @@ void Scene::WriteDynamicData()
         if (m.plantCards < mPlantCards.size())
         {
             materials.back().plantCards = mDevice.GetBindlessSRV(mPlantCards[m.plantCards]);
+        }
+        if (m.flow < mFlows.size())
+        {
+            materials.back().flow = mDevice.GetBindlessSRV(mFlows[m.flow]);
         }
     }
     WriteBuffer(mDevice, mMaterialRing[mRingSlot], materials.data(), materials.size() * sizeof(gpu::MaterialData));

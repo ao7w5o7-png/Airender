@@ -3,7 +3,8 @@
 // light beyond it from the world radiance cache, which the hit trains; a miss sees the sky and the clouds). A surface
 // smoother than IndirectFrame::maxRoughness draws the ray from its diffuse lobe (cosine weighted: its specular lobes
 // are the reflections'); a rougher one from its whole BSDF (the kernel's SampleSurfaceBsdf), the ray's light then
-// split by lobe as TracePath splits it. Each lobe's light is divided by its albedo (as the kernel's views 16 and 17
+// split by lobe as TracePath splits it. A thin leaf's share of the rays leaves from its other side, for the light that
+// comes through it (LeafBehindShare). Each lobe's light is divided by its albedo (as the kernel's views 16 and 17
 // divide it) and exposed. One thread per traced texel.
 // IndirectGiSamples.hlsl (AIR_PT_INDIRECT_SAMPLES) writes the ray's sample instead, for the sample reuse
 // (PathTracer.Indirect.Reuse, IndirectReuse.hlsl): its hit x2 (or the sky's point along it), x2's normal, the light the
@@ -64,7 +65,7 @@ void Main(uint2 id : SV_DispatchThreadID)
     RWTexture2D<float4> specularOut = ResourceDescriptorHeap[g.output1];
 #endif
     uint2 pixel = TracedPixel(id, q.rate, f.frameIndex, f.width, f.height);
-    PrimaryHit h = LoadPrimaryHit(g.primaryHits, pixel.y * f.width + pixel.x);
+    PrimaryHit h = LoadLitHit(g.primaryHits, pixel.y * f.width + pixel.x);
     IntegratorParams params = MakeParams(f);
     Receiver r = LoadReceiver(h, f.camera.position.xyz, params);
     float4 diffuse = float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -87,7 +88,21 @@ void Main(uint2 id : SV_DispatchThreadID)
         float3 diffuseWeight;
         float3 specularWeight;
         float pathRoughness;
-        if (rough)
+        bool through = false;
+#ifndef AIR_PT_INDIRECT_SAMPLES // (the reuse weighs its samples by the lit side's cosines)
+        float behind =
+            (q.flags & kIndirectNoLeaves) != 0u ? 0.0f : LeafBehindShare(r.bsdf.material, r.translucency);
+        through = behind > 0.0f && Rand(seed) < behind;
+#endif
+        if (through)
+        {
+            BsdfSample bs = SampleLeafBehind(r.bsdf.material, r.translucency, r.ngLocal, Rand2(seed));
+            wiLocal = bs.wi;
+            diffuseWeight = bs.diffuseWeight;
+            specularWeight = float3(0.0f, 0.0f, 0.0f);
+            pathRoughness = f.regularization;
+        }
+        else if (rough)
         {
             float uLobe = Rand(seed);
 #ifndef AIR_PT_INDIRECT_SAMPLES
@@ -118,13 +133,18 @@ void Main(uint2 id : SV_DispatchThreadID)
             specularWeight = float3(0.0f, 0.0f, 0.0f);
             pathRoughness = f.regularization;
         }
+#ifndef AIR_PT_INDIRECT_SAMPLES
+        diffuseWeight /= through ? behind : 1.0f - behind;
+        specularWeight /= 1.0f - behind;
+#endif
         float3 wi = ToWorld(r.frame, wiLocal);
-        if (dot(wi, r.ng) > 0.0f && any(diffuseWeight + specularWeight > 0.0f))
+        float3 rayOrigin = through ? OffsetRayOrigin(r.position, -r.ng) : r.origin;
+        if (dot(wi, r.ng) * (through ? -1.0f : 1.0f) > 0.0f && any(diffuseWeight + specularWeight > 0.0f))
         {
             // A share of the hits trains the cache, as many a frame at every rate (all of them at rate 4): where every
             // pixel traces, the training's atomics on the cells cost more than the rays.
             uint flags = (q.flags & kIndirectCacheDeep) != 0u ? kHitDeep : 0u;
-            HitShade s = ShadeHit(params, q, f.camera.position.xyz, f.exposure, r.origin, wi, pathRoughness, flags,
+            HitShade s = ShadeHit(params, q, f.camera.position.xyz, f.exposure, rayOrigin, wi, pathRoughness, flags,
                                   float(q.rate) * 0.25f, seed);
 #ifdef AIR_PT_INDIRECT_SAMPLES
             // x2's normal as the reservoir rounds it: W matches the cosine the reuse evaluates.
@@ -148,7 +168,7 @@ void Main(uint2 id : SV_DispatchThreadID)
                 c.geometricNormal = IndirectPackUnit(s.continueGeometricNormal);
                 c.slot = s.continueSlot;
                 IndirectPackFactors(c, s.continueWeight, float3(0.0f, 0.0f, 0.0f), float3(0.0f, 0.0f, 0.0f),
-                                    s.continueBeyond ? kContinueBeyond : 0u);
+                                    s.continueFlags);
                 if ((q.flags & kIndirectDefer) == 0u || !QueueContinuation(c, q.continueCapacity))
                 {
                     float3 light;
@@ -167,6 +187,12 @@ void Main(uint2 id : SV_DispatchThreadID)
             float scale = keep * f.exposure;
             diffuse = float4(IndirectDemodulate(diffuseLight, diffuseAlbedo) * scale, s.distance);
             specular = float4(IndirectDemodulate(specularLight, specularAlbedo) * scale, rough ? s.distance : 0.0f);
+            if (through && (q.flags & kIndirectExport) != 0u)
+            {
+                // Who looks for the lamps looks on the lit side: what a ray through a leaf finds of them counts, as
+                // direct light (no firefly clamp). Under the kernel's paths (mode A) they have found it themselves.
+                diffuse.rgb += IndirectDemodulate(diffuseWeight * s.emission, diffuseAlbedo) * f.exposure;
+            }
             if (s.continues)
             {
                 // The continuation's light reaches the outputs as the hit's own does: through the lobes' weights,
@@ -184,7 +210,7 @@ void Main(uint2 id : SV_DispatchThreadID)
                                     IndirectDemodulate(specularWeight * s.continueWeight, specularAlbedo),
                                     float3(0.2126f, 0.7152f, 0.0722f) * (diffuseWeight + specularWeight) *
                                         s.continueWeight,
-                                    s.continueBeyond ? kContinueBeyond : 0u);
+                                    s.continueFlags);
                 if ((q.flags & kIndirectDefer) == 0u || !QueueContinuation(c, q.continueCapacity))
                 {
                     float3 moreDiffuse;

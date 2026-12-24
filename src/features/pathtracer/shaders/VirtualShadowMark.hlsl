@@ -19,6 +19,11 @@ void Main(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint threa
     bool inside = id.x < g.width && id.y < g.height;
     Texture2D<float> depthTexture = ResourceDescriptorHeap[g.depth];
     float depth = inside ? depthTexture[min(id.xy, uint2(g.width - 1u, g.height - 1u))] : 0.0f;
+    if (inside && g.receivers != kInvalidIndex)
+    {
+        Texture2D<uint4> receivers = ResourceDescriptorHeap[g.receivers];
+        depth = any(receivers[id.xy] != 0u) ? depth : 0.0f;
+    }
     float viewDepth = d.cameraForward.w / max(depth, 1e-30f);
     float2 ndc = (float2(id.xy) + 0.5f) / float2(g.width, g.height) * 2.0f - 1.0f;
     float3 ray = d.cameraForward.xyz + d.cameraRight.xyz * ndc.x - d.cameraUp.xyz * ndc.y;

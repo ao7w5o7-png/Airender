@@ -107,6 +107,8 @@ public:
     // index). With a partitioned TLAS an instance lies in `partition` (its cell's, from AddPartition), a slot given
     // back in the global partition, disabled.
     u32 AddInstance(const ClusterInstance& instance, u32 partition = rhi::kPtlasGlobalPartition);
+    // `sways` is set when AddInstance takes a plant that sways (GpuScene::streamedPlantsSway).
+    void ReportSway(bool* sways) { mStreamedSways = sways; }
     void RemoveInstance(u32 slot);
     u32 FreeSlots(); // free now (out of quarantine)
     // A cell's partition of a partitioned TLAS (kPtlasGlobalPartition: the TLAS has no partitions; false: none free),
@@ -460,8 +462,9 @@ private:
     std::vector<u8> mRecords; // this frame's table records
     u32 mRecordCount = 0;
     u32 mRequestedLastFeedback = 0;
-    float mLodScale = 1.0f; // ClusterStats::lodScale
-    u64 mLodHoldUntil = 0;  // no finer level of detail before this frame (the scale grew lately, the camera moved)
+    float mLodScale = 1.0f;      // ClusterStats::lodScale
+    float mSceneLodScale = 1.0f; // SceneDesc::clusterLodScale
+    u64 mLodHoldUntil = 0;       // no finer level of detail before this frame (the scale grew lately, the camera moved)
     // ReportLodFill's: the other user's fill (negative: none) at the scale it used.
     double mOtherLodFill = -1.0;
     float mOtherLodScale = 1.0f;
@@ -516,6 +519,7 @@ private:
     u32 mFixedInstances = 0;
     u32 mStreamedCapacity = 0;
     u32 mStreamedActive = 0;
+    bool* mStreamedSways = nullptr;
     std::vector<u8> mStreamedMeshes;
     std::vector<u32> mStreamedMost; // per mesh, the most streamed instances of it at once (ClusterStreaming)
     std::vector<u8> mMeshFoliage;

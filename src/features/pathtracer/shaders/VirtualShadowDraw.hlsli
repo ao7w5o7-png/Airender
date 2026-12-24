@@ -52,7 +52,7 @@ Caster LoadCaster(uint item)
     {
         StructuredBuffer<VirtualShadowChunk> chunks = ResourceDescriptorHeap[g.chunks];
         VirtualShadowChunk chunk = chunks[item & ~kVsmItemChunk];
-        c.instance = chunk.instance & ~kVsmChunkCutout;
+        c.instance = chunk.instance & kVsmChunkInstance;
         c.triangleCount = chunk.triangles & 127u;
         c.vertexCount = c.triangleCount * 3u;
         c.first = chunk.triangles >> 7u;

@@ -195,6 +195,75 @@ TEST(Integrator_NormalMapsKeepTheLightInAWhiteFurnace)
     EXPECT(Near(mean, 0.18, 0.012, "textured furnace mean"));
 }
 
+// A thin leaf in even light from all round sends on what it reflects and what it lets through from behind
+// (Material::translucency): the sky's light, not the sun's alone.
+TEST(Integrator_LeavesLetTheSkysLightThrough)
+{
+    TaskSystem tasks(4);
+    const auto seen = [&](float translucency)
+    {
+        renderer::SceneDesc scene;
+        scene.name = "leaf";
+        scene.environment = {1.0f, 1.0f, 1.0f};
+        scene.materials.push_back({.name = "Leaf",
+                                   .baseColor = {0.3f, 0.3f, 0.3f},
+                                   .roughness = 1.0f,
+                                   .translucency = translucency,
+                                   .specular = 0.0f});
+        const float3 n = {0.0f, 0.0f, 1.0f};
+        scene.meshes.push_back(renderer::MakeQuad("Leaf", {-4, -4, -1}, {4, -4, -1}, {4, 4, -1}, {-4, 4, -1}, n));
+        scene.instances.push_back({.name = "Leaf", .mesh = 0, .material = 0});
+        scene.camera.position = {0.0f, 0.0f, 0.0f};
+        pt::ReferenceSettings settings = Settings(tasks, 16, 4);
+        settings.applyExposure = false;
+        return MeanLuminance(pt::RenderReference(scene, scene.camera, settings));
+    };
+    EXPECT(Near(seen(0.0f), 0.3, 0.003, "an opaque leaf"));
+    EXPECT(Near(seen(0.8f), 0.54, 0.0054, "a leaf that lets through four fifths of what it reflects"));
+}
+
+// A lamp and the sun behind a leaf: light sampling looks for the sun through it and for lamps on its lit side alone, so
+// what the paths through the leaf find of either has to count as if it did not. Without light sampling the paths find
+// all of it: the images agree.
+TEST(Integrator_LightBehindALeafIsCountedOnce)
+{
+    TaskSystem tasks(4);
+    const auto agree = [&](bool sun)
+    {
+        renderer::SceneDesc scene;
+        scene.name = "leaf";
+        scene.materials.push_back({.name = "Leaf",
+                                   .baseColor = {0.4f, 0.4f, 0.4f},
+                                   .roughness = 1.0f,
+                                   .translucency = 0.8f,
+                                   .specular = 0.0f});
+        scene.materials.push_back({.name = "Lamp", .baseColor = {0.0f, 0.0f, 0.0f}, .emissionNits = 20.0f});
+        const float3 n = {0.0f, 0.0f, 1.0f};
+        scene.meshes.push_back(renderer::MakeQuad("Leaf", {-4, -4, -1}, {4, -4, -1}, {4, 4, -1}, {-4, 4, -1}, n));
+        scene.instances.push_back({.name = "Leaf", .mesh = 0, .material = 0});
+        if (sun) // a wide one, for the paths to find
+        {
+            scene.sky = {.physical = true, .sunElevation = 35.0f, .sunAzimuth = 180.0f, .sunAngularRadius = 8.0f};
+        }
+        else
+        {
+            scene.meshes.push_back(renderer::MakeSphere("Lamp", 1.0f, 24));
+            renderer::Instance lamp{.name = "Lamp", .mesh = 1, .material = 1};
+            lamp.transform[2][3] = -3.0f;
+            scene.instances.push_back(lamp);
+        }
+        pt::ReferenceSettings settings = Settings(tasks, 256, 3);
+        settings.airShadows = false;
+        const double withNee = MeanLuminance(pt::RenderReference(scene, scene.camera, settings));
+        settings.nextEventEstimation = false;
+        const double pathsAlone = MeanLuminance(pt::RenderReference(scene, scene.camera, settings));
+        EXPECT(pathsAlone > 0.1);
+        EXPECT(Near(withNee, pathsAlone, 0.03, sun ? "the sun behind a leaf" : "a lamp behind a leaf"));
+    };
+    agree(false);
+    agree(true);
+}
+
 // A cutout (Material::alphaCutoff) in front of a wall that emits 1 nit: its left half is a hole the
 // camera rays and the shadow rays pass (Cutout.hlsli), its black right half stops them.
 TEST(Integrator_CutoutsLetLightThrough)

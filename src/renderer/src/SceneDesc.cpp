@@ -4,6 +4,7 @@
 #include "air/renderer/Forest.h"
 
 #include "air/renderer/ClusterGeometry.h"
+#include "air/renderer/FlowMap.h"
 #include "air/renderer/Glass.h"
 #include "air/renderer/PlantCards.h"
 #include "air/renderer/Terrain.h"
@@ -59,6 +60,11 @@ float ExposureScale(float ev100)
     return 1.0f / (1.2f * std::exp2(ev100));
 }
 
+float PlantGive(float height)
+{
+    return 0.06f * std::min(1.0f, std::pow(0.8f / std::max(height, 0.01f), 1.5f));
+}
+
 gpu::MaterialData Material::ToGpu() const
 {
     gpu::MaterialData out{};
@@ -83,7 +89,8 @@ gpu::MaterialData Material::ToGpu() const
     out.translucency = std::clamp(translucency, 0.0f, 1.0f);
     out.specularCut = 1.0f - std::clamp(specular, 0.0f, 1.0f);
     out.ripples = std::max(ripples, 0.0f);
-    out.plantCards = gpu::kInvalidIndex; // the scene's buffer (Scene::WriteDynamicData)
+    out.plantCards = gpu::kInvalidIndex; // the scene's buffers (Scene::WriteDynamicData)
+    out.flow = gpu::kInvalidIndex;
     if (water)
     {
         out.metallic = 0.0f;
@@ -605,6 +612,17 @@ std::string Validate(const SceneDesc& desc)
                 return std::format("mesh '{}' index {} out of range", mesh.name, index);
             }
         }
+        // A height that stands for "none" taken for one: unseen, and rays near the mesh take ten times as long.
+        constexpr float kFarthest = 1e8f;
+        for (const gpu::Vertex& v : mesh.vertices)
+        {
+            if (!(std::abs(v.position.x) < kFarthest && std::abs(v.position.y) < kFarthest &&
+                  std::abs(v.position.z) < kFarthest))
+            {
+                return std::format("mesh '{}' has a vertex at ({}, {}, {}), over 100,000 km away", mesh.name,
+                                   v.position.x, v.position.y, v.position.z);
+            }
+        }
     }
     for (const Material& m : desc.materials)
     {
@@ -641,6 +659,10 @@ std::string Validate(const SceneDesc& desc)
         if (m.plantCards != kNoPlantCards && (m.plantCards >= desc.plantCards.size() || !desc.plantCards[m.plantCards]))
         {
             return std::format("material '{}' references missing plant cards {}", m.name, m.plantCards);
+        }
+        if (m.flow != kNoFlow && (m.flow >= desc.flows.size() || !desc.flows[m.flow] || !m.water))
+        {
+            return std::format("material '{}': a flow (of the scene's {}) needs water", m.name, desc.flows.size());
         }
         if (!(m.alphaCutoff >= 0.0f && m.alphaCutoff <= 1.0f) || (m.alphaCutoff > 0.0f && m.textures == kNoTextures))
         {
@@ -795,6 +817,12 @@ std::string Validate(const SceneDesc& desc)
         if (!desc.clusterGeometry || instance.mesh >= desc.clusterGeometry->meshes.size())
         {
             return std::format("clustered instance '{}' references a missing mesh", instance.name);
+        }
+        const PlantSway& sway = instance.sway;
+        if (!std::isfinite(sway.foot[0] + sway.foot[1] + sway.foot[2] + sway.height + sway.give) ||
+            sway.height < 0.0f || sway.give < 0.0f)
+        {
+            return std::format("clustered instance '{}' sways by impossible values", instance.name);
         }
         for (u32 material : desc.clusterGeometry->meshes[instance.mesh].partMaterials)
         {

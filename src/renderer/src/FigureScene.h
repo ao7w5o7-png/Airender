@@ -40,6 +40,13 @@ private:
         u32 previousOffset = 0;
         u32 currentOffset = 0;
     };
+    // A length of a leg, from a joint to the next: what presses the plants on the ground (GpuScene::pressers).
+    struct Limb
+    {
+        u32 from = 0;
+        u32 to = 0;
+        float radius = 0.0f;
+    };
     struct Rig
     {
         FigurePose pose;
@@ -51,6 +58,8 @@ private:
         u32 triangles = 0;
         float extent = 0.0f;
         float distance = 0.0f;
+        std::vector<Limb> limbs;
+        std::vector<float3> limbsBefore; // the lower end of each, the frame before (the description's coordinates)
         bool supplied = false;
         bool dirty = true;
         bool changed = false;
@@ -64,6 +73,7 @@ private:
         rhi::BufferHandle previous;
         rhi::BlasBuild build;
         u32 palette = 0;
+        std::vector<float> reach; // JointReach: what bounds its poses (GpuScene::posedInstances)
         gpu::SkinningConstants constants{};
         rdg::BufferRef output;
         rdg::BufferRef history;
@@ -76,6 +86,9 @@ private:
         rdg::BufferRef indices;
     };
     void Evaluate(u32 figure);
+    void FindLimbs(u32 figure);
+    void AddPressers(const FrameContext& context);
+    void BoundParts(u32 figure);
     void CreatePart(u32 figure, u32 instance, u64& scratchSize);
 
     Scene& mOwner;

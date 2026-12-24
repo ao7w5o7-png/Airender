@@ -185,9 +185,10 @@ AIR_CONST uint kWaterMirrorBodies = 2u;
 AIR_CONST uint kWaterMirrorCache = 4u;
 AIR_CONST uint kWaterMirrorPlain = 8u;
 AIR_CONST float kPlainWaterRoughness = 0.05f;
-// The guides' mark of a pixel shown so (the diffuse albedo's alpha), which NRD leaves alone; the separate mirror
-// layer's sea has -3 (slots::kMirrorSea), the sea ResolveSea filters -1 less its foam.
-AIR_CONST float kWaterMirrorGuide = -2.75f;
+// The guides' mark of a pixel without noise (the diffuse albedo's alpha), which NRD leaves alone: water shown so,
+// raster grass under its raster light. The separate mirror layer's sea has -3 (slots::kMirrorSea), the sea ResolveSea
+// filters -1 less its foam.
+AIR_CONST float kNoiselessGuide = -2.75f;
 
 AIR_CONST uint kRasterMaxCascades = 4u;
 
@@ -301,7 +302,7 @@ struct FrameData
     float3 fogDrift;
     uint motionDepth;  // motion guide carries view-depth deltas (slots::kMotionDepth)
     RasterData raster; // with kFlagRaster
-    GrassData grass;   // the rasterized first surface's grass (GrassShared.h)
+    GrassData grass;   // the raster grass (GrassShared.h)
 };
 
 // Root constants of PathTracer.Trace: bindless indices only.
@@ -351,6 +352,9 @@ struct TraceConstants
     // probe_gi take out of the frame's light again (TracedIndirect::Frame::airLight, slots::kAirLight). In a frame of
     // the hybrid's own PathTracer.HybridDirectLight writes it instead.
     uint airLight;
+    // With kFlagRaster: what the pixels show of the raster grass (Texture2D<uint4>, GrassRecord.hlsli); kInvalidIndex:
+    // no grass this frame.
+    uint grassRecords;
 };
 
 struct ResolveConstants

@@ -172,6 +172,10 @@ u32 ClusterScene::AddInstance(const ClusterInstance& instance, u32 partition)
     mInstanceUpdates.push_back(slot);
     mCasterChanges.push_back(ClusterInstanceBounds(mGeometry->meshes[in.mesh], in));
     ++mStreamedActive;
+    if (mStreamedSways && in.sway.Moves())
+    {
+        *mStreamedSways = true;
+    }
     return slot;
 }
 
@@ -237,7 +241,7 @@ void ClusterScene::SetInstanceDropped(u32 slot, bool dropped)
 
 float ClusterScene::ViewErrorAngle(float verticalFov, u32 renderHeight, u32 outputHeight) const
 {
-    return ClusterErrorAngles(mSettings, mLodScale, verticalFov, renderHeight, outputHeight).view;
+    return ClusterErrorAngles(mSettings, mSceneLodScale * mLodScale, verticalFov, renderHeight, outputHeight).view;
 }
 
 void ClusterScene::MoveInstance(u32 slot, const float transform[3][4])
@@ -279,7 +283,8 @@ gpu::ClusterInstanceData ClusterScene::MakeClusterInstanceData(u32 slot) const
     const bool dropped = slot >= mFixedInstances && mSlotDropped[slot - mFixedInstances] != 0;
     d.flags = (mMeshFoliage[in.mesh] != 0 ? gpu::kClusterInstanceFoliage : 0u) |
               (mMeshCutout[in.mesh] != 0 ? gpu::kClusterInstanceCutout : 0u) |
-              (active ? 0u : gpu::kClusterInstanceInactive) | (active && dropped ? gpu::kClusterInstanceDropped : 0u);
+              (in.sway.Moves() ? gpu::kClusterInstanceSways : 0u) | (active ? 0u : gpu::kClusterInstanceInactive) |
+              (active && dropped ? gpu::kClusterInstanceDropped : 0u);
     for (int c = 0; c < 3; ++c)
     {
         const float x = in.transform[0][c];

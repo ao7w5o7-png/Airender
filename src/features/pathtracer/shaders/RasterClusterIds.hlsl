@@ -1,7 +1,8 @@
 // air-shader-target: ps_6_6
 // The visibility buffer of clustered instances (PrimaryRaster): the ids RasterClusters.hlsli gave the triangle.
 
-// What it reads of RasterClusters.hlsli's outputs (and of GrassBlades.hlsl's, whose blades it draws too).
+// What it reads of RasterClusters.hlsli's outputs. Mesh shaders that share a pixel shader must share their outputs'
+// layout too (GrassIds.hlsl).
 struct RasterClusterIdsInput
 {
     float4 position : SV_Position;

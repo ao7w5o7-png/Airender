@@ -11,6 +11,7 @@
 #include "air/renderer/Clouds.h"
 #include "air/renderer/Dynamics.h"
 #include "air/renderer/Fog.h"
+#include "air/renderer/GroundCover.h"
 #include "air/renderer/OceanSettings.h"
 #include "air/renderer/Sky.h"
 #include "air/renderer/Volume.h"
@@ -27,9 +28,11 @@ namespace air::renderer
 
 inline constexpr u32 kNoTextures = ~0u;
 inline constexpr u32 kNoPlantCards = ~0u;
+inline constexpr u32 kNoFlow = ~0u;
 
 class ClusterGeometry; // ClusterGeometry.h
 class Terrain;         // Terrain.h
+struct FlowMap;        // FlowMap.h
 struct PlantCards;     // PlantCards.h
 struct Forest;         // Forest.h
 
@@ -81,8 +84,7 @@ struct Material
     // Thin leaves (docs/architecture.md §8.31): a back face reads the textures this much further along u, where the
     // other side lies (a leaf's underside beside its upper side in an atlas, cut out alike); 0: both sides the same.
     float undersideOffset = 0.0f;
-    // Thin leaves and blades: the share of the sun's light that passes through from behind, diffusely, in the base
-    // colour (the sun's alone: the sky's through it is left out).
+    // Thin leaves and blades: the share of the light that passes through from behind, diffusely, in the base colour.
     float translucency = 0.0f;
     // The share of a dielectric's specular reflection (Fresnel's, of F0 0.04) it keeps: 1, all of it; 0, none, a matte
     // surface whose diffuse base takes the light the reflection would have taken (leaves whose waxy sheen a look leaves
@@ -114,6 +116,9 @@ struct Material
     // triangle in u (kNoPlantCards: none). Their opacity micromaps cut them out (where the device has them), so it is
     // fixed once uploaded, as alphaCutoff.
     u32 plantCards = kNoPlantCards;
+    // Running water (docs/architecture.md §8.43): the SceneDesc::flows entry whose currents carry a water surface's
+    // waves and foam, at its mesh's x and z (kNoFlow: still water). The wind's ripples lie over it as over still water.
+    u32 flow = kNoFlow;
 
     gpu::MaterialData ToGpu() const;
     bool operator==(const Material&) const = default;
@@ -154,6 +159,22 @@ struct Instance
     float transform[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}; // row-major object-to-world
 };
 
+// How a plant made of clustered meshes gives way to the wind of the scene's dynamics and, a low one, to what walks
+// through it (docs/architecture.md §8.31): it bends about its foot, a tree's branches and leaves move on it. All meshes
+// of one plant share these values, and so stay together. The camera sees it move where the first surface is rasterized
+// (pathtracer.raster); rays and shadows keep it at rest.
+struct PlantSway
+{
+    float foot[3] = {0, 0, 0}; // where it stands, from its instance's origin along the world's axes (metres)
+    float height = 0.0f;       // metres from its foot to its top; 0: it does not move
+    float give = 0.0f;         // metres its top yields per metre of its height and m/s of wind
+
+    bool Moves() const { return height > 0.0f && give > 0.0f; }
+};
+
+// The `give` of a plant `height` metres tall: a meadow's 6 cm for a metre and a m/s, trees far stiffer.
+float PlantGive(float height);
+
 // An instance of a clustered mesh (ClusterGeometry.h, docs/architecture.md §8.22): drawn at the level of
 // detail its distance to the camera asks for, streamed in by groups.
 struct ClusterInstance
@@ -162,6 +183,7 @@ struct ClusterInstance
     u32 mesh = 0;         // SceneDesc::clusterGeometry->meshes
     u32 materialBase = 0; // part p's material: materialBase + ClusteredMesh::partMaterials[p]
     float transform[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}; // row-major object-to-world
+    PlantSway sway;
 };
 
 // A clustered mesh whose cut out clusters take opacity micromaps (SceneDesc::clusterMicromaps), with the material base
@@ -190,9 +212,15 @@ struct SceneDesc
     // where the device has them): baked on the CPU from every level's clusters when the scene is uploaded, so meshes of
     // moderate size (the vegetation's forms).
     std::vector<ClusterMicromapMesh> clusterMicromaps;
+    // Times the screen error its clustered meshes are drawn with (ClusterSettings::lodPixels): over 1 where theirs are
+    // leaves, whose crowns look the same a level coarser and cost rays far less.
+    float clusterLodScale = 1.0f;
     // Plant cards (PlantCards.h, docs/architecture.md §8.42): their records and micromaps, Material::plantCards
     // indexes these. Shared like the clustered geometry.
     std::vector<std::shared_ptr<const PlantCards>> plantCards;
+    // The currents of running water (FlowMap.h, River.h, docs/architecture.md §8.43), Material::flow indexes these.
+    // Shared like the clustered geometry.
+    std::vector<std::shared_ptr<const FlowMap>> flows;
     // A forest (docs/architecture.md §8.42): its plants' parts as TLAS instances after `instances` (not with clustered
     // meshes, dynamics or a sea). Shared like the clustered geometry.
     std::shared_ptr<const Forest> forest;
@@ -217,6 +245,8 @@ struct SceneDesc
     // clustered geometry.
     std::shared_ptr<const Terrain> terrain;
     u32 terrainMaterial = 0;
+    // The grass on the materials that grow it (Material::grass) and the plants in it (docs/architecture.md §8.31).
+    GroundCover groundCover;
     // Enable the mover-driven wake and foam patch; the reference hull has its bow along -Z.
     bool firstMoverWake = false;
     // A sea to the horizon (OceanSettings.h, docs/architecture.md §8.36), after the terrain (InstanceData index and
@@ -254,11 +284,15 @@ void SetTransform(Instance& instance, float3 translation, float yawRadians = 0.0
 MaterialTextures MakeBrickTextures(u32 size);
 MaterialTextures MakeTileTextures(u32 size);
 MaterialTextures MakeMetalPlateTextures(u32 size);
-// For water (docs/architecture.md §8.37): rippled sand, weathered rock with algae, a pool's mosaic tiles, sandstone
-// paving, the ripples of a calm water surface (its foam's colour white, its coverage 1) and the foam along a shore
-// (coverage in the alpha, a band at v = 0.5 thinning towards v = 0).
+// For water (docs/architecture.md §8.37): rippled sand, weathered rock with algae, two metres of a stream's gravel and
+// of its banks' damp earth, stone worn smooth in one, a pool's mosaic tiles, sandstone paving, the ripples of a calm
+// water surface (its foam's colour white, its coverage 1) and the foam along a shore (coverage in the alpha, a band at
+// v = 0.5 thinning towards v = 0).
 MaterialTextures MakeSandTextures(u32 size);
 MaterialTextures MakeRockTextures(u32 size);
+MaterialTextures MakeGravelTextures(u32 size);
+MaterialTextures MakeSoilTextures(u32 size);
+MaterialTextures MakeStoneTextures(u32 size);
 MaterialTextures MakePoolTileTextures(u32 size);
 MaterialTextures MakePavingTextures(u32 size);
 MaterialTextures MakeWaterRippleTextures(u32 size);

@@ -908,6 +908,30 @@ float3 LeafTransmittance(BsdfMaterial m, float translucency, float mu)
     return min(m.baseColor * saturate(translucency), left) * (1.0f - saturate(m.metallic));
 }
 
+// The share of a path's samples at a thin leaf that leave from its other side, for the light that falls there: as much
+// of them as it lets through of what it scatters. 0 where nothing comes through.
+float LeafBehindShare(BsdfMaterial m, float translucency)
+{
+    float through = saturate(translucency) * (1.0f - saturate(m.metallic));
+    return through / (1.0f + through);
+}
+
+// A direction on its other side (z < 0, below the geometric normal `ng`), cosine weighted, with LeafTransmittance's
+// weight. No light sampling takes these directions but the sun's (Integrator.hlsli).
+BsdfSample SampleLeafBehind(BsdfMaterial m, float translucency, float3 ng, float2 u)
+{
+    float3 wi = -SampleCosineHemisphere(u);
+    if (!(wi.z < 0.0f) || dot(wi, ng) >= 0.0f)
+    {
+        return InvalidBsdfSample();
+    }
+    BsdfEval e;
+    e.pdf = -wi.z * kInvPi;
+    e.fCos = LeafTransmittance(m, translucency, -wi.z) * e.pdf;
+    e.fCosDiffuse = e.fCos;
+    return MakeBsdfSample(wi, e);
+}
+
 // The directional albedos towards wo of the light the BSDF splits off as diffuse (fCosDiffuse) and
 // of the rest, for the denoisers' guides (they divide each lobe's light by its albedo and multiply
 // the filtered result by it again) and debug views. They must follow the lobes as the BSDF weighs

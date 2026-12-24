@@ -35,6 +35,8 @@ AIR_CONST uint kClusterInstanceHidden = kClusterInstanceInactive | kClusterInsta
 // ClusterInstanceData::flags: a part of its mesh has a cutout material (renderer::Material::IsCutout): its TLAS
 // instance is not forced opaque, so the CLAS of those clusters (built non-opaque) yield candidates for the alpha test.
 AIR_CONST uint kClusterInstanceCutout = 8u;
+// ClusterInstanceData::flags: a plant that sways (kInstanceSways), kInstanceMaskSways in the TLAS.
+AIR_CONST uint kClusterInstanceSways = 16u;
 // ClusterGroupData::firstSlot of a group that is not resident.
 AIR_CONST uint kClusterNotResident = 0xFFFFFFFFu;
 

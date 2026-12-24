@@ -90,6 +90,36 @@ float InstanceScale(InstanceData instance)
     return sqrt(max(dot(column0, column0), max(dot(column1, column1), dot(column2, column2))));
 }
 
+// Where a chunk of an instance that moves is this frame, with half the size of the world box around it. A skinned
+// instance's chunks all have the sphere around it as it is posed: each one's triangles go where its joints take them.
+VirtualShadowPlace VsmPlaceOf(VirtualShadowChunk chunk, InstanceData i, out float3 extent)
+{
+    VirtualShadowPlace at = (VirtualShadowPlace)0;
+    uint pose = 0u;
+    [branch]
+    if ((chunk.instance & kVsmChunkSkinned) != 0u)
+    {
+        ByteAddressBuffer data = ResourceDescriptorHeap[g.data];
+        VirtualShadowPlace posed =
+            data.Load<VirtualShadowPlace>(g.dataOffset + kVsmPosesOffset + uint(chunk.centre.x) * 32u);
+        float4 c = float4(posed.centre, 1.0f);
+        at.centre = float3(dot(i.objectToWorld0, c), dot(i.objectToWorld1, c), dot(i.objectToWorld2, c));
+        at.radius = posed.radius * InstanceScale(i);
+        extent = float3(at.radius, at.radius, at.radius);
+        pose = posed.turn;
+    }
+    else
+    {
+        VsmPlacedBox(i.objectToWorld0, i.objectToWorld1, i.objectToWorld2, chunk.centre, chunk.extent);
+        at.centre = chunk.centre;
+        extent = chunk.extent;
+        at.radius = length(extent);
+    }
+    at.radius = (i.flags & kInstanceHidden) != 0u ? 0.0f : at.radius;
+    at.turn = VsmTurn(i.objectToWorld0, i.objectToWorld1, i.objectToWorld2, pose);
+    return at;
+}
+
 // The casters of the shadow cut and of the terrain's cut this frame.
 uint VsmClusterCasters()
 {

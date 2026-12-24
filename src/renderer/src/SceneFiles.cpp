@@ -3,6 +3,7 @@
 
 #include "air/renderer/SceneFiles.h"
 
+#include "air/core/Log.h"
 #include "air/renderer/Glass.h"
 #include "air/renderer/detail/ParallelFor.h"
 #include "air/renderer/detail/SceneBuilders.h"
@@ -154,6 +155,7 @@ struct PendingMaterial
     u32 roughnessChannel = 1; // glTF: green
     u32 metallicChannel = 2;  // glTF: blue
     bool normalGreenUp = true;
+    bool blended = false; // the colour's alpha is how much of the surface there is, not where it is cut out
     bool HasTextures() const { return !color.empty() || !normal.empty() || !roughness.empty() || !metallic.empty(); }
 };
 
@@ -216,10 +218,17 @@ std::optional<std::vector<u32>> AddMaterials(SceneDesc& scene, std::vector<Pendi
                             const PendingMaterial& p = pending[size_t(i)];
                             if (p.HasTextures())
                             {
-                                sets[size_t(i)] =
-                                    PackMaterialTextures(p.material.name, image(p.color), image(p.normal),
-                                                         p.normalGreenUp, image(p.roughness), p.roughnessChannel,
-                                                         image(p.metallic), p.metallicChannel, maxSize);
+                                const TextureImage* color = image(p.color);
+                                TextureImage filled; // a copy: an opaque material may show the same image whole
+                                if (color && p.material.alphaCutoff > 0.0f)
+                                {
+                                    filled = *color;
+                                    FillUnderCutout(filled, p.blended);
+                                    color = &filled;
+                                }
+                                sets[size_t(i)] = PackMaterialTextures(
+                                    p.material.name, color, image(p.normal), p.normalGreenUp, image(p.roughness),
+                                    p.roughnessChannel, image(p.metallic), p.metallicChannel, maxSize);
                             }
                         });
     std::vector<u32> indices;
@@ -646,6 +655,7 @@ std::vector<PendingMaterial> GltfMaterials(const cgltf_data& data, const std::fi
             if (m.alpha_mode != cgltf_alpha_mode_opaque && !p.color.empty())
             {
                 p.material.alphaCutoff = m.alpha_mode == cgltf_alpha_mode_mask ? m.alpha_cutoff : 0.5f;
+                p.blended = m.alpha_mode == cgltf_alpha_mode_blend;
             }
             p.material.foliage = m.alpha_mode == cgltf_alpha_mode_mask;
             // Constant emission only: an emissive texture (lights painted on a surface) is left out.
@@ -656,10 +666,53 @@ std::vector<PendingMaterial> GltfMaterials(const cgltf_data& data, const std::fi
                 p.material.emissionColor = emissive;
                 p.material.emissionNits = 100.0f * strength * Luminance(emissive);
             }
+            if (m.has_specular && !m.specular.specular_texture.texture)
+            {
+                p.material.specular = std::clamp(m.specular.specular_factor, 0.0f, 1.0f);
+            }
             if (m.has_clearcoat && m.clearcoat.clearcoat_factor > 0.5f)
             {
-                p.material.coat = true;
-                p.material.coatRoughness = std::clamp(m.clearcoat.clearcoat_roughness_factor, 0.0f, 1.0f);
+                const float coatRoughness = std::clamp(m.clearcoat.clearcoat_roughness_factor, 0.0f, 1.0f);
+                if (p.material.specular == 0.0f && p.material.metallic == 0.0f)
+                {
+                    // A coat over a base that mirrors nothing itself is that base's own interface.
+                    p.material.specular = 1.0f;
+                    p.material.roughness = coatRoughness;
+                    p.roughness.clear();
+                    p.metallic.clear();
+                }
+                else
+                {
+                    p.material.coat = true;
+                    p.material.coatRoughness = coatRoughness;
+                }
+            }
+            if (m.has_diffuse_transmission && m.diffuse_transmission.diffuse_transmission_factor > 0.0f)
+            {
+                // A thin sheet that sends this share of the light on through itself, coloured, and the rest back: what
+                // passes counts in the colour that comes back (Material::translucency, 1 at most).
+                const cgltf_diffuse_transmission& through = m.diffuse_transmission;
+                const float share = std::clamp(through.diffuse_transmission_factor, 0.0f, 1.0f);
+                const bool sameTexture = through.diffuse_transmission_color_texture.texture &&
+                                         through.diffuse_transmission_color_texture.texture ==
+                                             m.pbr_metallic_roughness.base_color_texture.texture;
+                const float passed = Luminance(float3(through.diffuse_transmission_color_factor[0],
+                                                      through.diffuse_transmission_color_factor[1],
+                                                      through.diffuse_transmission_color_factor[2]));
+                const float kept = sameTexture ? std::max(Luminance(p.material.baseColor), 1e-3f) : 1.0f;
+                // A sheet that passes more than it sends back scatters the whole evenly to both sides.
+                const float back = 1.0f - share;
+                const float on = share * passed / kept;
+                p.material.baseColor *= on > back ? 0.5f * (back + on) : back;
+                p.material.translucency = on > back ? 1.0f : on / std::max(back, 1e-6f);
+                if (through.diffuse_transmission_texture.texture ||
+                    (through.diffuse_transmission_color_texture.texture && !sameTexture))
+                {
+                    AIR_LOG(Warning, "Scene",
+                            "material '{}': its diffuse transmission's own textures are not read, their factors hold "
+                            "all over",
+                            p.material.name);
+                }
             }
             // KHR_texture_transform: its scale repeats the material's textures (all of them, by the
             // first transformed one's; offsets and turns are left out).
@@ -1103,11 +1156,27 @@ std::optional<ImportedModel> ImportGltf(SceneDesc& scene, const std::filesystem:
             cgltf_node_transform_world(node, world.data());
         }
         const size_t mi = size_t(node->mesh - data->meshes);
+        std::vector<std::array<float, 16>> places = {world};
+        if (node->has_mesh_gpu_instancing && !node->skin)
+        {
+            std::string problem;
+            if (!detail::GltfPlaces(*node, places, &problem))
+            {
+                if (error)
+                {
+                    *error = std::format("{}: {}", path, problem);
+                }
+                return std::nullopt;
+            }
+        }
         for (size_t pi = 0; pi < node->mesh->primitives_count; ++pi)
         {
             if (const std::optional<std::pair<u32, size_t>> made = meshOf(mi, pi, skin))
             {
-                placements.emplace_back(*made, world);
+                for (const std::array<float, 16>& place : places)
+                {
+                    placements.emplace_back(*made, place);
+                }
             }
         }
     }
@@ -1367,6 +1436,121 @@ bool detail::GltfLeafCards(const cgltf_data& data, const cgltf_mesh& mesh)
     const json::Value* cards = air ? air->Find("leafCards") : nullptr;
     return cards && (cards->AsBool() || cards->AsNumber() != 0.0); // true, or 1 (as a custom property may be)
 }
+
+bool detail::GltfPlaces(const cgltf_node& node, std::vector<std::array<float, 16>>& places, std::string* error,
+                        const ViewDecoder& decode)
+{
+    std::array<float, 16> world{};
+    cgltf_node_transform_world(&node, world.data());
+    places.assign(1, world);
+    if (!node.has_mesh_gpu_instancing)
+    {
+        return true;
+    }
+    const cgltf_accessor* translations = nullptr;
+    const cgltf_accessor* rotations = nullptr;
+    const cgltf_accessor* scales = nullptr;
+    size_t count = 0;
+    struct Decoded // a compressed view's bytes, and the attribute reading them in place of its own
+    {
+        std::vector<u8> bytes;
+        cgltf_buffer_view view;
+        cgltf_accessor accessor;
+    };
+    std::array<Decoded, 3> decoded;
+    for (size_t a = 0; a < node.mesh_gpu_instancing.attributes_count; ++a)
+    {
+        const cgltf_attribute& attribute = node.mesh_gpu_instancing.attributes[a];
+        const std::string_view name = attribute.name ? attribute.name : "";
+        const cgltf_accessor** slot = name == "TRANSLATION" ? &translations
+                                      : name == "ROTATION"  ? &rotations
+                                      : name == "SCALE"     ? &scales
+                                                            : nullptr;
+        if (!slot) // an application's own attribute
+        {
+            continue;
+        }
+        const cgltf_accessor* data = attribute.data;
+        if (data && data->buffer_view && data->buffer_view->has_meshopt_compression && decode)
+        {
+            Decoded& d = decoded[slot == &translations ? 0 : slot == &rotations ? 1 : 2];
+            if (!decode(*data->buffer_view, d.bytes, error))
+            {
+                return false;
+            }
+            d.view = *data->buffer_view;
+            d.view.data = d.bytes.data();
+            d.view.size = d.bytes.size();
+            d.view.has_meshopt_compression = false;
+            d.accessor = *data;
+            d.accessor.buffer_view = &d.view;
+            d.accessor.stride = data->buffer_view->meshopt_compression.stride;
+            data = &d.accessor;
+        }
+        const cgltf_type type = name == "ROTATION" ? cgltf_type_vec4 : cgltf_type_vec3;
+        const cgltf_buffer_view* view = data ? data->buffer_view : nullptr;
+        const size_t element = data ? cgltf_calc_size(data->type, data->component_type) : 0;
+        if (!data || data->type != type || data->is_sparse || data->count == 0 || (count && data->count != count) ||
+            !view || !cgltf_buffer_view_data(view) || view->size < element || data->offset > view->size - element ||
+            (data->count - 1) > (view->size - element - data->offset) / std::max<size_t>(data->stride, 1))
+        {
+            if (error)
+            {
+                *error = std::format("the instances of node '{}': their {} cannot be read", node.name ? node.name : "",
+                                     name);
+            }
+            return false;
+        }
+        *slot = data;
+        count = data->count;
+    }
+    if (count == 0)
+    {
+        return true;
+    }
+    places.resize(count);
+    for (size_t i = 0; i < count; ++i)
+    {
+        float t[3] = {0.0f, 0.0f, 0.0f};
+        float q[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        float s[3] = {1.0f, 1.0f, 1.0f};
+        if (translations)
+        {
+            cgltf_accessor_read_float(translations, i, t, 3);
+        }
+        if (rotations)
+        {
+            cgltf_accessor_read_float(rotations, i, q, 4);
+        }
+        if (scales)
+        {
+            cgltf_accessor_read_float(scales, i, s, 3);
+        }
+        const float length = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+        for (float& v : q)
+        {
+            v = length > 1e-6f ? v / length : 0.0f;
+        }
+        q[3] = length > 1e-6f ? q[3] : 1.0f;
+        const auto [x, y, z, w] = std::to_array(q);
+        // The instance's columns: its turned and scaled axes and its place.
+        const float local[4][4] = {
+            {s[0] * (1 - 2 * (y * y + z * z)), s[0] * 2 * (x * y + z * w), s[0] * 2 * (x * z - y * w), 0},
+            {s[1] * 2 * (x * y - z * w), s[1] * (1 - 2 * (x * x + z * z)), s[1] * 2 * (y * z + x * w), 0},
+            {s[2] * 2 * (x * z + y * w), s[2] * 2 * (y * z - x * w), s[2] * (1 - 2 * (x * x + y * y)), 0},
+            {t[0], t[1], t[2], 1}};
+        for (size_t c = 0; c < 4; ++c)
+        {
+            for (size_t r = 0; r < 4; ++r)
+            {
+                places[i][c * 4 + r] = world[r] * local[c][0] + world[4 + r] * local[c][1] +
+                                       world[8 + r] * local[c][2] + world[12 + r] * local[c][3];
+            }
+        }
+    }
+    return true;
+}
+
 std::optional<std::vector<u32>> detail::AddGltfMaterials(SceneDesc& scene, const cgltf_data& data,
                                                          const std::filesystem::path& file,
                                                          const ImportOptions& options, std::string* error)
@@ -1402,6 +1586,106 @@ std::optional<TextureImage> LoadTextureImage(const std::filesystem::path& file, 
     }
     return std::nullopt;
 #endif
+}
+
+void FillUnderCutout(TextureImage& color, bool blended)
+{
+    // A pyramid of the opaque texels' mean colours, each level half the last, its alpha how much of it is known (whole
+    // where anything opaque lies below); then from the top down every texel takes from the level above what it does not
+    // know itself. A texel at a leaf's soft edge knows the less the more transparent it is, next to nothing from a
+    // quarter on: files that keep black under the holes have mixed it in there. A film (a decal, tinted foil) is
+    // nowhere opaque: what is least transparent in the image knows its colour, and all that shows (alphaCutoff 0.5) in
+    // one that is blended.
+    u32 most = 0;
+    for (const u32 texel : color.texels)
+    {
+        most = std::max(most, Channel(texel, 3));
+    }
+    const u32 from = most * 3 / 4;
+    const auto known = [&](u32 texel, bool image)
+    {
+        const u32 alpha = Channel(texel, 3);
+        if (!image)
+        {
+            return alpha;
+        }
+        return blended && alpha >= 128u ? 255u
+               : alpha > from           ? 255u * (alpha - from) / (most - from)
+                                        : u32(alpha >= 64u); // so little that it counts only where nothing else is near
+    };
+    struct Level
+    {
+        u32 width;
+        u32 height;
+        std::vector<u32> texels;
+    };
+    std::vector<Level> levels;
+    auto below = [&](size_t level) -> const std::vector<u32>&
+    { return level == 0 ? color.texels : levels[level - 1].texels; };
+    u32 w = color.width;
+    u32 h = color.height;
+    while (w > 1 || h > 1)
+    {
+        Level next{(w + 1) / 2, (h + 1) / 2, {}};
+        next.texels.resize(size_t(next.width) * next.height);
+        const std::vector<u32>& finer = below(levels.size());
+        for (u32 y = 0; y < next.height; ++y)
+        {
+            for (u32 x = 0; x < next.width; ++x)
+            {
+                u32 sum[3] = {};
+                u32 weight = 0;
+                for (u32 v = 2 * y; v < std::min(2 * y + 2, h); ++v)
+                {
+                    for (u32 u = 2 * x; u < std::min(2 * x + 2, w); ++u)
+                    {
+                        const u32 t = finer[size_t(v) * w + u];
+                        const u32 own = known(t, levels.empty());
+                        weight += own;
+                        for (u32 c = 0; c < 3; ++c)
+                        {
+                            sum[c] += own * Channel(t, c);
+                        }
+                    }
+                }
+                u32 texel = std::min(weight, 255u) << 24;
+                for (u32 c = 0; c < 3 && weight > 0; ++c)
+                {
+                    texel |= ((sum[c] + weight / 2) / weight) << (8u * c);
+                }
+                next.texels[size_t(y) * next.width + x] = texel;
+            }
+        }
+        w = next.width;
+        h = next.height;
+        levels.push_back(std::move(next));
+    }
+    for (size_t level = levels.size(); level-- > 0;)
+    {
+        const Level& above = levels[level];
+        std::vector<u32>& texels = level == 0 ? color.texels : levels[level - 1].texels;
+        const u32 width = level == 0 ? color.width : levels[level - 1].width;
+        const u32 height = level == 0 ? color.height : levels[level - 1].height;
+        for (u32 y = 0; y < height; ++y)
+        {
+            for (u32 x = 0; x < width; ++x)
+            {
+                u32& t = texels[size_t(y) * width + x];
+                const u32 own = known(t, level == 0);
+                if (own == 255u)
+                {
+                    continue;
+                }
+                const u32 around = above.texels[size_t(y / 2) * above.width + x / 2];
+                u32 filled = (level == 0 ? Channel(t, 3) : 255u) << 24;
+                for (u32 c = 0; c < 3; ++c)
+                {
+                    filled |= ((own * Channel(t, c) + (255u - own) * Channel(around, c) + 127u) / 255u) << (8u * c);
+                }
+                t = filled;
+            }
+        }
+    }
 }
 
 MaterialTextures PackMaterialTextures(std::string name, const TextureImage* color, const TextureImage* normal,

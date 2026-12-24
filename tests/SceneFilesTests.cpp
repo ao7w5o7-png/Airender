@@ -6,16 +6,19 @@
 
 #include "air/renderer/Dynamics.h"
 #include "air/renderer/Glass.h"
+#include "air/renderer/River.h"
 #include "air/renderer/SceneFiles.h"
 #include "air/scenes/LilyPads.h"
 #include "air/scenes/Scenes.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <string>
 
@@ -93,6 +96,84 @@ TEST(SceneFiles_PackMaterialTextures)
                .empty());
 }
 
+// A leaf that fills a quarter of its texture, black around it and at its half transparent edge, as many files keep
+// them: filled, it has its own colour in every level of detail. Its alpha and its opaque texels stay as they are.
+TEST(SceneFiles_FillsTheColourUnderACutout)
+{
+    const u32 leaf[3] = {60, 120, 30};
+    renderer::TextureImage image = Image(50, 37, 0u);
+    for (u32 y = 0; y < image.height; ++y)
+    {
+        for (u32 x = 0; x < image.width; ++x)
+        {
+            const float alpha = std::clamp(13.0f - std::hypot(float(x) - 17.0f, float(y) - 20.0f), 0.0f, 1.0f);
+            u32& t = image.texels[size_t(y) * image.width + x];
+            t = u32(std::lround(alpha * 255.0f)) << 24;
+            for (u32 c = 0; c < 3; ++c)
+            {
+                t |= u32(std::lround(alpha * float(leaf[c]))) << (8u * c);
+            }
+        }
+    }
+    const auto darkest = [&](const renderer::TextureImage& of) // the green of any texel of any level
+    {
+        const renderer::MaterialTextures set =
+            renderer::PackMaterialTextures("Leaf", &of, nullptr, true, nullptr, 0, nullptr, 0, 1024);
+        u32 least = 255;
+        for (const std::vector<u32>& level : renderer::BuildMaterialTextureMips(set).color)
+        {
+            for (u32 t : level)
+            {
+                least = std::min(least, Channel(t, 1));
+            }
+        }
+        return least;
+    };
+    renderer::TextureImage filled = image;
+    renderer::FillUnderCutout(filled);
+    bool kept = true;
+    for (size_t i = 0; i < image.texels.size(); ++i)
+    {
+        kept = kept && Channel(filled.texels[i], 3) == Channel(image.texels[i], 3) &&
+               (Channel(image.texels[i], 3) < 255u || filled.texels[i] == image.texels[i]);
+    }
+    EXPECT(kept);
+    EXPECT(darkest(image) == 0u);
+    EXPECT(darkest(filled) > 100u);
+    // A film, nowhere opaque: what is least transparent keeps its colour, and what lies beside it takes it.
+    renderer::TextureImage film = Image(8, 8, 0u);
+    for (size_t i = 0; i < film.texels.size(); ++i)
+    {
+        film.texels[i] = i % 8 < 4 ? 40u | 90u << 8 | 200u << 16 | 153u << 24 : 0u;
+    }
+    const renderer::TextureImage before = film;
+    renderer::FillUnderCutout(film);
+    bool same = true;
+    bool taken = true;
+    for (size_t i = 0; i < film.texels.size(); ++i)
+    {
+        const bool there = i % 8 < 4;
+        same = same && (!there || film.texels[i] == before.texels[i]);
+        taken = taken && (there || (Channel(film.texels[i], 3) == 0u && Channel(film.texels[i], 2) > 180u));
+    }
+    EXPECT(same && taken);
+    // Foil beside print in one image: blended, the foil keeps its colour.
+    renderer::TextureImage foil = before;
+    foil.texels[7] = 10u | 200u << 8 | 10u << 16 | 255u << 24;
+    const renderer::TextureImage printed = foil;
+    renderer::FillUnderCutout(foil, true);
+    bool own = true;
+    for (size_t i = 0; i < foil.texels.size(); ++i)
+    {
+        own = own && (Channel(printed.texels[i], 3) == 0u || foil.texels[i] == printed.texels[i]);
+    }
+    EXPECT(own);
+    // One without a texel that shows stays black.
+    renderer::TextureImage none = Image(8, 8, 0u);
+    renderer::FillUnderCutout(none);
+    EXPECT(none.texels == Image(8, 8, 0u).texels);
+}
+
 // A quad in glTF (its buffer a data URI, no normals): its node's transform, its material's factors and
 // emission, and normals from its faces.
 TEST(SceneFiles_ImportsGltf)
@@ -155,6 +236,248 @@ TEST(SceneFiles_ImportsGltf)
     EXPECT(m.name == "Paint" && std::abs(m.roughness - 0.3f) < 1e-6f && std::abs(m.metallic - 0.7f) < 1e-6f);
     EXPECT(std::abs(m.baseColor.y - 0.25f) < 1e-6f && m.emissionNits > 0.0f && m.textures == renderer::kNoTextures);
     EXPECT(renderer::Validate(scene).empty());
+}
+
+// The extensions scenes of plants use: a node drawn at many places (EXT_mesh_gpu_instancing), by both imports; how
+// strong a surface mirrors (KHR_materials_specular); a coat over a base that mirrors nothing itself is that base's own
+// surface; a thin leaf's light passed on (KHR_materials_diffuse_transmission) as Material::translucency.
+TEST(SceneFiles_ImportsPlantsExtensions)
+{
+    if (!renderer::ModelFilesAvailable())
+    {
+        return;
+    }
+    const float positions[12] = {0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0};
+    const u32 indices[6] = {0, 1, 2, 0, 2, 3};
+    const float translations[6] = {10, 0, 0, 0, 0, 20};
+    const float half = std::sqrt(0.5f);
+    const float rotations[8] = {0, 0, 0, 1, 0, half, 0, half}; // the second a quarter turn about y
+    const float scales[6] = {1, 1, 1, 2, 2, 2};
+    std::vector<u8> buffer;
+    const auto put = [&](const void* data, size_t size)
+    {
+        const u8* p = static_cast<const u8*>(data);
+        buffer.insert(buffer.end(), p, p + size);
+    };
+    put(positions, sizeof(positions));
+    put(indices, sizeof(indices));
+    put(translations, sizeof(translations));
+    put(rotations, sizeof(rotations));
+    put(scales, sizeof(scales));
+    const auto file = [&](const char* name, u32 places)
+    {
+        const std::string head = R"({
+  "asset": {"version": "2.0"},
+  "extensionsUsed": ["EXT_mesh_gpu_instancing", "KHR_materials_specular", "KHR_materials_clearcoat",
+                     "KHR_materials_diffuse_transmission"],
+  "scene": 0,
+  "scenes": [{"nodes": [0]}],
+  "nodes": [{"name": "Plants", "mesh": 0, "translation": [1, 2, 3], "extensions": {"EXT_mesh_gpu_instancing":
+             {"attributes": {"TRANSLATION": 2, "ROTATION": 3, "SCALE": 4}}}}],
+  "meshes": [{"name": "Plant", "primitives": [{"attributes": {"POSITION": 0}, "indices": 1, "material": 0}]}],
+  "materials": [
+    {"name": "Leaf", "pbrMetallicRoughness": {"baseColorFactor": [0.5, 0.5, 0.5, 1], "roughnessFactor": 1,
+     "metallicFactor": 0}, "extensions": {"KHR_materials_specular": {"specularFactor": 0},
+     "KHR_materials_clearcoat": {"clearcoatFactor": 1, "clearcoatRoughnessFactor": 0.35},
+     "KHR_materials_diffuse_transmission": {"diffuseTransmissionFactor": 0.4,
+     "diffuseTransmissionColorFactor": [0.6, 0.6, 0.6]}}},
+    {"name": "Lampshade", "pbrMetallicRoughness": {"baseColorFactor": [0.5, 0.5, 0.5, 1], "metallicFactor": 0},
+     "extensions": {"KHR_materials_diffuse_transmission": {"diffuseTransmissionFactor": 0.8,
+     "diffuseTransmissionColorFactor": [0.5, 0.5, 0.5]}}},
+    {"name": "Bark", "pbrMetallicRoughness": {"metallicFactor": 0, "roughnessFactor": 0.8},
+     "extensions": {"KHR_materials_specular": {"specularFactor": 0.25}}},
+    {"name": "Paint", "pbrMetallicRoughness": {"metallicFactor": 0, "roughnessFactor": 0.6},
+     "extensions": {"KHR_materials_clearcoat": {"clearcoatFactor": 1, "clearcoatRoughnessFactor": 0.1}}}],
+  "accessors": [
+    {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},
+    {"bufferView": 1, "componentType": 5125, "count": 6, "type": "SCALAR"},
+    {"bufferView": 2, "componentType": 5126, "count": )" +
+                                 std::to_string(places) +
+                                 R"(, "type": "VEC3"},
+    {"bufferView": 3, "componentType": 5126, "count": 2, "type": "VEC4"},
+    {"bufferView": 4, "componentType": 5126, "count": 2, "type": "VEC3"}],
+  "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 48}, {"buffer": 0, "byteOffset": 48, "byteLength": 24},
+                  {"buffer": 0, "byteOffset": 72, "byteLength": 24}, {"buffer": 0, "byteOffset": 96, "byteLength": 32},
+                  {"buffer": 0, "byteOffset": 128, "byteLength": 24}],
+  "buffers": [{"byteLength": 152, "uri": "plants.bin"}]
+})";
+        const std::filesystem::path dir = TempDir(name);
+        std::ofstream(dir / "plants.bin", std::ios::binary)
+            .write(reinterpret_cast<const char*>(buffer.data()), std::streamsize(buffer.size()));
+        std::ofstream(dir / "plants.gltf") << head;
+        return dir / "plants.gltf";
+    };
+    const auto near = [](float a, float b) { return std::abs(a - b) < 1e-4f; };
+    const auto placed = [&](const float(&first)[3][4], const float(&second)[3][4])
+    {
+        // The node's own place, then the instance's; the second instance's x runs along -z, twice as long.
+        return near(first[0][0], 1.0f) && near(first[0][3], 11.0f) && near(first[1][3], 2.0f) &&
+               near(first[2][3], 3.0f) && near(second[0][0], 0.0f) && near(second[2][0], -2.0f) &&
+               near(second[0][2], 2.0f) && near(second[1][1], 2.0f) && near(second[0][3], 1.0f) &&
+               near(second[2][3], 23.0f);
+    };
+    const std::filesystem::path plants = file("gltf_plants", 2);
+    renderer::SceneDesc scene;
+    std::string error;
+    const std::optional<renderer::ImportedModel> model = renderer::ImportModel(scene, plants, {}, &error);
+    EXPECT(model.has_value() && model->instanceCount == 2 && scene.materials.size() >= 3);
+    if (!model || model->instanceCount != 2 || scene.materials.size() < 3)
+    {
+        std::fprintf(stderr, "  %s\n", error.c_str());
+        return;
+    }
+    EXPECT(
+        placed(scene.instances[model->firstInstance].transform, scene.instances[model->firstInstance + 1].transform));
+    const auto material = [&](std::string_view name)
+    {
+        const auto at = std::ranges::find(scene.materials, name, &renderer::Material::name);
+        EXPECT(at != scene.materials.end());
+        return at != scene.materials.end() ? *at : renderer::Material{};
+    };
+    // Two fifths of the light go through: of 0.5 a share of 0.6 comes back, and 0.24 pass.
+    const renderer::Material leaf = material("Leaf");
+    EXPECT(!leaf.coat && leaf.specular == 1.0f && near(leaf.roughness, 0.35f));
+    EXPECT(near(leaf.baseColor.x, 0.3f) && near(leaf.translucency * leaf.baseColor.x, 0.4f / 0.6f * 0.6f * 0.3f));
+    // More goes through than comes back: the whole is kept, half to either side.
+    const renderer::Material shade = material("Lampshade");
+    EXPECT(shade.translucency == 1.0f && shade.baseColor.x > 0.0f && shade.baseColor.x < 0.5f);
+    const renderer::Material bark = material("Bark");
+    EXPECT(near(bark.specular, 0.25f) && !bark.coat && near(bark.roughness, 0.8f) && bark.translucency == 0.0f);
+    const renderer::Material paint = material("Paint");
+    EXPECT(paint.coat && near(paint.coatRoughness, 0.1f) && near(paint.roughness, 0.6f) && paint.specular == 1.0f);
+
+    renderer::SceneDesc clustered;
+    renderer::ClusterImportOptions options;
+    options.cache = plants.parent_path() / "plants.clusters";
+    const std::optional<renderer::ImportedClusters> clusters =
+        renderer::ImportClusteredModel(clustered, plants, options, &error);
+    EXPECT(clusters.has_value() && clustered.clusterInstances.size() == 2);
+    if (clusters && clustered.clusterInstances.size() == 2)
+    {
+        EXPECT(placed(clustered.clusterInstances[0].transform, clustered.clusterInstances[1].transform));
+    }
+    else
+    {
+        std::fprintf(stderr, "  %s\n", error.c_str());
+    }
+
+    // Places beyond their buffer: refused, not read.
+    renderer::SceneDesc other;
+    EXPECT(!renderer::ImportModel(other, file("gltf_plants_short", 3), {}, &error).has_value());
+}
+
+// A height that stands for "none" (kRiverWall), taken for a place: the scene is refused, by the mesh's name.
+TEST(SceneFiles_RefusesAMeshOutOfTheWorld)
+{
+    renderer::SceneDesc scene;
+    scene.materials.push_back({.name = "Grey"});
+    renderer::Mesh mesh;
+    mesh.name = "Pebbles";
+    mesh.vertices.resize(3);
+    mesh.vertices[1].position = {1.0f, 0.0f, 0.0f};
+    mesh.vertices[2].position = {0.0f, 0.0f, 1.0f};
+    mesh.indices = {0, 1, 2};
+    scene.meshes.push_back(mesh);
+    EXPECT(renderer::Validate(scene).find("Pebbles") == std::string::npos);
+    scene.meshes[0].vertices[2].position.y = renderer::kRiverWall;
+    EXPECT(renderer::Validate(scene).find("Pebbles") != std::string::npos);
+    scene.meshes[0].vertices[2].position.y = std::numeric_limits<float>::quiet_NaN();
+    EXPECT(renderer::Validate(scene).find("Pebbles") != std::string::npos);
+}
+
+// Places in a compressed view (EXT_meshopt_compression): the clustered import decodes them, the plain one reads the
+// view's fallback (here another place, to tell them apart). The black under a cut-out's holes is gone after an import.
+TEST(SceneFiles_ImportsCompressedPlacesAndCutouts)
+{
+    if (!renderer::ModelFilesAvailable())
+    {
+        return;
+    }
+    std::vector<u8> buffer;
+    const auto put = [&](const void* data, size_t size)
+    {
+        const u8* p = static_cast<const u8*>(data);
+        buffer.insert(buffer.end(), p, p + size);
+        buffer.resize((buffer.size() + 3) / 4 * 4);
+    };
+    const float positions[12] = {0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0};
+    const float uvs[8] = {0, 0, 1, 0, 1, 1, 0, 1};
+    const u16 indices[6] = {0, 1, 2, 0, 2, 3};
+    // A 2 x 2 TGA, uncompressed BGRA: a red texel, the others transparent black.
+    const u8 tga[18 + 16] = {0,    0, 2, 0,   0,   0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 32,
+                             0x28, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    // (10, 0, 0) and (0, 0, 20) as meshoptimizer's vertex codec (version 0) writes them.
+    const u8 packed[65] = {0xa0, 0x00, 0x00, 0x01, 0x30, 0x00, 0x00, 0x00, 0x3f, 0x01, 0x30, 0x00, 0x00,
+                           0x00, 0x81, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x30, 0x00, 0x00, 0x00,
+                           0xbf, 0x01, 0x30, 0x00, 0x00, 0x00, 0x82, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                           0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                           0x00, 0x00, 0x00, 0x20, 0x41, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    const float fallback[6] = {10, 0, 0, 0, 0, 30};
+    put(positions, sizeof(positions)); // at 0
+    put(uvs, sizeof(uvs));             // 48
+    put(indices, sizeof(indices));     // 80
+    put(tga, sizeof(tga));             // 92
+    put(packed, sizeof(packed));       // 128
+    put(fallback, sizeof(fallback));   // 196
+    const std::string json = R"({
+  "asset": {"version": "2.0"},
+  "extensionsUsed": ["EXT_mesh_gpu_instancing", "EXT_meshopt_compression"],
+  "scene": 0,
+  "scenes": [{"nodes": [0]}],
+  "nodes": [{"name": "Plants", "mesh": 0,
+             "extensions": {"EXT_mesh_gpu_instancing": {"attributes": {"TRANSLATION": 3}}}}],
+  "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 1}, "indices": 2, "material": 0}]}],
+  "materials": [{"name": "Leaf", "alphaMode": "MASK", "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+  "textures": [{"source": 0}],
+  "images": [{"bufferView": 3, "mimeType": "image/x-tga"}],
+  "accessors": [
+    {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},
+    {"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC2"},
+    {"bufferView": 2, "componentType": 5123, "count": 6, "type": "SCALAR"},
+    {"bufferView": 4, "componentType": 5126, "count": 2, "type": "VEC3"}],
+  "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 48}, {"buffer": 0, "byteOffset": 48, "byteLength": 32},
+                  {"buffer": 0, "byteOffset": 80, "byteLength": 12}, {"buffer": 0, "byteOffset": 92, "byteLength": 34},
+                  {"buffer": 0, "byteOffset": 196, "byteLength": 24, "extensions": {"EXT_meshopt_compression":
+                   {"buffer": 0, "byteOffset": 128, "byteLength": 65, "byteStride": 12, "count": 2,
+                    "mode": "ATTRIBUTES"}}}],
+  "buffers": [{"byteLength": 220, "uri": "plants.bin"}]
+})";
+    const std::filesystem::path dir = TempDir("gltf_compressed_places");
+    std::ofstream(dir / "plants.bin", std::ios::binary)
+        .write(reinterpret_cast<const char*>(buffer.data()), std::streamsize(buffer.size()));
+    std::ofstream(dir / "plants.gltf") << json;
+    std::string error;
+    renderer::SceneDesc scene;
+    const std::optional<renderer::ImportedModel> model = renderer::ImportModel(scene, dir / "plants.gltf", {}, &error);
+    EXPECT(model.has_value() && model->instanceCount == 2);
+    if (model && model->instanceCount == 2)
+    {
+        EXPECT(scene.instances[model->firstInstance].transform[0][3] == 10.0f);
+        EXPECT(scene.instances[model->firstInstance + 1].transform[2][3] == 30.0f);
+        const renderer::Material& leaf = scene.materials[scene.instances[model->firstInstance].material];
+        EXPECT(leaf.IsCutout() && leaf.textures != renderer::kNoTextures);
+        bool red = leaf.textures != renderer::kNoTextures;
+        for (size_t i = 0; red && i < 4; ++i)
+        {
+            red = (scene.textureSets[leaf.textures].color[i] & 0xFFFFFFu) == 0x0000FFu;
+        }
+        EXPECT(red);
+    }
+    renderer::SceneDesc clustered;
+    renderer::ClusterImportOptions options;
+    options.cache = dir / "plants.clusters";
+    const std::optional<renderer::ImportedClusters> clusters =
+        renderer::ImportClusteredModel(clustered, dir / "plants.gltf", options, &error);
+    EXPECT(clusters.has_value() && clustered.clusterInstances.size() == 2);
+    if (clusters && clustered.clusterInstances.size() == 2)
+    {
+        EXPECT(clustered.clusterInstances[0].transform[0][3] == 10.0f);
+        EXPECT(clustered.clusterInstances[1].transform[2][3] == 20.0f);
+    }
+    if (!model || !clusters)
+    {
+        std::fprintf(stderr, "  %s\n", error.c_str());
+    }
 }
 
 // A glTF as tools/blender's add-on writes it (docs/architecture.md §8.25), opened as a scene by its path:
@@ -315,13 +638,13 @@ TEST(SceneFiles_NamesAndMissingAssets)
 {
     const std::vector<std::string> names = scenes::SceneNames();
     auto listed = [&](const char* name) { return std::find(names.begin(), names.end(), name) != names.end(); };
-    for (const char* name : {"cornell_box", "cumulus_golden", "terrain_forest", "ocean", "coast", "prop_world",
-                             "picapica", "sponza", "zorah", "zorah_courtyard"})
+    for (const char* name : {"cornell_box", "cumulus_golden", "terrain_forest", "grassland", "ocean", "coast",
+                             "prop_world", "picapica", "sponza", "zorah", "zorah_courtyard", "landscape"})
     {
         EXPECT(listed(name));
     }
-    EXPECT(names.size() == 12);
-    EXPECT(names.front() == "cornell_box" && names.back() == "zorah_courtyard"); // the built-in scenes first
+    EXPECT(names.size() == 14);
+    EXPECT(names.front() == "cornell_box" && names.back() == "landscape"); // the built-in scenes first
     EXPECT(!listed("coated") && scenes::MakeScene("coated").has_value());
     EXPECT(scenes::MakeScene("cornell_box").has_value());
     std::string error;

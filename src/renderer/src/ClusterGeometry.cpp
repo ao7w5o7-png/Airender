@@ -1324,6 +1324,29 @@ ClusteredMesh ReadMesh(Reader& r)
 
 } // namespace
 
+u32 LeafLevelsVersion(std::span<const float3> positions, std::span<const u32> indices)
+{
+#if AIR_WITH_MESHOPTIMIZER
+    // As LeafCardLevels finds the pieces: by shared positions.
+    std::vector<u32> first(positions.size());
+    if (!positions.empty())
+    {
+        meshopt_generatePositionRemap(first.data(), &positions[0].x, positions.size(), sizeof(float3));
+    }
+    for (size_t i = 0; i < indices.size(); ++i)
+    {
+        if (indices[i] / 4 != i / 6 || first[indices[i]] / 4 != i / 6)
+        {
+            return kLeafLevelsVersion;
+        }
+    }
+#else
+    (void)positions;
+    (void)indices;
+#endif
+    return 0;
+}
+
 u32 EncodeClusterNormal(float3 n)
 {
     const float len = std::abs(n.x) + std::abs(n.y) + std::abs(n.z);

@@ -302,7 +302,7 @@ float3 WaterLightAbove(IntegratorParams params, IndirectFrame q, float3 eye, flo
     float3 diffuse;
     float3 specular;
     GuideAlbedos(s.material, saturate(dot(s.shadingNormal, wo)), diffuse, specular);
-    float3 cached = (diffuse + specular) * cell.total.xyz;
+    float3 cached = (diffuse + specular) * cell.total.xyz + CachedThroughLeaf(s, cell);
     float uTrain = WaveReadLaneFirst(Rand(seed));
     if (known && uTrain >= kWaterHitTrainShare)
     {
@@ -344,7 +344,9 @@ float3 WaterLightAbove(IntegratorParams params, IndirectFrame q, float3 eye, flo
         return cached;
     }
     float3 fCos = EvaluateSurfaceBsdf(s.material, woLocal, ngLocal, wcLocal).fCos;
-    return direct.reflected + fCos * ((c.emitted + c.beyond) / pdf);
+    float3 through = s.translucency > 0.0f ? LeafTransmittance(s.material, s.translucency, wcLocal.z)
+                                           : float3(0.0f, 0.0f, 0.0f); // (as CachedThroughLeaf)
+    return direct.reflected + fCos * ((c.emitted + c.beyond) / pdf) + through * c.beyond;
 }
 
 // A walk in the water `medium` from a vertex x (normal n for the light tree, 0 at a point of the medium; lightTree: how

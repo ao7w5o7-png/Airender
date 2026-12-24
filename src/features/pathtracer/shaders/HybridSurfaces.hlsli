@@ -48,12 +48,11 @@ HitInfo TraceClosest(float3 origin, float3 direction, uint bounce)
     return hit;
 }
 
-#include "GrassBlade.hlsli"
 #include "RasterHit.hlsli"
 #if AIR_PT_VOLUME_SHADOWS
 #include "VolumeShadowHooks.hlsli"
 #endif
-#define AIR_PT_GRASS 1 // the visibility buffer may hold grass blades (GrassShared.h)
+#define AIR_PT_GRASS 1 // the visibility buffer may show the raster grass (GrassRecord.hlsli)
 #include "Integrator.hlsli"
 #include "IntegratorFrame.hlsli"
 #include "GlassRays.hlsli"
@@ -136,7 +135,7 @@ bool HybridSunLight(Surface s, float3 wo, IntegratorParams params, AIR_INOUT(uin
     {
         Frame frame = MakeFrame(ns);
         float3 woLocal = ToLocal(frame, wo);
-        BsdfMaterial m = s.material;
+        BsdfMaterial m = GrassPlainMaterial(s);
         float add = (1.0f - params.sky.sunCosRadius) / (2.0f * max(woLocal.z, 0.1f)); // theta^2 ~ 2 (1 - cos theta)
         if (m.coat == kCoatNone)
         {
@@ -159,6 +158,10 @@ bool HybridSunLight(Surface s, float3 wo, IntegratorParams params, AIR_INOUT(uin
         }
     }
     e.fCos = s.plainWater ? e.fCosDiffuse : e.fCos; // the sun in its mirror image is the image's
+    if (s.grass != 0u)
+    {
+        e.fCos = GrassSun(s, e.fCos, wo, wi);
+    }
     if (!any(e.fCos > 0.0f))
     {
         return false;
@@ -291,11 +294,16 @@ void SurfacePass(uint2 pixel)
     }
     float previousViewDepth = kHybridSkyDepth;
     bool moving = false;
+    bool thin = false; // blades and leaves finer than pixels (StoreMotion)
     if (surface)
     {
         // (A water surface's light is the water kernel's, below: its geometry is enough. Without the water kernels it
         // is a plain surface the frame lights.)
         s = LoadSurface(hit, direction, params, waterKernel ? kSurfaceDetailDry : kSurfaceDetail);
+        if ((params.flags & kFlagFurnace) == 0u)
+        {
+            GrassOverGround(s);
+        }
         air = AerialPerspective(params.sky, direction, hit.t);
         // In a frame of its own no walk goes beneath a subsurface material: its light there is a Lambertian base of its
         // subsurface colour (an approximation). Under the kernel's frame the walk's light stays the kernel's.
@@ -319,15 +327,16 @@ void SurfacePass(uint2 pixel)
             {
                 sun *= TracePanes(origin, params.sky.sunDirection, 1e30f, f.flags).transmission;
             }
-            rayOrigin = float4(origin, 1.0f);
+            rayOrigin = float4(origin, s.grass != 0u && g.grassLight != kInvalidIndex ? 2.0f : 1.0f);
         }
         viewDepth = hit.t * dot(direction, f.camera.forward.xyz);
         // Motion: the camera's, and a moving instance's own (InstanceData::previousToWorld) or a grass blade's in the
         // wind, as the kernel's guides.
         previousPosition = s.position;
+        thin = s.grass != 0u;
         if (IsGrassHit(hit.instance))
         {
-            previousPosition = GrassPreviousPosition(hit.instance, hit.primitive, hit.barycentrics);
+            previousPosition = s.position + gGrass.moved;
         }
         else
         {
@@ -341,6 +350,11 @@ void SurfacePass(uint2 pixel)
             {
                 // The sea's waves move its points (docs/architecture.md §8.36).
                 previousPosition = OceanHitPreviousPosition(moved, hit.primitive, hit.barycentrics, s.position);
+            }
+            else if ((moved.flags & kInstanceSways) != 0u)
+            {
+                previousPosition = s.position + gPlantBefore; // (s.position: where it rests, RasterHit)
+                thin = true;
             }
         }
         previousViewDepth = dot(previousPosition - f.previousCamera.position.xyz, f.previousCamera.forward.xyz);
@@ -379,6 +393,7 @@ void SurfacePass(uint2 pixel)
     float3 emission = float3(0.0f, 0.0f, 0.0f);
     float3 light = float3(0.0f, 0.0f, 0.0f);
     float3 lightDiffuse = float3(0.0f, 0.0f, 0.0f);
+    bool cacheLit = surface && s.grass != 0u && (g.flags & kHybridGrassCache) != 0u;
     float3 base;
     if (surface)
     {
@@ -413,11 +428,13 @@ void SurfacePass(uint2 pixel)
         RWTexture2D<float4> specularOut = ResourceDescriptorHeap[g.specularAlbedo];
         RWTexture2D<float4> normalRoughness = ResourceDescriptorHeap[g.normalRoughness];
         RWTexture2D<float> viewDepthOut = ResourceDescriptorHeap[g.viewDepth];
-        diffuseOut[pixel] = float4(diffuseAlbedo, 1.0f);
+        // Without lamps nothing of such grass is noise (theirs ReSTIR DI adds).
+        diffuseOut[pixel] = float4(diffuseAlbedo, cacheLit && f.lightCount == 0u ? kNoiselessGuide : 1.0f);
         specularOut[pixel] = float4(specularAlbedo, 1.0f);
         normalRoughness[pixel] = float4(surface ? s.shadingNormal : float3(0.0f, 0.0f, 0.0f), guide.roughness);
         viewDepthOut[pixel] = surface ? viewDepth : CloudGuideDepth(f, pixel, direction, viewDepth);
-        StoreMotion(g.motionVectors, pixel, f.motionDepth, motion, previousViewDepth - viewDepth, moving);
+        StoreMotion(g.motionVectors, pixel, f.motionDepth, motion, previousViewDepth - viewDepth, moving,
+                    0.0f, thin);
     }
     if (g.emission != kInvalidIndex)
     {
@@ -437,8 +454,8 @@ void SurfacePass(uint2 pixel)
         h.distance = surface ? hit.t : 0.0f;
         h.redGreen = f32tof16(guide.baseColor.x) | (f32tof16(guide.baseColor.y) << 16);
         h.blueRoughness = f32tof16(guide.baseColor.z) | (f32tof16(guide.roughness) << 16);
-        h.metallic = f32tof16(guide.metallic);
-        h.flags = surface && s.plainWater ? kPrimaryHitWater : 0u;
+        h.metallic = f32tof16(guide.metallic) | (f32tof16(guide.specularCut) << 16);
+        h.flags = (surface && s.plainWater ? kPrimaryHitWater : 0u) | (cacheLit ? kPrimaryHitCacheLit : 0u);
         primaryHits[pixel.y * f.width + pixel.x] = h;
     }
     if (g.diffuseSignal != kInvalidIndex)

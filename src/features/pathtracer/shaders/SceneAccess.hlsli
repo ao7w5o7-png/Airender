@@ -99,8 +99,9 @@ bool TerrainMaterialSample(InstanceData instance, float3 position, float footpri
     float3 albedo;
     float r;
     float3 n;
+    float grass;
     float3 local = TerrainLocal(instance.objectToWorld0, instance.objectToWorld1, instance.objectToWorld2, position);
-    if (!TerrainVirtualTexture(info, gLinearWrap, local, footprint, coarse, albedo, r, n))
+    if (!TerrainVirtualTexture(info, gLinearWrap, local, footprint, coarse, albedo, r, n, grass))
     {
         return false;
     }

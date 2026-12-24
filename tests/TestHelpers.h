@@ -35,6 +35,18 @@ inline bool ContainsLine(const std::vector<std::string>& lines, std::string_view
                        [&](const std::string& l) { return l.find(needle) != std::string::npos; });
 }
 
+// Whether the pass reads a resource whose name starts with `resource` (RenderGraph::DumpText's access lines).
+inline bool PassReads(const std::string& graph, std::string_view pass, std::string_view resource)
+{
+    const size_t at = graph.find("] " + std::string(pass) + " (");
+    if (at == std::string::npos)
+    {
+        return false;
+    }
+    const size_t end = graph.find("\n  [", at);
+    return graph.substr(at, end - at).find("read  " + std::string(resource)) != std::string::npos;
+}
+
 // The arguments ("buffer+offset") of the first indirect mesh dispatch after the pipeline's first SetPipeline in a
 // command stream (empty: none).
 inline std::string DispatchMeshAfter(const std::vector<std::string>& commands, std::string_view pipeline)

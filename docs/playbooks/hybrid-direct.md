@@ -14,7 +14,7 @@
   denoised / this frame's rays (display views: encode a .pfm to sRGB again); the mean of view 24 over frames is view
   23's reference, and must stay so at thin shadows. Its history lags a move: compare a moved camera's frames 30 after
   it stopped with a still camera's there (view 25 without dlss, then through dlss). Time its passes with `--profile`
-  (`PathTracer.Hybrid*`) apart from `PathTracer.Visibility`.
+  (`PathTracer.Hybrid*`) apart from `Raster.Visibility`.
 - Sun shadows of things that move: `tools/shadows/validate_dynamic.py NAME` scores the shadow history over an animated
   scene (`skinned_sample`; fetch it with `air.py fetch-scenes skinned`) against frames that hold each pose still. Run
   `reference` once on the build before the change, then the variants, each with a name, its `--shaders` and

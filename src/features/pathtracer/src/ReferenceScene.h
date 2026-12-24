@@ -13,6 +13,7 @@
 #include "air/renderer/Sky.h"
 #include "air/renderer/TextureSampling.h"
 #include "air/renderer/Volume.h"
+#include "air/renderer/shader/FlowShared.h"
 #include "air/renderer/shader/FogShared.h"
 #include "air/renderer/shader/ForestShared.h"
 #include "air/renderer/shader/OceanShared.h"
@@ -117,6 +118,8 @@ struct SceneTables
     std::unique_ptr<Bvh> bvh;
     // The plant cards' tables (renderer::PlantCardTableWords); MaterialData::plantCards holds their index here.
     std::vector<std::vector<u32>> plantCards;
+    // The currents of running water (renderer::FlowMapWords); MaterialData::flow holds their index here.
+    std::vector<std::vector<u32>> flows;
     renderer::Wind wind;        // the scene's, for its ripples (Ripples.hlsli)
     std::vector<FogMedium> fog; // the fog's media but its fluids (renderer::MakeFogMedia)
 };
@@ -234,6 +237,7 @@ struct SceneHooks
     }
     MaterialData LoadMaterial(uint material) const { return tables.materials[material]; }
     uint PlantCardLoad(uint table, uint byteOffset) const { return tables.plantCards[table][byteOffset / 4]; }
+    uint FlowLoad(uint map, uint byteOffset) const { return tables.flows[map][byteOffset / 4]; }
     TextureSetData LoadTextureSet(uint /*table*/, uint set) const
     {
         // The reference samples level zero and needs no normal spread table.

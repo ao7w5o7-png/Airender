@@ -13,6 +13,7 @@
 #include "FroxelFog.h"
 #include "GlassLayerShared.h"
 #include "Grass.h"
+#include "GrassIndirect.h"
 #include "HybridDirect.h"
 #include "PathTracerShared.h"
 #include "PrimaryRaster.h"
@@ -323,6 +324,8 @@ bool PathTracer::Initialize(const std::filesystem::path& shaderDir)
     mTracedIndirect->Initialize(shaderDir);
     mWaterRefract = std::make_unique<WaterRefract>(mDevice);
     mWaterRefract->Initialize(shaderDir);
+    mGrassIndirect = std::make_unique<GrassIndirect>(mDevice);
+    mGrassIndirect->Initialize(shaderDir);
     mMirrorFilter = std::make_unique<MirrorFilter>(mDevice);
     mMirrorFilter->Initialize(shaderDir);
     mRaster = std::make_unique<PrimaryRaster>(mDevice);
@@ -928,18 +931,27 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     // Sampling may restart while earlier GPU frames are still using the upload ring.
     const u32 slot = mFrameIndex++ % mFrameRingSize;
     frame.grass = {};
+    frame.grass.sway = air::gpu::kInvalidIndex;
     if (raster)
     {
         // Under the hybrid's direct light nothing reads the sun's shadow maps: its rays see the sun.
         RasterSettings rasterSettings = mSettings.raster;
         rasterSettings.sunShadowMaps = rasterSettings.sunShadowMaps && !hybrid;
-        rasterOutput =
-            mRaster->AddPasses(graph, scene, blackboard, frame.camera, frame.jitter, mSettings.width, mSettings.height,
-                               frame.sky, rasterSettings, frame.raster, glassPipeline.IsValid());
-        grassOutput = mGrass->AddPasses(graph, scene, blackboard, mSettings.grass,
-                                        {frame.camera.position.x, frame.camera.position.y, frame.camera.position.z},
-                                        rasterOutput.clip, rasterOutput.visibility, rasterOutput.depth,
-                                        mDevice.GetBindlessSRV(mFrameRing), slot, frame.grass);
+        const PrimaryRaster::Sway sway = mGrass->BeginFrame(graph, scene, blackboard, mSettings.grass, frame);
+        rasterOutput = mRaster->AddPasses(graph, scene, blackboard, frame.camera, frame.jitter, mSettings.width,
+                                          mSettings.height, frame.sky, rasterSettings, frame.raster,
+                                          glassPipeline.IsValid(), sway, frame.grass.enabled != 0);
+        grassOutput = mGrass->AddPasses(graph, rasterOutput, mDevice.GetBindlessSRV(mFrameRing), slot, frame);
+        // The debug views show the rays' light.
+        if (hybrid && mSettings.grass.rasterLight && grassOutput.records.IsValid() && view == gpu::kDebugNone)
+        {
+            mGrass->AddLight(graph, scene, blackboard, rasterOutput, mSettings.raster, frame,
+                             mDevice.GetBindlessSRV(mFrameRing), slot, grassOutput);
+        }
+    }
+    if (!grassOutput.light.IsValid())
+    {
+        mGrass->ReleaseLight();
     }
 
     auto* ring = static_cast<gpu::FrameData*>(mDevice.GetMappedPointer(mFrameRing));
@@ -972,6 +984,7 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     constants.virtualShadowOffset = rasterOutput.virtualShadows.dataOffset;
     constants.waterCamera = air::gpu::kInvalidIndex;
     constants.airLight = air::gpu::kInvalidIndex;
+    constants.grassRecords = air::gpu::kInvalidIndex;
 
     // Under real-time volumes with a denoiser: the trace's samples and the frame resolved without the
     // volumes (slots::kColorBeforeTransparency).
@@ -1015,6 +1028,8 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
             guides.motionVectors = make(motionFormat, "PathTracer.MotionVectors");
             blackboard.SetValue(slots::kMotionDepth, mSettings.motionDepth ? 1.0 : 0.0);
             blackboard.SetValue(slots::kSeaMotion, mSettings.motionDepth && seaResolve ? 1.0 : 0.0);
+            const bool thin = frame.grass.enabled != 0 || mGrass->HasSwayingPlants(scene);
+            blackboard.SetValue(slots::kThinMotion, mSettings.motionDepth && thin ? 1.0 : 0.0);
             blackboard.SetTexture(slots::kDiffuseAlbedo, guides.diffuseAlbedo);
             blackboard.SetTexture(slots::kSpecularAlbedo, guides.specularAlbedo);
             blackboard.SetTexture(slots::kNormalRoughness, guides.normalRoughness);
@@ -1237,6 +1252,7 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
             hybridFrame.maxHistory = std::max(mSettings.hybrid.history, 1u);
             hybridFrame.filter = std::max(mSettings.hybrid.filter, 0.0f);
             hybridFrame.grassShadows = mSettings.hybrid.grassShadows;
+            hybridFrame.grassCache = hybridOwn && hybridIndirect;
             hybridFrame.waterCamera = waterCamera; // (PathTracer.WaterCamera runs before HybridSurfaces)
             hybridFrame.showDirect = view == gpu::kDebugHybridDirect;
             hybridFrame.air = airShadows;
@@ -1318,6 +1334,10 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
                 if (raster)
                 {
                     constants.rasterVisibility = ctx.SRV(rasterOutput.visibility);
+                    if (grassOutput.records.IsValid())
+                    {
+                        constants.grassRecords = ctx.SRV(grassOutput.records);
+                    }
                     if (rasterOutput.shadowMaps.IsValid())
                     {
                         constants.rasterShadows = ctx.SRV(rasterOutput.shadowMaps);
@@ -1472,7 +1492,22 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
                                          .diffuseSignal = diffuseSignal,
                                          .specularSignal = specularSignal,
                                          .clouds = indirect.clouds});
-                indirect.cacheUser = mWaterRefract.get();
+                indirect.cacheUsers[0] = mWaterRefract.get();
+            }
+            if (const rdg::BufferRef grassSky = mHybrid->GetGrassSky(); parts && grassSky.IsValid())
+            {
+                mGrassIndirect->SetFrame({.width = width,
+                                          .height = height,
+                                          .primaryHits = primaryHits,
+                                          .diffuseAlbedo = guides.diffuseAlbedo,
+                                          .specularAlbedo = guides.specularAlbedo,
+                                          .ground = grassOutput.ground,
+                                          .sunShare = grassOutput.light,
+                                          .sky = grassSky,
+                                          .samples = target,
+                                          .surfaceLight = surfaceLight});
+                indirect.cacheUsers[1] = mGrassIndirect.get();
+                indirect.asksCache = true;
             }
             TracedIndirect::Output output = mTracedIndirect->AddPasses(graph, mSettings.hybridIndirect, indirect);
             // The reuse's rays per pixel: a quarter at half the resolution (rate 4). Without the reuse, the rates 2

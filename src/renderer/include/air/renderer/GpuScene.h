@@ -5,6 +5,7 @@
 
 #include "air/renderer/Camera.h"
 #include "air/renderer/shader/CloudShared.h"
+#include "air/renderer/shader/DynamicsShared.h"
 #include "air/renderer/shader/FogShared.h"
 #include "air/renderer/shader/SceneShared.h"
 #include "air/renderer/shader/SkyShared.h"
@@ -36,6 +37,7 @@ struct GpuScene
     // frames things move with dynamics (SceneDesc::dynamics).
     SceneFramePasses* framePasses = nullptr;
     bool clustered = false;
+    bool streamedPlantsSway = false; // a world's cells have brought clustered plants that do (ClusterInstance::sway)
     rhi::AccelStructHandle tlas;
     rhi::BufferHandle instances; // StructuredBuffer<gpu::InstanceData>, indexed by InstanceID()
     rhi::BufferHandle materials; // StructuredBuffer<gpu::MaterialData>
@@ -50,8 +52,12 @@ struct GpuScene
     // The description the scene was made from, kept current by its edits: for features that need the
     // materials on the CPU.
     const SceneDesc* desc = nullptr;
+    u64 serial = 0; // no other scene of the process has it: another scene may lie where the last one did
     // Seconds the frame advances the scene's motion (Scene::SetTimeStep): its dynamics, the raster grass's wind.
     float timeStep = 0.0f;
+    // What presses the plants on the ground down besides the dynamics' bodies (Scene::SetGroundPressers and the scene's
+    // figures' limbs): this frame's capsules, relative to the render origin.
+    std::vector<gpu::Collider> pressers;
     rhi::BufferHandle lights;    // StructuredBuffer<gpu::LightTriangle>, at least one element
     rhi::BufferHandle lightTree; // StructuredBuffer<gpu::LightTreeNode> over `lights`, at least one node
     // StructuredBuffer<uint> per instance: its first entry in `lights`, gpu::kInvalidIndex if it does
@@ -118,6 +124,18 @@ struct GpuScene
     // Instances that move are in view: movers, leaves, sea or thrown balls (a rasterized first surface's shadow maps
     // leave them out and trace them instead; kFlagRasterMovers).
     bool movers = false;
+    // Bumped in frames in which something that moves and casts a shadow may have moved: movers, figures' poses, thrown
+    // balls; not blown leaves and the sea. Shadow maps that hold such casters keep their pages while it stands.
+    u64 castersVersion = 0;
+    // The instances an animated figure's joints deform (SceneDesc::figures), as this frame poses them: a sphere (the
+    // instance's coordinates) around their triangles, and a number that changes with every pose.
+    struct PosedInstance
+    {
+        u32 instance = 0;
+        u32 pose = 0;
+        hlsl::float4 sphere;
+    };
+    std::vector<PosedInstance> posedInstances;
     // The render origin (docs/architecture.md §8.29): the world position of the GPU's (0, 0, 0). Every position the
     // GPU sees, the camera's included, is relative to it; a scene with a world moves it after the camera in steps
     // (Scene::FollowCamera). Features that keep positions from frame to frame (a previous camera) move them by the old

@@ -247,6 +247,13 @@ std::shared_ptr<ClusterGeometry> LoadClusterCache(const std::filesystem::path& p
 // coordinates in the clusters of textured parts (gpu::kClusterUvs), their seams kept and the texture's displacement
 // measured. 6: groups stored compressed (ClusterGroup::storedBytes, GDeflate).
 inline constexpr u32 kClusterBuilderVersion = 6;
+// Of the leaf cards' levels (ClusterMeshPart::leafCards), in the caches of glTF files that have them. 1: cards of more
+// than two triangles thinned before they are paired.
+inline constexpr u32 kLeafLevelsVersion = 1;
+// What a part of leaf cards with these triangles adds to its cache's fingerprint: that version, or 0 where every card
+// is four vertices and two triangles of its own in a row (what the vegetation's builders make) and no two meet in a
+// point, whose levels are what they always were.
+u32 LeafLevelsVersion(std::span<const float3> positions, std::span<const u32> indices);
 
 // Octahedral normal encoding of gpu::ClusterVertex::normal.
 u32 EncodeClusterNormal(float3 normal);

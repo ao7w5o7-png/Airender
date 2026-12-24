@@ -963,8 +963,8 @@ Files: `src/features/pathtracer/` (shaders in `shaders/`, tests in `tests/`). Re
 - Built-in scenes (`MakeBuiltinScene`, `--scene NAME`), all procedural and deterministic (fixed-seed PCG, no
   assets). The scene lists (`SceneNames`: the editor's, `aircli scenes`) offer `cornell_box` of them and the
   showcases of the large worlds and the sea: `prop_world` (§8.29), `terrain_vista` (§8.30), `forest`,
-  `terrain_forest` (§8.31), `ocean`, `coast` (§8.36); the others are test scenes (`IsTestScene`), the fixtures of tests and
-  checks, loaded by name only:
+  `terrain_forest`, `grassland` (§8.31), `ocean`, `coast` (§8.36); the others are test scenes (`IsTestScene`), the
+  fixtures of tests and checks, loaded by name only:
 
   | Scene | Content | What it tests |
   |---|---|---|
@@ -993,6 +993,7 @@ Files: `src/features/pathtracer/` (shaders in `shaders/`, tests in `tests/`). Re
   | `sponza` | the Sponza atrium under the sky through its open roof (262k triangles, 25 texture sets) | textures and normal maps at scale, cutout foliage, indirect light in arcades |
   | `zorah` | NVIDIA's Zorah: a palace courtyard with gardens and the mountains around it, under its demo's sun 45 degrees high (1.63 billion triangles, 18.9 billion instanced, 16,917 instances; geometry only: materials made from their names after the demo's renders, still water rippled by a breeze in its ponds and fountains, hazy air) | clustered geometry (§8.22): levels of detail, streaming, cluster BLAS and TLAS builds whenever the cut changes |
   | `zorah_courtyard` | the same without the mountains (its authors' advice for measuring ray tracing) | the courtyard's own cost |
+  | `landscape` | Laubwerk's Landscape: a meadow between woods with a pond, a brook that runs through a lake, a stone path and a dock, in the afternoon (17 million triangles in its models; its 177 trees, shrubs, nettles and reeds clustered meshes, its meadow the raster grass in place of the 27,479 modelled patches of the file, its brook solved from the ground's own bed) | an engine's vegetation and water together in somebody else's scene: trees whose leaves nobody marked (§8.31), plants that sway, the sward among stones and along a bank, running water (§8.43) |
 - Scenes removed in December 2026: the built-in `material_grid`, `sphere_field`, `door`, `terrain` (a mesh: the
   name is §8.30's now) and `car_paint`, the file scenes `helmets` and `harbor` (built in Blender by a script, §8.25). The measurements
   taken on them in this document stay as the record of the decisions they informed; git history keeps the
@@ -2174,6 +2175,39 @@ the fast history too, so that nothing trails; it gives up some of the mean while
 histories round to half precision at random (`StochasticHalf`): converting on store truncates on this
 GPU, and an average that rounds every update down settles half a step times the frames it averages
 below its inputs.
+Thin geometry (the raster grass, the leaves of plants that sway) is marked in the motion guide (w = 2,
+`kThinMotion`): under the jitter such a pixel shows another blade in every frame, now a near one, now
+the ground behind it, so its depth tells no occlusion. Tested by it, the pixel lost its history in
+nearly every frame and showed raw samples: a still meadow's pixels deviated by 11 - 14 of 255 levels
+over 16 frames. The kept depth's second lowest bit remembers where such pixels lay (`ThinDepth`), and
+one there takes the history of what was thin or the sky, whatever its depth (`ThinHistory`); one whose
+history lies on a solid surface is tested as before (`Taa_ThinGeometryKeepsItsHistoryAcrossDepths`). A
+pixel counts as thin where any of the 3 x 3 samples around it is, the most that any jitter can show it,
+and while the camera rests also where its history was (`StaysThin`): a tip before a fence or water shows
+under a few jitters only, and dropped its history whenever it did (hard dots along both). Blades before
+water are not taken for a moving waterline either. Only frames that may hold such geometry look for it
+(`slots::kThinMotion`); `TAA` finds what `TAA.Fast` decided in the kept depth, and looks again where the
+pixel shows the sky, whose depth has no bit to spare.
+Kept so, the history smears where the layers of a pixel move against each other: near blades slide over
+the ground behind them when the camera travels or the wind sways them, no motion vector follows both,
+and the clip does not see it (bright blades over dark ground give it a wide box). So a thin pixel takes
+the largest difference of the motion of the 3 x 3 samples around it from its own, in render pixels a
+frame, divides it by 1.5 and gives the frame at least that weight, up to 0.5 (`ThinBlend`): what slides
+smears 1.5 pixels. The frame's samples are gathered from farther around in the same measure
+(`ThinFalloff`), which hides the aliasing that a short history shows
+(`Taa_ThinGeometryThatSlidesLeavesNoTrail`). Under a turning camera the layers move as one and nothing
+changes. `grassland` without wind through `pathtracer,nrd,taa` (1920 x 1080 at render scale 0.67), a
+moving camera's last frame against the resting one's there, the lower half's correlation: 0.829 to 0.893
+strafing at 0.05 m a frame, 0.885 to 0.916 at 0.015, 0.868 to 0.908 walking on at 0.08, 0.935 as before
+turning by a degree. In the wind before a still camera the middle distance changes by 2.5 of 255 levels
+a frame (2.1).
+The outline of something that moves by itself is not thin, though blades lie beside it (`MoverPasses`): such pixels
+hold its colour, and kept as thin they gave it, whatever its depth, to the blades it uncovers, a ring a frame behind a
+falling ball. They are tested as solid ones, unless it goes along with what is beside it, or stands
+before a resting camera, where the wind alone moves the blades (a camera that follows it has it resting on the screen;
+`Taa_WhatPassesBeforeThinGeometryIsTestedAsSolid`). Of the meadow just uncovered by a ball 2.8% differ by more than 20
+of 255 levels from the meadow without it (10.9% with the rings), as many as when no pixel was thin: they show their
+first samples.
 Weighing samples by 1 / (1 + luminance) against fireflies (Karis) took 5% of the Cornell box's ceiling
 light, whose few pixels hold half the image's energy: the input is denoised, so it is not done.
 
@@ -2264,7 +2298,10 @@ the mesh's texture coordinates times `Material::uvScale`.
   water from 0.35 to 0.06, of the town from 0.36 to 0.17. Accumulating, and in the CPU reference, the
   textures stay at level 0 for unbiased filtering by the samples.
   Filtered against level 0 (both accumulated, `textureFilter=2` / `0`), `textured`'s mean moves by
-  +1.0%. Textures take a third more memory (`MaterialTextures_MipsAverageAndMeasureTheNormalsSpread`).
+  +1.0%. Textures take a third more memory (`MaterialTextures_MipsAverageAndMeasureTheNormalsSpread`). One that is the
+  same everywhere is uploaded as a single texel: of a material with nothing but a base colour the flat normals and the
+  constant roughness would else take 5 bytes of every 9 (`landscape`: 574 of 1034 MiB;
+  `MaterialTextures_ConstantOnesTakeOneTexel`).
 - **Cutouts** (`Material::alphaCutoff`, `Cutout.hlsli`): where the colour texture's alpha is below
   the cutoff the surface is a hole (leaves, chains, decals). The instances of cutout materials are
   non-opaque in the TLAS (`TlasInstance::opaque`, D3D12 `FORCE_NON_OPAQUE`), every other instance is
@@ -2349,6 +2386,7 @@ there too), each with its license:
 | `picapica` | SEED (Electronic Arts), `SEED-EA/pica-pica-assets` at b433c2e (an archive, sha256 checked) | CC BY-NC 4.0 |
 | `sponza` | Crytek; `KhronosGroup/glTF-Sample-Assets` at 8f49239, `Models/Sponza` | the license that repository names for it |
 | `zorah`, `zorah_courtyard` | NVIDIA RTX Kit's Zorah sample, its geometry export v2 (`developer.download.nvidia.com/ProGraphics/nvpro-samples`, a 7.8 GB 7-Zip archive, sha256 checked; fetched only by name, unpacked with 7-Zip, then its clusters built: §8.22) | MIT (its `LICENSE`) |
+| `landscape` | Laubwerk's Landscape (Jan-Walter Schliep, Burak Kahraman, Timm Dapper) from pbrt-v4's scenes, as the glTF of `ErfanMo77/gltf-research-scenes` v1.4.0 (a 470 MB archive, sha256 checked; fetched only by name, then its clusters built) | CC BY 4.0; its sky (Greg Zaal, Jarod Guest) CC0. Whoever shows it names its authors: `source/LICENSE.txt` |
 | `lilies` (Zorah's water lilies, fetched with `zorah` or by name) | six photos from Wikimedia Commons (`tools/blender/lilies/photos.json`: URLs, sha256, authors), made into `lilies.glb` by Blender (§8.22, §8.26); a `CREDITS.txt` beside it names them | each photo's own: CC0, public domain, CC BY 2.0 and CC BY 4.0 (attribution) |
 | `leaves` (fallen leaves, fetched with `zorah` or by name; any scene's dynamics use them, §8.28) | six photos from Wikimedia Commons (`tools/blender/leaves/photos.json`: URLs, sha256, authors), made into `leaves.glb` by Blender; a `CREDITS.txt` beside it names them | each photo's own: CC0, public domain, CC BY 2.0 and CC BY 4.0 (attribution) |
 | `vegetation` (the `forest` scene's trees, shrubs and turf, fetched by name; §8.31) | six photos from Wikimedia Commons (`tools/blender/trees/photos.json`: URLs, sha256, authors), made into `vegetation.glb` by Blender; a `CREDITS.txt` beside it names them | each photo's own: CC0, public domain, CC BY 2.0 and CC BY 4.0 (attribution) |
@@ -2361,17 +2399,27 @@ FILE[,X,Y,Z[,HEIGHT[,YAW]]]` adds any model file to any scene, and the editor's 
   SDKs): ufbx 0.23.1 (FBX, OBJ), cgltf 1.15 (glTF), stb_image (PNG, JPEG, TGA), compiled into one
   static library without our warnings. Without them `ModelFilesAvailable()` is false and imports
   report it.
-- **Import** (`ImportModel`): a mesh per mesh and material part (glTF primitive), an instance per node
-  with its world transform, in metres and y up (ufbx converts FBX's axes and unit; `metresPerUnit`
-  overrides a file whose unit is wrong). FBX and OBJ count v upwards: v becomes 1 - v. Normals the file
-  lacks come from the faces. `materialFor` replaces a material by its name, `skipMaterial` and
-  `skipNode` leave geometry out.
+- **Import** (`ImportModel`): a mesh per mesh and material part (glTF primitive), an instance per node with its world
+  transform, or one per place of `EXT_mesh_gpu_instancing`, in metres and y up (ufbx converts FBX's axes and unit;
+  `metresPerUnit` overrides a file whose unit is wrong). FBX and OBJ count v upwards: v becomes 1 - v. Normals the file
+  lacks come from the faces. `materialFor` replaces a material by its name, `skipMaterial` and `skipNode` leave geometry
+  out.
 - **Materials**: glTF's metallic-roughness factors and textures (base colour sRGB with its alpha;
   roughness from green, metallic from blue), normal map, alpha mode (`MASK` and `BLEND` become cutouts
   at their cutoff, 0.5 for blend), a constant emission (`emissiveFactor`, strength; emissive textures
-  are left out), a clear coat (`KHR_materials_clearcoat` above 0.5). `PackMaterialTextures` resamples a
+  are left out), a clear coat (`KHR_materials_clearcoat` above 0.5), how much of its interface reflects
+  (`KHR_materials_specular`'s factor: `Material::specular`). A coat over a dielectric whose own factor is 0 is the way
+  other renderers' coated diffuse materials are written: such a material is a plain dielectric of the coat's roughness
+  here, not a coat over a second interface. `KHR_materials_diffuse_transmission` makes thin leaves: the share f that
+  passes leaves the base colour (times 1 - f) and becomes `Material::translucency`, f / (1 - f) of it (times the
+  transmission's colour); a sheet that passes more than it sends back scatters the sum evenly to both sides
+  (`SceneFiles_ImportsPlantsExtensions`). `PackMaterialTextures` resamples a
   material's textures to one size (the largest, at most `maxTextureSize`, 1024 by default): box filtered
-  down, bilinear up; decoded in parallel, each file once.
+  down, bilinear up; decoded in parallel, each file once. Under a cutout's holes many files keep black, which the
+  coarser levels and the filter mix into the leaf around: a leaf that fills a third of its image shows a third of its
+  colour from afar. `FillUnderCutout` gives those texels the colour of the opaque ones near them, by a pyramid of their
+  means; in a blended texture (`BLEND`) what shows, half transparent or not, keeps its own
+  (`SceneFiles_FillsTheColourUnderACutout`).
 - **Normal maps**: glTF's +y points up the image, towards decreasing v, while the renderer bends along
   increasing v (§8.15), so green flips (`normalGreenUp`); the same holds for FBX and OBJ after their v
   flip. Checked with the glTF sample `NormalTangentMirrorTest` (`--model`): the normal-mapped spheres,
@@ -3585,11 +3633,11 @@ cluster's triangles in shaders).
   coarsest level 259k triangles; the cache is mapped, not read: it opens in 0.4 s. Builder 6 stores the groups
   compressed (§8.33): Zorah's file is 45.8 GB (45.0 GB of blocks), built in 1953 s with `--budget 40` beside other
   work (peak commit 12.2 GB).
-- **Import** (`ImportClusteredModel`): glTF with `EXT_meshopt_compression` (decoded by meshoptimizer),
-  buffers mapped (Zorah's is 10 GB); normals the file lacks come from the faces (every level's own, above); materials by name
-  (`materialFor`) or as `ImportModel` makes them (textures, normal maps, cutouts: `detail::AddGltfMaterials`,
-  shared with it); the texture coordinates of parts whose material has textures; a clustered instance per node
-  (`skipNode` leaves some out).
+- **Import** (`ImportClusteredModel`): glTF with `EXT_meshopt_compression` (decoded by meshoptimizer), buffers mapped
+  (Zorah's is 10 GB); normals the file lacks come from the faces (every level's own, above); materials by name
+  (`materialFor`) or as `ImportModel` makes them (textures, normal maps, cutouts: `detail::AddGltfMaterials`, shared
+  with it, `ClusterImportOptions::maxTextureSize`); the texture coordinates of parts whose material has textures; a
+  clustered instance per node, or per place of its `EXT_mesh_gpu_instancing` (`skipNode` leaves some out).
 - **Streaming** (each frame, before the features: `GpuScene::framePasses`): the traversal marks the
   groups it would have refined into; read back a few frames later, they are read from the mapped
   cache on Normal-priority tasks (as Background work, at its lower OS priority, other processes keeping
@@ -3605,8 +3653,11 @@ cluster's triangles in shaders).
   The coarsest groups stay resident. A full pool evicts the groups needed longest ago that no resident or
   loading group depends on; loads no feedback needed lately are dropped before their upload or CLAS build.
   Limits (`ClusterSettings`, `--cluster-memory G[,C]` in MiB): the pools from the process's video memory
-  budget (`ClusterPoolBytes`: 45% of it split evenly between geometry and CLAS, 2 - 6 GiB in all: 2.5 GiB
-  each of a 12 GB GPU's 11.7 GB budget, 1.9 GiB beside a desktop holding 3400 MiB of the card, §4.5; a
+  budget (`ClusterPoolBytes`: 45% of it split evenly between geometry and CLAS, 6 GiB in all at most: 2.5 GiB
+  each of a 12 GB GPU's 11.7 GB budget, 1.9 GiB beside a desktop holding 3400 MiB of the card, §4.5; under some 8 GiB
+  70% of what 3 GiB for everything else leave, 1.5 GiB in all at least: everything else
+  does not shrink with the budget, and at 5.8 GiB of it `landscape` paged by its brook with pools of 1240 MiB each, 193
+  ms a frame, where the 933 MiB each this gives take 29; a
   group's CLAS take 1.0-1.2 times its geometry), but no more than the
   whole geometry takes with room to spare (1.6 times every group's bytes, CLAS by 64 bytes a triangle: the
   vegetation's forms, 77 MiB of geometry and 66 of CLAS many thousand times instanced, took 4.9 GiB of pools,
@@ -3637,7 +3688,9 @@ cluster's triangles in shaders).
   requested, what had arrived stayed as coarse as it was (faceted, gilded domes broken into dark wedges,
   which the coarse levels' normals made: see above) and a moving camera evicted and reloaded groups every
   frame (popping). The report's `clusters` and the editor's Scene panel show the scale; the panel's sliders
-  set `lodPixels` and `shadowLodPixels` (`aireditor --lod-error` as aircli's).
+  set `lodPixels` and `shadowLodPixels` (`aireditor --lod-error` as aircli's). A scene has a scale of its own on top of
+  what they say (`SceneDesc::clusterLodScale`): a level coarser is hardly seen in leaves, whose pictures at an error of
+  1 and of 2 pixels differ by noise, while every ray that crosses a crown tests half as many.
 - **A moving camera's requests** (`ClusterSettings::motionLod`, the fourth value of `--lod-error`, 0.125; 0 turns
   it off): while the camera moves, the traversal leaves out of its requests the detail its motion carries across
   the view too fast to be seen (`ClusterMotionHides` in `shader/ClusterLod.hlsli`): a group is not marked needed
@@ -3828,25 +3881,23 @@ cluster's triangles in shaders).
   pools, sized once, hold 30 - 40 MB more geometry and 40 - 55 MB more CLAS. It pays where instances are many
   and far, whose traversal and BLAS then scale with the instances near the camera
   (`Cluster_SharedLevelsAreClosedCuts`, `Cluster_SharedLevelsAreBuiltOnceHeadless`).
-- **Tools**: `aircli clusters FILE [--cache PATH] [--budget MILLIONS] [--meshes] [--only M,...] [--levels M,...]
-  [--check N]` builds or opens a cache and reports it (`--check`: N groups spread over it, their indices
-  in range and vertices inside their mesh's bounds; `--only` builds some meshes in memory; `--levels`: per
-  level of those meshes, triangles, vertices, errors and the normals' lean from their faces;
-  `texturedClusters`, and from a build `uvError` and `textureErrorsRaised`); `aircli render
-  --stream-frames N` (600) renders until streaming settles before the measured frames (the report's
-  `clusterStreaming`) and reports `clusters` (resident groups and triangles, the pools, picked clusters,
-  overflows), and every measured frame's streaming in `frames[i].clusters` (with `--camera-motion`: how
-  far a moving camera's cut lags and how soon it settles; `blasRebuilt`, `blasArena`, `blasKept`,
-  `blasClusters`: the instances' BLAS built again and kept; `sharedInstances`: those that took a shared level, and
-  the summary's `sharedLevels`, `sharedGeometryBytes`, `sharedReady`; with `--partitioned-tlas`, `tlasWrites` and
+- **Tools**: `aircli clusters FILE [--cache PATH] [--budget MILLIONS] [--leaf-cards] [--meshes] [--only M,...] [--levels
+  M,...] [--check N]` builds or opens a cache and reports it (`--check`: N groups spread over it, their indices in range
+  and vertices inside their mesh's bounds; `--leaf-cards`: §8.31; `--only` builds some meshes in memory; `--levels`: per
+  level of those meshes, triangles, vertices, errors and the normals' lean from their faces; `texturedClusters`, and
+  from a build `uvError` and `textureErrorsRaised`); `aircli render --stream-frames N` (600) renders until streaming
+  settles before the measured frames (the report's `clusterStreaming`) and reports `clusters` (resident groups and
+  triangles, the pools, picked clusters, overflows), and every measured frame's streaming in `frames[i].clusters` (with
+  `--camera-motion`: how far a moving camera's cut lags and how soon it settles; `blasRebuilt`, `blasArena`, `blasKept`,
+  `blasClusters`: the instances' BLAS built again and kept; `sharedInstances`: those that took a shared level, and the
+  summary's `sharedLevels`, `sharedGeometryBytes`, `sharedReady`; with `--partitioned-tlas`, `tlasWrites` and
   `tlasUpdates`, and the summary's `tlasPartitions` and `tlasGlobalInstances`); `--cluster-validate` reads every BLAS's
-  arguments back and checks them against the resident clusters (slow). `aircli triangle-sizes IMAGE.pfm`
-  measures how dense a cut looks: a `debugView=20` image gives each triangle a hash colour times its
-  shading, so its regions of one chromaticity (`ChromaticityRegions`) are the visible triangles; it reports
-  their count, `pixelsPerTriangle`, `medianPixelTriangle` (the triangle the median covered pixel lies in)
-  and the share of covered pixels in triangles of at most 2, 8 and 32 pixels (`debugView=18`: clusters).
-  Render the image at the render size without tone mapping or upscaling (`--features pathtracer --width
-  1288 --height 842` for the maximized editor under DLSS Performance).
+  arguments back and checks them against the resident clusters (slow). `aircli triangle-sizes IMAGE.pfm` measures how
+  dense a cut looks: a `debugView=20` image gives each triangle a hash colour times its shading, so its regions of one
+  chromaticity (`ChromaticityRegions`) are the visible triangles; it reports their count, `pixelsPerTriangle`,
+  `medianPixelTriangle` (the triangle the median covered pixel lies in) and the share of covered pixels in triangles of
+  at most 2, 8 and 32 pixels (`debugView=18`: clusters). Render the image at the render size without tone mapping or
+  upscaling (`--features pathtracer --width 1288 --height 842` for the maximized editor under DLSS Performance).
 - **Measured** (RTX 5070, 1920 x 1080, `zorah`): streaming settles in 90 frames (3.8 s), 70.3 million
   triangles in 640k clusters resident (CLAS 1.69 GB, geometry 1.38 GB: near the pools' limits), 1.23
   million clusters picked over 9981 traversed instances. The CLAS pool holds 24 bytes per triangle (the
@@ -3959,13 +4010,13 @@ maps are virtual shadow maps by default (§8.32); `virtualShadows=0` takes the c
 
 | Pass | What it does |
 |---|---|
-| `PathTracer.RasterCullArgs` | the culls' dispatches, a thread per entry of the lists they cull (the cuts' counts) |
-| `PathTracer.RasterCull` | Compute, clustered scenes: the camera's cut (`slots::kClusterDrawList`, the TLAS's) into its view, those behind last frame's depth pyramid deferred; the shadow cut into the cascades it touches; the mesh instances' meshlets into the camera's lists of their own |
-| `PathTracer.RasterArgs` | the lists' mesh dispatches (rows of 32768 groups; two groups a cluster that splits in halves), and the late cull's over the deferred entries |
-| `PathTracer.Visibility` | RG32_UINT (scene instance + 1, `HitInfo::primitive`) and depth: mesh instances as meshlets (or by vertex pulling), clusters by mesh shaders (in halves where they split) |
-| `PathTracer.RasterHzb` | a pass per mip: the depth's pyramid, each texel the farthest of the 2 x 2 below |
-| `PathTracer.RasterCullLate`, `RasterArgsLate`, `VisibilityLate` | the deferred clusters the pyramid does not hide, drawn into the same targets |
-| `PathTracer.SunShadows` | depth only, a layer per cascade, when the maps changed |
+| `Raster.CullArgs` | the culls' dispatches, a thread per entry of the lists they cull (the cuts' counts) |
+| `Raster.Cull` | Compute, clustered scenes: the camera's cut (`slots::kClusterDrawList`, the TLAS's) into its view, those behind last frame's depth pyramid deferred; the shadow cut into the cascades it touches; the mesh instances' meshlets into the camera's lists of their own |
+| `Raster.Args` | the lists' mesh dispatches (rows of 32768 groups; two groups a cluster that splits in halves), and the late cull's over the deferred entries |
+| `Raster.Visibility` | RG32_UINT (scene instance + 1, `HitInfo::primitive`) and depth: mesh instances as meshlets (or by vertex pulling), clusters by mesh shaders (in halves where they split) |
+| `Raster.Hzb` | a pass per mip: the depth's pyramid, each texel the farthest of the 2 x 2 below |
+| `Raster.CullLate`, `Raster.ArgsLate`, `Raster.VisibilityLate` | the deferred clusters the pyramid does not hide, drawn into the same targets |
+| `ShadowCascades.Render` | depth only, a layer per cascade, when the maps changed |
 
 - **Visibility**: mesh instances are culled by their world boxes on the CPU and drawn without an input
   layout (`RasterInstance.hlsl`: `SV_VertexID` walks the index buffer; cutouts discarded with
@@ -3985,6 +4036,10 @@ maps are virtual shadow maps by default (§8.32); `virtualShadows=0` takes the c
   reversed infinite depth and the trace's jitter in its projection: a pixel centre samples the ray the
   kernel would trace. The kernel (`kFlagRaster`) rebuilds the hit from the ids (`RasterHit`: the ray
   against that triangle, barycentrics clamped) and traces where the buffer is empty.
+- **Plants that sway** (`ClusterInstance::sway`, §8.31): the mesh shaders move the vertices of clusters whose instance
+  has `kInstanceSways` by the frame's wind, `Raster.Cull` widens their bounds by the farthest they may go, and the passes
+  that make a hit again move its triangle alike, so everything read from the camera's first surface agrees with the
+  picture; the acceleration structures and the sun's maps hold the plants at rest.
 - **Halves**: where the visibility passes' time goes, in `terrain_forest` with occlusion culling off (every cluster in
   the frustum drawn, 9.4 ms with groups of 128 threads): launching the groups and reading their entries and slots took
   1.2 ms (a mesh shader that outputs nothing), the vertices (positions, transforms, texture coordinates and their
@@ -4000,7 +4055,7 @@ maps are virtual shadow maps by default (§8.32); `virtualShadows=0` takes the c
   vertices, numbered in the order of their first use), as do clusters of at most 128 vertices, the terrain's 81 and
   most closed meshes' (`Cluster_LeafCardClustersSplitInHalves`; every cluster of the forests drawn in halves, the
   triangles of those that do not split left out, showed in 3 - 4 of 921 600 pixels of their triangle ids). The camera's
-  cluster lists take those that split from their start (two groups each, `RasterArgs`; at most 2^21, a mesh dispatch's
+  cluster lists take those that split from their start (two groups each, `Raster.Args`; at most 2^21, a mesh dispatch's
   2^22 groups) and the others from their end, of every material both; the cascades' stay parted by material.
   Measured as the TLAS refits were (§8.22, still and moving cameras), the 64 threads, the culls' dispatches (below) and
   the halves together took `terrain_forest`'s first surfaces 4.72 -> 3.17 ms still and 4.69 -> 3.21 moving (with the
@@ -4014,7 +4069,7 @@ maps are virtual shadow maps by default (§8.32); `virtualShadows=0` takes the c
   into meshlets (`RasterMeshlets.h`): runs of at most 128 of its triangles in their order, using at most 256
   vertices, each with a sphere around its vertices; a meshlet's triangle t is its mesh's `firstTriangle + t`, so the
   ids stay the rays'. Every instance lists its mesh's meshlets (scene instance, meshlet; a flag marks an instance of a
-  cutout material), and `RasterCull` takes them with the camera's clusters: the frustum, the depth pyramid's two
+  cutout material), and `Raster.Cull` takes them with the camera's clusters: the frustum, the depth pyramid's two
   passes, into a list (and a late list) of their own, hidden instances (leaves before their first step, balls not
   thrown) left out. A thread group loads and transforms each of a meshlet's vertices once, where the vertex shader
   walking the index buffer (`rasterMeshlets=0`, culled by world boxes on the CPU) loads every corner and draws every
@@ -4054,7 +4109,7 @@ maps are virtual shadow maps by default (§8.32); `virtualShadows=0` takes the c
   one each launch only their own thread groups, where each launched every group of the list and those of the other
   kind output nothing: `terrain_forest`'s 674 000 clusters, mostly leaves, took 9.1 ms of the visibility pass at
   1280 x 720, now 6.1 ms (`forest` 6.5 -> 4.3 ms). The culls launch a thread per entry of the lists they cull, as many
-  as the cuts hold (`PathTracer.RasterCullArgs` writes their dispatches from the cuts' counts, `RasterArgs` the late
+  as the cuts hold (`Raster.CullArgs` writes their dispatches from the cuts' counts, `Raster.Args` the late
   cull's from the deferred count), where they launched the lists' room: some 131 000 groups each in `terrain_forest`,
   nearly all of them empty, more than the 65 535 a dimension of a dispatch may hold (the Null device checks every
   dispatch's group counts, `NullDevice_ValidatesDispatchGroupCounts`). The culls took 0.22 -> 0.14 ms there and the
@@ -4791,7 +4846,8 @@ passes), `TerrainScenes.cpp`, `shaders/TerrainVertices.hlsl`, `TerrainBake.hlsl`
 - **Materials** (`TerrainBake.hlsl`, `TerrainSample.hlsli`): a runtime virtual texture, a clipmap of `vtLevels` (13)
   levels of `vtResolution`^2 (1024^2) texels round the camera, level k's texel `vtTexel * 2^k` (1/256 m: level 0
   covers 4 m, a texel 4 mm, sharp at a step; level 12 the whole world), two RGBA8 arrays (albedo and roughness; the
-  normal's x and z, occlusion): 104 MiB. Each level's window moves in steps of 64 texels; the texels it uncovers (8 x 8
+  normal's x and z, the grass layer's share, which the raster grass of §8.31 grows by, and how deep the ground gives
+  under a foot): 104 MiB. Each level's window moves in steps of 64 texels; the texels it uncovers (8 x 8
   tiles, a thread group each, `bakeTilesPerFrame` at most; a level moves only once all its new tiles fit, the coarse
   levels first) are baked from the layers (grass, soil, rock, scree, snow; tiled textures with normal maps, made
   procedurally, `TerrainLayers.cpp`) blended by slope, height, hollows and noise (snow on all but the steepest faces
@@ -4889,12 +4945,12 @@ passes), `TerrainScenes.cpp`, `shaders/TerrainVertices.hlsl`, `TerrainBake.hlsl`
     in a hash set (the detail levels' millions, of which a cut splits a few hundred), the others as bits cleared word by
     word, and only the cells pressed are read back and their pyramid made again (all of it when the window moves).
 - **Rasterized first surface** (§8.23): the cut is published on the blackboard (`slots::kTerrainDrawList`, count,
-  capacity, the info buffer and the vertex pool); `PathTracer.RasterCull` culls it like the clustered meshes' cut
+  capacity, the info buffer and the vertex pool); `Raster.Cull` culls it like the clustered meshes' cut
   (each slot's sphere in the info buffer, both passes of the occlusion culling, the sun's cascades) into the same
   lists, and `RasterClusters.hlsli` draws a terrain entry from its vertices and template (in halves for the camera: its
   81 vertices in each). The virtual shadow maps
-  (§8.32) draw the same cut into their pages: `PathTracer.VirtualShadowCull` culls each slot's sphere against the
-  pages to render (`kVsmItemTerrain`), `VirtualShadowDraw` draws it from its vertices and template. In frames that
+  (§8.32) draw the same cut into their pages: `VirtualShadow.Cull` culls each slot's sphere against the
+  pages to render (`kVsmItemTerrain`), `VirtualShadow.Render` draws it from its vertices and template. In frames that
   compare the cut, a slot new to it (its word and sphere hashed as a cluster's group: a slot names no node for long)
   makes the rendered pages under it dirty by how far its surface may lie from what it replaced: its error plus that
   of the last cut's node it lies in, else its parent's (children merged into it, another template), a half float in
@@ -5040,15 +5096,22 @@ micromaps on their cut out clusters) and stream with a world's cells (§8.29) ov
   + 18k), a meadow material (`Ground_Meadow`, a quad as wide as its texture spans). Leaf materials are glTF MASK
   (cutout, foliage) with `airender` extras: `undersideOffset` (a back face reads the atlas this much further along u:
   the underside beside the upper side, cut out alike; `Material::undersideOffset`) and `translucency`.
-- **Translucency** (`Material::translucency`, `MaterialData::translucency`): a thin leaf or blade lets the sun's
-  light through from behind, diffusely. The sun's next event estimation takes it (Integrator.hlsli: a sun direction
-  behind the surface is shadow-tested from the back side; its MIS weight is 1, the BSDF never samples transmission);
-  the sky's light through leaves is left out, and the CPU reference does the same. What goes through is bounded by
-  what the surface does not reflect (`LeafTransmittance`, Bsdf.hlsli): per channel min(rho t, (1 - E_s(mu)) (1 -
-  rho)) (1 - metallic), rho the base colour, t the translucency, E_s the specular lobe's directional albedo at the
-  cosine mu. The diffuse lobe reflects at most (1 - E_s) rho, so reflection and transmission together stay within 1;
-  before, rho t came on top of a full reflection, rho (1 + t), over 1 for bright leaves. A leaf's dark green (rho
-  about 0.12) keeps all of rho t, a white furnace lets nothing through (`Bsdf_LeafScattersNoMoreThanItReceives`).
+- **Translucency** (`Material::translucency`, `MaterialData::translucency`): a thin leaf or blade lets the light through
+  from behind, diffusely. The sun's next event estimation takes its light (Integrator.hlsli: a sun direction behind the
+  surface is shadow-tested from the back side; its MIS weight is 1), and a share t / (1 + t) of the paths goes on from a
+  leaf's other side (`LeafBehindShare`, `SampleLeafBehind`), for the sky's and what other leaves send: without it the
+  shade of a crown, lit through its leaves, was near black. The hybrid's GI sends that share of its rays there (§8.35),
+  and a leaf its rays hit takes as much of the light beyond through itself as if it were as bright behind it (the cached
+  light and the continuation's, not the emitters the continuation reaches). Lamps are not looked for through a leaf: a
+  path that went through one counts what it finds of them whole, and of the sun nothing, which was taken there. Left
+  out: all but the sun's under ReSTIR GI and the hybrid GI's sample reuse, whose samples lie on the lit side
+  (`kIndirectNoLeaves`: also in the frames of a moving camera that pause the reuse, or leaves would brighten as it
+  moves; not at a fixed rate of 2 or 4, where it never runs). What goes through is bounded by what the surface does not
+  reflect (`LeafTransmittance`, Bsdf.hlsli): per channel min(rho t, (1 - E_s(mu)) (1 - rho)) (1 - metallic), rho the
+  base colour, t the translucency, E_s the specular lobe's directional albedo at the cosine mu. The diffuse lobe
+  reflects at most (1 - E_s) rho, so reflection and transmission together stay within 1; before, rho t came on top of a
+  full reflection, rho (1 + t), over 1 for bright leaves. A leaf's dark green (rho about 0.12) keeps all of rho t, a
+  white furnace lets nothing through (`Bsdf_LeafScattersNoMoreThanItReceives`).
 - **Placement** (`renderer/Vegetation.h`): `PlaceCell(cell, seed, rules, ground)` returns the plants whose foot lies
   in the cell (default 256 m), ordered by species and key, and depends on nothing else: a world streamed in cells
   (any cell, in any order, on any thread) and a scene made at once place the same plants, and every platform the
@@ -5075,45 +5138,166 @@ micromaps on their cut out clusters) and stream with a world's cells (§8.29) ov
   meshes (Clustered trees, below); `forest_mesh` is the same forest of plain mesh instances. Without the assets: the
   meadow alone (and a warning).
 - **Raster grass** (`pathtracer.grass`, on with `pathtracer.raster=1` where a material's `Material::grass` is above 0;
-  `Grass.h`): blades made every frame by mesh shaders into the visibility buffer after PrimaryRaster's passes, over
-  0.5 m patches within `grassRadius` (45 m) of the camera. A ground map (512 x 512 texels of 0.2 m around the camera,
-  addressed by world texel modulo its size so it scrolls without copies) holds per texel the height, normal, albedo
-  and grass density of the first surface below that is not steep, from rays straight down; only the texels the
-  camera moved over are traced again, all of them when the scene changes. `PathTracer.GrassCull` turns each patch
-  in the frustum (its box with room for its blades' height and lean: blades rooted below the view lean into it) into
-  mesh shader groups of its level of detail (blades of 4, 3, 2 and 1 segments by distance;
-  `grassDensity` blades per m^2 within `grassFullDistance`, beyond fewer by the square of the distance and wider by
-  its 1.5th power, faded out before the radius); `PathTracer.GrassBlades` makes a group's blades in groupshared memory
-  and draws them with ids (x: a bit above every instance, the patch's x and level; y: its z, the blade, the triangle).
-  A blade is a quadratic curve from its root (position, height, width, facing, lean, colour from a hash of patch and
-  blade) bent by the wind half way up (`WindField.hlsli`, the scene's wind on its time step, `GpuScene::timeStep`;
-  the frame before's phases for motion vectors) and by the trample map; its normals lean out towards its edges, its
-  colour takes the hue of the ground's albedo under it (the turf photo) at a leaf's lightness, varied per blade,
-  darker towards the root, some with drying tips or dry, a lighter midrib, and it lets `grassTranslucency` of the sun
-  through. The trace kernel and the ReSTIR passes make a hit blade's triangle again from its ids with the same code
-  (`GrassBlade.hlsli`, `GrassSurface.hlsli`: `LoadSurface` and `RasterHit` branch on the bit), so all agree on every
-  vertex. Rays never see blades: the ground's material under them is their proxy, in the same colours.
-- **Trampling**: a trample map (256 x 256 texels of 0.125 m around the camera) rises again over some 15 s and is
-  pressed by the dynamics' colliders (`slots::kDynamicsColliders`, §8.28: balls as deep as they come into the blades;
-  the walker's feet stand for its legs, which part the whole sward 0.14 m around them), away from them and along
-  their motion; pressed blades lie flatter. The colliders are there in frames the dynamics step.
-- **Ground map**: a texel's ray straight down takes the first top of something that is not steep, past undersides
-  (by the vertex normals) and steep sides, and past a top without grass more than a metre above the next top (a
-  branch, a roof: grass grows under trees), but not into a solid (a closed mesh's top entered and not left: none
-  inside a boulder). Across a step of more than 0.3 m between texels the blades take the texel they stand in, not a
-  blend (no blades standing in the air at a table's edge). A hit's triangle is decoded by the code every shader
-  shares (`HitTriangle` in GrassMaps.hlsl: a clustered mesh's by `ClusterLoadTriangle`, the terrain's by
-  `TerrainTemplateTriangle`, §8.30); on a terrain the grass grows where its own texture shows grass, not its soil,
-  rock, scree or snow.
-- **The render origin** (§8.29): the ground and trample maps are addressed by world texel modulo their size and
-  their windows kept in whole texels relative to the render origin; when it moves (steps of 1024 m: 5120 and 8192
-  texels, multiples of their sizes) the windows move by as many texels, so the storage keeps its world texels and
-  nothing is traced again or lost (pressed grass stays pressed). The wind is placed by the scene's origin (the same
-  offset as the dynamics'), so the blades' sway does not jump either.
-- **Wind**: the blades follow the scene's wind through a low pass: each wave of the field is weakened by how fast it
-  changes at a point, as a spring of 1.2 Hz responds (`BladeWind` in Grass.cpp): unfiltered, the smallest eddies
-  shook the blades at 7 Hz and more, a new pose every frame, which DLSS smeared. Moving blades under DLSS at
-  `spp=1` stay softer than still ones.
+  `Grass.h`, `GrassFrameShared.h`): a sward of blades and the plants that stand in it, made around the camera every
+  frame by mesh shaders into the visibility buffer after PrimaryRaster's passes. What grows is the scene's
+  (`SceneDesc::groundCover`, `renderer/GroundCover.h`): blades per m^2, the mean blade's height and width, how far they
+  gather in tussocks, open to the ground between their clumps (`gaps`) and bend over by themselves, how far height,
+  colour and dryness wander over the meadow, the colours, how far the leaves' skins mirror the light (`gloss`), and up
+  to 16 kinds of plants; `pathtracer.grassDensity`, `grassHeight` and `grassWidth` above 0 override it, `grassPlants=0`
+  leaves the plants out. Nothing of it is stored but maps that scroll with the camera and the plants' templates, and
+  none of it is in the TLAS: rays see the ground under it.
+
+  | Pass | What it does |
+  |---|---|
+  | `Grass.Ground` | what the plants stand on, from rays straight down (Ground maps, below) |
+  | `Grass.Wind` | the wind they feel, this frame's and the frame before's: 5 levels of 128 x 128 texels from 0.5 m up |
+  | `Grass.Trample` | where they are pressed to: 512 x 512 texels of 0.125 m |
+  | `Grass.Cull`, `Grass.CullPlants` | a thread a patch of blades, a thread a cell of plants: what the frustum holds and the depth pyramid of PrimaryRaster's surfaces does not hide, into mesh shader groups of its level of detail |
+  | `Grass.Args` | the groups' dispatches |
+  | `Grass.Plants`, `Grass.Blades` | the groups into the visibility buffer and its depth, with ids they can be made again from |
+  | `Grass.Surfaces` | what each pixel shows of the grass, 16 bytes a pixel (Records, below) |
+  | `VirtualShadow.*`, `Grass.Light` | in the hybrid frame: the sun's virtual shadow maps (§8.32) where the grass's pixels need them, and the sun's share at each (Light without rays, below) |
+  | `Grass.Sky`, `Grass.Ask`, `Grass.Indirect` | in the hybrid frame: the open sky's light, once a frame; the cells of the world radiance cache the grass stands in asked for (§8.35); each pixel's indirect light from them |
+
+- **Blades** (`GrassBlade.hlsli`): a quadratic curve from the root, made whole from a hash of the blade's patch and
+  number: place, height, width, facing, lean, how it turns about itself and colour; a third are short ones that fill
+  the sward's foot, and all are drawn in towards the middle of a tussock of their quarter of a metre, share its tint
+  and its dryness and lean out of it. They bend over by themselves as far as `GroundCover::arch` says (0.5: a sward
+  that stands; 1.5: blades that lie across one another), some stiff and leaning from their foot, others arching over
+  until their tips hang, a little more in the way their neighbours over two metres do. Low in the sward the air hardly
+  moves: a blade of 10 cm gives way to the wind half as far as one of 40 cm. A blade is drawn at least 0.6 of a pixel
+  wide (and has 5 segments to 1 by its length in pixels), and as many fewer of them are drawn as that makes them wider
+  (`GrassBladesKept`): they cover what the sward does and its gaps stay open. Beyond `grassFullDistance` (7 m) and a
+  little more their number falls by the square of the distance, out to `grassRadius` (250 m). That is enough where the
+  look is flat and passes many blades; where it is steep (`GrassFacing`: a hillside, a view from above) as many stay
+  as hide the ground until a blade is four pixels long, three times as far out at most. From 20 m up a meadow kept a
+  twentieth of its blades at the picture's lower edge and showed its bare earth. Patches are drawn from the camera
+  outwards, so that near blades hide those behind them before they are shaded; and pixels finer than those of 60
+  degrees over 720 rows (a long lens, a larger picture) take all distances up to twice as far. The patches are 0.5 m x
+  2^level wide and nested: every level is drawn over the ones coarser than it, each with a quarter of the density of
+  the one below, its blades gone where a quarter of the sward's are left. So no blade is exchanged for another: the
+  last ones of a patch grow in as the count passes them.
+- **Plants** (`GrassPlantShared.h`, `GrassPlants.cpp`): grasses in flower (oats whose heads nod down the prevailing
+  wind, dense spikes, feather grass with its awns), daisies, buttercups, sage, clouds of bedstraw, bunches of stiff
+  leaves, herbs and small shrubs; stems and leaves take the sward's colours. A kind is a layer of cells around the
+  camera, each with places a hash decides on, in patches of a noise from a metre up (a meadow changes from step to
+  step: oats beside bare sward beside a cloud of flowers); there stands one of four variants of the form, which the
+  program makes at load: a list of quads (lengths of stem, leaves, petals) in an order whose any first part is a
+  thinner picture of the whole. With the distance a plant takes fewer of them, those that stay the larger for those
+  left out, and beyond two and a half times as far as its every quad is drawn the plants themselves thin out. Nothing
+  is drawn much thinner than a pixel (0.7 of one a stem, 0.6 a leaf or a grain): of what is thinner so many are left
+  out, by a hash of theirs, that the others cover what all of them would. (All drawn that much wider than they are,
+  half a meadow's pixels showed the stems of its oats, an even haze of straw before the sward; given the sward's
+  colour, they still hid its gaps.) Plants reach twice as far seen from above as on a flat look, where those nearer
+  hide them (`GrassPlantsReach`). A shrub stands alone, so it keeps 48 quads where the others keep 14 besides those
+  that hold them up, its leaves come before its wood in the list (the other way round shrubs were black from afar: the
+  twigs filled their first quads), and its few leaves are lit as its crown's outside. For the plants missing blades
+  stand in: as many as their heads' area asks for are stems of theirs, as tall as they are and thin up to a head in
+  the heads' colours (`GrassBlade::flower`), and beyond the blades the ground takes their tint, the more the flatter
+  one looks at it (`GrassHeadsAt`). Shrubs are drawn as far as they show, some 500 m, and shade the sward behind them
+  (`GrassShrubShade`: their crowns as ellipsoids of leaves). How many stand in a meadow and how large their heads are
+  is measured rather than guessed: the `landscape` scene's file holds a meadow modelled leaf by leaf, 37 stems of oats
+  on a square metre with 27 grains each, half a square centimetre a grain. A herb's leaves are broad enough to be looked
+  at: each strip knows where on its leaf it lies and how far that bends there (`GrassPlantQuad::leaf`), and
+  `BroadLeafAt` (GrassSurfaces.hlsl) gives the leaf one bend from stalk to tip, its folded halves, pale veins that let
+  less light through with the blade puffed up between them, mottling, a paler lower side, and yellow margins on one in
+  four or so; what is finer than a pixel fades out.
+- **Records** (`GrassRecord.hlsli`): `Grass.Surfaces` makes each pixel's blade or quad again from its ids
+  with the mesh shaders' code, once, and writes its distance, normal, albedo, roughness, how much of the sun and of
+  the sky reaches it and where it was the frame before. The trace kernel, the hybrid frame's surfaces and rays and the
+  ReSTIR passes read the record and know nothing of how a blade is made, and what the scene's clustered plants sway by
+  is a structure of its own (`PlantSwayShared.h`): a change of the grass compiles its own shaders only. The ids are
+  written by a pixel shader of the grass's own (`GrassIds.hlsl`), not the clusters' (`RasterClusterIds`), which does
+  the same: mesh shaders that share a pixel shader must give it the same outputs in the same places. A driver's
+  pipeline library (NVIDIA 621.47) keeps one variant of a pixel shader for all of its pipelines, laid out for the
+  first one's outputs; loaded from it, the blades' ids read 0 and their pixels showed the sky's ground, from a
+  program's second run on and never in its first.
+- **Light** (`GrassSurfaces.hlsl`, `GrassLeaves.hlsli`): how deep in the sward a point lies decides how much light
+  comes to it, by the leaf area above (`GrassAreaAbove`; Beer's law, the leaves in clumps): the blades', 1.6 times
+  what is drawn of them (a sward's short leaves and last year's are too many to draw), and that of the plants standing
+  over them. The sky's light goes into the point's albedo, the sun's beside it, and as much of its skin's mirror light
+  is left (the whole sky's gleam on blades deep in the sward made it pale and blue), none where the leaves are matt
+  (`GroundCover::gloss` 0, `GrassMirror`: a rough skin mirrors the sky too, which on leaves of a twentieth's albedo is
+  as much blue light as they reflect green). A leaf lets the sun through (Translucency, above). Under others it lies
+  in flecks of sun, not in an even dusk: each 3.5 cm of it is in the sun or in the shade, as often as light comes
+  through what stands over it (`GrassFleck`, its mean the same), which is most of a sward's contrast. One that is less
+  than two thirds as wide as it is drawn is lit the more as the mean of evenly turned leaves the thinner it is (Ross
+  1981), which glow against the sun and gleam at grazing angles. Near the camera the blades cast their shadows on each
+  other by a march through the frame (§8.34).
+- **Light without rays** (`pathtracer.grassRasterLight`, on; the hybrid frame of §8.34; `GrassLight.hlsl`,
+  `GrassIndirect.hlsl`): the pixels of the grass and of the ground under it send no rays, neither to the sun nor for the GI, and hand
+  nothing to a denoiser. The trees', shrubs', rocks' and slopes' shadows on it come from virtual shadow maps of its own
+  (half of `virtualShadowPages`, texels twice as wide as elsewhere: soft shadows on blades hide no more), its own blades'
+  from the march through the frame; the blades cast into no map, which wind would redraw every frame. So they need none
+  of the distance the lookup keeps between casters and surfaces that cast themselves (the cuts' errors, 0.4 m at 60 m in
+  `landscape`), which took the shade of shrubs from the grass at their feet: a far bank was 48% brighter than by rays,
+  23% without it (shade finer than the maps' texels is still missing there). What moves casts into these maps too
+  (`VirtualShadowMaps`' `movers`; characters, balls, not blown leaves), the pages under it drawn again while it does.
+  Where no map says yet (pages take a frame or more to render after a cut or under another sun) the sun's rays do, as
+  for every other surface. Its indirect light
+  is the ground's it stands on: a pixel in 16 asks for the world radiance cache's cell there (`Grass.Ask`,
+  `CacheAsk`), whose own rays gather the sky and what stands around (`PathTracer.Indirect.AskedTrace`: 2 a frame, 4
+  while it knows little, 16 where it knows nothing, along a sequence that fills the hemisphere evenly over the frames)
+  and shade and train what they hit as the GI's do, and then every pixel looks its cell up. The cells learn before the
+  lookup in the same frame, so that one new to the view, or all of them under a sun that moves, shows its own light and
+  no stand-in. Rays go per cell, some 16 x 16 pixels, not per pixel, and a cell keeps what it learned. The sky's own shape, nine coefficients made from the
+  same 256 directions every frame, says how much of that light falls on a leaf that faces another way than the ground
+  (`GrassIndirectLight`), the sward around adds what it throws back, and the open sky stands in where no cell
+  had room in the cache. Such pixels are marked (`kPrimaryHitCacheLit`): the GI, its reuse and the reflections leave them out, and
+  without lamps they go around NRD as noiseless ones do (`kNoiselessGuide`); lamps light them through ReSTIR DI as they
+  do everything else. Off, or in a debug view: the frame's rays, which see no blades.
+- **Beyond the last blade** the ground itself is shaded as the sward seen from its top: a half space of leaves whose
+  light and sight fade alike with depth (`GrassCanopy`, single scattering), over the same maps' heights, colours,
+  heads and wind, taken over as the blades thin out (`GrassBladesShare`), so that a grassland goes on to the horizon
+  as it looked before. It hides of the ground what the leaves that are not drawn would, and the ground between them
+  lies in the shade of all of them, drawn or not, and of the clump on the sun's side of a gap; tufts too fine for the
+  maps are noise that leans the sward's surface (`GrassTufts`), and the heads above it stand in bunches half a metre
+  across (as an even veil of their mean colour they turned a meadow seen from 40 m up brown and flat).
+- **Ground maps**: a clipmap of 5 levels of 512 x 512 texels from 0.2 m to 3.2 m (to 819 m), addressed by world texel
+  modulo their size, so they scroll without copies. A texel holds the ground's height and normal, how much and how tall
+  grass grows there, its leaves' colour and the share of dry ones, what stands above it and the sun's share past the
+  shrubs (all of the density on slopes to 45 degrees, none beyond 60). Only the texels the camera moved over are traced,
+  and a row in 32 of the others in turn (faster for 16 frames after the geometry streamed or the scene changed), all of
+  them for another scene, and none while nothing grows and nothing presses anything down. A ray straight down takes the
+  first top of something that is not steep, past undersides (by the vertex normals) and steep sides, and past a top
+  without grass more than a metre above the next top (a branch, a roof: grass grows under trees), but not into a solid
+  (a closed mesh's top entered and not left: none inside a boulder); the rays pass what sways in the wind (a tree's
+  modelled leaves) by its instances' mask (`kInstanceMaskSways`; foliage has its own): stepping through crowns of such
+  leaves took 2.1 ms a frame of `landscape`, up to 8 while it moved on, and takes 0.08 without them. Grass stands in
+  water up to 10 cm deep and in none deeper, nor where something without grass covers the ground within a hand's breadth
+  of its height: four short rays a texel find the stones of a path that dips in and out of it (`Covered`). Across a step
+  between texels the blades take the texel they stand in, not a blend (no blades standing in the air at a table's edge).
+  A hit's triangle is decoded by the code every shader shares (`HitTriangle` in GrassMaps.hlsl: a clustered mesh's by
+  `ClusterLoadTriangle`, the terrain's by `TerrainTemplateTriangle`, §8.30); on a terrain the grass grows where its
+  grass layer lies (the virtual texture holds its share), not on its soil, rock, scree or snow.
+- **What presses it down**: the dynamics' colliders (`slots::kDynamicsColliders`, §8.28: balls as deep as they come
+  into the blades; the walker's feet stand for its legs, which part the whole sward around them), the limbs of the
+  scene's figures (`FigureScene::AddPressers`: the joints of the legs below the knee, from their poses) and the
+  capsules a game sets (`Scene::SetGroundPressers`), away from them and along their motion. Pressed plants spring back
+  half way within a second and rise for good over the next minute, so a trail stays behind who walks there.
+- **Wind**: the plants follow the scene's wind through a low pass: each wave of the field is weakened by how fast it
+  changes at a point, as a spring of 1.2 Hz responds (`BladeWind` in Grass.cpp): unfiltered, the smallest eddies shook
+  the blades at 7 Hz and more, a new pose every frame, which DLSS smeared. On top of it gusts cross the sward in
+  fronts (two octaves of noise drawn out across the wind, drifting with it), and every plant sways at a rate of its
+  own. Where the ground stands for the sward, the fronts pass over it as a sheen.
+- **The render origin** (§8.29): the maps' windows are kept in whole texels relative to the render origin; when it
+  moves (steps of 1024 m, whole texels of every map and whole cells of the noises' lattices) the windows move by as many
+  texels. The ground's coarser levels do not wrap within such a step: a phase a level (`GrassFrame::groundPhase`) keeps
+  every texel where it lies, so nothing is traced again or lost (pressed grass stays pressed).
+  What a hash decides takes the world's cells. The wind is placed by the scene's origin (the same offset as the
+  dynamics').
+- **Plants of clustered meshes sway with it** (`ClusterInstance::sway`, `renderer::PlantSway`; `PlantMotion.hlsli`,
+  `PlantSway.hlsli`; `pathtracer.plantSway`): trees, shrubs and reeds that stand in the scene as meshes (§8.22) take
+  the same wind's map. A plant bends about its foot like a beam under an even load, swings there at a rate that falls
+  with its height, and a tree's branches and leaves move on it; `renderer::PlantGive` says how far a plant of a height
+  yields (6 cm for a metre of a meadow's plants and a m/s, trees far less). What walks through low ones lays them down
+  as it does the sward (the trample map), those over 1.5 m it leaves alone. Where a point goes depends on where it
+  rests and on its plant's foot and height alone, so a plant's meshes, clusters and levels of detail stay together,
+  and nothing is stored per plant. PrimaryRaster's mesh shaders move the vertices, their cull shader widens the
+  clusters' bounds by the most they can move (`PlantReach`, which `Grass_PlantsMoveWithinTheirReach` checks), and the
+  passes that make a hit again from its ids do the same for its triangle and for where it was the frame before (the
+  motion vectors), all of them from `PlantSwayFrame`. The TLAS keeps the plants at rest: their shadows, the light in
+  them and their mirror images stand still.
 - **Opacity micromaps** (DXR 1.2; `renderer/OpacityMicromaps.h`, `rhi::OpacityMicromapArrayDesc`; on where
   `DeviceCaps::opacityMicromaps`, `aircli --no-opacity-micromaps` turns them off): per triangle of a mesh whose
   instances all cut out alike (one texture set, cutoff and `uvScale`; plain textures), the opacity of
@@ -5136,25 +5320,29 @@ micromaps on their cut out clusters) and stream with a world's cells (§8.29) ov
   same distance (the other BLAS takes the other triangle where a ray meets a shared edge or crossing leaves). Clustered
   meshes take them too (Clustered trees, below).
 - **Leaf aggregation** (`ClusterMeshPart::leafCards`, `renderer/src/ClusterLeafCards.h`; per glTF mesh by
-  `airender.leafCards` in its extras, which `build_trees.py` writes on the plants' meshes): a clustered mesh so marked
-  has the levels of detail of its cut out (MASK) primitives made by aggregating their cards, not by simplifying them. A
-  simplifier drops whole cards or welds them into shards and counts a vanished leaf's error as its size: on the oaks its
-  levels kept 57, 31, 17, 9 ... 1% of the leaf area at errors that stayed near 0.1 m, so a distant crown went bare.
-  Pieces (triangles joined by shared positions, half a cluster at most, else the part is built as any other) are
-  ordered along a k-d tree of their centres; clusters are runs of them, groups runs of 16 clusters. Within a group,
-  halving the cards along their longest extent pairs them; of a pair the larger card stays, scaled by
-  sqrt((A1 + A2) / A1) about its centre and moved to the pair's area-weighted centre, so a level holds about half the
-  cards and all of their area (the canopy keeps its coverage; an aggregate keeps its card's normals and texture
-  coordinates, `Cluster_LeafCardsKeepTheirTextureCoordinates`). A pair over twice the median error of its group's
-  pairs stays apart. An aggregate's error is its distance from the part's own cards it stands for, both ways (their
-  vertices from it; its vertices and the middles of its triangles and edges from the nearest of them), so a cut at
-  an error moves no card further; a group's error is never below its clusters'. The levels go through clodBuild's
-  callbacks: the builder writes, measures and trees them as any other part's. Unmarked meshes are built as before, so
-  existing caches stay valid (marking a file changes its stamp, and so its cache's fingerprint). On the forest's asset
-  (its export as a .gltf beside its buffer, which the cluster import needs; `aircli clusters`, whose
-  `levels[].partAreas` holds each part's area per level): the oaks' leaves halve level by level at 100% of their
-  area, Oak_A's 453k triangles (299k of leaves) down to 104 in 12 levels, group errors (median) 0.10, 0.17, 0.24,
-  0.35, 0.50, 0.71 m, the whole asset's 0.97 M triangles in 1.5 s.
+  `airender.leafCards` in its extras, which `build_trees.py` writes on the plants' meshes, or for a whole file of
+  somebody else's that marks none, `ClusterImportOptions::leafCards`, `aircli clusters --leaf-cards`: a part that turns
+  out to be no cards is built as any other): a clustered mesh so marked has the levels of detail of its cut out (MASK)
+  primitives made by aggregating their cards, not by simplifying them. A simplifier drops whole cards or welds them into
+  shards and counts a vanished leaf's error as its size: on the oaks its levels kept 57, 31, 17, 9 ... 1% of the leaf
+  area at errors that stayed near 0.1 m, so a distant crown went bare. Pieces (triangles joined by shared positions,
+  half a cluster at most, else the part is built as any other) are ordered along a k-d tree of their centres; clusters
+  are runs of them, groups runs of 16 clusters. Within a group, halving the cards along their longest extent pairs them;
+  of a pair the larger card stays, scaled by sqrt((A1 + A2) / A1) about its centre and moved to the pair's area-weighted
+  centre, so a level holds about half the cards and all of their area (the canopy keeps its coverage; an aggregate keeps
+  its card's normals and texture coordinates, `Cluster_LeafCardsKeepTheirTextureCoordinates`). A pair over twice the
+  median error of its group's pairs stays apart. Leaves of more than two triangles, cut round their outline, are thinned
+  before they pair, as long as that moves them less than the median pair would: each simplified to half its triangles
+  and scaled about its centre back to its area (paired at once, a leaf of ten triangles would stand for its neighbours
+  while its own outline still cost what it did in the model). An aggregate's error is its distance from the part's own
+  cards it stands for, both ways (their vertices from it; its vertices and the middles of its triangles and edges from
+  the nearest of them), so a cut at an error moves no card further; a group's error is never below its clusters'. The
+  levels go through clodBuild's callbacks: the builder writes, measures and trees them as any other part's. Unmarked
+  meshes are built as before, so existing caches stay valid (marking a file changes its stamp, and so its cache's
+  fingerprint). On the forest's asset (its export as a .gltf beside its buffer, which the cluster import needs; `aircli
+  clusters`, whose `levels[].partAreas` holds each part's area per level): the oaks' leaves halve level by level at 100%
+  of their area, Oak_A's 453k triangles (299k of leaves) down to 104 in 12 levels, group errors (median) 0.10, 0.17,
+  0.24, 0.35, 0.50, 0.71 m, the whole asset's 0.97 M triangles in 1.5 s.
 - **Clustered trees** (`ClusterVegetation`, `renderer/Vegetation.h`): each form (three oaks, two hazels) is a
   clustered mesh made in memory from the asset's meshes (`LoadVegetation` reads the .glb, so the glTF cluster import
   and its external buffers are not involved), its parts bark and leaves, the leaves aggregated by their cards (Leaf
@@ -5200,6 +5388,28 @@ micromaps on their cut out clusters) and stream with a world's cells (§8.29) ov
   without validation errors, and its last frame, 40 frames after it stopped, matched a still camera's at its
   `finalCamera` (means 0.3% apart, 16 x 16 blocks 0.26 of 255 on average, none 12 apart); the grass's ground and
   trample maps keep their world texels across the moves (The render origin, above).
+- **Performance of the grass** (RTX 5070; the hybrid frame with DLSS Ray Reconstruction, `pathtracer,dlss,exposure,
+  tonemap`, `hybrid=1`, `spp=1`; the last four fifths of 160 - 400 frames; ms on the GPU). Another program held a
+  quarter of the card, whose slices fall into any pass: "frame" is the median and 95th percentile with them, "passes"
+  the sum of the passes' medians, which leaves them out. Each row but the last column ran twice, the grass on and off
+  in turn; "moving" goes 5 cm (`landscape`: 3 cm) a frame.
+
+  | View | Frame (p95) | Passes | without grass | Grass |
+  |---|---|---|---|---|
+  | `grassland`, 1920 x 1080, still | 6.8 - 8.9 (14.4) | 6.4 | 4.8 | 1.29 |
+  | moving | 7.1 - 9.8 (15.0) | 6.7 | 5.1 | 1.48 |
+  | `grassland`, 2576 x 1683 at scale 0.5, still | 7.9 - 10.3 (15.7) | 7.6 | 5.9 | 1.38 |
+  | moving | 8.5 - 8.7 (16.2) | 8.1 | 6.2 | 1.57 |
+  | `landscape` over the lake, 1920 x 1080, still | 20.6 - 23.7 (24.6) | 16.0 | 15.3 | 1.10 |
+  | moving | 21.8 (22.8) | 14.2 | | 1.08 |
+  | from above (`--camera -61.106,44.007,-20.92,-58.954,42.075,-20.124,31.4`), still | 24.1 (24.9) | 16.2 | 14.8 | 1.30 |
+  | by the brook (`--camera 37.6,0.5,26.6,31.5,-0.75,28.4,48`), still | 27.4 (28.1) | 19.3 | 19.2 | 0.92 |
+  | moving | 26.7 (30.3) | 20.1 | | 0.80 |
+  | by the brook, 2576 x 1683 at scale 0.5 | 30.8 (33.7) | 22.6 | | 0.96 |
+
+  (`landscape` with `--cluster-memory 500,500`; with the pools its budget gave it, 933 MiB each, its trees are finer and
+  the lake's passes take 21.) Of the grass in `grassland`, the blades take 0.46, the plants 0.30, the records 0.19, the
+  ground's maps 0.15 at rest and 0.33 moving; the rest of what it adds is the light on it.
 - **Performance** (1920 x 1080 under DLSS Quality: 1280 x 720 rendered; `pathtracer,dlss,tonemap`, `raster=1`,
   `spp=1`, `--profile`; RTX 5070; 100 frames to warm the clocks, then the mean and 95th percentile of 150 frames'
   GPU time, ms; a walk goes 0.1 m and turns 0.1 degree a frame, the flight goes 3 m; first surfaces: the visibility
@@ -5255,24 +5465,34 @@ micromaps on their cut out clusters) and stream with a world's cells (§8.29) ov
   `Vegetation_CellSourceSplitsThePlacementByLevel` (a cell source's levels hold what one placement over the same land
   holds, made again alike), `Vegetation_ForestSceneRenders` (`forest` clustered, `forest_mesh` not),
   `Vegetation_TerrainForestStreamsHeadless` (cells stream in as the camera walks, the render origin moves with the
-  camera kept, the grass stays), `Vegetation_RasterGrassHeadless` (the grass's passes on the Null device, its
-  arguments read as indirect arguments and by the mesh shaders), `Bsdf_LeafScattersNoMoreThanItReceives`,
-  `OpacityMicromap_*` (micro-triangles tile their triangle in the API's order, the bake is conservative against
-  bilinear alpha everywhere, special indices and shared micromaps, which meshes get them, the Null device's
-  checks of arrays, links and instance flags, the scene building them before its BLAS; on clusters: every level's cut
-  out clusters linked, a card's copies sharing few micromaps, each triangle's states holding for the coordinates its
-  own cluster decodes, the CLAS and cluster BLAS operations allowing them), `Cluster_LeafCard*` (every
-  cut keeps the cards' area, each level about half the cards, a cut lies within its error of the cards both ways, a
-  closed part beside them keeps closed cuts, a part of no cards is built as unmarked, the glTF mark),
-  `Cluster_PartErrorWeightsScaleTheirCut` (a part's weight scales its groups' errors and its trees', nothing else);
-  on the GPU, close-ups of blades and leaves against their photos, `--profile` for the grass's passes,
+  camera kept, the grass stays), `Vegetation_RasterGrassHeadless` (the grass's passes on the Null device, its arguments
+  read as indirect arguments and by the mesh shaders), `Grass_PlantsHeadless` (the plants' passes with it),
+  `Grass_PlantsKeepWithinTheirTemplates` (a kind's variants within the size their culling takes),
+  `Grass_LeavesScatterWhatTheyDoNotAbsorb`, `Grass_FineStemsKeepTheirArea`, `Grass_FlecksOfSunKeepItsMean`,
+  `Grass_FarShrubsShowTheirLeaves`, `Grass_SeenFromAboveHidesItsGround`, `Grass_HeadsStandAboveTheSward`,
+  `Grass_HeadsNodDownTheWind`, `Grass_FiguresAndSetPressersReachTheGrass`, `Grass_PlantsMoveWithinTheirReach`,
+  `Grass_TheIndirectLightIsItsDirections`, `Hybrid_GrassRasterLightHeadless` (the grass's own light: which passes run,
+  in which order, and none of them with it off), `Grass_GroundMapsKeepTheirPlacesOverOriginMoves`, `Grass_AnotherSceneTakesItsPlace` (scenes swapped under one
+  renderer), `Integrator_LightBehindALeafIsCountedOnce`, `Cluster_LeafLevelsVersionLeavesPlainQuadsAlone`,
+  `Grass_ClusteredPlantsSwayHeadless` (the wind's map in the draws and the passes that find their hits again, and none
+  of it where nothing sways), `Bsdf_LeafScattersNoMoreThanItReceives`, `Integrator_LeavesLetTheSkysLightThrough`,
+  `OpacityMicromap_*` (micro-triangles tile their triangle in the API's order, the bake is conservative against bilinear
+  alpha everywhere, special indices and shared micromaps, which meshes get them, the Null device's checks of arrays,
+  links and instance flags, the scene building them before its BLAS; on clusters: every level's cut out clusters linked,
+  a card's copies sharing few micromaps, each triangle's states holding for the coordinates its own cluster decodes, the
+  CLAS and cluster BLAS operations allowing them), `Cluster_LeafCard*` (every cut keeps the cards' area, each level
+  about half the cards, a cut lies within its error of the cards both ways, a closed part beside them keeps closed cuts,
+  a part of no cards is built as unmarked, the glTF mark), `Cluster_LeavesAreThinnedBeforeTheyPair`,
+  `Cluster_PartErrorWeightsScaleTheirCut` (a part's weight scales its groups' errors and its trees', nothing else); on
+  the GPU, close-ups of blades and leaves against their photos, `--profile` for the grass's passes,
   `--no-opacity-micromaps` against the default with debug views 2 (noise-free) and 22.
-- **Not yet**: the sky's light through leaves, grass in the sun's shadow maps (blades shade each other only through
-  their darker roots), trees swaying near the camera, leaves recycled around the camera, the ground beyond 150 m from
-  a terrain's virtual texture, trees beyond 2.4 km (an HLOD of the forest's cells, §8.29), and tracing clustered
-  foliage as fast as its meshes (the forest's trace pass 7.3 ms against 5.2 with traced camera rays), the frame
-  aimed at in the terrain forest (Performance, above: the lighting through the canopies), and the leaves' first
-  surfaces at fewer triangles with the look of full detail.
+- **Not yet**: lamps looked for through leaves (the paths find their light alone), grass in the sun's shadow maps and in
+  what rays see (the sward throws no shadow on what stands beside it, and a mirror shows the bare ground), swaying
+  plants' shadows and mirror images that sway with them, figures that push aside what is taller than 1.5 m, leaves
+  recycled around the camera, the ground beyond 150 m from a terrain's virtual texture, trees beyond 2.4 km (an HLOD of
+  the forest's cells, §8.29), and tracing clustered foliage as fast as its meshes (the forest's trace pass 7.3 ms
+  against 5.2 with traced camera rays), the frame aimed at in the terrain forest (Performance, above: the lighting
+  through the canopies), and the leaves' first surfaces at fewer triangles with the look of full detail.
 
 ### 8.32 Virtual shadow maps
 
@@ -5288,23 +5508,30 @@ list, culling and what the lookup may read; compiled as HLSL by the passes and a
 (the model: the passes' steps in their order over the same state words on the CPU, for tests; the report's
 counts), `shaders/VirtualShadow*.hlsl` (the passes, thin over that code), `VirtualShadowPages.hlsli` (page
 arithmetic and where a lookup reads, shared with the CPU), `VirtualShadowSample.hlsli` (the lookup),
-`VirtualShadowShared.h`.
+`VirtualShadowShared.h`. The raster grass keeps a set of its own for the hybrid frame (§8.31), whose pages only its
+pixels ask for (`receivers`) and into which what moves by itself casts too (`movers`: characters, by
+the sphere around each part as its joints pose it (`GpuScene::posedInstances`), the dynamics' balls, never blown
+leaves). Where its pages show each of them is kept (`VirtualShadowPlace`: place, turn and pose), and one found
+elsewhere makes the pages under both places dirty. A kept place, not the instance's transform of the frame before: a
+ball thrown again starts without motion, and its old shadow stayed. Nothing looks in frames in which none of them may
+have moved (`GpuScene::castersVersion`), which can be idle like any other.
 
 | Pass | What it does |
 |---|---|
-| `PathTracer.VirtualShadowReset` | when the cache starts again: the page table, the pool's free list, the cluster bits |
-| `PathTracer.VirtualShadowShift` | frames the render origin moved (§8.29): where the camera was when each page was rendered follows the GPU's positions |
-| `PathTracer.VirtualShadowMark` | a thread per pixel of the visibility depth: the pages its lookup reads, from its footprint's level to the blocker search's, set in a bit array (a wave sets a page once) |
-| `PathTracer.VirtualShadowChanges` | frames that compare the shadow cut: its new clusters, and the terrain cut's new slots (§8.30), make the rendered pages under them dirty (one wider than 4096 pages of a level walks the pool's pages for it) |
-| `PathTracer.VirtualShadowCasting` | frames where streamed instances began or stopped casting (§8.29): the rendered pages under their boxes dirty in every level |
-| `PathTracer.VirtualShadowUpdate` | a thread per table entry: pages scrolled out of their window released, needed ones stamped with the frame, missing or dirty ones requested; the pool's ages counted |
-| `PathTracer.VirtualShadowEvict` | when the requests outnumber the free pages: the least recently used pages not needed this frame freed |
-| `PathTracer.VirtualShadowAllocate` | requests get physical pages, coarser levels first |
-| `PathTracer.VirtualShadowArgs` | the frame's render list (missing pages first, then dirty ones, up to the budget) and the culling's dispatch |
-| `PathTracer.VirtualShadowCull` | a thread per caster (a cluster of the shadow cut, a slot of the terrain's cut, 64 triangles of a mesh instance): (caster, page) pairs for the listed pages its sphere or box covers, found through 8 x 8 blocks of pages (one wider than 4096 pages of a level walks the render list for it) |
-| `PathTracer.VirtualShadowDrawArgs`, `VirtualShadowClear`, `VirtualShadowRender` | the pairs' mesh dispatches; the listed tiles cleared; depth drawn by mesh shaders, a group per pair (cutout chunks and clusters with their alpha test, a cluster's texture coordinates read from the geometry pool as the raster's cutout clusters read them, `ClusterAccess.hlsli`, §8.22) |
-| `PathTracer.VirtualShadowFinish` | the listed pages marked rendered, the budget adapted |
-| `PathTracer.VirtualShadowReadback` | the counters, read a few frames late (the report's `virtualShadows`) |
+| `VirtualShadow.Reset` | when the cache starts again: the page table, the pool's free list, the cluster bits |
+| `VirtualShadow.Shift` | frames the render origin moved (§8.29): where the camera was when each page was rendered follows the GPU's positions |
+| `VirtualShadow.Moving` | with `movers` (the raster grass, §8.31), frames in which some may have moved: a thread per 64 triangles of what moves by itself, one per skinned part: the rendered pages under where they show it and under where it is, dirty |
+| `VirtualShadow.Mark` | a thread per pixel of the visibility depth: the pages its lookup reads, from its footprint's level to the blocker search's, set in a bit array (a wave sets a page once) |
+| `VirtualShadow.Changes` | frames that compare the shadow cut: its new clusters, and the terrain cut's new slots (§8.30), make the rendered pages under them dirty (one wider than 4096 pages of a level walks the pool's pages for it) |
+| `VirtualShadow.Casting` | frames where streamed instances began or stopped casting (§8.29): the rendered pages under their boxes dirty in every level |
+| `VirtualShadow.Update` | a thread per table entry: pages scrolled out of their window released, needed ones stamped with the frame, missing or dirty ones requested; the pool's ages counted |
+| `VirtualShadow.Evict` | when the requests outnumber the free pages: the least recently used pages not needed this frame freed |
+| `VirtualShadow.Allocate` | requests get physical pages, coarser levels first |
+| `VirtualShadow.Args` | the frame's render list (missing pages first, then dirty ones, up to the budget) and the culling's dispatch |
+| `VirtualShadow.Cull` | a thread per caster (a cluster of the shadow cut, a slot of the terrain's cut, 64 triangles of a mesh instance): (caster, page) pairs for the listed pages its sphere or box covers, found through 8 x 8 blocks of pages (one wider than 4096 pages of a level walks the render list for it) |
+| `VirtualShadow.DrawArgs`, `VirtualShadow.Clear`, `VirtualShadow.Render` | the pairs' mesh dispatches; the listed tiles cleared; depth drawn by mesh shaders, a group per pair (cutout chunks and clusters with their alpha test, a cluster's texture coordinates read from the geometry pool as the raster's cutout clusters read them, `ClusterAccess.hlsli`, §8.22) |
+| `VirtualShadow.Finish` | the listed pages marked rendered, the budget adapted |
+| `VirtualShadow.Readback` | the counters, read a few frames late (the report's `virtualShadows`) |
 
 - **Layout**: light space keeps its axes while the sun stands still, its depth running along the sun over the
   scene's extent. Level L has texels of 2^L / 512 m (2 mm at level 0, 64 m at 15) and a window of 128 x 128 pages
@@ -5335,7 +5562,7 @@ arithmetic and where a lookup reads, shared with the CPU), `VirtualShadowSample.
   and the camera's position when it was drawn are stored with it. What a streamed instance (§8.29) stops casting
   leaves no new cluster behind: the scene lists the instances given a slot or giving it back, dropped or shown again
   (a cell's instances coming and going, an HLOD taking their place or leaving it) with their boxes over every level of
-  detail (`slots::kClusterCasterChanges`); `VirtualShadowCasting` makes the rendered pages under each box dirty in
+  detail (`slots::kClusterCasterChanges`); `VirtualShadow.Casting` makes the rendered pages under each box dirty in
   every level, and the cut is compared in that frame (what began casting brings new clusters).
 - **Render origin** (§8.29): the GPU's positions are relative to it, and it moves in steps of 1024 m, no whole number
   of pages in most levels. So the levels' grids are placed in the world's light space (the camera's light space
@@ -5343,7 +5570,7 @@ arithmetic and where a lookup reads, shared with the CPU), `VirtualShadowSample.
   world (the box comes relative to the origin in floats, rounded again at each move: the range is kept while the box
   stays within it), and the mesh instances' chunks (boxes in the description's coordinates) uploaded again with the
   offset to the origin (`GpuScene::DescriptionToGpu`): a move leaves every page valid. Only where the camera was when
-  a page was rendered is relative to the origin, and `VirtualShadowShift` moves it with the GPU's positions.
+  a page was rendered is relative to the origin, and `VirtualShadow.Shift` moves it with the GPU's positions.
   `prop_world` (`--world-offset -246,0,0 --origin-reach 600`, strafing 0.7 m a frame at 1280 x 720, the origin
   stepping 1024 m in frame 83) rendered in every frame exactly the pages the same path rendered with the origin at the
   world's zero (`--origin-reach 0`: 9, 18, 42, 20 in the move's frames), and started nothing again; its direct light
@@ -5543,7 +5770,7 @@ defaults leave it off: tests, golden snapshots and the reference comparisons rel
 | Pass | What it does |
 |---|---|
 | `PathTracer.HybridSurfaces` | a thread per pixel: the camera ray's hit from the visibility buffer (`RasterHit`, traced where it is empty) and its surface (`LoadSurface`, the kernel's); the sun's light were nothing in its way, where its rays start, the filters' guides (view depth, the geometric normal, motion along the instance's own motion); in a frame of its own also what the kernel's first vertex writes |
-| `PathTracer.HybridSunRays` | `hybridSunRays` (1) rays per pixel across the sun's disc, accept-first-hit against the whole TLAS (cutouts, clustered cuts, the terrain, movers), and under grass a march through the frame for the blades' contact shadows; the fraction that saw the sun and the blockers' mean distance |
+| `PathTracer.HybridSunRays` | `hybridSunRays` (1) rays per pixel across the sun's disc, accept-first-hit against the whole TLAS (cutouts, clustered cuts, the terrain, movers), and under grass a march through the frame for the blades' contact shadows (under its raster light, §8.31, the share of its shadow maps, and rays only where no page is ready); the fraction that saw the sun and the blockers' mean distance |
 | `PathTracer.HybridShadowTemporal` | the visibility accumulated along the surfaces' motion (a pixel at rest: over its footprint), its rays weighed by their samples' sun light; a history this frame's rays around the pixel depart from is clamped to them |
 | `PathTracer.HybridShadowFilter` | two passes: a disc over the surface as wide as the penumbra, taps weighed by how far their visibility is from the pixel's |
 | `PathTracer.HybridAirRays` | in a frame of its own under `airShadows` (§8.9): one pixel of each cell of `hybridAirCell` x `hybridAirCell` (4) pixels a frame, in turn, draws a point along its camera ray and traces the air's two rays from there, to the sun's disc (through the clouds' shadow) and to the sky |
@@ -5690,15 +5917,17 @@ defaults leave it off: tests, golden snapshots and the reference comparisons rel
   camera moving 200 frames and turning, then still, against a still camera there, the exposure on a fixed step and
   its remaining difference taken out; the mean difference 1 and 8 frames after the stop, of 255): sponza 4.4 / 3.9
   against 4.5 / 4.0 before, terrain_forest 9.3 / 6.6 against 9.2 / 6.5.
-- **Grass** (§8.31): the blades are hit in the visibility buffer (`RasterHit`, their triangles made again from their
-  ids, their motion from the wind's last phases) and lit as the kernel lights them, a blade with the sun behind it by
-  its diffuse transmission (`LeafTransmittance`, rays from its far side). They are in neither the TLAS nor any shadow
-  map, so the rays miss them: under grass the ray pass also marches from each ray's origin towards the sun's centre in
-  12 steps over twice the blades' mean height (longer under a low sun, up to five times that), each step's point
-  projected into the frame, and a blade's texel in front of it by less than a blade's thickness (twice its width, 1%
-  of its depth, 1.5 steps' depth) stops it; the pixel's own blade does not, and neither does anything else (the rays
-  see that). Its distance is the blocker's, so the filter keeps the shadow sharp. What the camera does not see of the
-  grass casts nothing.
+- **Grass** (§8.31): what a pixel shows of it, a blade, a plant's leaf or the ground under the sward, is read from its
+  record (`RasterHit`, `GrassSurface.hlsli`), its motion too, and lit as the kernel lights it: a leaf with the sun
+  behind it by its diffuse transmission (`LeafTransmittance`, rays from its far side), what is thinner than a pixel and
+  the ground beyond the last blade as the mean of their leaves (`GrassSun`). The grass is in neither the TLAS nor any
+  shadow map, so the rays miss it. How much of the sun the leaves above a point take is in its record; near the camera
+  (100 times the blades' mean height, within 12 - 40 m) the ray pass finds the blades that do: it marches from each
+  ray's origin towards the sun's centre in 12 steps over twice the blades' mean height (longer under a low sun, up to
+  five times that), each step's point projected into the frame, and a blade's or a leaf's texel in front of it by less
+  than its thickness (twice a blade's width, 1% of its depth, 1.5 steps' depth) stops it; the pixel's own does not, and
+  neither does anything else (the rays see that). Its distance is the blocker's, so the filter keeps the shadow sharp.
+  The camera sees only some of the blades, so half of what the leaves above take stays in the record there.
 - **History**: its own (view depth, normal, visibility, its moments, the blockers' distance, the frames in it, the
   mean sun light of its rays, twice: this frame's and last frame's), started again on `GpuScene::version` and on
   settings that change the image, never on `geometryVersion` (streaming, the dynamics: the taps' tests decide per
@@ -5863,8 +6092,9 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
     camera stands still and 2 while it moves, Automatic rate below). A surface smoother than
     `indirectMaxRoughness` (0.4) draws it from its diffuse lobe (cosine weighted; its specular lobes are the
     reflections'), a rougher one from its whole BSDF (the kernel's `SampleSurfaceBsdf`), the light then split by lobe
-    as `TracePath` splits it. Each lobe's light is divided by its albedo (as views 16 / 17 divide it) and exposed; a
-    holds the ray's length.
+    as `TracePath` splits it. From a thin leaf t / (1 + t) of the rays leave behind it, for the light it lets through
+    (t: §8.31's translucency; not where `IndirectReuse` shares the rays' samples among pixels). Each lobe's light is
+    divided by its albedo (as views 16 / 17 divide it) and exposed; a holds the ray's length.
   - `PathTracer.Indirect.Continue` (`indirectDefer`, on; only with `indirectOneBounce=0`, One bounce below): the GI
     hits' continuations (the rays that train their cells and bring the light beyond a cell that does not know it yet),
     queued by the GI (an atomic per wave) and traced together by an indirect dispatch. Inline, the few lanes of a wave
@@ -5982,7 +6212,7 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
   continues is its wave's choice (`WaveReadLaneFirst`; each hit's probabilities stay the same): a lane deciding alone
   held its wave as long, and at rate 1, where one hit in 16 continues, 87% of the waves of 32 had one. That took
   sponza's GI from 1.84 to 1.48 ms and terrain_forest's from 6.0 to 5.8, with the same means and flicker. 2^19 slots
-  (`indirectCacheSize`), 8 per bucket scanned by every lookup, 124 bytes each (62 MiB); fixed-point sums (next event
+  (`indirectCacheSize`), 8 per bucket scanned by every lookup, 136 bytes each (68 MiB); fixed-point sums (next event
   estimation, beyond, emitters, the cell's own rays) added by atomics, folded by the update pass over the list of the
   cells trained. A cell not trained for `indirectMaxAge` (240) frames is forgotten, and its slot goes to the next new
   cell its bucket gets: nothing sweeps the table.
@@ -6011,8 +6241,17 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
   first hit that trained it this frame left (`kCachePoint`), each shaded as a continuation (the sky, or the cache's light
   where it lands), into sums of its own (`kCacheOwn`) that the update folds into its slow mean beside the continuations.
   Only the light beyond: the emitters the continuations reach are weighed against the hits' next event estimation by
-  the hits' probability of continuing, so the direct light stays the hits'. 0.09 ms on sponza and 0.26 ms on
-  terrain_forest at rest; accumulated images unchanged (1.0001 of those without); after a start sponza's GI (view 26 in
+  the hits' probability of continuing, so the direct light stays the hits'. A pass that wants the light at a point no
+  hit needs to land at asks for its cell (`CacheAsk`, the raster grass's ground, §8.31): it goes on the list without a
+  sample and traces every frame it is asked for, before the GI's passes read the cache (`PathTracer.Indirect.AskedTrace`,
+  `PathTracer.Indirect.AskedUpdate`): 16 rays where it knows nothing, 4 while it is young, then 2 (`CacheOwnRays`). They
+  shade what they hit as the GI's rays do, train the cells there onto the list `CacheTrace` takes at the frame's end,
+  and go on from a cell that knows nothing, under one bounce too. With one bounce the emitters they land on are in the
+  cell's light beyond, weighed as those its other rays reach. The cell keeps that part of it apart
+  (`CacheCell::emitted`): the raster grass and the rough reflections that read the cell at the pixel have the lamps'
+  light whole from their own light samples and leave it out (`CacheBeyondEmitters`), or a large lamp close by would
+  light them twice. 0.09 ms on sponza and 0.26 ms on
+  terrain_forest at rest (none of them asked for); accumulated images unchanged (1.0001 of those without); after a start sponza's GI (view 26 in
   real time) stood at 0.858 of its converged mean by frame 8 (0.848 without), its blocks' error 0.207 (0.218), and the
   last frame of a 60 frames' move at 0.947 and 0.968 of a still camera's converged GI on sponza and terrain_forest (0.945
   and 0.964 without); flicker through NRD unchanged.
@@ -7651,6 +7890,72 @@ PFMs) and compare each plant's mean (the cards must keep the light the leaves re
 differences; `Forest_*` tests check the curve, the bones, the arcs, the cards' coverage and records, the levels, the
 micromaps' links, the placement's rules and hash, the plants' transforms and a scene with a forest on the Null
 device.
+
+### 8.43 Running water: rivers, brooks and the lakes they pass through
+
+A river is solved from its bed when the scene is made (`renderer/River.h`): how high the water stands and how fast it
+runs everywhere, from the heights of the ground, where water comes in and how much of it. Its surface is a mesh of a
+water material (§8.37), its currents a map (`renderer/FlowMap.h`) that the water's shading reads its waves and its foam
+from (`Material::flow`, `SceneDesc::flows`). Nothing of it runs per frame but that shading.
+
+- **The flow** (`SolveRiver`): the steady state of the shallow water equations (averaged over the depth, with Manning's
+  friction) on a grid of heights, `RiverGrid`, of some 12 cm (`MakeRiverBed` takes the highest triangle facing up over
+  each cell, so stones and piers in the bed are walls the water goes round or sills it falls over). `RiverSource`s give
+  so many m^3/s, `RiverOutlet`s hold the level where the water leaves. The grid is staggered; the surface's gradient is
+  taken implicitly (Casulli 1990), so a step may be as long as the current takes to cross a cell while waves run far
+  faster, and the momentum is carried semi-Lagrangian. A face is as deep as the side the water comes from stands over
+  the higher bed (Stelling and Duinmeijer 2003): water spills over sills, runs dry and wets its banks. A cell's water is
+  a function of its level that never falls below none (Casulli 2009), so what comes in goes out to a few parts in a
+  hundred however often the banks fall dry; a step's levels are found by a few rounds of Newton's, each a symmetric
+  system over the wet cells solved by conjugate gradients behind a V cycle of multigrid. Only the steady flow is wanted,
+  so a cell stores a share of the water its rising level takes in (a two hundredth in still water, all of it in a flow
+  near its critical speed), which settles a lake in a minute of its own time instead of an hour, and the flow is found
+  on cells of four times the size first, then of twice. What still sways at the end (an eddy behind a stone) is averaged
+  out. Puddles that the first moments left in hollows beside the bed, joined to no source and no outlet by water, are
+  taken out (`River_LeavesNoPuddlesBesideIt`).
+- **The surface** (`MakeRiverMesh`): the water's levels as a sheet that reaches three cells into its banks, which cut it
+  where they rise through it: the waterline is the ground's own, not the grid's.
+- **The waves** (`shader/FlowWaves.hlsli`, shared by C++ and HLSL): slopes that bend the shading normal, of three kinds,
+  after photographs of brooks. *Standing waves*: a current holds the waves in place whose own speed against it is its
+  speed, g / k tanh(k depth) = speed^2: 5 - 25 cm long in a brook of 0.3 - 0.6 m/s, none where the flow is faster than
+  any wave on it. A wave at an angle to the current meets less of it and is shorter, which weaves the lozenges of a
+  riffle. They are packets of two or three crests that stay where they are while they swell and sink (sparse convolution
+  noise, Lagae et al. 2009), on lattices of 10 - 80 cm by their length. *What the current carries*: the dimples of its
+  eddies, noise that goes along with it for two seconds at a time, two patterns taking turns, the squares of their
+  weights summing to one so that the surface never pulses. *The wind's ripples* (`Material::ripples`), which the current
+  breaks up as it quickens and which are all there is on the lake. The standing waves' steepness grows with the
+  current's speed and its Froude number (`MakeFlowMap`). What the pixel's footprint averages away widens the lobe
+  instead, wave length by wave length (`River_StandingWavesStandAndKeepTheirSlope`), so a far river gleams as the near
+  one does.
+- **Foam**: made where the water loses more than half a watt per kilogram falling, carried down the current, half of it
+  gone after 0.6 seconds (a brook's bubbles burst at once): the map holds its mean coverage. The shading tears it into
+  flecks of 1 to 15 cm that go along with the water and cover that share of it whatever a pixel's footprint
+  (`River_FoamCoversItsShare`), and shades them as the sea's (§8.36).
+- **In rays** the water is as the camera sees it: `LoadSurface` and the water kernels' `LoadWaterHit` read the same map
+  (what a reflection or a refracted ray meets takes the foam's mean and the waves' variance), and the CPU's reference
+  compiles the same code (`Flow.hlsli`'s `FlowLoad` is its hook). The waves' clock holds while accumulating, as the
+  ripples' (§8.37).
+- **In a scene**: `AddRiver(scene, name, SolveRiver(desc), water)` adds the mesh, the map and an instance of a water
+  material of the scene's (`MakeWaterMaterial`). A lake a river passes through is part of the same grid: there the
+  current dies away by itself. What lies in the bed belongs to it as much as the ground, and a brook is made by it: the
+  `landscape` scene solves its own over the bare ground first, a smooth cut of one depth throughout; fills that cut with
+  gravel (`MakeGravelTextures`) where the water ran, in bars and hollows some metres long and up its sides to the
+  water's edge, nowhere steeper than loose stones lie, and strews pebbles past its rim, ever fewer, so that no line
+  parts it from the damp earth of its banks (`MakeSoilTextures`); solves it again over the gravel, now in pools and
+  riffles; lays some hundreds of stones in that water, those it reaches dark and wet, and solves it a last time among
+  them, so that it narrows, quickens and breaks between the larger ones. Of its 0.09 m^3/s, 2.4 m wide at the median,
+  the slowest quarter of its length runs 0.43 m deep at a mean 0.18 m/s and the fastest 0.17 m deep at 0.74 m/s, 1.1 m/s
+  where it is quickest (medians, from the scene's own map; what leaves its lower end is 0.084 m^3/s). None of what lies
+  in it may be put where the bed has no ground (`kRiverWall`): a few pebbles a million kilometres up, which nobody saw,
+  stretched their mesh's acceleration structure so far that the brook's view took 543 ms a frame instead of 27
+  (`Validate` refuses such a mesh now).
+- **Validation**: `River_ChannelRunsAtItsNormalDepth` (a straight channel against Manning's formula, what comes in goes
+  out), `River_StillWaterStaysStill` (a pool over an uneven bed keeps its level and stands still),
+  `River_WaterGoesRoundAStoneAndOverASill`, `River_MeshCoversTheWaterAndFacesUp`, the two above; in pictures the
+  `landscape` scene's brook against photographs of brooks as shallow and as fast (§8.1).
+- **Not yet**: the flow is the one it was solved for (no rising water, no gate that opens); nothing drifts on it (leaves
+  and balls, §8.28, see still water); its mesh is flat between the banks, so no wave laps a stone and none has a
+  silhouette; no spray where it falls; and the bed is a mesh's heights, not a streamed terrain's (§8.30).
 
 ---
 

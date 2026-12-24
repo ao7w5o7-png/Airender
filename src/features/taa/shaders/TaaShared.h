@@ -41,7 +41,7 @@ struct TaaConstants
     uint depthHistory; // Texture2D<float>: last frame's signed depth at the output resolution
     uint depthResult;  // TAA.Fast writes it, TAA reads it. Positive where both passes may use history.
     float4 previousZ;  // previous view depth = dot(xyz, float3(ndc, 1)) * viewDepth + w
-    uint motionDepth;  // 0: XY only, 1: depth delta and motion class, 2: includes rough sea
+    uint motionDepth;  // kMotionDepthGuide: Z and W too, else XY only; kSeaMotionDepth, kThinMotionDepth: what W tells
 };
 
 #ifdef __cplusplus
@@ -58,7 +58,12 @@ inline float4 PreviousViewAxis(const renderer::Camera& camera, const renderer::C
 #endif
 
 AIR_CONST float kSkyDepth = 65504.0f;
-AIR_CONST uint kSeaMotionDepth = 2u;
+// TaaConstants::motionDepth.
+AIR_CONST uint kMotionDepthGuide = 1u; // the motion guide has the depth's change and the motion's class
+AIR_CONST uint kSeaMotionDepth = 2u;   // ... the class tells rough sea
+AIR_CONST uint kThinMotionDepth = 4u;  // ... and thin geometry, which the frame has: pixels look for it around them
+// The motion guide's class (its w, slots::kMotionDepth) above this: thin geometry, many blades or leaves a pixel.
+AIR_CONST float kThinMotion = 1.5f;
 
 // An advancing wave and wet sand have the same depth at contact. In a frame with sea motion,
 // spend the low bit of the R16F history on coverage. The depth error stays below 0.2% for
@@ -78,6 +83,81 @@ AIR_INLINE float CoastalDepth(float depth, bool sea)
         return depth;
     uint bits = min(max(DepthBits(depth), 2u), 0x7bfcu);
     return f16tof32((bits & ~1u) | uint(sea));
+}
+
+// A pixel of the raster grass or of a crown's leaves (kThinMotion) sees another blade or leaf with every jitter, now a
+// near one, now the ground or the sky behind it: its depth tells no occlusion, and tested by it such a pixel lost its
+// history in nearly every frame and showed its raw samples (a still meadow's pixels changed by 10 of 255 levels a
+// frame, 1.8 without the test). The history's second lowest bit keeps where such pixels lay: one there takes what was
+// one. A blade's tip before water or a rail is there under some jitters only: at rest (`rest`: the camera stands, and
+// nothing that moves by itself shows) the bit stays, and such a pixel goes on being one until something covers it.
+AIR_INLINE float ThinDepth(float depth, bool thin)
+{
+    if (depth <= 0.0f || depth >= kSkyDepth)
+        return depth;
+    uint bits = DepthBits(depth); // the lowest is the sea's (CoastalDepth)
+    return f16tof32((min(max(bits >> 2u, 1u), 0x1efeu) << 2u) | (thin ? 2u : 0u) | (bits & 1u));
+}
+
+AIR_INLINE float ThinTap(float signedDepth, float2 range)
+{
+    float depth = abs(signedDepth);
+    bool thin = depth >= kSkyDepth || (depth > 0.0f && (DepthBits(depth) & 2u) != 0u);
+    return thin && range.x <= range.y ? clamp(depth, range.x, range.y) : depth;
+}
+
+AIR_INLINE bool ThinTexel(float signedDepth)
+{
+    float depth = abs(signedDepth);
+    return depth > 0.0f && depth < kSkyDepth && (DepthBits(depth) & 2u) != 0u;
+}
+
+// Whether the pixel goes on as thin: `taps` its history's, `f` its place among them (HistoryVisible).
+AIR_INLINE bool StaysThin(float4 taps, float2 f, bool rest)
+{
+    float top = lerp(ThinTexel(taps.w) ? 1.0f : 0.0f, ThinTexel(taps.z) ? 1.0f : 0.0f, f.x);
+    float bottom = lerp(ThinTexel(taps.x) ? 1.0f : 0.0f, ThinTexel(taps.y) ? 1.0f : 0.0f, f.x);
+    return rest && lerp(top, bottom, f.y) >= 0.8f;
+}
+
+// What a thin pixel shows slides against what lies around it (`slide`, render pixels a frame): near blades against the
+// ground behind them as the camera travels or the wind sways them. No motion vector follows both, and a history of n
+// frames smears what slides over n times that. So it is kept as short as smears kThinSmear pixels, and the frame's own
+// samples are gathered from farther around instead (ThinFalloff), which hides their aliasing. Under a turning camera
+// all layers move as one, and the history stays whole. (A smear of one pixel left a meadow in the wind flickering a
+// quarter more before a still camera, and a travelling one's picture hardly nearer to a still one's.)
+AIR_CONST float kThinSmear = 1.5f;
+AIR_CONST float kThinBlendMost = 0.5f; // of the frame, however fast it slides
+
+AIR_INLINE float2 ThinBlend(float2 blend, float slide)
+{
+    float least = min(slide / kThinSmear, kThinBlendMost);
+    return float2(max(blend.x, least), max(blend.y, least));
+}
+
+// Whether something that moves by itself (its motion `mover`, render pixels a frame) passes what lies beside it
+// (`beside`). The pixels along its outline show both: kept as thin ones they handed its colour, whatever its depth, to
+// the blades it uncovers, a ring a frame behind a ball. They are tested as solid ones are. What only stands there, or
+// goes along, has nothing to uncover. Before a resting camera the wind alone may move the blades beside a thing that
+// stands; a moving camera (`cameraMoved`) may follow what moves, which then rests on the screen.
+AIR_CONST float kMoverStands = 0.1f;
+
+AIR_INLINE bool MoverPasses(float2 mover, float2 beside, bool cameraMoved)
+{
+    float2 d = mover - beside;
+    return (cameraMoved || dot(mover, mover) > kMoverStands * kMoverStands) && dot(d, d) > kMoverStands * kMoverStands;
+}
+
+// The fall of the Gaussian that weighs a thin pixel's samples, over their squared distance (`still`: every other's).
+AIR_INLINE float ThinFalloff(float still, float slide)
+{
+    return lerp(still, 0.8f, min(slide / kThinSmear, 1.0f));
+}
+
+// The taps for a thin pixel: another's depth (or the sky's, which has no bits to spare) counts as within its range.
+AIR_INLINE float4 ThinHistory(float4 taps, float2 range)
+{
+    return float4(ThinTap(taps.x, range), ThinTap(taps.y, range), ThinTap(taps.z, range), ThinTap(taps.w, range));
 }
 
 // The sign only tells the second pass whether to accept colour this frame.

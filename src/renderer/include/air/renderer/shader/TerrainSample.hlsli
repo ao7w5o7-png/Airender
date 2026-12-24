@@ -87,14 +87,16 @@ float TerrainDeformCapacity(ByteAddressBuffer info, SamplerState linearWrap, flo
 // The virtual texture at `position` (in the terrain's coordinates, the description's: a hit's position less its
 // instance's translation, TerrainLocal) for a footprint `footprint` metres wide (0: the finest level there):
 // albedo, roughness, the normal (from the full-resolution heightfield and the layers' normal maps), and where bodies
-// pressed the ground, the deformation (not for `coarse` reads: deeper path vertices). False where the terrain has none
-// (kTerrainPlainMaterial) or no level holds the point.
+// pressed the ground, the deformation (not for `coarse` reads: deeper path vertices), and the grass layer's share of
+// the ground there (where grass stands: GrassMaps.hlsl). False where the terrain has none (kTerrainPlainMaterial) or no
+// level holds the point.
 bool TerrainVirtualTexture(ByteAddressBuffer info, SamplerState linearWrap, float3 position, float footprint,
-                           bool coarse, out float3 albedo, out float roughness, out float3 normal)
+                           bool coarse, out float3 albedo, out float roughness, out float3 normal, out float grass)
 {
     albedo = float3(0.0f, 0.0f, 0.0f);
     roughness = 1.0f;
     normal = float3(0.0f, 1.0f, 0.0f);
+    grass = 0.0f;
     TerrainHeader h = info.Load<TerrainHeader>(0);
     if ((h.flags & kTerrainPlainMaterial) != 0u || h.vtLevels == 0u)
     {
@@ -131,6 +133,7 @@ bool TerrainVirtualTexture(ByteAddressBuffer info, SamplerState linearWrap, floa
     }
     albedo = c.rgb * c.rgb;
     roughness = c.a;
+    grass = n.z;
     float2 xz = n.xy * 2.0f - 1.0f;
     normal = normalize(float3(xz.x, sqrt(saturate(1.0f - dot(xz, xz))), xz.y));
     float depth;

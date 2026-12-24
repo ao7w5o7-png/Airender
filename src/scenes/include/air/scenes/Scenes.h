@@ -17,7 +17,7 @@ namespace air::scenes
 //   cornell_box    the default: a 2 m box with a ceiling light, a tall box and a gold sphere
 // and the test scenes, the fixtures of tests and checks: made by name (MakeBuiltinScene, --scene NAME) but
 // left out of the scene lists (SceneNames: the editor's, aircli scenes), but for the showcases of the large worlds
-// and the sea, which the lists hold with cornell_box: prop_world, terrain_vista, forest, terrain_forest,
+// and the sea, which the lists hold with cornell_box: prop_world, terrain_vista, forest, terrain_forest, grassland,
 // ocean and coast:
 //   furnace        spheres of increasing roughness in a uniform environment: with
 //                  energy-conserving white materials they become invisible
@@ -48,6 +48,8 @@ namespace air::scenes
 //   fog_fluid      terrain_snow at dawn, a layer of ground fog a simulation moves (Fluid): the walker stirs it
 //   terrain_forest a forest over the terrain's valleys and lower slopes, made cell by cell around the
 //                  camera (World.h)
+//   grassland      a rolling plain of grass in flower, herbs and low shrubs to the horizon (GroundCover.h,
+//                  docs/architecture.md §8.31)
 //   ocean          the open sea to the horizon under a low sun (Ocean.h, docs/architecture.md §8.36)
 //   coast          a beach of the procedural world as an island (TerrainCoast.h), the sea and the forest
 //   woods          a valley under 12 million plants of a published forest pack (ForestPack.h, docs/architecture.md
@@ -71,6 +73,9 @@ std::optional<renderer::SceneDesc> MakeBuiltinScene(std::string_view name);
 //   zorah      the geometry export of NVIDIA's RTX Kit Zorah sample (MIT): a palace courtyard of 1.6
 //              billion triangles as clustered meshes (ImportClusteredModel, docs/architecture.md §8.22);
 //              zorah_courtyard leaves its mountains out
+//   landscape  Laubwerk's Landscape from pbrt-v4's scenes (CC BY 4.0): a meadow between woods with a pond, a brook
+//              and a lake; its trees clustered meshes that sway (docs/architecture.md §8.31), its meadow the raster
+//              grass, its brook running water (River.h, §8.43)
 std::vector<std::string> FileSceneNames();
 // A file scene; nullopt with `error` saying what is missing and how to fetch it.
 std::optional<renderer::SceneDesc> MakeFileScene(std::string_view name, std::string* error);

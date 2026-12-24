@@ -189,8 +189,9 @@ void ContinuationLight(FrameData f, IndirectFrame q, IntegratorParams params, In
     CacheAddContinuation(q, c.slot, h, f.exposure, seed);
     // The emitters and the sun it reached, as often as a hit continues; the light beyond where the cell does not give
     // it.
-    float3 light = h.emitted / weighed;
-    if (((c.luminanceZFlags >> 16) & kContinueBeyond) != 0u)
+    uint flags = c.luminanceZFlags >> 16;
+    float3 light = h.emitted * ((1.0f - float(flags >> kContinueLeafShift) / 255.0f) / weighed);
+    if ((flags & kContinueBeyond) != 0u)
     {
         light += h.beyond / pdf;
     }

@@ -5,28 +5,30 @@
 // (VirtualShadowShared.h). Pages are marked as needed from the visibility buffer's depth, rendered only when new
 // or invalidated (a cluster new in the shadow cut where its change shows), cached across frames otherwise, and
 // evicted least recently used when the pool runs out. Each frame, after the visibility buffer:
-//   PathTracer.VirtualShadowReset     Compute: every page free (the first frame, another sun, scene or pool)
-//   PathTracer.VirtualShadowShift     Compute, a thread per physical page (frames the render origin moved): where
-//                                     the camera was when each was rendered follows the GPU's positions
-//   PathTracer.VirtualShadowMark      Compute, a thread per pixel: the pages its lookup reads, from its footprint's
-//                                     level to the blocker search's
-//   PathTracer.VirtualShadowChanges   Compute, a thread per cluster of the shadow cut: the new ones make the pages
-//                                     under them dirty (only in frames whose cut can differ from the last's)
-//   PathTracer.VirtualShadowCasting   Compute, a thread per streamed instance that began or stopped casting: the
-//                                     pages under it dirty (frames with such instances)
-//   PathTracer.VirtualShadowUpdate    Compute, a thread per table entry: pages that scrolled out freed, needed ones
-//                                     touched, the new and dirty into the render list, the others requested
-//   PathTracer.VirtualShadowEvict     Compute, a thread per physical page: the least recently used freed for the
-//                                     requests the free list lacks
-//   PathTracer.VirtualShadowAllocate  Compute, a thread per request: a physical page, into the render list
-//   PathTracer.VirtualShadowArgs      Compute: the culling's dispatch (none without pages to render)
-//   PathTracer.VirtualShadowCull      Compute, a thread per caster (cluster or chunk of a mesh instance): a pair
-//                                     for each page to render it covers
-//   PathTracer.VirtualShadowDrawArgs  Compute: the draws' dispatches
-//   PathTracer.VirtualShadowRender    Raster: the tiles to render cleared, then the pairs drawn into them (mesh
-//                                     shaders; cutouts with their test)
-//   PathTracer.VirtualShadowFinish    Compute: the pages rendered, the frame's bits cleared
-//   PathTracer.VirtualShadowReadback  Copy: the counters, read back for the statistics
+//   VirtualShadow.Reset     Compute: every page free (the first frame, another sun, scene or pool)
+//   VirtualShadow.Moving    Compute, a thread per chunk (with `movers`, frames in which some may have moved): the
+//                           pages under what moved dirty
+//   VirtualShadow.Shift     Compute, a thread per physical page (frames the render origin moved): where
+//                           the camera was when each was rendered follows the GPU's positions
+//   VirtualShadow.Mark      Compute, a thread per pixel: the pages its lookup reads, from its footprint's
+//                           level to the blocker search's
+//   VirtualShadow.Changes   Compute, a thread per cluster of the shadow cut: the new ones make the pages
+//                           under them dirty (only in frames whose cut can differ from the last's)
+//   VirtualShadow.Casting   Compute, a thread per streamed instance that began or stopped casting: the
+//                           pages under it dirty (frames with such instances)
+//   VirtualShadow.Update    Compute, a thread per table entry: pages that scrolled out freed, needed ones
+//                           touched, the new and dirty into the render list, the others requested
+//   VirtualShadow.Evict     Compute, a thread per physical page: the least recently used freed for the
+//                           requests the free list lacks
+//   VirtualShadow.Allocate  Compute, a thread per request: a physical page, into the render list
+//   VirtualShadow.Args      Compute: the culling's dispatch (none without pages to render)
+//   VirtualShadow.Cull      Compute, a thread per caster (cluster or chunk of a mesh instance): a pair
+//                           for each page to render it covers
+//   VirtualShadow.DrawArgs  Compute: the draws' dispatches
+//   VirtualShadow.Render    Raster: the tiles to render cleared, then the pairs drawn into them (mesh
+//                           shaders; cutouts with their test)
+//   VirtualShadow.Finish    Compute: the pages rendered, the frame's bits cleared
+//   VirtualShadow.Readback  Copy: the counters, read back for the statistics
 
 #include "air/features/pathtracer/PathTracer.h"
 #include "air/features/pathtracer/VirtualShadows.h"
@@ -100,10 +102,14 @@ public:
         bool IsValid() const { return atlas.IsValid(); }
     };
     // The frame's passes for the camera's visibility depth (its reversed infinite depth, `width` x `height`), under
-    // a sun (sky.sunRadiance > 0); clusterCutouts: some clustered mesh has clusters of cutout materials.
+    // a sun (sky.sunRadiance > 0); clusterCutouts: some clustered mesh has clusters of cutout materials. `receivers`
+    // (RGBA32_UINT, the same size): only its pixels that are not 0 need pages; invalid: all that show a surface.
+    // `movers`: what the dynamics and the animation move casts too, blown leaves aside, and the pages under it are
+    // rendered again while it moves; without, the caller traces it (kSunShadowUncovered's rays, kInstanceMaskMovers).
     Output AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& scene, const renderer::Blackboard& blackboard,
                      const gpu::CameraData& camera, u32 width, u32 height, rdg::TextureRef depth,
-                     const air::gpu::SkyData& sky, const RasterSettings& settings, bool clusterCutouts);
+                     const air::gpu::SkyData& sky, const RasterSettings& settings, bool clusterCutouts,
+                     rdg::TextureRef receivers = {}, bool movers = false);
     // What the trace declares reading.
     static void DeclareReads(rdg::PassBuilder& builder, const Output& output);
 
@@ -114,7 +120,7 @@ public:
 
 private:
     auto GraphicsPipelines() { return std::array{&mClear, &mDraw, &mDrawCutout}; }
-    void UpdateChunks(const renderer::SceneDesc& desc, u64 version);
+    void UpdateChunks(const renderer::GpuScene& scene, bool movers);
     void ReadStats();
     void Release();
 
@@ -147,7 +153,13 @@ private:
     rhi::Access mChunkAccess = rhi::Access::None;
     u64 mChunkBytes = 0;
     u64 mChunksVersion = ~0ull;
-    const renderer::SceneDesc* mChunksDesc = nullptr;
+    bool mChunksMove = false; // some are an instance's that moves (kVsmChunkMoving)
+    // Where the pages show those chunks (gpu::VirtualShadowPlace each), as of GpuScene::castersVersion.
+    rhi::BufferHandle mPlaces;
+    rhi::Access mPlacesAccess = rhi::Access::None;
+    u64 mPlacesBytes = 0;
+    u64 mCastersVersion = 0;
+    u64 mChunksScene = ~0ull; // GpuScene::serial
     bool mChunksUploaded = false;
     hlsl::float3 mChunkOffset{}; // GpuScene::DescriptionToGpu when uploaded: the chunks' boxes are the description's
 
@@ -156,7 +168,7 @@ private:
     double mDepthHi = -1e300;
     hlsl::float3 mDepthSun{};
     u64 mDepthVersion = ~0ull;
-    const renderer::SceneDesc* mDepthDesc = nullptr;
+    u64 mDepthScene = ~0ull;
     // The render origin the pages' rendered anchors are relative to (VirtualShadowPhysical::rendered).
     renderer::WorldPosition mPagesOrigin;
 

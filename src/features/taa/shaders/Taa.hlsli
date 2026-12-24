@@ -88,8 +88,12 @@ struct Neighbourhood
     float2 previous; // where the pixel was in the last frame (uv)
     bool onScreen;
     bool water;   // the camera ray crossed the rough sea, even if its guide follows the bed
+    bool thin;    // blades or leaves finer than the pixels, here or around it (kThinMotion)
+    bool passed;  // something that moves by itself passes here (MoverPasses): no thin pixel, whatever it holds
+    bool rest;    // the camera stands, and the pixel shows nothing that moves by itself
     float moving; // 0: still, 1: clip to current samples
     float depthDelta;
+    float slide;  // how fast what lies around a thin pixel moves against it (render pixels a frame)
     float2 blend; // current colour and fast history weights
 };
 
@@ -112,23 +116,72 @@ Neighbourhood Gather(uint2 id)
     bool bed = false;
     bool boundary = false;
     n.water = false;
+    n.thin = false;
+    n.passed = false;
     n.depthDelta = 0.0f;
+    n.slide = 0.0f;
     if (g.motionDepth != 0u)
     {
         Texture2D<float4> motion = ResourceDescriptorHeap[g.motion];
         float4 guide = motion[n.center];
         moved = guide.xy;
         n.depthDelta = guide.z;
-        tracked = guide.w > 0.0f;
-        n.water = g.motionDepth == kSeaMotionDepth && guide.w < -1.5f;
+        tracked = guide.w > 0.0f && guide.w < kThinMotion;
+        n.water = (g.motionDepth & kSeaMotionDepth) != 0u && guide.w < -1.5f;
         bed = n.water && guide.w < -2.5f;
-        if (g.motionDepth == kSeaMotionDepth)
+        if ((g.motionDepth & kSeaMotionDepth) != 0u)
         {
             // At a moving waterline the nearest sample alone would give a hard,
             // jittering step. Reconstruct coverage from this frame's footprint.
             float2 corner = floor(at - jitter - 0.5f);
             float4 tags = motion.GatherAlpha(gLinearClamp, (corner + 1.0f) / renderSize);
             boundary = any(tags < -1.5f) && any(tags >= -1.5f);
+        }
+        // At a crown's edge the next jitter shows a leaf where this one shows the sky: the 3 x 3 samples around the
+        // pixel hold whatever it can show, the same ones under every jitter. (The second pass finds what the first
+        // decided in the depth it kept, and asks again where that has no room for it, before the sky, and at a
+        // waterline.)
+        bool asks = (g.motionDepth & kThinMotionDepth) != 0u;
+#ifdef AIR_TAA_RESOLVES
+        if (asks && g.depthResult != kInvalidIndex)
+        {
+            Texture2D<float> decided = ResourceDescriptorHeap[g.depthResult];
+            float kept = decided[id];
+            n.thin = ThinTexel(kept);
+            asks = !n.thin && (boundary || abs(kept) >= kSkyDepth);
+        }
+#endif
+        bool movers = false; // something that moves by itself lies here
+        [branch]
+        if (asks)
+        {
+            float4 most = float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (uint block = 0u; block < 4u; ++block)
+            {
+                float2 at2x2 = float2(center + int2(block & 1u, block >> 1u)) / renderSize;
+                float4 tags = motion.GatherAlpha(gLinearClamp, at2x2);
+                most = max(most, tags);
+                movers = movers || any(and(tags > 0.0f, tags < kThinMotion));
+            }
+            n.thin = any(most > kThinMotion);
+        }
+        [branch]
+        if (n.thin || movers)
+        {
+            for (int j = -1; j <= 1; ++j)
+            {
+                for (int i = -1; i <= 1; ++i)
+                {
+                    float4 other = motion[uint2(clamp(center + int2(i, j), int2(0, 0), last))];
+                    n.slide = max(n.slide, length(other.xy - moved));
+                    bool moves = other.w > 0.0f && other.w < kThinMotion;
+                    if (moves != tracked)
+                    {
+                        n.passed = n.passed || MoverPasses(tracked ? moved : other.xy, tracked ? other.xy : moved, g.cameraMoved != 0.0f);
+                    }
+                }
+            }
+            n.thin = n.thin && !n.passed;
         }
         sea = guide.w >= -1.0f ? saturate(-guide.w) : 0.0f;
     }
@@ -151,7 +204,7 @@ Neighbourhood Gather(uint2 id)
             float2 d = at - (float2(q) + 0.5f + jitter);
             // The reflected ray above a visible bed is outside NRD's lobe signals.
             // Give nearby samples of that same layer more support, never foam or dry sand.
-            float falloff = boundary ? 0.92f : 2.29f;
+            float falloff = n.thin ? ThinFalloff(2.29f, n.slide) : boundary ? 0.92f : 2.29f;
             [branch]
             if (bed)
             {
@@ -173,11 +226,14 @@ Neighbourhood Gather(uint2 id)
     n.previous = uv + moved / renderSize;
     n.onScreen = all(n.previous >= 0.0f) && all(n.previous <= 1.0f);
     float pixels = length(moved);
+    n.rest = g.cameraMoved == 0.0f && !tracked;
     n.moving = SeaHistoryMotion(HistoryMotion(pixels, g.cameraMoved, tracked), pixels, sea);
     if (n.water)
         n.moving = SeaHistoryMotion(n.moving, pixels, 1.0f);
     n.blend = HistoryBlend(g.blend, g.fastBlend, sea, tracked, n.moving);
-    if (boundary)
+    if (n.thin)
+        n.blend = ThinBlend(n.blend, n.slide);
+    if (boundary && !n.thin) // (blades before water are no waterline)
     {
         // A partial-coverage sample should not carry last frame's foam inland.
         n.moving = 1.0f;

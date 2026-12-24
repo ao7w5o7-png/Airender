@@ -543,10 +543,12 @@ TEST(Vegetation_TerrainForestStreamsHeadless)
         std::fprintf(stderr, "  %u instances in %u cells (%u pending, %u making), pool full %d\n", s.instances,
                      s.cellsLoaded, s.cellsPending, s.cellsMaking, s.poolFull ? 1 : 0);
     }
-    EXPECT(HasPass(last.graphText, "PathTracer.GrassGround") && HasPass(last.graphText, "PathTracer.GrassBlades"));
+    EXPECT(HasPass(last.graphText, "Grass.Ground") && HasPass(last.graphText, "Grass.Blades"));
     // Through moves of the render origin (onto the world's grid at once, then to the world's zero, 750 m away, and back
     // to the grid): the cells stay, and the grass goes on.
     const renderer::WorldPosition eye = h.scene->RenderOrigin() + h.camera.position;
+    const gpu::Collider wheel{.a = h.camera.position, .radius = 0.4f, .b = h.camera.position};
+    h.scene->SetGroundPressers({&wheel, 1}); // it stands where it is until set again
     for (const double reach : {0.0, 600.0})
     {
         const u32 before = moves;
@@ -555,8 +557,11 @@ TEST(Vegetation_TerrainForestStreamsHeadless)
         EXPECT(moves == before + 1);
         const renderer::WorldPosition now = h.scene->RenderOrigin() + h.camera.position;
         EXPECT(std::abs(now.x - eye.x) < 1e-3 && std::abs(now.z - eye.z) < 1e-3);
+        const std::vector<gpu::Collider>& pressers = h.scene->Get().pressers;
+        EXPECT(pressers.size() == 1 && hlsl::length(pressers[0].a - h.camera.position) < 1e-2f &&
+               hlsl::length(pressers[0].b - h.camera.position) < 1e-2f);
         EXPECT(h.scene->GetWorldStats().instancesRemoved == 0);
-        EXPECT(HasPass(last.graphText, "PathTracer.GrassBlades"));
+        EXPECT(HasPass(last.graphText, "Grass.Blades"));
     }
     // Walking on: cells come in ahead.
     const u64 made = h.scene->GetWorldStats().totalCellsMade;
@@ -587,8 +592,8 @@ TEST(Vegetation_RasterGrassHeadless)
     h.camera = h.scene->Desc().camera;
     EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
     EXPECT(h.runner->SetParameter("pathtracer.raster", "1"));
-    const char* passes[] = {"PathTracer.GrassGround", "PathTracer.GrassTrample", "PathTracer.GrassCull",
-                            "PathTracer.GrassArgs", "PathTracer.GrassBlades"};
+    const char* passes[] = {"Grass.Ground", "Grass.Wind",   "Grass.Trample", "Grass.Cull",
+                            "Grass.Args",   "Grass.Blades", "Grass.Surfaces"};
     for (int i = 0; i < 2; ++i)
     {
         renderer::FrameResult frame = h.Frame();
@@ -597,20 +602,28 @@ TEST(Vegetation_RasterGrassHeadless)
         {
             EXPECT(HasPass(frame.graphText, pass));
         }
-        EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.GrassBlades'"));
+        EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'Grass.Blades'"));
         EXPECT(frame.graphText.find("read  Dynamics.Colliders") != std::string::npos);
         // The blades' groups load the group count through an SRV of the buffer their dispatch's arguments come from:
         // both states, or the debug layer reports a resource state mismatch.
-        EXPECT(frame.graphText.find("read  PathTracer.GrassArgs as SRVGraphics|IndirectArgs") != std::string::npos);
+        EXPECT(frame.graphText.find("read  Grass.Args as SRVGraphics|IndirectArgs") != std::string::npos);
         h.camera.position.x += 3.0f; // the maps scroll
     }
     EXPECT(h.runner->SetParameter("pathtracer.grass", "0"));
     renderer::FrameResult off = h.Frame();
-    EXPECT(off.validationErrors.empty() && !HasPass(off.graphText, "PathTracer.GrassBlades"));
+    EXPECT(off.validationErrors.empty() && !HasPass(off.graphText, "Grass.Blades"));
     EXPECT(h.runner->SetParameter("pathtracer.grass", "1"));
     // A ground that grows none.
     desc.materials[0].grass = 0.0f;
     h.scene = std::make_unique<renderer::Scene>(*h.device, desc);
     renderer::FrameResult bare = h.Frame();
-    EXPECT(bare.validationErrors.empty() && !HasPass(bare.graphText, "PathTracer.GrassGround"));
+    EXPECT(bare.validationErrors.empty() && !HasPass(bare.graphText, "Grass.Ground"));
+    // Nor does the first surface's depth need anyone else to read it for the grass to: no occlusion culling, no
+    // virtual shadow maps.
+    desc.materials[0].grass = 1.0f;
+    h.scene = std::make_unique<renderer::Scene>(*h.device, desc);
+    EXPECT(h.runner->SetParameter("pathtracer.rasterOcclusion", "0"));
+    EXPECT(h.runner->SetParameter("pathtracer.virtualShadows", "0"));
+    renderer::FrameResult alone = h.Frame();
+    EXPECT(alone.validationErrors.empty() && HasPass(alone.graphText, "Grass.Surfaces"));
 }

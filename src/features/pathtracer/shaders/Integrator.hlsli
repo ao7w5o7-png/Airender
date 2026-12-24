@@ -96,6 +96,7 @@
 #include "air/renderer/shader/SkyLookup.hlsli"
 #include "air/renderer/shader/TerrainShared.h"
 #include "air/renderer/shader/VolumeLookup.hlsli"
+#include "Flow.hlsli"
 #include "PlantCards.hlsli"
 
 // ReSTIR GI's candidate recording (kFlagReSTIRGI) is compiled only where it is used (PathTracerGi.hlsl):
@@ -198,6 +199,20 @@ struct IntegratorParams
 AIR_CONST float kOceanMirrorBranch = -1.0f;
 #endif
 
+// In place of a direction's pdf where it went on through a thin leaf (SampleLeafBehind), for what it finds there: the
+// lamps are looked for on a leaf's lit side alone, so theirs counts whole; the sun's light through the leaf is taken
+// whole where the vertex looks for the sun, so its disc does not count then.
+AIR_CONST float kPdfLeaf = -1.0f;
+AIR_CONST float kPdfLeafSunTaken = -2.0f;
+
+#ifndef AIR_PT_GRASS
+#define AIR_PT_GRASS 0 // the camera ray's first hit may show the raster grass (GrassSurface.hlsli)
+#endif
+#if AIR_PT_GRASS
+AIR_CONST uint kSurfaceGrassLeaf = 1u;   // Surface::grass: a blade or a plant
+AIR_CONST uint kSurfaceGrassGround = 2u; // the ground under them
+#endif
+
 // Path regularization: light that only a narrow lobe leads to after a rough bounce (the low sun mirrored by
 // water onto a wall, seen again in the water; a glossy floor's caustic) reaches a path as a rare spike that
 // no sample count or denoiser smooths. Making the narrow lobe at least as rough as the path before it spreads
@@ -218,14 +233,17 @@ struct Surface
     float3 emission;        // radiance towards the incoming ray (0 when hit from the back)
     uint lightIndex;        // this triangle in the light list; kInvalidIndex when it does not emit
     BsdfMaterial material;
-    // A thin leaf's or grass blade's share of the sun's light that passes through it from behind, diffusely, in its
-    // base colour (MaterialData::translucency; the sky's light through it is left out).
+    // A thin leaf's or grass blade's share of the light that passes through it from behind, diffusely, in its base
+    // colour (MaterialData::translucency; the lamps' is left out).
     float translucency;
     // A water surface's index of refraction (MaterialData::waterIor; the interface's roughness is material.roughness),
     // 0 elsewhere. Its pixel is the water kernel's: the hybrid frame leaves its light to it (HybridSurfaces.hlsli).
     float waterIor;
 #if AIR_PT_THIN_GLASS
     float paneShare;
+#endif
+#if AIR_PT_GRASS
+    uint grass; // kSurfaceGrass*: what of the raster grass a pixel's first surface shows (GrassSurface.hlsli); 0: none
 #endif
     // A plain water's surface the camera sees that the frame shows as a mirror (kWaterMirrorPlain).
     bool plainWater;
@@ -592,10 +610,6 @@ float MirrorFootprint(float3 rayDirection, float3 ng, float pixel)
     return pixel / sqrt(max(slant, 1.0f / 64.0f));
 }
 
-// Grass blades of the rasterized first surface (GrassShared.h): not scene instances, made again from their ids.
-#ifndef AIR_PT_GRASS
-#define AIR_PT_GRASS 0
-#endif
 #if AIR_PT_GRASS
 #include "GrassSurface.hlsli"
 #endif
@@ -603,9 +617,9 @@ float MirrorFootprint(float3 rayDirection, float3 ng, float pixel)
 Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, uint textures)
 {
 #if AIR_PT_GRASS
-    if (IsGrassHit(hit.instance))
+    if (IsGrassHit(hit.instance)) // no scene instance: the pixel's record
     {
-        Surface grass = LoadGrassSurface(hit, rayDirection);
+        Surface grass = LoadGrassSurface(hit);
         if ((params.flags & kFlagFurnace) != 0u)
         {
             grass.material.baseColor = float3(1.0f, 1.0f, 1.0f); // as every material below (the blades lost 60%)
@@ -887,7 +901,11 @@ Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, u
         }
     }
     float rippleAmplitude = m.ripples * params.rippleScale;
-    if (rippleAmplitude > 0.0f && textures != kSurfaceGeometry)
+    bool running = m.flow != kInvalidIndex; // a river's water (FlowWaves.hlsli)
+#if AIR_PT_WATER
+    waterTexel.w = running ? 0.0f : waterTexel.w; // its foam is its current's, below
+#endif
+    if ((rippleAmplitude > 0.0f || running) && textures != kSurfaceGeometry)
     {
         // The ripples (Ripples.hlsli) over the hit's footprint as the sea's: the camera's for its first surface in real
         // time, a path's further hits over 1/32 of their distance, every wave when accumulating. The slopes the
@@ -895,6 +913,19 @@ Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, u
         // hybrid ray's hit (kSurfaceHit) takes them all so, as where the gusts strike whole (no patches).
         float slant = max(abs(dot(rayDirection, s.geometricNormal)), 1.0f / 16.0f);
         float unresolved = RippleVariance(rippleAmplitude, params.rippleWind);
+        float2 at = float2(s.position.x - instance.objectToWorld0.w, s.position.z - instance.objectToWorld2.w);
+        FlowSample flow = FlowStill();
+        if (running)
+        {
+            flow = SampleFlow(m.flow, at);
+        }
+        if (rippleLobe && running)
+        {
+            unresolved = FlowVariance(flow, unresolved);
+#if AIR_PT_WATER
+            waterTexel.w = flow.foam;
+#endif
+        }
         if (!rippleLobe)
         {
             float footprint = textures == kSurfaceDetail ? hit.t * params.pixelSpread / sqrt(slant)
@@ -903,6 +934,13 @@ Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, u
             float2 slope = RippleSlope(float2(s.position.x, s.position.z), rippleAmplitude, params.rippleWind,
                                        params.rippleHeading, params.rippleTime, params.rippleDrift, params.rippleGusts,
                                        footprint, unresolved);
+            if (running)
+            {
+                slope = FlowSlope(flow, at, slope, params.rippleTime, footprint, unresolved);
+#if AIR_PT_WATER
+                waterTexel.w = FlowFoam(flow, at, params.rippleTime, footprint);
+#endif
+            }
             // The level parts' normals, bent the same way seen from either side (the slopes of one height field).
             float3 n = s.shadingNormal;
             float3 bent = normalize(float3(n.x - slope.x * n.y, n.y, n.z - slope.y * n.y));
@@ -937,6 +975,9 @@ Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, u
         s.emission = float3(0.0f, 0.0f, 0.0f);
     }
     s.waterIor = m.waterIor;
+#if AIR_PT_GRASS
+    s.grass = 0u; // (GrassOverGround makes a pixel's first surface the sward's ground)
+#endif
 #if AIR_PT_THIN_GLASS
     s.paneShare = m.waterAbsorption.x;
 #endif
@@ -1952,7 +1993,7 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
     float3 restThroughput = float3(1.0f, 1.0f, 1.0f); // from x3 on, relative to the radiance reaching x2
 
     float3 throughput = float3(1.0f, 1.0f, 1.0f);
-    float previousBsdfPdf = 0.0f; // solid angle pdf of the BSDF sample that produced `direction`
+    float previousBsdfPdf = 0.0f; // solid angle pdf of the BSDF sample that produced `direction`, or kPdfLeaf*
     // The vertex that produced `direction` and how NEE chose lights there (for MIS).
     float3 previousPosition = origin;
     float3 previousNormal = float3(0.0f, 0.0f, 0.0f);
@@ -2400,6 +2441,7 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
             else
             {
                 float sunWeight = bounce > 0u ? PowerHeuristic(previousBsdfPdf, sunPdf) : 1.0f;
+                sunWeight = previousBsdfPdf < 0.0f ? (previousBsdfPdf == kPdfLeafSunTaken ? 0.0f : 1.0f) : sunWeight;
 #if AIR_PT_THIN_GLASS
                 // A reflected path is not sampled by straight connections to the sun.
                 sunWeight = paneReflection ? 1.0f : sunWeight;
@@ -2442,6 +2484,12 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
             break;
         }
         Surface s = LoadSurface(hit, direction, params, bounce == 0u ? kSurfaceDetail : kSurfaceCoarse);
+#if AIR_PT_GRASS
+        if (bounce == 0u && (params.flags & kFlagFurnace) == 0u)
+        {
+            GrassOverGround(s);
+        }
+#endif
 #if AIR_PT_THIN_GLASS
         if (panes && s.waterIor < 0.0f)
         {
@@ -2562,7 +2610,8 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
 #if AIR_PT_WATER
         s.emission *= waterKeep;
 #endif
-        bool emits = any(s.emission) && !(restir && bounce == 1u && !beneath);
+        // (ReSTIR DI holds the lamps' light on x1, but for what comes through a leaf.)
+        bool emits = any(s.emission) && !(restir && bounce == 1u && !beneath && previousBsdfPdf >= 0.0f);
 #if AIR_PT_PROBE
         if (emits && bounce == 0u && (params.flags & kFlagProbe) != 0u)
         {
@@ -2578,7 +2627,7 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
                 LightTriangle light = LoadLight(s.lightIndex);
                 float pmf = previousTree ? LightTreePmf(s.lightIndex, previousPosition, previousNormal) : light.probability;
                 lightPdf = LightPdf(pmf, light.area, hit.t, dot(-direction, s.geometricNormal));
-                weight = PowerHeuristic(previousBsdfPdf, lightPdf);
+                weight = previousBsdfPdf < 0.0f ? 1.0f : PowerHeuristic(previousBsdfPdf, lightPdf);
 #if AIR_PT_THIN_GLASS
                 weight = paneReflection ? 1.0f : weight;
 #endif
@@ -3181,6 +3230,18 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
                 {
                     e = EvaluateSurfaceBsdf(s.material, woLocal, ngLocal, ToLocal(frame, wi));
                 }
+#if AIR_PT_GRASS
+                if (s.grass != 0u)
+                {
+                    // (Its weight stays the BSDF's: the light a sampled direction finds in the sun is that of a plain
+                    // surface.)
+                    if (!through)
+                    {
+                        e.fCos = EvaluateSurfaceBsdf(GrassPlainMaterial(s), woLocal, ngLocal, ToLocal(frame, wi)).fCos;
+                    }
+                    e.fCos = GrassSun(s, e.fCos, wo, wi);
+                }
+#endif
 #if AIR_PT_THIN_GLASS
                 float3 paneTint = float3(1.0f, 1.0f, 1.0f);
                 float visible = 0.0f;
@@ -3240,18 +3301,38 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
             break;
         }
 
-        // Continue the path by sampling the BSDF.
+        // Continue the path by sampling the BSDF, or what comes through a thin leaf from behind (not for ReSTIR GI,
+        // whose samples lie on the lit side).
+        float behind = gi ? 0.0f : LeafBehindShare(s.material, s.translucency);
+#if AIR_PT_GRASS
+        behind = s.grass != 0u ? 0.0f : behind; // a raster blade's colour holds the sky's light in the sward
+#endif
+        bool through = behind > 0.0f && Rand(seed) < behind;
         float uLobe = Rand(seed);
         float2 u = Rand2(seed);
-        BsdfSample bs = SampleSurfaceBsdf(s.material, woLocal, ngLocal, uLobe, u);
+        BsdfSample bs = InvalidBsdfSample();
+        if (through)
+        {
+            bs = SampleLeafBehind(s.material, s.translucency, ngLocal, u);
+        }
+        else
+        {
+            bs = SampleSurfaceBsdf(s.material, woLocal, ngLocal, uLobe, u);
+        }
         if (!bs.valid)
         {
             break;
         }
         float3 wiWorld = ToWorld(frame, bs.wi);
-        if (dot(wiWorld, ng) <= 0.0f)
+        if (!through && dot(wiWorld, ng) <= 0.0f)
         {
             break; // shading normal sent the ray into the surface
+        }
+        if (behind > 0.0f)
+        {
+            float chosen = through ? behind : 1.0f - behind;
+            bs.weight /= chosen;
+            bs.diffuseWeight /= chosen;
         }
         throughput *= bs.weight;
         if (params.regularization > 0.0f)
@@ -3287,14 +3368,14 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
         {
             restThroughput *= bs.weight;
         }
-        previousBsdfPdf = bs.pdf;
+        previousBsdfPdf = !through ? bs.pdf : airNee && sunNee ? kPdfLeafSunTaken : kPdfLeaf;
         previousPosition = s.position;
         previousNormal = ns;
         previousTree = lightTree;
-        origin = rayOrigin;
+        origin = through ? OffsetRayOrigin(s.position, -ng) : rayOrigin;
         direction = wiWorld;
 #if AIR_PT_WATER
-        waterNee = !airNee && straight && (useNee || sunNee);
+        waterNee = !airNee && straight && !through && (useNee || sunNee); // (it looks at a leaf's lit side alone)
         waterKeep = float3(1.0f, 1.0f, 1.0f);
 #endif
 

@@ -108,6 +108,8 @@ AIR_CONST uint kVsmFlagChanges = 1u; // the shadow cut was compared this frame (
 // VirtualShadowConstants::mode of VirtualShadowChanges.hlsl.
 AIR_CONST uint kVsmChangesCompare = 0u; // new clusters make the pages under them dirty
 AIR_CONST uint kVsmChangesFill = 1u;    // the cache began again: only this frame's bits are set
+AIR_CONST uint kVsmChangesMoving = 2u;  // moving instances' chunks: the pages under where each was and is dirty
+AIR_CONST uint kVsmChangesPlace = 4u;   // the cache began again: where those chunks are is kept, no page is dirty
 AIR_CONST uint kVsmChangesCasting = 3u; // streamed instances that began or stopped casting: the pages under them dirty
 
 // The indirect arguments' byte offsets.
@@ -121,8 +123,13 @@ AIR_CONST uint kVsmArgsBytes = 48u;
 // kVsmItemChunk.
 AIR_CONST uint kVsmItemChunk = 0x80000000u;
 AIR_CONST uint kVsmItemTerrain = 0x40000000u;
-// VirtualShadowChunk::instance of a cutout material's triangles.
+// VirtualShadowChunk::instance: a cutout material's triangles; an instance that moves (VirtualShadowMaps::AddPasses,
+// `movers`), whose chunk's box is in the mesh's space (VsmPlacedBox), and a skinned one, whose triangles move under a
+// transform that stands; the scene instance.
 AIR_CONST uint kVsmChunkCutout = 0x80000000u;
+AIR_CONST uint kVsmChunkMoving = 0x40000000u;
+AIR_CONST uint kVsmChunkSkinned = 0x20000000u;
+AIR_CONST uint kVsmChunkInstance = 0x1FFFFFFFu;
 AIR_CONST uint kVsmChunkTriangles = 64u;
 
 // A level's window this frame.
@@ -186,11 +193,70 @@ struct VirtualShadowPhysical
 // Up to kVsmChunkTriangles triangles of a mesh instance, the unit its casters are culled by.
 struct VirtualShadowChunk
 {
-    float3 centre;  // world box
-    uint instance;  // scene instance | kVsmChunkCutout
+    float3
+        centre; // world box (the mesh's, of an instance that moves; a skinned one's: x is VirtualShadowPlace's index)
+    uint instance;  // scene instance | kVsmChunkCutout | kVsmChunkMoving | kVsmChunkSkinned
     float3 extent;  // half its size
     uint triangles; // first triangle << 7 | count
 };
+
+// Where something that moves is: the sphere around it (radius 0: it is not there), and a number that differs with every
+// turn and pose. Of the skinned instances the sphere (their own coordinates) and the pose's number, after the frame's
+// levels (at kVsmPosesOffset on, GpuScene::posedInstances); of every chunk that moves, in a buffer kept from frame to
+// frame, the world's, as the pages show it.
+struct VirtualShadowPlace
+{
+    float3 centre;
+    float radius;
+    uint turn;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+AIR_CONST uint kVsmPosesOffset = kVsmDataBytes + kVsmMaxLevels * 16u; // from the frame's data
+
+AIR_INLINE uint VsmHash(uint x)
+{
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+// VirtualShadowPlace::turn of an instance's transform (its rows, without the translation) and pose.
+AIR_INLINE uint VsmTurn(float4 row0, float4 row1, float4 row2, uint pose)
+{
+    uint h = VsmHash(pose + 1u);
+    h = VsmHash(h ^ asuint(row0.x)) + asuint(row0.y);
+    h = VsmHash(h ^ asuint(row0.z)) + asuint(row1.x);
+    h = VsmHash(h ^ asuint(row1.y)) + asuint(row1.z);
+    h = VsmHash(h ^ asuint(row2.x)) + asuint(row2.y);
+    return VsmHash(h ^ asuint(row2.z));
+}
+
+// A caster that lies this near to where its pages show it stands there: positions are floats, relative to a render
+// origin that moves. Metres.
+AIR_CONST float kVsmStands = 5e-4f;
+
+AIR_INLINE bool VsmStands(VirtualShadowPlace shown, VirtualShadowPlace now)
+{
+    return shown.turn == now.turn && abs(shown.centre.x - now.centre.x) <= kVsmStands &&
+           abs(shown.centre.y - now.centre.y) <= kVsmStands && abs(shown.centre.z - now.centre.z) <= kVsmStands &&
+           (shown.radius > 0.0f) == (now.radius > 0.0f);
+}
+
+// The world box around a mesh's box (centre, half its size) under an instance's transform (its rows).
+AIR_INLINE void VsmPlacedBox(float4 row0, float4 row1, float4 row2, AIR_INOUT(float3) centre, AIR_INOUT(float3) extent)
+{
+    float4 c = float4(centre, 1.0f);
+    float3 e = extent;
+    centre = float3(dot(row0, c), dot(row1, c), dot(row2, c));
+    extent = float3(abs(row0.x) * e.x + abs(row0.y) * e.y + abs(row0.z) * e.z,
+                    abs(row1.x) * e.x + abs(row1.y) * e.y + abs(row1.z) * e.z,
+                    abs(row2.x) * e.x + abs(row2.y) * e.y + abs(row2.z) * e.z);
+}
 
 // Push constants of every virtual shadow pass.
 struct VirtualShadowConstants
@@ -216,17 +282,22 @@ struct VirtualShadowConstants
     uint materials;    // StructuredBuffer<MaterialData>: the cutout test
     uint textureSets;  // StructuredBuffer<TextureSetData>
     uint pairCapacity; // the opaque pairs from the start, the cutout ones from the end down: full where they meet
-    uint casting;      // StructuredBuffer<float4>: kVsmChangesCasting's boxes (min, max; slots::kClusterCasterChanges)
+    // StructuredBuffer<float4>: kVsmChangesCasting's boxes (min, max; slots::kClusterCasterChanges); kVsmChangesMoving
+    // and kVsmChangesPlace: RWStructuredBuffer<VirtualShadowPlace>, a chunk's each
+    uint casting;
     uint bounds;       // StructuredBuffer<float4>: per slot its cluster's sphere (slots::kClusterSlotSpheres)
     uint slotCapacity; // its elements
-    float3 shift;      // kVsmModeShift: the old render origin less the new (what the GPU's positions moved by)
+    float3 shift;      // kVsmModeShift, kVsmChangesMoving: the old render origin less the new (what the GPU's positions
+                       // moved by)
     uint castingCount; // casting's boxes
     // The terrain's cut (slots::kTerrainDrawList, the camera's: (scene instance, slot); its slots' spheres, words and
     // vertices through the instance, TerrainAccess.hlsli); kInvalidIndex: no terrain.
     uint terrain;         // StructuredBuffer<uint2>
     uint terrainCount;    // StructuredBuffer<uint>: [0]
     uint terrainCapacity; // its elements
-    uint pad;
+    // VirtualShadowMark.hlsl: Texture2D<uint4>, only the pixels where it is not 0 mark pages (the raster grass's
+    // records); kInvalidIndex: all that show a surface.
+    uint receivers;
 };
 
 #ifdef __cplusplus
@@ -234,6 +305,7 @@ static_assert(sizeof(VirtualShadowLevel) == 16);
 static_assert(sizeof(VirtualShadowData) == kVsmDataBytes);
 static_assert(sizeof(VirtualShadowPhysical) == 32);
 static_assert(sizeof(VirtualShadowChunk) == 32);
+static_assert(sizeof(VirtualShadowPlace) == 32);
 static_assert(sizeof(VirtualShadowConstants) == 128);
 } // namespace air::pt::gpu
 #endif

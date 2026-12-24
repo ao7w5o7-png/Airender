@@ -10,8 +10,9 @@
 //   - the layers' textures at the texel's footprint (their mips), each read at two scales against tiling; rock over
 //     three planes on cliffs, where the ground's own projection would stretch it;
 //   - their normal maps bent around the ground's normal.
-// Output: sqrt(albedo) and roughness, the normal's x and z, the occlusion and how deep the ground gives way under a
-// foot (its layers' depths blended, over kTerrainDeformMax: TerrainDeform.hlsl presses it, TerrainShared.h).
+// Output: sqrt(albedo) and roughness, the normal's x and z, the grass layer's share (where grass stands) and how deep
+// the ground gives way under a foot (its layers' depths blended, over kTerrainDeformMax: TerrainDeform.hlsl presses it,
+// TerrainShared.h).
 
 #include "air/renderer/shader/TerrainShared.h"
 
@@ -304,7 +305,6 @@ void Main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     }
     float3 albedo = float3(0.0f, 0.0f, 0.0f);
     float roughness = 0.0f;
-    float occlusion = 0.0f;
     float3 bent = float3(0.0f, 0.0f, 0.0f);
     float gives = 0.0f;
     bool covered = g.cover != kTerrainNoCover;
@@ -313,7 +313,6 @@ void Main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         float w = blend[m] / max(sum, 1e-6f);
         albedo += colors[m].rgb * w;
         roughness += colors[m].a * w;
-        occlusion += surfaces[m].w * w;
         bent += normals[m] * w;
         gives += (covered && m == kSnow ? 0.04f : kLayerGives[m]) * w; // a cover's own fourth layer: a forest floor
     }
@@ -321,7 +320,8 @@ void Main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     // rock's beds banded by height and its tone wandering; the ground's tone wandering. A cover's layers (photographs
     // of what its maps say lies there) keep their own colours but for the last.
     float meadow = Fbm(xz / 420.0f, g.seed + 401u, 3);
-    float grassShare = covered ? 0.0f : blend[kGrass] / max(sum, 1e-6f);
+    float grass = blend[kGrass] / max(sum, 1e-6f);
+    float grassShare = covered ? 0.0f : grass;
     float dry = saturate(0.4f + 0.7f * broad + 0.5f * meadow + 0.4f * saturate((height - 300.0f) / 600.0f) -
                          saturate(hollow * 0.8f));
     float lush = saturate(-0.2f - 0.9f * meadow + saturate(hollow * 0.8f)) * (1.0f - dry);
@@ -382,6 +382,7 @@ void Main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     roughness = lerp(roughness, 0.03f, puddle);
     bent = lerp(bent, n, puddle);
     gives += 0.04f * soaked;
+    grass *= (1.0f - soaked) * (1.0f - wet);
     bent = normalize(bent);
     if (bent.y < 0.05f)
     {
@@ -393,5 +394,5 @@ void Main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     uint3 at = uint3(uint2(stored), level);
     outColor[at] = float4(sqrt(saturate(albedo)), saturate(roughness));
     outNormal[at] =
-        float4(bent.x * 0.5f + 0.5f, bent.z * 0.5f + 0.5f, saturate(occlusion), saturate(gives / kTerrainDeformMax));
+        float4(bent.x * 0.5f + 0.5f, bent.z * 0.5f + 0.5f, saturate(grass), saturate(gives / kTerrainDeformMax));
 }

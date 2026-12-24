@@ -16,6 +16,8 @@
 #include "RasterAccess.hlsli"
 #include "air/renderer/shader/TerrainAccess.hlsli"
 
+#include "PlantSway.hlsli"
+
 // The pixel shaders' inputs (RasterClusterIds.hlsl, RasterClusterIdsCutout.hlsl, RasterClusterCutout.hlsl) declare
 // these in this order.
 struct RasterClusterVertex
@@ -105,7 +107,17 @@ void Main(uint3 groupId : SV_GroupID, uint thread : SV_GroupIndex,
     for (uint v = thread; v < vertexCount; v += kRasterMeshThreads)
     {
         float3 p = asfloat(pool.Load3((vertexBase + v) * 16u)); // ClusterVertex::position, TerrainVertex::position
-        vertices[v].position = RasterClip(RasterToWorld(instance, p));
+        float3 world = RasterToWorld(instance, p);
+        [branch]
+        if (g.sway != kInvalidIndex && (instance.flags & kInstanceSways) != 0u)
+        {
+            PlantSwayFrame d = LoadPlantSway(g.sway, g.swayOffset);
+            float3 now;
+            float3 before;
+            PlantOffsets(d, PlantStandOf(d, instance), world, now, before);
+            world += now;
+        }
+        vertices[v].position = RasterClip(world);
         vertices[v].uv = cutout ? ClusterVertexUv(pool, s, firstVertex + v) : float2(0.0f, 0.0f);
     }
     ByteAddressBuffer info = ResourceDescriptorHeap[instance.indexBuffer]; // the terrain's templates

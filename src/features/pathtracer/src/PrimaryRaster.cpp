@@ -237,38 +237,38 @@ PrimaryRaster::~PrimaryRaster()
 
 void PrimaryRaster::Initialize(const std::filesystem::path& shaderDir)
 {
-    mCull.Load(mDevice, shaderDir, "RasterCull.cs", "PathTracer.RasterCull", sizeof(gpu::RasterCullConstants));
-    mArgs.Load(mDevice, shaderDir, "RasterArgs.cs", "PathTracer.RasterArgs", sizeof(gpu::RasterCullConstants));
-    mHzbBuild.Load(mDevice, shaderDir, "RasterHzb.cs", "PathTracer.RasterHzb", sizeof(gpu::RasterHzbConstants));
+    mCull.Load(mDevice, shaderDir, "RasterCull.cs", "Raster.Cull", sizeof(gpu::RasterCullConstants));
+    mArgs.Load(mDevice, shaderDir, "RasterArgs.cs", "Raster.Args", sizeof(gpu::RasterCullConstants));
+    mHzbBuild.Load(mDevice, shaderDir, "RasterHzb.cs", "Raster.Hzb", sizeof(gpu::RasterHzbConstants));
     rhi::GraphicsPipelineDesc visibility;
     visibility.colorFormats = {rhi::Format::RG32_UINT};
     visibility.depthFormat = rhi::Format::D32_FLOAT;
     visibility.pushConstantBytes = sizeof(gpu::RasterDrawConstants);
-    visibility.debugName = "PathTracer.VisibilityInstances";
+    visibility.debugName = "Raster.VisibilityInstances";
     mVisibilityInstances.Load(mDevice, shaderDir, visibility, "RasterInstance.vs", "RasterInstanceIds.ps");
-    visibility.debugName = "PathTracer.VisibilityClusters";
+    visibility.debugName = "Raster.VisibilityClusters";
     mVisibilityClusters.Load(mDevice, shaderDir, visibility, "RasterClusters.ms", "RasterClusterIds.ps");
-    visibility.debugName = "PathTracer.VisibilityClustersCutout";
+    visibility.debugName = "Raster.VisibilityClustersCutout";
     mVisibilityClustersCutout.Load(mDevice, shaderDir, visibility, "RasterClusters.ms", "RasterClusterIdsCutout.ps");
-    visibility.debugName = "PathTracer.VisibilityHalves";
+    visibility.debugName = "Raster.VisibilityHalves";
     mVisibilityHalves.Load(mDevice, shaderDir, visibility, "RasterClusterHalves.ms", "RasterClusterIds.ps");
-    visibility.debugName = "PathTracer.VisibilityHalvesCutout";
+    visibility.debugName = "Raster.VisibilityHalvesCutout";
     mVisibilityHalvesCutout.Load(mDevice, shaderDir, visibility, "RasterClusterHalves.ms", "RasterClusterIdsCutout.ps");
-    visibility.debugName = "PathTracer.VisibilityMeshlets";
+    visibility.debugName = "Raster.VisibilityMeshlets";
     mVisibilityMeshlets.Load(mDevice, shaderDir, visibility, "RasterMeshlets.ms", "RasterClusterIds.ps");
-    visibility.debugName = "PathTracer.VisibilityMeshletsCutout";
+    visibility.debugName = "Raster.VisibilityMeshletsCutout";
     mVisibilityMeshletsCutout.Load(mDevice, shaderDir, visibility, "RasterMeshlets.ms", "RasterClusterIdsCutout.ps");
     rhi::GraphicsPipelineDesc shadow;
     shadow.depthFormat = rhi::Format::D32_FLOAT;
     shadow.depthClip = false; // casters beyond the near plane are clamped onto it and still cast
     shadow.pushConstantBytes = sizeof(gpu::RasterDrawConstants);
-    shadow.debugName = "PathTracer.SunShadowsInstances";
+    shadow.debugName = "ShadowCascades.Instances";
     mShadowInstances.Load(mDevice, shaderDir, shadow, "RasterInstance.vs", "");
-    shadow.debugName = "PathTracer.SunShadowsCutouts";
+    shadow.debugName = "ShadowCascades.Cutouts";
     mShadowInstancesCutout.Load(mDevice, shaderDir, shadow, "RasterInstance.vs", "RasterInstanceCutout.ps");
-    shadow.debugName = "PathTracer.SunShadowsClusters";
+    shadow.debugName = "ShadowCascades.Clusters";
     mShadowClusters.Load(mDevice, shaderDir, shadow, "RasterClusters.ms", "");
-    shadow.debugName = "PathTracer.SunShadowsClustersCutout";
+    shadow.debugName = "ShadowCascades.ClustersCutout";
     mShadowClustersCutout.Load(mDevice, shaderDir, shadow, "RasterClusters.ms", "RasterClusterCutout.ps");
     mVirtualShadows->Initialize(shaderDir);
 }
@@ -487,19 +487,19 @@ void PrimaryRaster::UpdateMeshlets(const renderer::SceneDesc& desc)
         return buffer;
     };
     mMeshlets.meshlets = upload(data.meshlets.data(), data.meshlets.size() * sizeof(RasterMeshlet),
-                                sizeof(RasterMeshlet), "PathTracer.RasterMeshlets");
-    mMeshlets.vertices = upload(data.vertices.data(), data.vertices.size() * 4, 4, "PathTracer.RasterMeshletVertices");
-    mMeshlets.triangles =
-        upload(data.triangles.data(), data.triangles.size() * 4, 4, "PathTracer.RasterMeshletTriangles");
-    mMeshlets.entries = upload(entries.data(), entries.size() * 4, 8, "PathTracer.RasterMeshletEntries");
-    mMeshlets.count = upload(&mMeshlets.entryCount, 4, 4, "PathTracer.RasterMeshletCount");
+                                sizeof(RasterMeshlet), "Raster.Meshlets");
+    mMeshlets.vertices = upload(data.vertices.data(), data.vertices.size() * 4, 4, "Raster.MeshletVertices");
+    mMeshlets.triangles = upload(data.triangles.data(), data.triangles.size() * 4, 4, "Raster.MeshletTriangles");
+    mMeshlets.entries = upload(entries.data(), entries.size() * 4, 8, "Raster.MeshletEntries");
+    mMeshlets.count = upload(&mMeshlets.entryCount, 4, 4, "Raster.MeshletCount");
     uploads.MakeAvailable(rhi::QueueType::Graphics, Access::SRVCompute);
 }
 
 PrimaryRaster::Output PrimaryRaster::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& scene,
                                                const renderer::Blackboard& blackboard, const gpu::CameraData& camera,
                                                float2 jitter, u32 width, u32 height, const air::gpu::SkyData& sky,
-                                               const RasterSettings& settings, gpu::RasterData& raster, bool omitPanes)
+                                               const RasterSettings& settings, gpu::RasterData& raster, bool omitPanes,
+                                               const Sway& sway, bool depthRead)
 {
     namespace slots = renderer::slots;
     AIR_CHECK(scene.desc, "PrimaryRaster: the scene has no description");
@@ -605,7 +605,7 @@ PrimaryRaster::Output PrimaryRaster::AddPasses(rdg::RenderGraph& graph, const re
                                        .height = resolution,
                                        .depthOrArraySize = cascades,
                                        .usage = rhi::TextureUsage::DepthStencil | rhi::TextureUsage::ShaderResource,
-                                       .debugName = "PathTracer.SunShadowMaps"});
+                                       .debugName = "ShadowCascades.Maps"});
             AIR_CHECK(mShadowMaps.IsValid(), "PathTracer: out of video memory for the sun's shadow maps");
             mShadowAccess = Access::None;
             mShadowSize = resolution;
@@ -658,7 +658,7 @@ PrimaryRaster::Output PrimaryRaster::AddPasses(rdg::RenderGraph& graph, const re
                                        .height = h0,
                                        .mipLevels = mHzbMips,
                                        .usage = rhi::TextureUsage::UnorderedAccess | rhi::TextureUsage::ShaderResource,
-                                       .debugName = "PathTracer.RasterHzb"});
+                                       .debugName = "Raster.Hzb"});
             AIR_CHECK(mHzb.IsValid(), "PathTracer: out of video memory for the visibility's depth pyramid");
             mHzbAccess = Access::None;
             mHzbWidth = width;
@@ -693,23 +693,23 @@ PrimaryRaster::Output PrimaryRaster::AddPasses(rdg::RenderGraph& graph, const re
             {.size = (u64(drawnViews + (occlusion ? 1 : 0)) * capacity + u64(occlusion ? 2 : 1) * meshletCapacity) * 8,
              .stride = 8,
              .usage = rhi::BufferUsage::ShaderResource | rhi::BufferUsage::UnorderedAccess,
-             .debugName = "PathTracer.RasterClusters"});
+             .debugName = "Raster.Clusters"});
         const u32 zeros[2 * gpu::kRasterCounts] = {}; // the lists' entries from their start, then from their end
         counts = graph.UploadBuffer({.size = sizeof(zeros),
                                      .stride = 4,
                                      .usage = rhi::BufferUsage::ShaderResource | rhi::BufferUsage::UnorderedAccess,
-                                     .debugName = "PathTracer.RasterCounts"},
+                                     .debugName = "Raster.Counts"},
                                     zeros, sizeof(zeros));
         args = graph.CreateBuffer({.size = 12 * u64(gpu::kRasterArgsCount),
                                    .usage = rhi::BufferUsage::UnorderedAccess | rhi::BufferUsage::Indirect,
-                                   .debugName = "PathTracer.RasterArgs"});
+                                   .debugName = "Raster.Args"});
         if (occlusion)
         {
             deferred =
                 graph.CreateBuffer({.size = u64(capacity + meshletCapacity) * 8,
                                     .stride = 8,
                                     .usage = rhi::BufferUsage::ShaderResource | rhi::BufferUsage::UnorderedAccess,
-                                    .debugName = "PathTracer.RasterDeferred"});
+                                    .debugName = "Raster.Deferred"});
         }
         cull.capacity = capacity;
         cull.instances = instancesSrv;
@@ -718,6 +718,8 @@ PrimaryRaster::Output PrimaryRaster::AddPasses(rdg::RenderGraph& graph, const re
         cull.viewCount = drawnViews;
         cull.viewCapacity = capacity;
         cull.hzb = air::gpu::kInvalidIndex;
+        cull.sway = clusterCut ? sway.frame : air::gpu::kInvalidIndex;
+        cull.swayOffset = sway.offset;
         cull.hzbWidth = width;
         cull.hzbHeight = height;
         cull.hzbMips = mHzbMips;
@@ -744,7 +746,7 @@ PrimaryRaster::Output PrimaryRaster::AddPasses(rdg::RenderGraph& graph, const re
         const rdg::BufferRef waterInfo = sea ? *seaInfo : rdg::BufferRef{};
         // The culls' dispatches, a thread per entry each list holds (RasterArgs.hlsl, kRasterArgsCull).
         graph.AddPass(
-            "PathTracer.RasterCullArgs", rdg::PassFlags::Compute,
+            "Raster.CullArgs", rdg::PassFlags::Compute,
             [&](rdg::PassBuilder& b)
             {
                 if (clusterCut)
@@ -805,7 +807,7 @@ PrimaryRaster::Output PrimaryRaster::AddPasses(rdg::RenderGraph& graph, const re
                 }
             });
         graph.AddPass(
-            "PathTracer.RasterCull", rdg::PassFlags::Compute,
+            "Raster.Cull", rdg::PassFlags::Compute,
             [&](rdg::PassBuilder& b)
             {
                 b.Read(args, Access::IndirectArgs);
@@ -918,7 +920,7 @@ PrimaryRaster::Output PrimaryRaster::AddPasses(rdg::RenderGraph& graph, const re
                         gpu::kRasterCullMeshlets, gpu::kRasterCullMeshlets, false);
                 }
             });
-        AddArgs(graph, "PathTracer.RasterArgs", cull, argsPipeline, counts, args, 0, drawnViews);
+        AddArgs(graph, "Raster.Args", cull, argsPipeline, counts, args, 0, drawnViews);
     }
 
     // A view's draws: the mesh instances it sees, then its clusters.
@@ -930,6 +932,7 @@ PrimaryRaster::Output PrimaryRaster::AddPasses(rdg::RenderGraph& graph, const re
     base.meshletVertices = meshlets ? mDevice.GetBindlessSRV(mMeshlets.vertices) : air::gpu::kInvalidIndex;
     base.meshletTriangles = meshlets ? mDevice.GetBindlessSRV(mMeshlets.triangles) : air::gpu::kInvalidIndex;
     base.slots = air::gpu::kInvalidIndex; // the draws of clusters set it
+    base.sway = air::gpu::kInvalidIndex;  // the camera's do: the shadow maps show the plants at rest, as the rays do
     std::vector<u32> indexCounts(mInstances.size());
     std::vector<u8> cutouts(mInstances.size());
     for (size_t i = 0; i < mInstances.size(); ++i)
@@ -943,6 +946,7 @@ PrimaryRaster::Output PrimaryRaster::AddPasses(rdg::RenderGraph& graph, const re
     // DirectStorage writes into the pool on its own races with its writes (the debug layer reported both queues'
     // writes; docs/architecture.md §8.33).
     const bool clusterCutouts = (clusterCut || terrain) && mClusterCutouts;
+    out.clusterCutouts = clusterCutouts;
     const bool meshletCutouts = meshlets && mMeshlets.cutouts;
     auto declareClusters = [=](rdg::PassBuilder& b)
     {
@@ -979,14 +983,15 @@ PrimaryRaster::Output PrimaryRaster::AddPasses(rdg::RenderGraph& graph, const re
                                           .width = width,
                                           .height = height,
                                           .usage = rhi::TextureUsage::RenderTarget | rhi::TextureUsage::ShaderResource,
-                                          .debugName = "PathTracer.Visibility"});
-    const rdg::TextureRef depth = graph.CreateTexture(
-        {.format = rhi::Format::D32_FLOAT,
-         .width = width,
-         .height = height,
-         .usage = occlusion || virtualShadows ? rhi::TextureUsage::DepthStencil | rhi::TextureUsage::ShaderResource
-                                              : rhi::TextureUsage::DepthStencil,
-         .debugName = "PathTracer.VisibilityDepth"});
+                                          .debugName = "Raster.Visibility"});
+    const rdg::TextureRef depth =
+        graph.CreateTexture({.format = rhi::Format::D32_FLOAT,
+                             .width = width,
+                             .height = height,
+                             .usage = occlusion || virtualShadows || depthRead
+                                          ? rhi::TextureUsage::DepthStencil | rhi::TextureUsage::ShaderResource
+                                          : rhi::TextureUsage::DepthStencil,
+                             .debugName = "Raster.VisibilityDepth"});
     // The camera's clusters, of every material: with the alpha test where the scene has cutouts. The camera's cluster
     // lists hold the sea's cut too (for the camera alone: shadow views draw no sea).
     const bool drawClusters = clusterCut || terrain || sea;
@@ -997,6 +1002,15 @@ PrimaryRaster::Output PrimaryRaster::AddPasses(rdg::RenderGraph& graph, const re
     const rhi::PipelineHandle visibilityMeshlets = meshlets ? mVisibilityMeshlets.Get(mDevice) : rhi::PipelineHandle{};
     const rhi::PipelineHandle visibilityMeshletsCutout =
         meshletCutouts ? mVisibilityMeshletsCutout.Get(mDevice) : rhi::PipelineHandle{};
+    const bool sways = clusterCut && sway.IsValid();
+    const auto declareSway = [=](rdg::PassBuilder& b)
+    {
+        if (sways)
+        {
+            b.Read(sway.windMap, Access::SRVGraphics);
+            b.Read(sway.trampleMap, Access::SRVGraphics);
+        }
+    };
     // The camera's lists (the early pass's, or the late one's): the opaque meshlets, the clusters that split in halves
     // (two thread groups each) and the others, whose entries run backwards from their list's end (kRasterCounts), then
     // the cutout meshlets, backwards from theirs, behind the opaque ones' depth.
@@ -1005,6 +1019,8 @@ PrimaryRaster::Output PrimaryRaster::AddPasses(rdg::RenderGraph& graph, const re
         c.culled = ctx.SRV(culled);
         c.counts = ctx.SRV(counts);
         c.slots = clusterCut ? ctx.SRV(*clusterSlots) : air::gpu::kInvalidIndex;
+        c.sway = sways ? sway.frame : air::gpu::kInvalidIndex;
+        c.swayOffset = sway.offset;
         const u32 clusterList = late ? gpu::kRasterLateList : 0;
         const u32 clusterFirst = late ? lateFirst : 0;
         const u32 meshletList = late ? gpu::kRasterMeshletLateList : gpu::kRasterMeshletList;
@@ -1036,16 +1052,24 @@ PrimaryRaster::Output PrimaryRaster::AddPasses(rdg::RenderGraph& graph, const re
     const gpu::RasterView cameraView = views[0];
     out.depth = depth;
     std::memcpy(out.clip, cameraView.clip, sizeof(out.clip));
+    out.nearPlane = kNearPlane;
+    if (occlusion)
+    {
+        out.hzb = hzb;
+        out.hzbSrv = mDevice.GetBindlessSRV(mHzb);
+        out.hzbMips = mHzbMips;
+    }
     const rdg::TextureRef visibility = out.visibility;
     {
         const rhi::PipelineHandle instancesPipeline = mVisibilityInstances.Get(mDevice);
         graph.AddPass(
-            "PathTracer.Visibility", rdg::PassFlags::Raster,
+            "Raster.Visibility", rdg::PassFlags::Raster,
             [&](rdg::PassBuilder& b)
             {
                 b.Write(visibility, Access::RenderTarget);
                 b.Write(depth, Access::DepthWrite);
                 declareClusters(b);
+                declareSway(b);
             },
             [=, list = visible[0], runs = meshlets ? std::vector<DynamicRun>{} : mDynamicRuns](rdg::PassContext& ctx)
             {
@@ -1098,7 +1122,7 @@ PrimaryRaster::Output PrimaryRaster::AddPasses(rdg::RenderGraph& graph, const re
             h.width = ((width - 1) >> (mip + 1)) + 1;
             h.height = ((height - 1) >> (mip + 1)) + 1;
             graph.AddPass(
-                "PathTracer.RasterHzb", rdg::PassFlags::Compute,
+                "Raster.Hzb", rdg::PassFlags::Compute,
                 [&](rdg::PassBuilder& b)
                 {
                     if (mip == 0)
@@ -1126,7 +1150,7 @@ PrimaryRaster::Output PrimaryRaster::AddPasses(rdg::RenderGraph& graph, const re
         const rdg::BufferRef groundInfo = terrain ? *terrainInfo : rdg::BufferRef{};
         const rdg::BufferRef waterInfo = sea ? *seaInfo : rdg::BufferRef{};
         graph.AddPass(
-            "PathTracer.RasterCullLate", rdg::PassFlags::Compute,
+            "Raster.CullLate", rdg::PassFlags::Compute,
             [&](rdg::PassBuilder& b)
             {
                 b.Read(args, Access::IndirectArgs); // RasterArgs's from the early pass's counts
@@ -1175,14 +1199,15 @@ PrimaryRaster::Output PrimaryRaster::AddPasses(rdg::RenderGraph& graph, const re
                 ctx.cmd.PushConstants(&c, sizeof(c));
                 ctx.cmd.DispatchIndirect(ctx.Get(args), u64(gpu::kRasterCullLateArgs) * 12);
             });
-        AddArgs(graph, "PathTracer.RasterArgsLate", cull, argsPipeline, counts, args, gpu::kRasterLateList, 1);
+        AddArgs(graph, "Raster.ArgsLate", cull, argsPipeline, counts, args, gpu::kRasterLateList, 1);
         graph.AddPass(
-            "PathTracer.VisibilityLate", rdg::PassFlags::Raster,
+            "Raster.VisibilityLate", rdg::PassFlags::Raster,
             [&](rdg::PassBuilder& b)
             {
                 b.Write(visibility, Access::RenderTarget);
                 b.Write(depth, Access::DepthWrite);
                 declareClusters(b);
+                declareSway(b);
             },
             [=](rdg::PassContext& ctx)
             {
@@ -1223,7 +1248,7 @@ PrimaryRaster::Output PrimaryRaster::AddPasses(rdg::RenderGraph& graph, const re
             clusterCutouts ? mShadowClustersCutout.Get(mDevice) : rhi::PipelineHandle{};
         const rdg::TextureRef maps = out.shadowMaps;
         graph.AddPass(
-            "PathTracer.SunShadows", rdg::PassFlags::Raster,
+            "ShadowCascades.Render", rdg::PassFlags::Raster,
             [&](rdg::PassBuilder& b)
             {
                 b.Write(maps, Access::DepthWrite);

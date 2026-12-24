@@ -204,7 +204,9 @@ ClusterScene::ClusterScene(rhi::Device& device, const SceneDesc& desc, const Clu
     {
         mCutoutMaterials.push_back(m.IsCutout() ? 1 : 0);
     }
-    ClusterPoolSizes pools = ClusterPoolBytes(mSettings, mDevice.GetVideoMemoryBudget().budgetBytes);
+    mSceneLodScale = std::max(desc.clusterLodScale, 0.01f);
+    const u64 budget = mDevice.GetVideoMemoryBudget().budgetBytes;
+    ClusterPoolSizes pools = ClusterPoolBytes(mSettings, budget);
     // Pools sized by the budget need hold no more than every group at once, with room to spare (1.6 times: every group
     // resident fills them to 0.62, below the 0.65 under which the level of detail refines again): a scene of small
     // meshes many times instanced (the vegetation's forms, 77 MiB of geometry and 66 of CLAS) leaves the rest of the
@@ -524,7 +526,8 @@ void ClusterScene::CreateResources(std::span<const u8> regularInstances, std::sp
         const bool foliage = mMeshFoliage[in.mesh] != 0;
         const bool streamed = i >= mFixedInstances; // an empty slot until AddInstance fills it
         d.flags = (foliage ? gpu::kClusterInstanceFoliage : 0u) | (streamed ? gpu::kClusterInstanceInactive : 0u) |
-                  (mMeshCutout[in.mesh] != 0 ? gpu::kClusterInstanceCutout : 0u);
+                  (mMeshCutout[in.mesh] != 0 ? gpu::kClusterInstanceCutout : 0u) |
+                  (in.sway.Moves() ? gpu::kClusterInstanceSways : 0u);
         mFoliageInstances += foliage && !streamed ? 1 : 0;
         d.scale = 0.0f;
         for (int c = 0; c < 3; ++c)
@@ -930,6 +933,12 @@ gpu::InstanceData ClusterScene::MakeInstanceData(u32 instance) const
     gpu::InstanceData data =
         renderer::MakeInstanceData(plain, mDevice.GetBindlessSRV(mSlotTable), mDevice.GetBindlessSRV(mGeometryPool));
     data.flags = gpu::kInstanceClustered;
+    if (in.sway.Moves())
+    {
+        data.flags |= gpu::kInstanceSways;
+        data.previousToWorld0 = {in.sway.foot[0], in.sway.foot[1], in.sway.foot[2], in.sway.height};
+        data.previousToWorld1.x = in.sway.give;
+    }
     return data;
 }
 
@@ -1171,9 +1180,12 @@ ClusterPoolSizes ClusterPoolBytes(const ClusterSettings& settings, u64 budgetByt
     // the error set with 1.75 and 2 GiB (its geometry and CLAS take about as much since every level's normals). The
     // budget is the OS's beside what the other processes hold (MemoryBudget::BesideOtherProcesses): beside a desktop
     // holding 3400 of the GPU's 11943 MiB it gives 1922 MiB each, where 2514 MiB each had the OS page Zorah's memory in
-    // and out every frame (its ray traced passes 8 - 50 times slower; docs/architecture.md §4.5).
-    const u64 total =
-        budgetBytes > 0 ? std::clamp<u64>(budgetBytes / 100 * 45, 2ull << 30, 6ull << 30) : (1792ull + 2048ull) << 20;
+    // and out every frame (its ray traced passes 8 - 50 times slower; docs/architecture.md §4.5). Under 8 GiB what a
+    // scene needs besides (its textures, the frame's targets, the BLAS' arenas) leaves a smaller share: with 45% of 5.8
+    // GiB the landscape scene held more than there was, and the OS paged it every frame.
+    const u64 besides = 3ull << 30;
+    const u64 share = std::min(budgetBytes / 100 * 45, (budgetBytes - std::min(budgetBytes, besides)) / 100 * 70);
+    const u64 total = budgetBytes > 0 ? std::clamp<u64>(share, 3ull << 29, 6ull << 30) : (1792ull + 2048ull) << 20;
     const u64 half = total / 2 / (1ull << 20) * (1ull << 20); // whole MiB
     sizes.geometryBytes = sizes.geometryBytes != 0 ? sizes.geometryBytes : (budgetBytes > 0 ? half : 1792ull << 20);
     sizes.clasBytes = sizes.clasBytes != 0 ? sizes.clasBytes : (budgetBytes > 0 ? half : 2048ull << 20);
@@ -2531,9 +2543,10 @@ void ClusterScene::AddFramePasses(FrameContext& context, const std::filesystem::
     // not follow the render's; their bias is the sum of both errors), never finer than the camera's: they draw only
     // what the camera's cut keeps resident.
     const ClusterLodAngles lodAngles =
-        ClusterErrorAngles(mSettings, mLodScale, context.camera.verticalFov,
+        ClusterErrorAngles(mSettings, mSceneLodScale * mLodScale, context.camera.verticalFov,
                            context.renderHeight > 0 ? context.renderHeight : context.height, context.height);
     view.errorScale = 1.0f / lodAngles.view;
+    mStats.cutAngle = lodAngles.view;
     // The camera's motion for the requests (ClusterMotionHides), and its errors in the stats: the rotation's in pixels
     // of the render height.
     const u32 motionXY = u32(FloatToHalf(mRequestMotion.translation.x)) | u32(FloatToHalf(mRequestMotion.translation.y))

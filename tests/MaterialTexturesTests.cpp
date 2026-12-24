@@ -105,6 +105,93 @@ TEST(MaterialTextures_ProceduralSets)
     EXPECT((plates.surface[20 * 64 + 20] >> 24) == 255u); // metallic
 }
 
+// What lies in a stream's bed reflects what stone does, some of it dark and some light: its gravel, and a stone worn
+// smooth, whose tone wanders over it.
+TEST(MaterialTextures_StreamStonesAreAsLightAsStone)
+{
+    constexpr u32 kSize = 128;
+    for (const renderer::MaterialTextures& set :
+         {renderer::MakeGravelTextures(kSize), renderer::MakeStoneTextures(kSize)})
+    {
+        float sum = 0.0f;
+        u32 dark = 0;
+        u32 light = 0;
+        for (u32 i = 0; i < kSize * kSize; ++i)
+        {
+            const float u = (float(i % kSize) + 0.5f) / float(kSize);
+            const float v = (float(i / kSize) + 0.5f) / float(kSize);
+            const float green = renderer::SampleTexture2DWrapRGBA8(set.color.data(), kSize, kSize, true, u, v).y;
+            sum += green;
+            dark += green < 0.15f;
+            light += green > 0.3f;
+        }
+        const float mean = sum / float(kSize * kSize);
+        EXPECT(mean > 0.15f && mean < 0.35f);
+        EXPECT(dark > kSize * kSize / 50 && light > kSize * kSize / 50);
+    }
+}
+
+// Damp earth is darker than the stones that lie in it, yellower than grey and nowhere even; a few of its crumbs and
+// stones stand out, as light as those of a stream's bed are on the mean.
+TEST(MaterialTextures_DampEarthIsDarkerThanItsStones)
+{
+    constexpr u32 kSize = 128;
+    const auto measure = [](const renderer::MaterialTextures& set, float& light)
+    {
+        hlsl::float3 mean = {0.0f, 0.0f, 0.0f};
+        u32 over = 0;
+        for (u32 i = 0; i < kSize * kSize; ++i)
+        {
+            const float u = (float(i % kSize) + 0.5f) / float(kSize);
+            const float v = (float(i / kSize) + 0.5f) / float(kSize);
+            const hlsl::float4 c = renderer::SampleTexture2DWrapRGBA8(set.color.data(), kSize, kSize, true, u, v);
+            mean = mean + hlsl::float3(c.x, c.y, c.z) * (1.0f / float(kSize * kSize));
+            over += c.y > 0.15f;
+        }
+        light = float(over) / float(kSize * kSize);
+        return mean;
+    };
+    float lightEarth = 0.0f;
+    float lightStones = 0.0f;
+    const hlsl::float3 earth = measure(renderer::MakeSoilTextures(kSize), lightEarth);
+    const hlsl::float3 stones = measure(renderer::MakeGravelTextures(kSize), lightStones);
+    EXPECT(earth.y > 0.03f && earth.y < 0.5f * stones.y);
+    EXPECT(earth.x > 1.15f * earth.y && earth.y > 1.15f * earth.z);
+    EXPECT(lightEarth > 0.002f && lightEarth < 0.15f);
+    EXPECT(lightStones > 0.5f);
+}
+
+// A texture that is the same everywhere takes one texel of video memory, not a level of detail pyramid: a set of a
+// base colour alone spends nothing on its flat normals.
+TEST(MaterialTextures_ConstantOnesTakeOneTexel)
+{
+    renderer::SceneDesc scene = scenes::MakeCornellBox();
+    renderer::MaterialTextures plain = renderer::MakeTileTextures(256);
+    plain.name = "Plain";
+    plain.surface.assign(plain.surface.size(), Rgba(128, 128, 153, 0));
+    renderer::MaterialTextures tiles = renderer::MakeTileTextures(256);
+    tiles.name = "Tiles";
+    scene.textureSets = {plain, tiles};
+    scene.materials[0].textures = 0;
+    scene.materials[1].textures = 1;
+    EXPECT(renderer::Validate(scene).empty());
+    auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
+    {
+        const renderer::Scene uploaded(*device, std::move(scene));
+        const std::vector<rhi::ResourceInfo> resources = device->GetResourceList();
+        const auto bytes = [&](std::string_view name)
+        {
+            const auto it = std::ranges::find(resources, name, &rhi::ResourceInfo::name);
+            return it != resources.end() ? it->sizeBytes : ~0ull;
+        };
+        constexpr u64 kFull = 256ull * 256ull * 4ull;
+        EXPECT(bytes("Plain.Color") >= kFull && bytes("Tiles.Color") >= kFull && bytes("Tiles.Surface") >= kFull);
+        EXPECT(bytes("Plain.Surface") < kFull / 2 && bytes("Plain.Spread") < bytes("Tiles.Spread"));
+        EXPECT(bytes("Plain.Surface") < bytes("Tiles.Surface"));
+    }
+    device->WaitIdle();
+}
+
 TEST(MaterialTextures_ValidateChecksSetsAndReferences)
 {
     renderer::SceneDesc scene = scenes::MakeCornellBox();

@@ -28,7 +28,9 @@ float4 IndirectMotionGuide(uint index, uint2 pixel, uint withDepth)
     if (withDepth != 0u)
     {
         Texture2D<float4> guide = ResourceDescriptorHeap[index];
-        return guide.Load(int3(pixel, 0));
+        float4 v = guide.Load(int3(pixel, 0));
+        v.w = v.w > 1.5f ? 0.0f : v.w; // thin geometry (StoreMotion) is no tracked instance
+        return v;
     }
     Texture2D<float2> motion = ResourceDescriptorHeap[index];
     return float4(motion.Load(int3(pixel, 0)), 0.0f, 0.0f);

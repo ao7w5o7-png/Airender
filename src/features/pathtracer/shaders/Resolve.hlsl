@@ -95,7 +95,7 @@ float3 SrgbToLinear(float3 c)
 }
 
 // The guides' marks of the sea's pixels (the diffuse albedo's alpha): the separate mirror layer's (-3), and those
-// ResolveSea filters (-1 less their foam). A body of water shown without a random choice (kWaterMirrorGuide) is
+// ResolveSea filters (-1 less their foam). A body of water shown without a random choice (kNoiselessGuide) is
 // neither.
 bool MirroredSea(float film)
 {

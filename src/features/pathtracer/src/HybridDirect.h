@@ -62,8 +62,8 @@ public:
     HybridDirect(const HybridDirect&) = delete;
     HybridDirect& operator=(const HybridDirect&) = delete;
 
-    // Loads HybridSurfaces*.cs, HybridSunRays.cs, HybridShadowTemporal.cs, HybridShadowFilter.cs, HybridAirRays.cs,
-    // HybridAirTemporal.cs and HybridCompose.cs.
+    // Loads HybridGrassSky.cs, HybridSurfaces*.cs, HybridSunRays.cs, HybridShadowTemporal.cs, HybridShadowFilter.cs,
+    // HybridAirRays.cs, HybridAirTemporal.cs and HybridCompose.cs.
     void Initialize(const std::filesystem::path& shaderDir);
     bool IsAvailable() const;
 
@@ -85,6 +85,7 @@ public:
         float sunTanRadius = 0.0f;  // tan of the sun disc's angular radius
         float pixelScale = 0.0f;    // pixels per metre at 1 m of view depth
         bool grassShadows = true;   // under grass: the blades' contact shadows
+        bool grassCache = false;    // with ownFrame and Grass::Output::light: Grass.Indirect lights the grass
         bool showDirect = false;    // debug view kDebugHybridDirect: the direct light's texture replaces the samples
         // With ownFrame: the air's light in front of the surfaces where the air is lit (kFlagAirShadows), measured by
         // the hybrid's passes over cells of airCell pixels on a side (1, 2 or 4), kept over airFrames frames while the
@@ -130,6 +131,10 @@ public:
                         rdg::TextureRef direct, const HybridIndirect& indirect, rdg::TextureRef diffuseSignal,
                         rdg::TextureRef specularSignal, const Frame& frame);
 
+    // The open sky's light on the raster grass (gpu::GrassSkyLight), from AddPasses; invalid without Frame::grassCache
+    // or grass.
+    rdg::BufferRef GetGrassSky() const { return mGrassSky; }
+
     // A frame without the hybrid's direct light: its history is let go, and the next one starts it again.
     void Invalidate() { ReleaseHistory(); }
     u32 GetHistoryResets() const { return mHistoryResets; }
@@ -145,6 +150,7 @@ private:
                       const CloudMarcher* clouds);
 
     rhi::Device& mDevice;
+    renderer::LazyComputePipeline mGrassSkyPipeline;
     renderer::LazyComputePipeline mSurfacePipeline;
     renderer::LazyComputePipeline mSurfaceLayeredPipeline;
     renderer::LazyComputePipeline mSurfaceVolumePipeline;
@@ -186,6 +192,7 @@ private:
     rdg::TextureRef mRays;
     rdg::TextureRef mVisibility;
     rdg::TextureRef mDepth;
+    rdg::BufferRef mGrassSky;
     rdg::TextureRef mAirCells; // HybridAirTemporal's history (Frame::air)
 };
 

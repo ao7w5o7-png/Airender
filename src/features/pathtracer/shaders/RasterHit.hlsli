@@ -1,10 +1,18 @@
 // The camera ray's hit from a rasterized first surface (PrimaryRaster, docs/architecture.md §8.23), shared by the
 // trace kernel (kFlagRaster) and the hybrid frame's surface pass (§8.34). The includer defines, before including this
-// file, push constants `g` with `rasterVisibility` (the visibility buffer's bindless index), `frameData` and
-// `frameSlot`, SceneAccess.hlsli's hooks, GrassBlade.hlsli (grass blades' hits), and `static uint2 gPixel` (the pixel
-// whose texel is read).
+// file, push constants `g` with `rasterVisibility` (the visibility buffer's bindless index) and `grassRecords` (what
+// its pixels show of the raster grass: Texture2D<uint4>, kInvalidIndex: no grass this frame), `frameData` and
+// `frameSlot`, SceneAccess.hlsli's hooks, and `static uint2 gPixel` (the pixel whose texel is read).
 #ifndef AIR_PT_RASTER_HIT_HLSLI
 #define AIR_PT_RASTER_HIT_HLSLI
+
+#include "GrassRecord.hlsli"
+#include "PlantSway.hlsli"
+
+static GrassRecord gGrass = (GrassRecord)0; // the pixel's, once RasterHit read it
+// A hit on a plant that sways (kInstanceSways): where its point was the frame before, from where it rests (LoadSurface's
+// position).
+static float3 gPlantBefore = float3(0.0f, 0.0f, 0.0f);
 
 // The camera ray's hit from the visibility buffer: the rasterized triangle (the raster took the ray's
 // jitter), intersected with the ray for its distance and barycentrics. False where the ray runs along
@@ -16,39 +24,57 @@ bool RasterHit(float3 origin, float3 direction, out HitInfo hit)
     hit.instance = 0u;
     hit.primitive = 0u;
     hit.barycentrics = float2(0.0f, 0.0f);
+    if (g.grassRecords != kInvalidIndex)
+    {
+        Texture2D<uint4> records = ResourceDescriptorHeap[g.grassRecords];
+        gGrass = GrassUnpackRecord(records[gPixel]);
+        if (gGrass.plant)
+        {
+            // A blade or a plant: no scene instance, and its point as its offset from the eye (GrassHitOffset).
+            float3 offset = direction * gGrass.distance;
+            hit.hit = true;
+            hit.t = gGrass.distance;
+            hit.instance = kGrassHitBit;
+            hit.primitive = asuint(offset.x);
+            hit.barycentrics = offset.yz;
+            return true;
+        }
+    }
     Texture2D<uint2> visibility = ResourceDescriptorHeap[g.rasterVisibility];
     uint2 v = visibility[gPixel];
     if (v.x == 0u)
     {
         return true; // nothing: the ray leaves the scene
     }
-    float3 p[3];
-    bool grass = IsGrassHit(v.x);
-    if (grass)
+    InstanceData instance = LoadInstance(v.x - 1u);
+    Vertex v0;
+    Vertex v1;
+    Vertex v2;
+    uint material;
+    LoadTriangle(instance, v.y, v0, v1, v2, material);
+    float3 p[3] = {v0.position, v1.position, v2.position};
+    for (uint k = 0u; k < 3u; ++k)
     {
-        // A grass blade's triangle, made again as GrassBlades.hlsl made it.
-        StructuredBuffer<FrameData> frames = ResourceDescriptorHeap[g.frameData];
-        float3 n[3];
-        float2 uv[3];
-        GrassBlade blade;
-        GrassTriangle(frames[g.frameSlot].grass, v.x, v.y, false, p, n, uv, blade);
+        float4 q = float4(p[k], 1.0f);
+        p[k] = float3(dot(instance.objectToWorld0, q), dot(instance.objectToWorld1, q),
+                      dot(instance.objectToWorld2, q));
     }
-    else
+    float3 before[3] = {float3(0.0f, 0.0f, 0.0f), float3(0.0f, 0.0f, 0.0f), float3(0.0f, 0.0f, 0.0f)};
+    [branch]
+    if ((instance.flags & kInstanceSways) != 0u)
     {
-        InstanceData instance = LoadInstance(v.x - 1u);
-        Vertex v0;
-        Vertex v1;
-        Vertex v2;
-        uint material;
-        LoadTriangle(instance, v.y, v0, v1, v2, material);
-        p[0] = v0.position;
-        p[1] = v1.position;
-        p[2] = v2.position;
-        for (uint k = 0u; k < 3u; ++k)
+        StructuredBuffer<FrameData> frames = ResourceDescriptorHeap[g.frameData];
+        GrassData grass = frames[g.frameSlot].grass;
+        if (grass.sway != kInvalidIndex)
         {
-            float4 q = float4(p[k], 1.0f);
-            p[k] = float3(dot(instance.objectToWorld0, q), dot(instance.objectToWorld1, q),
-                          dot(instance.objectToWorld2, q));
+            PlantSwayFrame d = LoadPlantSway(grass.sway, grass.swayOffset);
+            PlantStand s = PlantStandOf(d, instance);
+            for (uint c = 0u; c < 3u; ++c)
+            {
+                float3 now;
+                PlantOffsets(d, s, p[c], now, before[c]);
+                p[c] += now;
+            }
         }
     }
     float3 e1 = p[1] - p[0];
@@ -80,9 +106,10 @@ bool RasterHit(float3 origin, float3 direction, out HitInfo hit)
     }
     hit.hit = true;
     hit.t = t;
-    hit.instance = grass ? v.x : v.x - 1u; // a blade keeps its ids (IsGrassHit)
+    hit.instance = v.x - 1u;
     hit.primitive = v.y;
     hit.barycentrics = float2(b1, b2);
+    gPlantBefore = before[0] * (1.0f - b1 - b2) + before[1] * b1 + before[2] * b2;
     return true;
 }
 

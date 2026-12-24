@@ -6,4 +6,5 @@
 #define AIR_PT_WATER 1
 #define AIR_PT_WATER_BRANCH 1
 #define AIR_PT_COMPUTE 1
+#define AIR_PT_GRASS 0 // its paths start at the water: no camera ray that shows the raster grass (0.6 ms of the sea's)
 #include "PathTracerKernel.hlsli"

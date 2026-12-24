@@ -2,6 +2,7 @@
 // clipped to the box of this frame's fast history around the pixel (TaaFast.hlsl), widened by how
 // much the fast history's mean strays from the true one given the frames' temporal deviation.
 
+#define AIR_TAA_RESOLVES 1
 #include "Taa.hlsli"
 
 // A still pixel's box is this much wider than `clip` deviations: the fast history's deviation is small

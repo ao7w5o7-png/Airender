@@ -28,6 +28,9 @@ AIR_CONST uint kHybridMarch = 4u;
 // keeps it over frames and PathTracer.HybridDirectLight adds the air's light where it is lit (docs/architecture.md
 // §8.9).
 AIR_CONST uint kHybridAirLater = 8u;
+// kHybridOwnFrame: the raster grass takes its indirect light from the world radiance cache's cells under it
+// (Grass.Indirect), not from rays of its own (kPrimaryHitCacheLit).
+AIR_CONST uint kHybridGrassCache = 16u;
 
 // HybridComposeConstants::flags.
 AIR_CONST uint kHybridComposeSignals = 1u; // add the indirect parts' lobes to the denoiser's signals
@@ -62,7 +65,7 @@ struct HybridSurfaceConstants
     // (rgb, nits, through the air and the clouds in front of it).
     uint sunLight;
     // RWTexture2D<float4>: where the sun's shadow rays start (xyz, off the side of the surface the sun lights), w 1
-    // where they are wanted (0: no sun there, or the sky).
+    // where they are wanted, 2 where grassLight has the answer (0: no sun there, or the sky).
     uint rayOrigins;
     uint depth;  // RWTexture2D<float>: view depth (kHybridSkyDepth: the sky)
     uint normal; // RWTexture2D<float2>: the geometric normal facing the camera, octahedral (HybridOctEncode)
@@ -85,6 +88,19 @@ struct HybridSurfaceConstants
     // StructuredBuffer<uint>: the water the camera is in (WaterCamera.hlsl; kInvalidIndex: none) when the water kernels
     // run, whose pixels' light is theirs (docs/architecture.md §8.37); kInvalidIndex when they do not.
     uint waterCamera;
+    uint grassRecords; // Texture2D<uint4>: what the pixels show of the raster grass (GrassRecord.hlsli); kInvalidIndex:
+                       // none
+    // The grass's raster light (GrassSettings::rasterLight), Texture2D<float>: the sun's share (GrassLight.hlsl)
+    // instead of shadow rays; kInvalidIndex: the rays'.
+    uint grassLight;
+    uint grassSky; // Grass.Sky: RWStructuredBuffer<GrassSkyLight>
+};
+
+// The light of the open sky for the raster grass (GrassSky.hlsli), nits.
+struct GrassSkyLight
+{
+    float4 radiance[9]; // the upper hemisphere's without the sun's disc, in spherical harmonics
+    float4 sun;         // the sun's irradiance over pi on level ground nothing shades
 };
 
 // PathTracer.HybridSunRays: rays from rayOrigins towards the sun's disc.
@@ -110,6 +126,7 @@ struct HybridRayConstants
     // Texture2D<uint2> PrimaryRaster's visibility buffer; kInvalidIndex: no grass.
     uint depth;
     uint rasterVisibility;
+    uint grassLight; // Texture2D<float>: the sun's share where rayOrigins.w is 2 (GrassLight.hlsl); else kInvalidIndex
 };
 
 // PathTracer.HybridShadowTemporal: last frame's visibility along the surfaces' motion, and this frame's rays.

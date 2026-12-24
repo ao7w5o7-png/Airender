@@ -3,6 +3,7 @@
 // invalidated and drawn, and what the lookup reads), and the passes on the Null backend (validation, pipelines, idle
 // frames, the cascades as the alternative).
 
+#include "../shaders/VirtualShadowShared.h"
 #include "TestHelpers.h"
 
 #include "air/features/pathtracer/VirtualShadows.h"
@@ -79,23 +80,10 @@ bool HasPass(const std::string& graph, std::string_view name)
     return false;
 }
 
-// Whether the pass named reads the resource named (its lines in RenderGraph::DumpText).
-bool PassReads(const std::string& graph, std::string_view pass, std::string_view resource)
-{
-    const size_t at = graph.find("] " + std::string(pass) + " (");
-    if (at == std::string::npos)
-    {
-        return false;
-    }
-    const size_t end = graph.find("\n  [", at);
-    return graph.substr(at, end - at).find("read  " + std::string(resource) + " as") != std::string::npos;
-}
-
 const char* const kVirtualShadowPasses[] = {
-    "PathTracer.VirtualShadowMark",     "PathTracer.VirtualShadowUpdate", "PathTracer.VirtualShadowEvict",
-    "PathTracer.VirtualShadowAllocate", "PathTracer.VirtualShadowArgs",   "PathTracer.VirtualShadowCull",
-    "PathTracer.VirtualShadowDrawArgs", "PathTracer.VirtualShadowRender", "PathTracer.VirtualShadowFinish",
-    "PathTracer.VirtualShadowReadback",
+    "VirtualShadow.Mark",   "VirtualShadow.Update",   "VirtualShadow.Evict",    "VirtualShadow.Allocate",
+    "VirtualShadow.Args",   "VirtualShadow.Cull",     "VirtualShadow.DrawArgs", "VirtualShadow.Render",
+    "VirtualShadow.Finish", "VirtualShadow.Readback",
 };
 
 // A bumpy grid of n x n quads over [-1, 1]^2, built into clustered geometry.
@@ -516,6 +504,29 @@ TEST(VirtualShadow_RenderOriginMovesKeepEveryPage)
     EXPECT(walk.rendered * 10 < walk.needed);
 }
 
+// The box of an instance that moves, placed on the GPU: around all the mesh's box holds, and no wider.
+TEST(VirtualShadow_PlacesTheBoxOfWhatMoves)
+{
+    using hlsl::float4;
+    const float4 rows[3] = {{0.0f, -2.0f, 0.0f, 5.0f}, {0.6f, 0.0f, -0.8f, 1.0f}, {0.8f, 0.0f, 0.6f, -3.0f}};
+    const float3 centre(1.0f, 2.0f, 3.0f);
+    const float3 extent(0.5f, 1.0f, 0.25f);
+    float3 placed = centre;
+    float3 half = extent;
+    pt::gpu::VsmPlacedBox(rows[0], rows[1], rows[2], placed, half);
+    float3 lo(1e30f);
+    float3 hi(-1e30f);
+    for (u32 k = 0; k < 8; ++k)
+    {
+        const float4 p(centre.x + ((k & 1) ? extent.x : -extent.x), centre.y + ((k & 2) ? extent.y : -extent.y),
+                       centre.z + ((k & 4) ? extent.z : -extent.z), 1.0f);
+        const float3 w(hlsl::dot(rows[0], p), hlsl::dot(rows[1], p), hlsl::dot(rows[2], p));
+        lo = hlsl::min(lo, w);
+        hi = hlsl::max(hi, w);
+    }
+    EXPECT(hlsl::length(placed - half - lo) < 1e-5f && hlsl::length(placed + half - hi) < 1e-5f);
+}
+
 TEST(VirtualShadow_PassesRunHeadless)
 {
     Headless h({"pathtracer", "tonemap"});
@@ -533,41 +544,41 @@ TEST(VirtualShadow_PassesRunHeadless)
     {
         std::fprintf(stderr, "  %s\n", e.c_str());
     }
-    EXPECT(HasPass(frame.graphText, "PathTracer.VirtualShadowReset"));
+    EXPECT(HasPass(frame.graphText, "VirtualShadow.Reset"));
     for (const char* pass : kVirtualShadowPasses)
     {
         EXPECT(HasPass(frame.graphText, pass));
     }
-    EXPECT(!HasPass(frame.graphText, "PathTracer.SunShadows"));
-    EXPECT(!HasPass(frame.graphText, "PathTracer.VirtualShadowChanges")); // no clusters
-    EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.VirtualShadowPages'"));
-    EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.VirtualShadowMark'"));
-    EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.VirtualShadowCull'"));
-    EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.VirtualShadowClear'"));
-    EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.VirtualShadowDraw'"));
+    EXPECT(!HasPass(frame.graphText, "ShadowCascades.Render"));
+    EXPECT(!HasPass(frame.graphText, "VirtualShadow.Changes")); // no clusters
+    EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'VirtualShadow.Pages'"));
+    EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'VirtualShadow.Mark'"));
+    EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'VirtualShadow.Cull'"));
+    EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'VirtualShadow.Clear'"));
+    EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'VirtualShadow.Draw'"));
     EXPECT(ContainsLine(frame.commands, "DispatchMeshIndirect"));
     EXPECT(ContainsLine(frame.commands, "DispatchIndirect"));
 
     // Later frames keep the cache; a moving camera too.
     frame = h.Frame();
     EXPECT(frame.validationErrors.empty());
-    EXPECT(!HasPass(frame.graphText, "PathTracer.VirtualShadowReset"));
-    EXPECT(HasPass(frame.graphText, "PathTracer.VirtualShadowRender"));
+    EXPECT(!HasPass(frame.graphText, "VirtualShadow.Reset"));
+    EXPECT(HasPass(frame.graphText, "VirtualShadow.Render"));
     h.camera.position.x += 0.5f;
     frame = h.Frame();
     EXPECT(frame.validationErrors.empty());
-    EXPECT(!HasPass(frame.graphText, "PathTracer.VirtualShadowReset"));
+    EXPECT(!HasPass(frame.graphText, "VirtualShadow.Reset"));
     EXPECT(!h.runner->FindFeature("pathtracer")->GetStatus()["virtualShadows"]["idle"].AsBool());
 
     // Once a frame of a still camera found nothing to do (read back a few frames late: the Null device's counters
     // read zeros), its frames add no passes and sample the pages kept.
-    for (u32 i = 0; i < 16 && HasPass(frame.graphText, "PathTracer.VirtualShadowMark"); ++i)
+    for (u32 i = 0; i < 16 && HasPass(frame.graphText, "VirtualShadow.Mark"); ++i)
     {
         frame = h.Frame();
         EXPECT(frame.validationErrors.empty());
     }
-    EXPECT(!HasPass(frame.graphText, "PathTracer.VirtualShadowMark"));
-    EXPECT(!HasPass(frame.graphText, "PathTracer.VirtualShadowReadback"));
+    EXPECT(!HasPass(frame.graphText, "VirtualShadow.Mark"));
+    EXPECT(!HasPass(frame.graphText, "VirtualShadow.Readback"));
     EXPECT(h.runner->FindFeature("pathtracer")->GetStatus()["virtualShadows"]["idle"].AsBool());
 
     // The debug view, and the cascades back at the switch.
@@ -578,15 +589,43 @@ TEST(VirtualShadow_PassesRunHeadless)
     EXPECT(h.runner->SetParameter("pathtracer.virtualShadows", "0"));
     frame = h.Frame();
     EXPECT(frame.validationErrors.empty());
-    EXPECT(HasPass(frame.graphText, "PathTracer.SunShadows"));
-    EXPECT(!HasPass(frame.graphText, "PathTracer.VirtualShadowMark"));
+    EXPECT(HasPass(frame.graphText, "ShadowCascades.Render"));
+    EXPECT(!HasPass(frame.graphText, "VirtualShadow.Mark"));
     // Back on: the frames in between left the cache behind, it starts again.
     EXPECT(h.runner->SetParameter("pathtracer.virtualShadows", "1"));
     frame = h.Frame();
     EXPECT(frame.validationErrors.empty());
-    EXPECT(HasPass(frame.graphText, "PathTracer.VirtualShadowReset"));
+    EXPECT(HasPass(frame.graphText, "VirtualShadow.Reset"));
     const std::string status = h.runner->DescribeFeatures().Dump(0);
     EXPECT(status.find("\"virtualShadows\"") != std::string::npos);
+}
+
+// What moves is found to have moved by where its pages show it (VirtualShadowPlace): a step, a turn on the spot,
+// another pose, its coming and going; not by the rounding of a render origin's move.
+TEST(VirtualShadow_MoversStandWhereTheirPagesShowThem)
+{
+    using pt::gpu::VirtualShadowPlace;
+    using pt::gpu::VsmStands;
+    const auto turn = [](float angle, hlsl::uint pose)
+    {
+        const float c = std::cos(angle);
+        const float s = std::sin(angle);
+        return pt::gpu::VsmTurn({c, 0.0f, s, 5.0f}, {0.0f, 1.0f, 0.0f, 6.0f}, {-s, 0.0f, c, 7.0f}, pose);
+    };
+    const VirtualShadowPlace at{float3(5.0f, 1.0f, 7.0f), 0.5f, turn(0.3f, 4), 0, 0, 0};
+    const auto with = [&](auto&& change)
+    {
+        VirtualShadowPlace place = at;
+        change(place);
+        return VsmStands(at, place);
+    };
+    EXPECT(with([](VirtualShadowPlace&) {}));
+    EXPECT(with([](VirtualShadowPlace& p) { p.centre.x += 2e-4f; }));
+    EXPECT(!with([](VirtualShadowPlace& p) { p.centre.y += 2e-3f; }));
+    EXPECT(!with([](VirtualShadowPlace& p) { p.radius = 0.0f; }));
+    EXPECT(!with([&](VirtualShadowPlace& p) { p.turn = turn(0.3f, 5); }));
+    // Symmetric about the angle at which its box is widest, a turn leaves the box as it was, and still is one.
+    EXPECT(turn(0.25f * 3.14159265f - 0.01f, 4) != turn(0.25f * 3.14159265f + 0.01f, 4));
 }
 
 // The dynamics' movers cast no pages (their shadows are traced): while only they move, a still camera's frames add
@@ -620,18 +659,18 @@ TEST(VirtualShadow_StillCameraStaysIdleWhileMoversMoveHeadless)
             return result;
         };
         renderer::FrameResult result = render();
-        for (u32 frame = 0; frame < 32 && HasPass(result.graphText, "PathTracer.VirtualShadowMark"); ++frame)
+        for (u32 frame = 0; frame < 32 && HasPass(result.graphText, "VirtualShadow.Mark"); ++frame)
         {
             result = render();
         }
-        EXPECT(!HasPass(result.graphText, "PathTracer.VirtualShadowMark"));
+        EXPECT(!HasPass(result.graphText, "VirtualShadow.Mark"));
         // A ball thrown every frame: the movers move in each of them.
         const u64 motion = scene.Get().motionVersion;
         for (u32 frame = 0; frame < 12; ++frame)
         {
             EXPECT(scene.Throw(float3(0.0f, 1.0f, 2.0f), float3(0.0f, 1.0f, -3.0f), 0.11f));
             result = render();
-            EXPECT(!HasPass(result.graphText, "PathTracer.VirtualShadowMark"));
+            EXPECT(!HasPass(result.graphText, "VirtualShadow.Mark"));
         }
         EXPECT(scene.Get().motionVersion >= motion + 12);
     }
@@ -662,8 +701,8 @@ TEST(VirtualShadow_CutoutsDrawWithTheirTestHeadless)
     EXPECT(h.runner->SetParameter("pathtracer.virtualShadows", "1"));
     renderer::FrameResult frame = h.Frame();
     EXPECT(frame.validationErrors.empty());
-    EXPECT(HasPass(frame.graphText, "PathTracer.VirtualShadowRender"));
-    EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.VirtualShadowDrawCutout'"));
+    EXPECT(HasPass(frame.graphText, "VirtualShadow.Render"));
+    EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'VirtualShadow.DrawCutout'"));
 }
 
 TEST(VirtualShadow_ClustersCastAndInvalidateHeadless)
@@ -714,27 +753,27 @@ TEST(VirtualShadow_ClustersCastAndInvalidateHeadless)
         // A still camera does not compare the shadow cut again, and adds no passes once a frame of it found nothing
         // to do; one that moves does (its cut may differ).
         renderer::FrameResult result = render();
-        EXPECT(!HasPass(result.graphText, "PathTracer.VirtualShadowChanges"));
-        for (u32 frame = 0; frame < 64 && HasPass(result.graphText, "PathTracer.VirtualShadowMark"); ++frame)
+        EXPECT(!HasPass(result.graphText, "VirtualShadow.Changes"));
+        for (u32 frame = 0; frame < 64 && HasPass(result.graphText, "VirtualShadow.Mark"); ++frame)
         {
             result = render();
         }
-        EXPECT(!HasPass(result.graphText, "PathTracer.VirtualShadowMark"));
+        EXPECT(!HasPass(result.graphText, "VirtualShadow.Mark"));
         camera.position.x += 0.1f;
         result = render();
         for (const char* pass : kVirtualShadowPasses)
         {
             EXPECT(HasPass(result.graphText, pass));
         }
-        EXPECT(HasPass(result.graphText, "PathTracer.VirtualShadowChanges"));
+        EXPECT(HasPass(result.graphText, "VirtualShadow.Changes"));
         // The culling and the invalidation take the clusters' own spheres from the slot table's (made with a slot).
-        for (const char* pass : {"PathTracer.VirtualShadowChanges", "PathTracer.VirtualShadowCull"})
+        for (const char* pass : {"VirtualShadow.Changes", "VirtualShadow.Cull"})
         {
             EXPECT(PassReads(result.graphText, pass, "Clusters.SlotSpheres"));
         }
-        EXPECT(!HasPass(result.graphText, "PathTracer.SunShadows"));
-        EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'PathTracer.VirtualShadowChanges'"));
-        EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'PathTracer.VirtualShadowDraw'"));
+        EXPECT(!HasPass(result.graphText, "ShadowCascades.Render"));
+        EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'VirtualShadow.Changes'"));
+        EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'VirtualShadow.Draw'"));
     }
     device->WaitIdle();
 }

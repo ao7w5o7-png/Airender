@@ -129,6 +129,7 @@ constexpr BuiltinScene kBuiltinScenes[] = {
     {"forest_fog", MakeForestFog, true},
     {"fog_fluid", MakeFogFluid, true},
     {"terrain_forest", MakeTerrainForest, false},
+    {"grassland", MakeGrassland, false},
     {"woods", MakeWoods, true},
     {"woods_full", MakeWoodsFull, true},
     {"woods_bare", MakeWoodsBare, true},

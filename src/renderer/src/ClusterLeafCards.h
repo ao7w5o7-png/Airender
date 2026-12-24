@@ -5,7 +5,9 @@
 // aggregate its cards instead: within each group a card is paired with a neighbour, and the larger of the two stays,
 // scaled about its centre by the square root of the pair's area over its own (about sqrt(2)) and moved to the pair's
 // area-weighted centre; a pair far apart beside the group's others stays apart. A level then holds about half the cards
-// and the same area, so a canopy keeps its coverage from afar. Clusters and groups are runs of the cards in a spatial
+// and the same area, so a canopy keeps its coverage from afar. Cards of more than two triangles (leaves cut round their
+// outline) are thinned first, as long as that moves them less than pairing them would: each simplified to half its
+// triangles and scaled about its centre back to the area it had. Clusters and groups are runs of the cards in a spatial
 // order: cards share no edges, so no border needs locking. A group's error is the farthest an aggregate lies from the
 // part's own cards it stands for (both ways: a cut at an error moves no card further), never less than the errors of
 // the groups its clusters came from. The output is the cluster LOD builder's (clodBuild's callbacks):
@@ -79,6 +81,24 @@ private:
     float PairError(u32 a, u32 b);
     // Appends the aggregate of cards a and b (b kNone: a as it is).
     void Aggregate(u32 a, u32 b);
+    // A card with half its triangles.
+    struct Thinned
+    {
+        u32 firstCorner = 0; // mThinCorners
+        u32 cornerCount = 0; // 0: the card stays as it is
+        float scale = 1.0f;  // what brings its area back to the card's
+        float3 centre{};     // of its triangles, which goes to the card's
+        float error = 0.0f;  // how far it then lies from the part's own cards it stands for
+    };
+    // Makes them of a group's cards (mThinned) where that is the better step: it takes a quarter of their triangles or
+    // more and moves the typical card no further than `pairError`, the typical pair's error. `error`: the largest.
+    bool Thin(std::span<const u32> cards, float pairError, float& error);
+    Thinned ThinCard(u32 card);
+    // Appends corners on vertices of their own: the `count` in `source` from `first` on, scaled about `from` and moved
+    // to `to`. Returns how many vertices.
+    u32 AddCorners(const std::vector<u32>& source, u32 first, u32 count, float3 from, float scale, float3 to);
+    // How far the triangles in mScratch lie from the part's own cards that `cards` stand for (both ways).
+    float Deviation(std::span<const Card* const> cards) const;
     // The aggregate of cards a and b: a, the larger (swapped so), scaled about its centre and moved to theirs.
     static void Combine(Card& a, Card& b, float& scale, float3& centre);
     float Distance(float3 p, const Card& card) const;
@@ -92,7 +112,10 @@ private:
     std::vector<Cluster> mClusters;              // every level's
     std::vector<Group> mGroups;                  // in the order Emit hands them out
     std::vector<std::pair<u32, u32>> mVertexMap; // Aggregate's: a card's vertices to its aggregate's
-    std::vector<float3> mScratch;                // PairError's: the aggregate's corners
+    std::vector<float3> mScratch;                // Deviation's: the new card's corners
+    std::vector<Thinned> mThinned;               // Thin's, a group's
+    std::vector<u32> mThinCorners;
+    std::vector<float> mThinErrors;
     bool mBuilt = false;
 };
 

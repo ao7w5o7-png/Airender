@@ -45,19 +45,6 @@ bool PassBefore(const std::string& graph, std::string_view first, std::string_vi
     return a != std::string::npos && b != std::string::npos && a < b;
 }
 
-// Whether the pass reads a resource whose name starts with `resource` (RenderGraph::DumpText's access lines).
-bool PassReads(const std::string& graph, std::string_view pass, std::string_view resource)
-{
-    const size_t at = graph.find("] " + std::string(pass) + " (");
-    if (at == std::string::npos)
-    {
-        return false;
-    }
-    const size_t end = graph.find("\n  [", at);
-    const std::string block = graph.substr(at, end == std::string::npos ? std::string::npos : end - at);
-    return block.find("read  " + std::string(resource)) != std::string::npos;
-}
-
 // The pass's line in the graph's text ("[N] Name (Flags)"), empty without it.
 std::string PassLine(const std::string& graph, std::string_view pass)
 {
@@ -205,9 +192,9 @@ TEST(Hybrid_SunLightOverThePathsFrameHeadless)
     EXPECT(Valid(frame));
     EXPECT(HasHybridPasses(frame));
     EXPECT(HasPass(frame.graphText, "PathTracer.Trace"));
-    EXPECT(HasPass(frame.graphText, "PathTracer.Visibility"));
-    EXPECT(!HasPass(frame.graphText, "PathTracer.SunShadows"));
-    EXPECT(!HasPass(frame.graphText, "PathTracer.VirtualShadowMark"));
+    EXPECT(HasPass(frame.graphText, "Raster.Visibility"));
+    EXPECT(!HasPass(frame.graphText, "ShadowCascades.Render"));
+    EXPECT(!HasPass(frame.graphText, "VirtualShadow.Mark"));
     EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.HybridSurfaces'"));
     EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'PathTracer.HybridSunRays'"));
     EXPECT(DirectIsOn(h));
@@ -247,7 +234,7 @@ TEST(Hybrid_SunLightOverThePathsFrameHeadless)
     EXPECT(h.runner->SetParameter("pathtracer.hybridDirect", "0"));
     frame = h.Frame();
     EXPECT(Valid(frame) && HasNoHybridPass(frame));
-    EXPECT(HasPass(frame.graphText, "PathTracer.VirtualShadowMark"));
+    EXPECT(HasPass(frame.graphText, "VirtualShadow.Mark"));
 }
 
 TEST(Hybrid_FramesOfItsOwnRunWithoutTheKernelHeadless)
@@ -409,7 +396,7 @@ TEST(Hybrid_PresetTurnsItsPartsOnHeadless)
     EXPECT(h.runner->SetParameter("pathtracer.hybrid", "1"));
     renderer::FrameResult frame = h.Frame();
     EXPECT(Valid(frame));
-    EXPECT(HasPass(frame.graphText, "PathTracer.Visibility"));
+    EXPECT(HasPass(frame.graphText, "Raster.Visibility"));
     EXPECT(HasHybridPasses(frame));
     EXPECT(HasPass(frame.graphText, "PathTracer.Indirect.Gi") &&
            HasPass(frame.graphText, "PathTracer.Indirect.Reflect"));
@@ -429,7 +416,7 @@ TEST(Hybrid_PresetTurnsItsPartsOnHeadless)
     EXPECT(h.runner->SetParameter("pathtracer.hybrid", "0"));
     frame = h.Frame();
     EXPECT(Valid(frame) && HasNoHybridPass(frame));
-    EXPECT(!HasPass(frame.graphText, "PathTracer.Visibility") && !HasPass(frame.graphText, "PathTracer.Indirect.Gi"));
+    EXPECT(!HasPass(frame.graphText, "Raster.Visibility") && !HasPass(frame.graphText, "PathTracer.Indirect.Gi"));
     EXPECT(keptOff());
 }
 
@@ -513,15 +500,15 @@ TEST(Hybrid_GrassHeadless)
     Headless h({"pathtracer", "tonemap"});
     UseScene(h, Meadow());
 
-    // The blades are lit as the kernel lights them (the surface pass makes them again from the grass's maps), and
+    // The blades are lit as the kernel lights them (the surface pass reads what they are from the grass's records), and
     // their contact shadows are marched through the frame's depth and visibility buffer (they are in no TLAS).
     for (int i = 0; i < 2; ++i)
     {
         const renderer::FrameResult frame = h.Frame();
         EXPECT(Valid(frame) && HasHybridPasses(frame));
-        EXPECT(HasPass(frame.graphText, "PathTracer.GrassBlades"));
-        EXPECT(PassReads(frame.graphText, "PathTracer.HybridSurfaces", "PathTracer.GrassGround"));
-        EXPECT(PassReads(frame.graphText, "PathTracer.HybridSunRays", "PathTracer.Visibility as"));
+        EXPECT(HasPass(frame.graphText, "Grass.Blades"));
+        EXPECT(PassReads(frame.graphText, "PathTracer.HybridSurfaces", "Grass.Surfaces"));
+        EXPECT(PassReads(frame.graphText, "PathTracer.HybridSunRays", "Raster.Visibility as"));
         EXPECT(PassReads(frame.graphText, "PathTracer.HybridSunRays", "PathTracer.HybridDepth"));
         h.camera.position.x += 3.0f; // the grass's maps scroll
     }
@@ -531,15 +518,142 @@ TEST(Hybrid_GrassHeadless)
     renderer::FrameResult frame = h.Frame();
     EXPECT(Valid(frame) && HasHybridPasses(frame));
     EXPECT(!HasPass(frame.graphText, "PathTracer.Trace"));
-    EXPECT(PassReads(frame.graphText, "PathTracer.HybridSunRays", "PathTracer.Visibility as"));
+    EXPECT(PassReads(frame.graphText, "PathTracer.HybridSunRays", "Raster.Visibility as"));
 
     // Without the contact shadows the rays read neither.
     EXPECT(h.runner->SetParameter("pathtracer.debugView", "0"));
     EXPECT(h.runner->SetParameter("pathtracer.hybridGrassShadows", "0"));
     frame = h.Frame();
     EXPECT(Valid(frame) && HasHybridPasses(frame));
-    EXPECT(!PassReads(frame.graphText, "PathTracer.HybridSunRays", "PathTracer.Visibility as"));
+    EXPECT(!PassReads(frame.graphText, "PathTracer.HybridSunRays", "Raster.Visibility as"));
     EXPECT(!PassReads(frame.graphText, "PathTracer.HybridSunRays", "PathTracer.HybridDepth"));
+}
+
+// The grass's raster light: its sun comes through shadow maps and, in a frame of the hybrid's own with its GI, its
+// indirect light from the world radiance cache.
+TEST(Hybrid_GrassRasterLightHeadless)
+{
+    Headless h({"pathtracer", "tonemap"});
+    UseScene(h, Meadow());
+    const char* sunMaps[] = {"VirtualShadow.Mark", "VirtualShadow.Render"};
+    const auto maps = [](const renderer::FrameResult& frame, const auto& passes)
+    { return std::ranges::all_of(passes, [&](const char* pass) { return HasPass(frame.graphText, pass); }); };
+
+    // Under the kernel's frame the hybrid has the sun alone.
+    renderer::FrameResult frame = h.Frame();
+    EXPECT(Valid(frame) && HasHybridPasses(frame));
+    EXPECT(maps(frame, sunMaps) && !HasPass(frame.graphText, "Grass.Indirect"));
+    EXPECT(PassReads(frame.graphText, "VirtualShadow.Mark", "Grass.Surfaces"));
+    EXPECT(PassReads(frame.graphText, "PathTracer.HybridSunRays", "Grass.Light"));
+
+    // The whole hybrid frame: the indirect light too, from the cache's cells, whose own rays run after the grass asked
+    // for them and before it looks them up (a cell new this frame shows no stand-in), and all of it before the
+    // reflections read the first surfaces' light.
+    EXPECT(h.runner->SetParameter("pathtracer.hybrid", "1"));
+    for (int i = 0; i < 3; ++i)
+    {
+        frame = h.Frame();
+        EXPECT(Valid(frame) && HasHybridPasses(frame) && !HasPass(frame.graphText, "PathTracer.Trace"));
+        EXPECT(maps(frame, sunMaps));
+        EXPECT(PassBefore(frame.graphText, "Grass.Blades", "VirtualShadow.Mark"));
+        EXPECT(PassReads(frame.graphText, "Grass.Indirect", "Grass.Light"));
+        EXPECT(PassReads(frame.graphText, "Grass.Indirect", "Grass.Sky"));
+        EXPECT(PassBefore(frame.graphText, "PathTracer.HybridDirectLight", "Grass.Indirect"));
+        EXPECT(PassBefore(frame.graphText, "Grass.Indirect", "PathTracer.Indirect.Reflect"));
+        const char* order[] = {"PathTracer.Indirect.Gi",          "Grass.Ask",      "PathTracer.Indirect.AskedTrace",
+                               "PathTracer.Indirect.AskedUpdate", "Grass.Indirect", "PathTracer.Indirect.CacheUpdate"};
+        for (size_t k = 0; k + 1 < std::size(order); ++k)
+        {
+            EXPECT(PassBefore(frame.graphText, order[k], order[k + 1]));
+        }
+        EXPECT(PassReads(frame.graphText, "PathTracer.HybridSunRays", "Grass.Light"));
+        h.camera.position.x += 3.0f;
+    }
+
+    // The debug views show the rays' light, and so does the frame with the switch off.
+    const char* own[] = {"Grass.Light", "Grass.Sky", "Grass.Indirect", "VirtualShadow.Mark"};
+    for (const auto& [name, value] : {std::pair("pathtracer.debugView", "25"), std::pair("pathtracer.debugView", "0"),
+                                      std::pair("pathtracer.grassRasterLight", "0")})
+    {
+        EXPECT(h.runner->SetParameter(name, value));
+        frame = h.Frame();
+        EXPECT(Valid(frame) && HasHybridPasses(frame) && HasPass(frame.graphText, "Grass.Surfaces"));
+        const bool lit = value[0] == '0' && std::string_view(name) == "pathtracer.debugView";
+        for (const char* pass : own)
+        {
+            EXPECT(HasPass(frame.graphText, pass) == lit);
+        }
+    }
+}
+
+// What moves (a character, a ball) casts on the grass: its pages are drawn again while it does, and no frame leaves the
+// maps as they were. Other surfaces trace it, and their maps go without.
+TEST(Hybrid_GrassTakesTheShadowsOfWhatMovesHeadless)
+{
+    Headless h({"pathtracer", "tonemap"});
+    renderer::SceneDesc desc = Meadow();
+    desc.meshes.push_back(renderer::MakeBox("Walker", {0.3f, 0.9f, 0.3f}));
+    desc.materials.push_back({.name = "Walker"});
+    desc.instances.push_back({.name = "Walker", .mesh = 1, .material = 1});
+    renderer::SetTransform(desc.instances.back(), {0.0f, 0.9f, -4.0f});
+    desc.firstMover = 1;
+    desc.moverCount = 1;
+    UseScene(h, std::move(desc));
+    EXPECT(h.runner->SetParameter("pathtracer.hybrid", "1"));
+    for (int i = 0; i < 12; ++i)
+    {
+        renderer::Instance at;
+        renderer::SetTransform(at, {0.1f * float(i), 0.9f, -4.0f});
+        h.scene->SetMoverTransform(1, at.transform);
+        const renderer::FrameResult frame = h.Frame();
+        EXPECT(Valid(frame) && HasPass(frame.graphText, "VirtualShadow.Render"));
+        EXPECT(HasPass(frame.graphText, "VirtualShadow.Moving")); // (the first keeps where it stands)
+        EXPECT(PassBefore(frame.graphText, "VirtualShadow.Moving", "VirtualShadow.Update"));
+    }
+    // It stands: nothing looks for what moved, and once the pages are drawn a still camera's frames add no passes.
+    renderer::FrameResult still = h.Frame();
+    for (int i = 0; i < 32 && HasPass(still.graphText, "VirtualShadow.Mark"); ++i)
+    {
+        EXPECT(Valid(still) && !HasPass(still.graphText, "VirtualShadow.Moving"));
+        still = h.Frame();
+    }
+    EXPECT(Valid(still) && !HasPass(still.graphText, "VirtualShadow.Mark"));
+    // It goes on, after frames that saw it stand.
+    h.scene->SetMoverTransform(1, renderer::Instance{}.transform);
+    still = h.Frame();
+    EXPECT(Valid(still) && HasPass(still.graphText, "VirtualShadow.Moving"));
+    EXPECT(HasPass(still.graphText, "VirtualShadow.Render"));
+}
+
+// Leaves the wind blows cast nothing on the grass, nor do balls nobody has thrown: its maps rest under a still camera.
+// A thrown ball wakes them.
+TEST(Hybrid_GrassShadowsRestWhileOnlyLeavesMoveHeadless)
+{
+    Headless h({"pathtracer", "tonemap"});
+    renderer::SceneDesc desc = Meadow();
+    const renderer::LeafKinds kinds = renderer::MakeLeafKinds(desc);
+    renderer::ScatterLeaves(desc, kinds, {0.0f, 1.5f, -4.0f}, 0.8f, 50, 3);
+    renderer::AddBalls(desc, 2);
+    desc.dynamics.wind.speed = 5.0f;
+    UseScene(h, std::move(desc));
+    EXPECT(h.runner->SetParameter("pathtracer.hybrid", "1"));
+    const auto render = [&]
+    {
+        h.scene->Update();
+        const renderer::FrameResult frame = h.Frame();
+        EXPECT(Valid(frame));
+        return frame;
+    };
+    renderer::FrameResult frame = render();
+    EXPECT(HasPass(frame.graphText, "VirtualShadow.Mark"));
+    for (int i = 0; i < 32 && HasPass(frame.graphText, "VirtualShadow.Mark"); ++i)
+    {
+        frame = render();
+    }
+    EXPECT(!HasPass(frame.graphText, "VirtualShadow.Mark"));
+    EXPECT(h.scene->Throw({0.0f, 1.0f, -2.0f}, {0.0f, 1.0f, -3.0f}, 0.11f));
+    frame = render();
+    EXPECT(HasPass(frame.graphText, "VirtualShadow.Moving"));
 }
 
 // The staleness test (HybridDepartureVariance, HybridIsStale): a history is stale when the 3 x 3 rays around a pixel

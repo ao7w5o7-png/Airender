@@ -196,6 +196,23 @@ void CacheAddLight(uint slot, uint part, float3 light, float exposure, AIR_INOUT
     sums.InterlockedAdd(at + 8u, fixed.z);
 }
 
+// Puts a slot on the frame's list of trained cells, the first thread that touched it this frame.
+void CacheList(IndirectFrame q, uint slot)
+{
+    RWByteAddressBuffer list = ResourceDescriptorHeap[g.cacheList];
+    uint index;
+    list.InterlockedAdd(0u, 1u, index);
+    if (index < q.listCapacity)
+    {
+        list.Store(4u + index * 4u, slot);
+        if (index % kCacheUpdateGroup == 0u)
+        {
+            RWByteAddressBuffer args = ResourceDescriptorHeap[g.cacheArgs];
+            args.InterlockedAdd(0u, 1u);
+        }
+    }
+}
+
 // Adds a sample of a cell's direct light (kCacheDirect) or of the light beyond (kCacheBeyond) to this frame's sums and
 // counts it; false where the part is full this frame. Every trained hit adds a direct sample: the first of the frame
 // puts the slot on the list of trained cells (`first`).
@@ -214,20 +231,9 @@ bool CacheAddSample(IndirectFrame q, uint slot, uint part, float3 light, float e
     if (part == kCacheDirect && count == 0u)
     {
         first = true;
-        RWByteAddressBuffer list = ResourceDescriptorHeap[g.cacheList];
-        uint index;
-        list.InterlockedAdd(0u, 1u, index);
-        if (index < q.listCapacity)
-        {
-            list.Store(4u + index * 4u, slot);
-            if (index % kCacheUpdateGroup == 0u)
-            {
-                RWByteAddressBuffer args = ResourceDescriptorHeap[g.cacheArgs];
-                args.InterlockedAdd(0u, 1u);
-            }
-        }
+        CacheList(q, slot);
     }
-    if (count >= kCacheMaxCount)
+    if (CacheTrainedHits(count) >= kCacheMaxCount)
     {
         sums.InterlockedAdd(at + 12u, 0xFFFFFFFFu); // full for this frame: the sums would overflow
         return false;
@@ -253,6 +259,30 @@ void CacheAddDirect(IndirectFrame q, uint slot, float3 light, float exposure, fl
     {
         RWByteAddressBuffer sums = ResourceDescriptorHeap[g.cacheSums];
         sums.Store4(slot * kCacheSumBytes + kCachePoint * 16u, uint4(asuint(position), IndirectPackUnit(normal)));
+    }
+}
+
+// Asks for the light beyond (CacheCell::beyond, not `total`) at a point no ray needs to land at (the ground under the
+// raster grass, which is in no TLAS): the cell's own rays start there this frame (PathTracer.Indirect.AskedTrace),
+// also where a hit of a pass before trained it (which leaves a point only for cells that trace without being asked).
+// It adds no sample.
+void CacheAsk(IndirectFrame q, uint slot, float3 position, float3 normal)
+{
+    if (slot == kInvalidIndex)
+    {
+        return;
+    }
+    RWByteAddressBuffer sums = ResourceDescriptorHeap[g.cacheSums];
+    uint at = slot * kCacheSumBytes;
+    uint before;
+    sums.InterlockedOr(at + kCacheDirect * 16u + 12u, kCacheAsked, before);
+    if (CacheAskLeavesPoint(before))
+    {
+        sums.Store4(at + kCachePoint * 16u, uint4(asuint(position), IndirectPackUnit(normal)));
+    }
+    if (CacheAskLists(before))
+    {
+        CacheList(q, slot);
     }
 }
 

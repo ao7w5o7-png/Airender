@@ -4,6 +4,7 @@
 
 #include <cmath>
 
+using namespace air;
 using namespace airtest;
 
 // Behind the path tracer in real time TAA writes the output (from its history, which it copies), on
@@ -45,6 +46,40 @@ TEST(Taa_FiltersRealTimeFramesOnly)
     const auto accumulated = h.Frame();
     EXPECT(accumulated.validationErrors.empty());
     EXPECT(CountLines(accumulated.commands, "BeginEvent 'TAA'") == 0);
+}
+
+// A ball or a character that passes before grass: the pixels along its outline show both, and are no thin ones, whose
+// history the blades it uncovers would take whatever its depth. One that stands or goes along leaves them thin, under a
+// moving camera too, where all has motion.
+TEST(Taa_WhatPassesBeforeThinGeometryIsTestedAsSolid)
+{
+    EXPECT(taa::gpu::MoverPasses({0.0f, -6.0f}, {0.0f, 0.0f}, false)); // it falls, the camera stands
+    EXPECT(taa::gpu::MoverPasses({3.0f, 0.0f}, {8.0f, 0.0f}, true));   // it walks, the camera turns
+    EXPECT(!taa::gpu::MoverPasses({0.0f, 0.0f}, {0.4f, 0.0f}, false)); // it stands, the wind moves the blade beside it
+    EXPECT(!taa::gpu::MoverPasses({8.0f, 0.0f}, {8.05f, 0.0f}, true)); // it stands, the camera turns
+    EXPECT(taa::gpu::MoverPasses({0.0f, 0.0f}, {5.0f, 0.0f}, true));   // the camera follows it
+}
+
+// Only a frame that may hold thin geometry pays for the search for it around every pixel.
+TEST(Taa_LooksForThinGeometryOnlyWhereTheSceneHasSome)
+{
+    for (const bool grass : {false, true})
+    {
+        Headless h({"pathtracer", "taa", "tonemap"});
+        renderer::SceneDesc desc = scenes::MakeCornellBox();
+        for (renderer::Material& m : desc.materials)
+        {
+            m.grass = grass ? 1.0f : 0.0f;
+        }
+        h.device->WaitIdle();
+        h.scene = std::make_unique<renderer::Scene>(*h.device, std::move(desc));
+        h.camera = h.scene->Desc().camera;
+        EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
+        EXPECT(h.runner->SetParameter("pathtracer.hybrid", "1"));
+        EXPECT(h.Frame().validationErrors.empty());
+        const std::string status = h.runner->DescribeFeatures().Dump(0);
+        EXPECT((status.find("\"thinGeometry\":true") != std::string::npos) == grass);
+    }
 }
 
 // A still camera lets the history keep the mean of noisy frames (a wide box around the fast history);
@@ -143,6 +178,73 @@ TEST(Taa_RetreatingWaterRejectsHistoryEvenAtIdenticalDepth)
             EXPECT(SameCoverage(previous, !sea) == 0.0f);
         }
     }
+}
+
+// A meadow's pixel sees another blade with every jitter, or the ground behind them: its history holds whatever depth
+// the last one had. Tested by depth it was dropped in nearly every frame.
+TEST(Taa_ThinGeometryKeepsItsHistoryAcrossDepths)
+{
+    using namespace air::taa::gpu;
+    const float2 center(0.5f);
+    const float2 range = MotionDepthRange(4.0f, 0.0f);
+    const float4 blades(ThinDepth(3.2f, true), ThinDepth(6.0f, true), -ThinDepth(9.0f, true), ThinDepth(4.0f, true));
+    EXPECT(!HistoryVisible(blades, center, range)); // what the depths alone say
+    EXPECT(HistoryVisible(ThinHistory(blades, range), center, range));
+    // A crown's leaf where the sky was.
+    EXPECT(HistoryVisible(ThinHistory(float4(-kSkyDepth), range), center, range));
+    const float2 sky = MotionDepthRange(kSkyDepth, 0.0f);
+    EXPECT(HistoryVisible(ThinHistory(blades, sky), center, sky));
+    // What was solid still leaves no trail in the grass, in front of it or behind.
+    EXPECT(!HistoryVisible(ThinHistory(float4(ThinDepth(1.0f, false)), range), center, range));
+    EXPECT(!HistoryVisible(ThinHistory(float4(ThinDepth(9.0f, false)), range), center, range));
+    // No history where the point lay behind the camera, or where there is none.
+    EXPECT(!HistoryVisible(ThinHistory(blades, float2(1.0f, 0.0f)), center, float2(1.0f, 0.0f)));
+    EXPECT(!HistoryVisible(ThinHistory(float4(0.0f), range), center, range));
+
+    // A blade's tip that only some jitters show: at rest the pixel stays thin over what lies behind it, moving or once
+    // something else has covered it, it does not.
+    EXPECT(StaysThin(blades, center, true) && !StaysThin(blades, center, false));
+    EXPECT(!StaysThin(float4(ThinDepth(4.0f, false)), center, true) && !StaysThin(float4(kSkyDepth), center, true));
+
+    // The class and the sea's share the half float's lowest bits, for every depth below the sky.
+    for (unsigned code = 0x400u; code < 0x7bffu; ++code)
+    {
+        const float depth = f16tof32(code);
+        for (bool sea : {false, true})
+        {
+            for (bool thin : {false, true})
+            {
+                const float packed = f16tof32(DepthBits(ThinDepth(CoastalDepth(depth, sea), thin)));
+                EXPECT(packed < kSkyDepth && std::abs(packed - depth) < 0.004f * depth);
+                EXPECT((ThinTap(-packed, range) == packed) == (!thin || (packed >= range.x && packed <= range.y)));
+                EXPECT(SameCoverage(packed, sea) == packed && SameCoverage(packed, !sea) == 0.0f);
+            }
+        }
+    }
+}
+
+// Blades that slide against the ground behind them, as a camera that travels or the wind has them, left trails as long
+// as their history: it smears about kThinSmear pixels at most now, and stays whole where all moves as one.
+TEST(Taa_ThinGeometryThatSlidesLeavesNoTrail)
+{
+    using namespace air::taa::gpu;
+    const float2 blend(0.1f, 0.25f);
+    EXPECT(ThinBlend(blend, 0.0f).x == blend.x && ThinBlend(blend, 0.0f).y == blend.y);
+    EXPECT(ThinFalloff(2.29f, 0.0f) == 2.29f);
+    float last = 0.0f;
+    for (float slide : {0.05f, 0.2f, 0.5f, 1.0f, 4.0f, 17.0f})
+    {
+        const float2 kept = ThinBlend(blend, slide);
+        EXPECT(kept.x >= last && kept.x >= blend.x && kept.y >= blend.y && kept.y >= kept.x);
+        EXPECT(kept.x <= kThinBlendMost); // a frame alone would show its aliasing
+        // A step along the slide has faded to a tenth after this many pixels.
+        const float frames = std::log(0.1f) / std::log(1.0f - kept.x);
+        EXPECT(kept.x == kThinBlendMost || frames * slide <= 2.31f * kThinSmear);
+        EXPECT(ThinFalloff(2.29f, slide) < 2.29f && ThinFalloff(2.29f, slide) > 0.0f);
+        last = kept.x;
+    }
+    // Whoever asks for less history gets it.
+    EXPECT(ThinBlend(float2(1.0f), 0.3f).x == 1.0f);
 }
 
 TEST(Taa_TracksDepthAlongTheViewAxisWithoutRetainingOccluders)

@@ -260,7 +260,7 @@ void Main(uint2 group : SV_GroupID, uint2 thread : SV_GroupThreadID)
     h.instance = kInvalidIndex;
     if (inside)
     {
-        h = LoadPrimaryHit(g.primaryHits, pixel.y * f.width + pixel.x);
+        h = LoadLitHit(g.primaryHits, pixel.y * f.width + pixel.x);
     }
     Receiver r = LoadReceiver(h, f.camera.position.xyz, params);
     float3 normal = DecodeNormal(h.normalAndRoughness);

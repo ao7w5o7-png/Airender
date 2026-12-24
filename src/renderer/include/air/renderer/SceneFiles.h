@@ -88,6 +88,12 @@ struct ClusterImportOptions
     // Triangles being clustered at once (bounds the memory of the build: about 230 bytes of commit each, Zorah's
     // build peaked at 18.5 GB with 80 million; a mesh that runs out of memory beside others is built again alone).
     u64 buildTriangleBudget = 100'000'000;
+    // Textures larger than this are resampled down to it (ImportOptions::maxTextureSize).
+    u32 maxTextureSize = 1024;
+    // Cut out parts made of small pieces take the levels of detail of leaf cards (docs/architecture.md §8.31), as if
+    // the file marked their meshes (`airender.leafCards`): for plants of other sources, whose distant crowns a
+    // simplifier strips bare.
+    bool leafCards = false;
     // For measuring the builder: cluster only these meshes, in memory (the others stay empty, no cache).
     std::vector<u32> onlyMeshes;
     // Meshes of these materials alone (by their names in the file) are read as triangles too
@@ -148,6 +154,11 @@ struct TextureImage
     u32 height = 0;
     std::vector<u32> texels; // RGBA8, x fastest, red in the low byte
 };
+// Gives the texels a cutout leaves transparent the colour of the opaque ones around them (the alpha stays): what a
+// leaf's levels of detail and its edges mix in. Files often keep black there, and a leaf that fills a third of its
+// texture is then twice as dark a few levels down. The importers do it to every cut out material's base colour.
+// `blended`: what is half transparent there is meant so (foil beside print) and keeps its colour while it shows.
+void FillUnderCutout(TextureImage& color, bool blended = false);
 MaterialTextures PackMaterialTextures(std::string name, const TextureImage* color, const TextureImage* normal,
                                       bool normalGreenUp, const TextureImage* roughness, u32 roughnessChannel,
                                       const TextureImage* metallic, u32 metallicChannel, u32 maxSize);

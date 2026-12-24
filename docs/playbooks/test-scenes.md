@@ -2,7 +2,8 @@
 
 - Test scenes (docs/architecture.md §8.1; loaded by name, `--scene NAME`, but left out of the scene lists,
   the editor's and `aircli scenes`, which hold `cornell_box`, the showcases of the large worlds and the sea
-  (`prop_world`, `terrain_vista`, `forest`, `terrain_forest`, `ocean`, `coast`, `cumulus_golden`) and the file scenes):
+  (`prop_world`, `terrain_vista`, `forest`, `terrain_forest`, `grassland`, `ocean`, `coast`, `cumulus_golden`) and the
+  file scenes):
   pick the one that stresses the change, e.g. `veach_mis` for MIS / light sampling, `many_lights` for light
   selection (light tree: `--set pathtracer.lightTreeBounces=N`, docs/architecture.md §8.6),
   `sunset` for the physical sky (`--sun ELEVATION,AZIMUTH` gives any scene that sky, §8.9),
@@ -24,7 +25,11 @@
   `fetch-scenes zorah` (7.8 GB download, then 61 GB of clusters built next to it in 10 - 25 minutes; it also
   fetches `lilies`, its water lilies made in Blender from photos, §8.22: `fetch-scenes lilies` rebuilds them after
   `tools/blender/lilies` changes, and without them Zorah's pads are made procedurally; and `leaves`, the fallen
-  leaves' templates made from photos, §8.28, likewise).
+  leaves' templates made from photos, §8.28, likewise). `landscape` (a meadow between woods with a pond and a brook:
+  vegetation and running water together, §8.31, §8.43) likewise only by name: `fetch-scenes landscape` (470 MB, 804 MB
+  unpacked, its clusters beside them); pictures of it name its authors (CC BY 4.0, `source/LICENSE.txt` in its folder).
+  Its other views: `--camera 30.383,18.8,-36.892,30.020,18.409,-36.046,39.8` (from above the path),
+  `--camera 23.15,0.65,-20.84,22.549,0.685,-20.042,16.5` (over the pond).
   `--model FILE[,X,Y,Z[,HEIGHT[,YAW]]]` adds any glTF, FBX or OBJ to any scene.
   `--camera EX,EY,EZ,TX,TY,TZ[,FOV]` and `--ev EV100` move a scene's camera.
   Validate GPU against `aircli reference` on the same scene.

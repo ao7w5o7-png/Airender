@@ -21,6 +21,7 @@ add_library(air_renderer
     src/ForestPlacement.cpp
     src/ForestScatter.cpp
     src/ForestScene.cpp
+    src/FlowMap.cpp
     src/FluidScene.cpp
     src/FrameRunner.cpp
     src/GpuParticles.cpp
@@ -38,6 +39,7 @@ add_library(air_renderer
     src/QuadtreeCut.cpp
     src/Transfer.cpp
     src/UploadQueue.cpp
+    src/River.cpp
     src/Scene.cpp
     src/SceneFiles.cpp
     src/SceneDesc.cpp

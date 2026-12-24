@@ -17,6 +17,9 @@
 #include "RasterShared.h"
 
 [[vk::push_constant]] ConstantBuffer<RasterCullConstants> g : register(b0);
+SamplerState gLinearWrap : register(s2);
+
+#include "PlantSway.hlsli"
 
 AIR_CONST uint kRasterViewBytes = 176u; // sizeof(RasterView)
 
@@ -215,6 +218,14 @@ void Main(uint3 groupId : SV_GroupID, uint thread : SV_GroupIndex)
         float3 column1 = float3(instance.objectToWorld0.y, instance.objectToWorld1.y, instance.objectToWorld2.y);
         float3 column2 = float3(instance.objectToWorld0.z, instance.objectToWorld1.z, instance.objectToWorld2.z);
         radius = sphere.w * sqrt(max(dot(column0, column0), max(dot(column1, column1), dot(column2, column2))));
+        [branch]
+        if (g.sway != kInvalidIndex && (instance.flags & kInstanceSways) != 0u)
+        {
+            // Wherever the wind may take it, this frame and in the one whose depth pyramid it is held against.
+            PlantSwayFrame d = LoadPlantSway(g.sway, g.swayOffset);
+            PlantStand s = PlantStandOf(d, instance);
+            radius += PlantReachNow(d, s, centre.y + radius - s.foot.y);
+        }
     }
 
     if (g.mode == kRasterCullLate)

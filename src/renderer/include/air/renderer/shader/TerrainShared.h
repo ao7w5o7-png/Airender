@@ -206,8 +206,8 @@ AIR_CONST int kTerrainNoWindow = -2147483647 - 1;
 struct TerrainHeader
 {
     uint vtColor;  // Texture2DArray<float4> (RGBA8): sqrt(albedo), roughness
-    uint vtNormal; // Texture2DArray<float4> (RGBA8): world normal x and z * 0.5 + 0.5, occlusion, how deep the
-                   // ground gives under a foot over kTerrainDeformMax
+    uint vtNormal; // Texture2DArray<float4> (RGBA8): world normal x and z * 0.5 + 0.5, the grass layer's share, how
+                   // deep the ground gives under a foot over kTerrainDeformMax
     uint vtLevels;
     uint vtResolution;
     float vtTexel;

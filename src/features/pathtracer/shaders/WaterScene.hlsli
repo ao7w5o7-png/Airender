@@ -12,6 +12,7 @@
 #ifndef AIR_PT_WATER_SCENE_HLSLI
 #define AIR_PT_WATER_SCENE_HLSLI
 
+#include "Flow.hlsli"
 #include "Water.hlsli"
 
 struct WaterHit
@@ -20,13 +21,13 @@ struct WaterHit
     bool front;    // the ray came from the side the triangle winds towards (the air)
     float3 normal; // the triangle's unit normal towards that side
     float ior;
-    float foam; // the foam's coverage there (with textureSets: its texture's too, or the sea's)
+    float foam; // the foam's coverage there (with textureSets: its texture's too, the sea's or the current's)
 };
 
 // What a ray along `direction` met at `hit`: its triangle's normal and whether it is water. The geometry (no shading
-// normal) and the foam's coverage, with its texture or the sea's foam (docs/architecture.md §8.36) where textureSets is
-// a table (kInvalidIndex: the material's alone): what shadow rays and the camera's water need. `seaFootprint`: the
-// metres the sea's foam is averaged over (0: its finest detail).
+// normal) and the foam's coverage, with its texture, the sea's foam (docs/architecture.md §8.36) or a current's mean
+// (§8.43) where textureSets is a table (kInvalidIndex: the material's alone): what shadow rays and the camera's water
+// need. `seaFootprint`: the metres the sea's foam is averaged over (0: its finest detail).
 WaterHit LoadWaterHit(HitInfo hit, float3 direction, uint textureSets, float seaFootprint)
 {
     InstanceData instance = LoadInstance(hit.instance);
@@ -65,6 +66,13 @@ WaterHit LoadWaterHit(HitInfo hit, float3 direction, uint textureSets, float sea
         float3 displaced = v0.position * (1.0f - b1 - b2) + v1.position * b1 + v2.position * b2;
         OceanMaterialSample(instance, rest, displaced, seaFootprint, normal, slopes, foam, m.waterAbsorption, albedo);
         w.foam = saturate(w.foam + foam);
+    }
+    else if (m.waterIor > 0.0f && m.flow != kInvalidIndex && textureSets != kInvalidIndex)
+    {
+        float b1 = hit.barycentrics.x;
+        float b2 = hit.barycentrics.y;
+        float3 at = p[0] * (1.0f - b1 - b2) + p[1] * b1 + p[2] * b2;
+        w.foam *= SampleFlow(m.flow, float2(at.x - instance.objectToWorld0.w, at.z - instance.objectToWorld2.w)).foam;
     }
     else if (m.waterIor > 0.0f && m.foam > 0.0f && m.textureSet != kInvalidIndex && textureSets != kInvalidIndex)
     {

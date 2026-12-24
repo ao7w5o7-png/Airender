@@ -55,7 +55,7 @@ BoxMesh MakeBox(float half)
 class RowSource final : public renderer::WorldCellSource
 {
 public:
-    RowSource(double cellSize, u32 perCell) : mCellSize(cellSize), mPerCell(perCell) {}
+    RowSource(double cellSize, u32 perCell, float give = 0.0f) : mCellSize(cellSize), mPerCell(perCell), mGive(give) {}
 
     void MakeCell(const renderer::WorldCell& cell, std::vector<renderer::ClusterInstance>& instances) const override
     {
@@ -67,6 +67,7 @@ public:
             instance.transform[0][3] = float(size * (double(i) + 0.5) / double(mPerCell));
             instance.transform[1][3] = 0.1f;
             instance.transform[2][3] = float(size * 0.5);
+            instance.sway = {.height = mGive > 0.0f ? 0.2f : 0.0f, .give = mGive};
             instances.push_back(instance);
         }
     }
@@ -74,6 +75,7 @@ public:
 private:
     double mCellSize;
     u32 mPerCell;
+    float mGive; // how far the boxes yield to the wind
 };
 
 // The Cornell box in a world of boxes: cells of `cellSize` metres on two levels, loaded within `load0` and `load1`
@@ -476,6 +478,25 @@ TEST(World_StreamsAroundTheCameraHeadless)
     EXPECT(s.totalCellsDropped == dropped && s.cellsLoaded >= CellsWithinReach(*h.world, At(h.camera)));
 }
 
+// Plants that sway may come with a world's cells alone: the wind's map is there once the first of them is.
+TEST(World_PlantsOfTheCellsSwayHeadless)
+{
+    for (const float give : {0.0f, 0.02f})
+    {
+        renderer::SceneDesc desc = BoxWorld(1.0, 1.5f, 3.0f, 4);
+        auto world = std::make_shared<renderer::WorldDesc>(*desc.world);
+        world->source = std::make_shared<RowSource>(1.0, 4, give);
+        desc.world = std::move(world);
+        WorldHarness h(std::move(desc));
+        EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
+        EXPECT(h.runner->SetParameter("pathtracer.hybrid", "1"));
+        h.Settle();
+        h.Frame();
+        EXPECT(h.scene->Get().streamedPlantsSway == (give > 0.0f));
+        EXPECT((h.result.graphText.find("] Grass.Wind (") != std::string::npos) == (give > 0.0f));
+    }
+}
+
 // A refit keeps which TLAS instances are inactive (rhi::CommandList::BuildTlasFromBuffer): with refits
 // (ClusterSettings::tlasRefits), a frame whose instances came, went or were hidden (it updates instance slots) builds
 // the TLAS anew, and the frames between that only moved the camera refit it.
@@ -658,8 +679,8 @@ TEST(World_RenderOriginKeepsTheHistoriesHeadless)
 }
 
 // The virtual shadow maps (docs/architecture.md §8.32) in a world: the render origin's move keeps their pages (the
-// anchors they were rendered from shifted, PathTracer.VirtualShadowShift; nothing starts again), the cells' instances
-// that begin or stop casting make the pages under them dirty (PathTracer.VirtualShadowCasting), and a still camera's
+// anchors they were rendered from shifted, VirtualShadow.Shift; nothing starts again), the cells' instances
+// that begin or stop casting make the pages under them dirty (VirtualShadow.Casting), and a still camera's
 // frames come to add no passes again after either.
 TEST(World_VirtualShadowsFollowTheOriginAndTheCellsHeadless)
 {
@@ -680,12 +701,12 @@ TEST(World_VirtualShadowsFollowTheOriginAndTheCellsHeadless)
     };
     auto settleIdle = [&]
     {
-        for (u32 frame = 0; frame < 32 && has("PathTracer.VirtualShadowMark"); ++frame)
+        for (u32 frame = 0; frame < 32 && has("VirtualShadow.Mark"); ++frame)
         {
             h.Frame();
-            EXPECT(!has("PathTracer.VirtualShadowReset"));
+            EXPECT(!has("VirtualShadow.Reset"));
         }
-        EXPECT(!has("PathTracer.VirtualShadowMark"));
+        EXPECT(!has("VirtualShadow.Mark"));
     };
     h.Settle(); // the origin at the world's zero, the grid point nearest
     h.camera.position.x = -1023.99f;
@@ -695,23 +716,23 @@ TEST(World_VirtualShadowsFollowTheOriginAndTheCellsHeadless)
     h.camera.position.x -= 0.02f;
     h.Frame();
     EXPECT(h.moved);
-    EXPECT(has("PathTracer.VirtualShadowShift"));
-    EXPECT(!has("PathTracer.VirtualShadowReset"));
+    EXPECT(has("VirtualShadow.Shift"));
+    EXPECT(!has("VirtualShadow.Reset"));
     settleIdle();
-    EXPECT(!has("PathTracer.VirtualShadowShift"));
+    EXPECT(!has("VirtualShadow.Shift"));
     // A walk through the cells: those it reaches and leaves change what casts.
     bool casting = false;
     for (u32 frame = 0; frame < 24; ++frame)
     {
         h.camera.position.z += 4.0f;
         h.Frame();
-        casting = casting || has("PathTracer.VirtualShadowCasting");
-        EXPECT(!has("PathTracer.VirtualShadowReset"));
+        casting = casting || has("VirtualShadow.Casting");
+        EXPECT(!has("VirtualShadow.Reset"));
     }
     EXPECT(casting);
     h.Settle();
     settleIdle();
-    EXPECT(!has("PathTracer.VirtualShadowCasting"));
+    EXPECT(!has("VirtualShadow.Casting"));
 }
 
 // The cells' HLODs (docs/architecture.md §8.29): every instance's cut at the level's error merged into one clustered

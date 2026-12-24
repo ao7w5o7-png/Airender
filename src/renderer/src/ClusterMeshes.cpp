@@ -181,6 +181,16 @@ std::optional<ClusteredMeshes> ClusterSceneMeshes(SceneDesc& scene, const Cluste
         if (leafCards(t))
         {
             fingerprint = HashBytes(fingerprint, "leafCards", 9); // (only then: the other caches stay valid)
+            std::vector<float3> positions;
+            positions.reserve(mesh.vertices.size());
+            for (const gpu::Vertex& v : mesh.vertices)
+            {
+                positions.push_back(v.position);
+            }
+            if (const u32 version = LeafLevelsVersion(positions, mesh.indices))
+            {
+                fingerprint = HashBytes(fingerprint, &version, sizeof(version));
+            }
         }
     }
 

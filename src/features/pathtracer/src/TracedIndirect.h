@@ -34,6 +34,7 @@
 #include "HybridIndirectShared.h"
 #include "MirrorFilter.h"
 
+#include <array>
 #include <filesystem>
 
 namespace air::pt
@@ -57,6 +58,9 @@ struct IndirectCacheBinding
 class IndirectCacheUser
 {
 public:
+    // Before AddPasses, where TracedIndirect::Frame::asksCache is set: the cells it shows (CacheAsk). They trace and
+    // learn their light before AddPasses' passes run.
+    virtual void AddAsks(rdg::RenderGraph&, const IndirectCacheBinding&) const {}
     virtual void AddPasses(rdg::RenderGraph& graph, const IndirectCacheBinding& cache) const = 0;
 
 protected:
@@ -121,8 +125,10 @@ public:
         // invalid: the reflections are every surface's) through `mirrorFilter`. In the lit view of mode B.
         rdg::TextureRef waterMirror;
         MirrorFilter* mirrorFilter = nullptr;
-        const CloudMarcher* clouds = nullptr;         // its maps, which the rays' misses read (null: none this frame)
-        const IndirectCacheUser* cacheUser = nullptr; // passes of others with the cache (null: none)
+        const CloudMarcher* clouds = nullptr; // its maps, which the rays' misses read (null: none this frame)
+        // Passes of others with the cache (null: none).
+        std::array<const IndirectCacheUser*, 2> cacheUsers{};
+        bool asksCache = false; // one of them asks for cells (WorldCache.hlsli's CacheAsk)
         u32 view = gpu::kIndirectViewLit;
         bool accumulating = false;      // the path tracer accumulates frames (the screen's light holds earlier frames)
         bool resetViews = false;        // the frame's kFlagReset: the debug views' accumulation starts again

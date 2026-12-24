@@ -1,7 +1,8 @@
 // Leaf cards' levels of detail (ClusterLeafCards.h, ClusterMeshPart::leafCards; docs/architecture.md §8.31): every
 // cut of a foliage part keeps its cards' area, each level holds half the cards of the one below, the errors grow with
-// coarseness and bound how far a cut lies from the cards, a closed part beside the cards keeps closed cuts, a part that
-// is no cards is built as before, and a glTF mesh marked `airender.leafCards` has its cut out primitives aggregated.
+// coarseness and bound how far a cut lies from the cards, leaves of many triangles are thinned before they are paired,
+// a closed part beside the cards keeps closed cuts, a part that is no cards is built as before, and a glTF mesh marked
+// `airender.leafCards` has its cut out primitives aggregated, or every one with the import's option.
 
 #include "TestHelpers.h"
 
@@ -40,18 +41,16 @@ struct TestMesh
     std::vector<u32> indices;
 };
 
-// A crown of `count` leaf cards: quads of two triangles 3 - 8 cm long, half as wide, facing every way, in an
-// ellipsoid of 2 x 1.5 x 2 m; with a `taper`, their far ends that much narrower (quadrilaterals cut round their
-// leaves, tools/blender/trees).
-TestMesh MakeCrown(u32 count, u32 seed, float taper = 0.0f)
+// Calls `leaf` for `count` leaves 3 - 8 cm long, facing every way, in an ellipsoid of 2 x 1.5 x 2 m: a leaf's middle,
+// its normal, the ways it is long and wide, its length.
+template <typename Leaf> void PlaceLeaves(u32 count, u32 seed, const Leaf& leaf)
 {
     auto random = [&]
     {
         seed = seed * 1664525u + 1013904223u;
         return float(seed >> 8) / float(1u << 24);
     };
-    TestMesh mesh;
-    while (mesh.indices.size() < size_t(count) * 6)
+    while (count > 0)
     {
         const float3 c(random() * 2.0f - 1.0f, random() * 2.0f - 1.0f, random() * 2.0f - 1.0f);
         if (hlsl::dot(c, c) > 1.0f)
@@ -65,17 +64,60 @@ TestMesh MakeCrown(u32 count, u32 seed, float taper = 0.0f)
         }
         n = hlsl::normalize(n);
         const float3 u = hlsl::normalize(hlsl::cross(n, std::abs(n.y) < 0.9f ? float3(0, 1, 0) : float3(1, 0, 0)));
-        const float3 v = hlsl::cross(n, u);
         const float length = 0.03f + 0.05f * random();
-        const float3 centre(c.x * 2.0f, c.y * 1.5f + 2.0f, c.z * 2.0f);
-        const float3 du = u * (0.5f * length);
-        const float3 dv = v * (0.25f * length);
-        const float3 tip = dv * (1.0f - taper);
-        const u32 b = u32(mesh.positions.size());
-        mesh.positions.insert(mesh.positions.end(),
-                              {centre - du - dv, centre + du - tip, centre + du + tip, centre - du + dv});
-        mesh.indices.insert(mesh.indices.end(), {b, b + 1, b + 2, b, b + 2, b + 3});
+        leaf(float3(c.x * 2.0f, c.y * 1.5f + 2.0f, c.z * 2.0f), n, u, hlsl::cross(n, u), length);
+        --count;
     }
+}
+
+// A crown of `count` leaf cards: quads of two triangles, half as wide as long; with a `taper`, their far ends that much
+// narrower (quadrilaterals cut round their leaves, tools/blender/trees).
+TestMesh MakeCrown(u32 count, u32 seed, float taper = 0.0f)
+{
+    TestMesh mesh;
+    PlaceLeaves(count, seed,
+                [&](float3 centre, float3 /*n*/, float3 u, float3 v, float length)
+                {
+                    const float3 du = u * (0.5f * length);
+                    const float3 dv = v * (0.25f * length);
+                    const float3 tip = dv * (1.0f - taper);
+                    const u32 b = u32(mesh.positions.size());
+                    mesh.positions.insert(mesh.positions.end(),
+                                          {centre - du - dv, centre + du - tip, centre + du + tip, centre - du + dv});
+                    mesh.indices.insert(mesh.indices.end(), {b, b + 1, b + 2, b, b + 2, b + 3});
+                });
+    return mesh;
+}
+
+// A crown of `count` leaves cut round their outlines: ten triangles from the stalk to the tip, arched a little.
+TestMesh MakeLeaves(u32 count, u32 seed)
+{
+    TestMesh mesh;
+    PlaceLeaves(count, seed,
+                [&](float3 centre, float3 n, float3 u, float3 v, float length)
+                {
+                    const u32 b = u32(mesh.positions.size());
+                    const auto at = [&](float along, float side)
+                    {
+                        const float arch = 0.08f * std::sin(3.14159265f * along);
+                        const float width = 0.3f * std::sin(3.14159265f * std::pow(along, 0.8f)) * side;
+                        mesh.positions.push_back(centre + (u * (along - 0.5f) + v * width + n * arch) * length);
+                    };
+                    at(0.0f, 0.0f);
+                    for (u32 k = 1; k <= 5; ++k)
+                    {
+                        at(float(k) / 6.0f, -1.0f);
+                        at(float(k) / 6.0f, 1.0f);
+                    }
+                    at(1.0f, 0.0f);
+                    mesh.indices.insert(mesh.indices.end(), {b, b + 1, b + 2});
+                    for (u32 k = 0; k < 4; ++k)
+                    {
+                        const u32 l = b + 1 + 2 * k;
+                        mesh.indices.insert(mesh.indices.end(), {l, l + 2, l + 3, l, l + 3, l + 1});
+                    }
+                    mesh.indices.insert(mesh.indices.end(), {b + 9, b + 11, b + 10});
+                });
     return mesh;
 }
 
@@ -332,6 +374,74 @@ std::vector<float> Errors(const ClusteredMesh& mesh, u32 part)
     return errors;
 }
 
+// Every triangle of `cut` within `error` of the cards (`original` their corners) and every card within it of the cut
+// (no slack but for rounding: an aggregate's error is measured against the cards it stands for).
+void ExpectWithin(const TestMesh& cards, std::span<const float3> original, std::span<const float3> cut, float error)
+{
+    const float reach = error * 1.01f + 1e-5f;
+    const float bound = error * 1.0001f + 1e-6f;
+    const TriangleGrid toOriginal(original, reach);
+    const TriangleGrid toCut(cut, reach);
+    float deviation = 0.0f;
+    for (size_t i = 0; i + 2 < cut.size(); i += 3)
+    {
+        const float3 a = cut[i];
+        const float3 b = cut[i + 1];
+        const float3 c = cut[i + 2];
+        for (const float3& p : {a, b, c, (a + b + c) * (1.0f / 3.0f)})
+        {
+            deviation = std::max(deviation, toOriginal.Nearest(p));
+        }
+    }
+    for (const float3& p : cards.positions)
+    {
+        deviation = std::max(deviation, toCut.Nearest(p));
+    }
+    EXPECT(deviation <= bound);
+    if (deviation > bound)
+    {
+        std::fprintf(stderr, "  threshold %g: the cards moved %g (%u triangles)\n", error, deviation,
+                     u32(cut.size() / 3));
+    }
+}
+
+// How many pieces the triangles make, joined by corners at the same place.
+u32 Pieces(std::span<const float3> corners)
+{
+    std::map<std::array<u32, 3>, u32> places;
+    std::vector<u32> parent;
+    const auto root = [&](u32 v)
+    {
+        while (parent[v] != v)
+        {
+            v = parent[v] = parent[parent[v]];
+        }
+        return v;
+    };
+    for (size_t t = 0; t + 2 < corners.size(); t += 3)
+    {
+        u32 first = 0;
+        for (u32 k = 0; k < 3; ++k)
+        {
+            const float3 p = corners[t + k];
+            const auto [at, added] = places.try_emplace(
+                {std::bit_cast<u32>(p.x), std::bit_cast<u32>(p.y), std::bit_cast<u32>(p.z)}, u32(parent.size()));
+            if (added)
+            {
+                parent.push_back(at->second);
+            }
+            first = k == 0 ? root(at->second) : first;
+            parent[root(at->second)] = first;
+        }
+    }
+    u32 pieces = 0;
+    for (u32 v = 0; v < u32(parent.size()); ++v)
+    {
+        pieces += parent[v] == v ? 1u : 0u;
+    }
+    return pieces;
+}
+
 std::filesystem::path TempDir(const char* name)
 {
     const std::filesystem::path dir = std::filesystem::temp_directory_path() / "airender-tests" / name;
@@ -560,34 +670,80 @@ TEST(Cluster_LeafCardErrorsBoundWhatTheAggregatesMove)
     }
     for (const size_t k : {size_t(0), errors.size() / 2, errors.size() - 1})
     {
-        const float t = errors[k];
-        const float reach = t * 1.01f + 1e-5f;
-        const float bound = t * 1.0001f + 1e-6f;
-        const std::vector<float3> cut = CutTriangles(*geometry, mesh, t, 0);
-        const TriangleGrid toOriginal(original, reach);
-        const TriangleGrid toCut(cut, reach);
-        float deviation = 0.0f;
-        for (size_t i = 0; i + 2 < cut.size(); i += 3)
+        ExpectWithin(crown, original, CutTriangles(*geometry, mesh, errors[k], 0), errors[k]);
+    }
+}
+
+// Leaves cut round their outlines, ten triangles each: the first levels keep every leaf, each with about half its
+// triangles and grown back to its area, as long as that moves less than pairing them does; then they pair. Every cut
+// keeps their area and lies no further from them than its error.
+TEST(Cluster_LeavesAreThinnedBeforeTheyPair)
+{
+    constexpr u32 kLeaves = 1500;
+    const TestMesh crown = MakeLeaves(kLeaves, 21);
+    const std::array<Part, 1> parts = {Part{&crown, true}};
+    const auto geometry = Build(parts);
+    const ClusteredMesh& mesh = geometry->meshes[0];
+    EXPECT(mesh.originalTriangles == kLeaves * 10u);
+    std::vector<float3> thinned; // what replaces the groups of the leaves themselves
+    for (const ClusterGroup& g : mesh.groups)
+    {
+        const std::span<const u8> bytes = geometry->GroupGeometry(g);
+        for (u32 c = g.firstCluster; c < g.firstCluster + g.clusterCount; ++c)
         {
-            const float3 a = cut[i];
-            const float3 b = cut[i + 1];
-            const float3 c = cut[i + 2];
-            for (const float3& p : {a, b, c, (a + b + c) * (1.0f / 3.0f)})
+            const ClusterRecord& r = mesh.clusters[c];
+            if (r.refined == gpu::kInvalidIndex || mesh.groups[r.refined].depth != 0)
             {
-                deviation = std::max(deviation, toOriginal.Nearest(p));
+                continue;
+            }
+            for (u32 t = 0; t < r.triangleCount * 3u; ++t)
+            {
+                thinned.push_back(VertexPosition(bytes, r, bytes[r.indexOffset + t]));
             }
         }
-        for (const float3& p : crown.positions)
-        {
-            deviation = std::max(deviation, toCut.Nearest(p));
-        }
-        EXPECT(deviation <= bound);
-        if (deviation > bound)
-        {
-            std::fprintf(stderr, "  threshold %g: the cards moved %g (%u triangles)\n", t, deviation,
-                         u32(cut.size() / 3));
-        }
     }
+    EXPECT(Pieces(thinned) == kLeaves);
+    EXPECT(thinned.size() / 3 >= kLeaves * 4u && thinned.size() / 3 <= kLeaves * 7u);
+
+    const std::vector<float3> original = Corners(crown);
+    const double area = Area(original);
+    const std::vector<float> errors = Errors(mesh, 0);
+    EXPECT(errors.size() >= 5);
+    if (errors.size() < 5)
+    {
+        return;
+    }
+    size_t previous = ~size_t(0);
+    for (const size_t k : {size_t(0), errors.size() / 3, errors.size() * 2 / 3, errors.size() - 1})
+    {
+        const std::vector<float3> cut = CutTriangles(*geometry, mesh, errors[k], 0);
+        EXPECT(std::abs(Area(cut) - area) <= 1e-3 * area);
+        EXPECT(cut.size() <= previous);
+        previous = cut.size();
+        ExpectWithin(crown, original, cut, errors[k]);
+    }
+    EXPECT(Pieces(CutTriangles(*geometry, mesh, errors.back(), 0)) < kLeaves / 4u); // paired in the end
+    EXPECT(previous / 3 <= kLeaves * 10u / 32u);
+}
+
+// Cards that are four vertices and two triangles each, in a row, have the levels they always had, and their caches the
+// names; any others' caches say by which rules their levels were built.
+TEST(Cluster_LeafLevelsVersionLeavesPlainQuadsAlone)
+{
+    std::vector<float3> positions;
+    std::vector<u32> quads;
+    for (u32 q = 0; q < 5; ++q)
+    {
+        const float x = 2.0f * float(q);
+        positions.insert(positions.end(), {{x, 0, 0}, {x + 1, 0, 0}, {x + 1, 1, 0}, {x, 1, 0}});
+        quads.insert(quads.end(), {4 * q, 4 * q + 1, 4 * q + 2, 4 * q, 4 * q + 2, 4 * q + 3});
+    }
+    EXPECT(renderer::LeafLevelsVersion(positions, quads) == 0);
+    std::vector<u32> shared = quads; // the second card on the first one's edge
+    shared[6] = 3;
+    EXPECT(renderer::LeafLevelsVersion(positions, shared) == renderer::kLeafLevelsVersion);
+    positions[4] = positions[1]; // or a vertex of its own in the same place
+    EXPECT(renderer::LeafLevelsVersion(positions, quads) == renderer::kLeafLevelsVersion);
 }
 
 // A part marked as cards whose pieces are no cards (one closed surface) is built as if unmarked.
@@ -730,7 +886,7 @@ TEST(Cluster_PartErrorWeightsScaleTheirCut)
 }
 
 // A glTF mesh whose extras mark it (`airender.leafCards`) has its cut out primitives built as cards; an unmarked
-// mesh's are simplified as other triangles.
+// mesh's are simplified as other triangles, unless the import's option takes them all.
 TEST(Cluster_LeafCardsFromGltfExtras)
 {
     if (!renderer::ModelFilesAvailable())
@@ -802,21 +958,26 @@ TEST(Cluster_LeafCardsFromGltfExtras)
         return;
     }
     // Each as the builder makes it with and without the mark.
-    const std::array<std::pair<const TestMesh*, bool>, 2> expected = {{{&tree, true}, {&bush, false}}};
-    for (u32 m = 0; m < 2; ++m)
+    const auto expectBuilt = [&](const renderer::ClusterGeometry& from, bool bushToo)
     {
-        const std::array<Part, 1> parts = {Part{expected[m].first, expected[m].second}};
-        const auto built = Build(parts);
-        const ClusteredMesh& a = scene.clusterGeometry->meshes[m];
-        const ClusteredMesh& b = built->meshes[0];
-        bool same = a.groups.size() == b.groups.size() && a.clusters.size() == b.clusters.size();
-        for (size_t g = 0; same && g < a.groups.size(); ++g)
+        const std::array<std::pair<const TestMesh*, bool>, 2> expected = {{{&tree, true}, {&bush, bushToo}}};
+        for (u32 m = 0; m < 2; ++m)
         {
-            same = a.groups[g].depth == b.groups[g].depth && a.groups[g].triangleCount == b.groups[g].triangleCount &&
-                   a.groups[g].simplified == b.groups[g].simplified;
+            const std::array<Part, 1> parts = {Part{expected[m].first, expected[m].second}};
+            const auto built = Build(parts);
+            const ClusteredMesh& a = from.meshes[m];
+            const ClusteredMesh& b = built->meshes[0];
+            bool same = a.groups.size() == b.groups.size() && a.clusters.size() == b.clusters.size();
+            for (size_t g = 0; same && g < a.groups.size(); ++g)
+            {
+                same = a.groups[g].depth == b.groups[g].depth &&
+                       a.groups[g].triangleCount == b.groups[g].triangleCount &&
+                       a.groups[g].simplified == b.groups[g].simplified;
+            }
+            EXPECT(same);
         }
-        EXPECT(same);
-    }
+    };
+    expectBuilt(*scene.clusterGeometry, false);
     // The cards keep their area at the coarsest cut.
     const ClusteredMesh& cards = scene.clusterGeometry->meshes[0];
     const std::vector<float> errors = Errors(cards, 0);
@@ -825,5 +986,20 @@ TEST(Cluster_LeafCardsFromGltfExtras)
     {
         const double area = Area(Corners(tree));
         EXPECT(std::abs(Area(CutTriangles(*scene.clusterGeometry, cards, errors.back(), 0)) - area) <= 1e-4 * area);
+    }
+    // With the option every cut out part is: the cache written without it does not do. (The scene that streams from it
+    // is gone first: an open file is not replaced everywhere.)
+    scene = {};
+    renderer::SceneDesc all;
+    options.leafCards = true;
+    EXPECT(renderer::ImportClusteredModel(all, dir / "cards.gltf", options, &error).has_value());
+    EXPECT(all.clusterGeometry && all.clusterGeometry->meshes.size() == 2);
+    if (all.clusterGeometry && all.clusterGeometry->meshes.size() == 2)
+    {
+        expectBuilt(*all.clusterGeometry, true);
+    }
+    else
+    {
+        std::fprintf(stderr, "  %s\n", error.c_str());
     }
 }

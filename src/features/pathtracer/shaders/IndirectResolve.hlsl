@@ -131,7 +131,7 @@ void Main(uint2 pixel : SV_DispatchThreadID)
         return;
     }
     IntegratorParams params = MakeParams(f);
-    PrimaryHit h = LoadPrimaryHit(g.primaryHits, pixel.y * f.width + pixel.x);
+    PrimaryHit h = LoadLitHit(g.primaryHits, pixel.y * f.width + pixel.x);
     Receiver r = LoadReceiver(h, f.camera.position.xyz, params);
     float4 diffuse = float4(0.0f, 0.0f, 0.0f, 0.0f);
     float4 specular = float4(0.0f, 0.0f, 0.0f, 0.0f);

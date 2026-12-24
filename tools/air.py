@@ -586,20 +586,28 @@ SCENE_ASSETS = {
     "forest_pack": [("archive", "https://developer.download.nvidia.com/ProGraphics/nvpro-samples/"
                                 "forest_ray_tracing_assets_20261112.zip", None),
                     ("blender-script", "tools/blender/forest_pack", "convert_height.py")],
+    # Laubwerk's Landscape from pbrt-v4's scenes, as glTF (CC BY 4.0, its sky CC0, the notices inside; §8.43): 470 MB,
+    # 804 MB unpacked, its clusters beside it.
+    "landscape": [("zip", "https://github.com/ErfanMo77/gltf-research-scenes/releases/download/v1.4.0/"
+                          "gltf_research_scenes_landscape.zip",
+                   "b6f7de13fe87c63a0483367ef810b9f8b2f19914a21140807ea71ba7ad2edd47")],
 }
 # What a scene built in Blender uses from outside its folder: a change to it builds the scene again too.
 BLENDER_SHARED = {"leaves": ["tools/blender/lilies/lilyphoto.py"],
                   "vegetation": ["tools/blender/lilies/lilyphoto.py", "tools/blender/leaves/leafphoto.py"]}
 # Fetched only when named: large, needing Blender or used only for a specific test.
-ONLY_WHEN_NAMED = {"zorah", "lilies", "leaves", "vegetation", "skinned", "forest_pack"}
+ONLY_WHEN_NAMED = {"zorah", "lilies", "leaves", "vegetation", "skinned", "forest_pack", "landscape"}
 # What a scene uses of another, fetched with it where it can be: without Blender, zorah makes its lily pads and its
 # leaves itself.
 COMPANIONS = {"zorah": ["lilies", "leaves"]}
 # Wikimedia asks automated clients to name themselves.
 PHOTO_AGENT = "asset-fetch/1.0 (photos for building models)"
-# The models whose clusters a fetch builds (aircli clusters), when an aircli is built: else the first
-# load does, for minutes.
-CLUSTERED_MODELS = {"zorah": "zorah_main_public.v2.gltf"}
+# The models whose clusters a fetch builds (aircli clusters, with these options: those the scene loads them with), when
+# an aircli is built: else the first load does, for minutes.
+CLUSTERED_MODELS = {
+    "zorah": ("zorah_main_public.v2.gltf", []),
+    "landscape": ("gltf/landscape_extended.gltf", ["--leaf-cards"]),
+}
 
 
 def sha256_of(path: Path) -> str:
@@ -688,12 +696,12 @@ def find_aircli() -> Path | None:
     return None
 
 
-def build_clusters(name: str, gltf: Path) -> bool:
+def build_clusters(name: str, gltf: Path, options: list[str]) -> bool:
     aircli = find_aircli()
     if not aircli:
         return record(f"clusters {name}", True, "no optimised aircli built: the first load builds them")
     log(f"building the clusters of {gltf.name} with {aircli.relative_to(ROOT)} (minutes)")
-    return run_step(f"clusters {name}", [str(aircli), "clusters", str(gltf)], tail=20)
+    return run_step(f"clusters {name}", [str(aircli), "clusters", str(gltf), *options], tail=20)
 
 
 def scene_stamp(name: str) -> str:
@@ -728,8 +736,10 @@ def fetch_scene(name: str, root: Path) -> bool:
         record(f"fetch {name}", True, str(target.relative_to(ROOT)) if target.is_relative_to(ROOT) else str(target))
     else:
         return False
-    if name in CLUSTERED_MODELS and not (target / (CLUSTERED_MODELS[name] + ".clusters")).exists():
-        build_clusters(name, target / CLUSTERED_MODELS[name])
+    if name in CLUSTERED_MODELS:
+        model, options = CLUSTERED_MODELS[name]
+        if not (target / (model + ".clusters")).exists():
+            build_clusters(name, target / model, options)
     return True
 
 

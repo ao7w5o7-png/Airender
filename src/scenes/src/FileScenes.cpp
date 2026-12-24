@@ -9,6 +9,8 @@
 #include "air/renderer/ClusterGeometry.h"
 #include "air/renderer/detail/SceneBuilders.h"
 
+#include "LandscapeScene.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -723,10 +725,9 @@ struct FileScene
 };
 
 const FileScene kFileScenes[] = {
-    {"picapica", MakePicaPica, {}},
-    {"sponza", MakeSponza, {}},
-    {"zorah", MakeZorah, {}},
-    {"zorah_courtyard", MakeZorahCourtyard, "zorah"},
+    {"picapica", MakePicaPica, {}},   {"sponza", MakeSponza, {}},
+    {"zorah", MakeZorah, {}},         {"zorah_courtyard", MakeZorahCourtyard, "zorah"},
+    {"landscape", MakeLandscape, {}},
 };
 
 } // namespace

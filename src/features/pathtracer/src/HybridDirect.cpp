@@ -74,8 +74,8 @@ HybridDirect::~HybridDirect()
 {
     ReleaseHistory();
     for (renderer::LazyComputePipeline* pipeline :
-         {&mSurfacePipeline, &mSurfaceLayeredPipeline, &mSurfaceVolumePipeline, &mRayPipeline, &mTemporalPipeline,
-          &mFilterPipeline, &mAirRayPipeline, &mAirTemporalPipeline, &mComposePipeline})
+         {&mGrassSkyPipeline, &mSurfacePipeline, &mSurfaceLayeredPipeline, &mSurfaceVolumePipeline, &mRayPipeline,
+          &mTemporalPipeline, &mFilterPipeline, &mAirRayPipeline, &mAirTemporalPipeline, &mComposePipeline})
     {
         pipeline->Destroy(mDevice);
     }
@@ -83,6 +83,7 @@ HybridDirect::~HybridDirect()
 
 void HybridDirect::Initialize(const std::filesystem::path& shaderDir)
 {
+    mGrassSkyPipeline.Load(mDevice, shaderDir, "HybridGrassSky.cs", "Grass.Sky", sizeof(gpu::HybridSurfaceConstants));
     mSurfacePipeline.Load(mDevice, shaderDir, "HybridSurfaces.cs", "PathTracer.HybridSurfaces",
                           sizeof(gpu::HybridSurfaceConstants));
     mSurfaceLayeredPipeline.Load(mDevice, shaderDir, "HybridSurfacesLayered.cs", "PathTracer.HybridSurfacesLayered",
@@ -105,7 +106,7 @@ void HybridDirect::Initialize(const std::filesystem::path& shaderDir)
 
 bool HybridDirect::IsAvailable() const
 {
-    return mSurfacePipeline.IsAvailable() && mSurfaceLayeredPipeline.IsAvailable() &&
+    return mGrassSkyPipeline.IsAvailable() && mSurfacePipeline.IsAvailable() && mSurfaceLayeredPipeline.IsAvailable() &&
            mSurfaceVolumePipeline.IsAvailable() && mRayPipeline.IsAvailable() && mTemporalPipeline.IsAvailable() &&
            mFilterPipeline.IsAvailable() && mAirRayPipeline.IsAvailable() && mAirTemporalPipeline.IsAvailable() &&
            mComposePipeline.IsAvailable();
@@ -252,7 +253,9 @@ void HybridDirect::AddPasses(rdg::RenderGraph& graph, const gpu::TraceConstants&
     s.bsdfLut = scene.bsdfLut;
     s.skyTable = scene.skyTable;
     const bool airLater = frame.ownFrame && frame.air;
-    s.flags = (frame.ownFrame ? gpu::kHybridOwnFrame : 0u) |
+    // Under its raster light the grass takes its indirect light from the world radiance cache (GrassIndirect.h).
+    const bool grassCache = frame.ownFrame && frame.grassCache && grass.light.IsValid();
+    s.flags = (frame.ownFrame ? gpu::kHybridOwnFrame : 0u) | (grassCache ? gpu::kHybridGrassCache : 0u) |
               (frame.ownFrame && frame.lightSample ? gpu::kHybridLightSample : 0u) |
               (frame.ownFrame && frame.march ? gpu::kHybridMarch : 0u) | (airLater ? gpu::kHybridAirLater : 0u);
     s.frame = air::gpu::kInvalidIndex;
@@ -266,6 +269,38 @@ void HybridDirect::AddPasses(rdg::RenderGraph& graph, const gpu::TraceConstants&
     s.diffuseSignal = air::gpu::kInvalidIndex;
     s.specularSignal = air::gpu::kInvalidIndex;
     s.waterCamera = air::gpu::kInvalidIndex;
+    s.grassRecords = air::gpu::kInvalidIndex;
+    s.grassLight = air::gpu::kInvalidIndex;
+    s.grassSky = air::gpu::kInvalidIndex;
+    mGrassSky = {};
+    if (grassCache)
+    {
+        mGrassSky = graph.CreateBuffer({.size = sizeof(gpu::GrassSkyLight),
+                                        .stride = sizeof(gpu::GrassSkyLight),
+                                        .usage = rhi::BufferUsage::UnorderedAccess | rhi::BufferUsage::ShaderResource,
+                                        .debugName = "Grass.Sky"});
+        const rdg::BufferRef grassSky = mGrassSky;
+        const rhi::PipelineHandle skyPipeline = mGrassSkyPipeline.Get(mDevice);
+        AIR_CHECK(skyPipeline.IsValid(), "Grass.Sky did not compile");
+        graph.AddPass(
+            "Grass.Sky", kPassFlags,
+            [&](rdg::PassBuilder& b)
+            {
+                if (clouds)
+                {
+                    clouds->DeclareReads(b);
+                }
+                b.Write(grassSky, Access::UAVCompute);
+            },
+            [=](rdg::PassContext& ctx)
+            {
+                gpu::HybridSurfaceConstants c = s;
+                c.grassSky = ctx.UAV(grassSky);
+                ctx.cmd.SetPipeline(skyPipeline);
+                ctx.cmd.PushConstants(&c, sizeof(c));
+                ctx.cmd.Dispatch(1, 1, 1);
+            });
+    }
     const OwnTargets targets = frame.ownFrame ? own : OwnTargets{};
     AIR_CHECK(!frame.ownFrame || targets.frame.IsValid(),
               "PathTracer.HybridSurfaces: a frame of its own needs the frame's samples");
@@ -305,6 +340,14 @@ void HybridDirect::AddPasses(rdg::RenderGraph& graph, const gpu::TraceConstants&
         [=](rdg::PassContext& ctx) mutable
         {
             s.rasterVisibility = ctx.SRV(visibility);
+            if (grass.records.IsValid())
+            {
+                s.grassRecords = ctx.SRV(grass.records);
+            }
+            if (grass.light.IsValid())
+            {
+                s.grassLight = ctx.SRV(grass.light);
+            }
             if (frame.waterCamera.IsValid())
             {
                 s.waterCamera = ctx.SRV(frame.waterCamera);
@@ -372,8 +415,9 @@ void HybridDirect::AddPasses(rdg::RenderGraph& graph, const gpu::TraceConstants&
     r.rate = frame.rate == 2 ? 2u : 1u;
     r.depth = air::gpu::kInvalidIndex;
     r.rasterVisibility = air::gpu::kInvalidIndex;
+    r.grassLight = air::gpu::kInvalidIndex;
     // Under grass the blades' contact shadows march through the frame's depth and visibility buffer.
-    const bool contact = frame.grassShadows && grass.groundMap.IsValid();
+    const bool contact = frame.grassShadows && grass.records.IsValid();
     graph.AddPass(
         "PathTracer.HybridSunRays", kPassFlags,
         [&](rdg::PassBuilder& b)
@@ -383,6 +427,10 @@ void HybridDirect::AddPasses(rdg::RenderGraph& graph, const gpu::TraceConstants&
             {
                 b.Read(depth, Access::SRVCompute);
                 b.Read(visibility, Access::SRVCompute);
+            }
+            if (grass.light.IsValid())
+            {
+                b.Read(grass.light, Access::SRVCompute);
             }
             b.Write(rays, Access::UAVCompute);
         },
@@ -394,6 +442,10 @@ void HybridDirect::AddPasses(rdg::RenderGraph& graph, const gpu::TraceConstants&
             {
                 r.depth = ctx.SRV(depth);
                 r.rasterVisibility = ctx.SRV(visibility);
+            }
+            if (grass.light.IsValid())
+            {
+                r.grassLight = ctx.SRV(grass.light);
             }
             ctx.cmd.SetPipeline(rayPipeline);
             ctx.cmd.PushConstants(&r, sizeof(r));

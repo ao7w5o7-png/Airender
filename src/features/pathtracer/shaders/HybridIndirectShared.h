@@ -32,14 +32,53 @@ AIR_CONST float kCacheFixedPoint = 64.0f;
 AIR_CONST float kCacheMaxSample = 16383.0f;
 AIR_CONST uint kCacheMaxCount = 4095u;
 // A slot's sums: parts of 4 uints, the light's rgb and its sample count.
-AIR_CONST uint kCacheDirect = 0u;  // the trained hits' next event estimation (count: the trained hits)
-AIR_CONST uint kCacheBeyond = 1u;  // the continuations' light beyond (count: the continuations)
-AIR_CONST uint kCacheEmitted = 2u; // the emitters and the sun the continuations reached (their count is kCacheBeyond's)
-AIR_CONST uint kCacheOwn = 3u;     // the cell's own rays' light beyond (IndirectCacheTrace.hlsl; count: its rays)
+AIR_CONST uint kCacheDirect = 0u; // the trained hits' next event estimation (count: the trained hits)
+AIR_CONST uint kCacheBeyond = 1u; // the continuations' light beyond (count: the continuations)
+AIR_CONST uint kCacheEmitted =
+    2u;                        // the emitters and the sun the continuations reached (their count is kCacheBeyond's);
+                               // with kIndirectOneBounce those in the light of kCacheBeyond and kCacheOwn
+AIR_CONST uint kCacheOwn = 3u; // the cell's own rays' light beyond (IndirectCacheTrace.hlsl; count: its rays)
 // Not a sum: a point of the cell (xyz, relative to the render origin) and its geometric normal (w, IndirectPackUnit)
 // as the first hit that trained it this frame found them, for its own rays (zero: none, as the water's hits leave it).
 AIR_CONST uint kCachePoint = 4u;
 AIR_CONST uint kCacheSumBytes = 80u;
+// In kCacheDirect's count: a pass asked for the cell's light without training it (CacheAsk), whose own rays go on while
+// it is asked for (CacheOwnRays).
+AIR_CONST uint kCacheAsked = 0x10000u;
+
+// Whether what asks for a cell (CacheAsk) leaves its point and puts it on the list, from the kCacheDirect count
+// `before` it: the first to ask always leaves the point (a hit of a pass before may have trained the cell and left
+// none), a cell that a hit trained is on the list.
+AIR_INLINE bool CacheAskLeavesPoint(uint before)
+{
+    return (before & kCacheAsked) == 0u;
+}
+
+AIR_INLINE bool CacheAskLists(uint before)
+{
+    return before == 0u;
+}
+
+// The trained hits of a kCacheDirect count.
+AIR_INLINE uint CacheTrainedHits(uint count)
+{
+    return count & (kCacheAsked - 1u);
+}
+
+// The own rays a listed cell traces this frame, from its kCacheDirect `count` and the samples of the light beyond it
+// holds: IndirectFrame::ownRays while it holds fewer than ownSamples. One that is asked for shows its light in the same
+// frame: enough of them for that where it knows nothing (new, or the cache began again), then a few every frame.
+AIR_INLINE uint CacheOwnRays(uint count, float samples, float ownSamples, uint ownRays)
+{
+    bool young = samples < ownSamples;
+    uint rays = young ? ownRays : 0u;
+    if ((count & kCacheAsked) == 0u)
+    {
+        return rays;
+    }
+    uint asked = samples < 8.0f ? 16u : (young ? 4u : 2u);
+    return rays > asked ? rays : asked;
+}
 // Threads per group of the cache's update pass (its dispatch counts groups as the list grows).
 AIR_CONST uint kCacheUpdateGroup = 64u;
 // View depths from here on are the sky (the kernel writes 65504 where the camera ray met nothing).
@@ -82,6 +121,9 @@ AIR_CONST uint kIndirectOneBounce = 65536u;
 // The cache was emptied or the view's history dropped (a start, a change of the scene or the settings): in this frame a
 // hit in a cell that knows nothing continues in spite of kIndirectOneBounce.
 AIR_CONST uint kIndirectFresh = 131072u;
+// No GI ray goes through a leaf: the reuse's samples lie on the lit side, and a frame without it (the camera moves) has
+// to look as one with it.
+AIR_CONST uint kIndirectNoLeaves = 262144u;
 // IndirectFrame::reuseVisibility: how PathTracer.Indirect.Reuse tests whether a surface sees a sample's x2 for the MIS
 // weights and the samples it moves (IndirectReuse.hlsl). Screen: a march over the frame's depth everywhere, no ray;
 // partner: the spatial partner's sample by a ray, the temporal tests (between a surface's points a frame apart) on the
@@ -112,13 +154,22 @@ AIR_CONST uint kSourceCache = 5u; // rough: the cache at the pixel
 // the light other surfaces reflect), a slow running mean (IndirectFrame::sampleCap, minBlend): the hits that show it
 // add their own direct light. `total` is all of it, a fast one (kCacheFastCap, kCacheFastBlend): the bounces through
 // the cache read it, so that light passed over many bounces arrives within a few blends of the fast mean, where the
-// slow one took hundreds of frames for a white furnace in a closed box (each bounce waits for a blend).
+// slow one took hundreds of frames for a white furnace in a closed box (each bounce waits for a blend). With
+// kIndirectOneBounce `beyond` has also what comes straight from the emitters and the sun, by the weight that the hits'
+// light sampling leaves it; `emitted` is that part of it.
 struct CacheCell
 {
     float4 total;
     float4 beyond;
+    float3 emitted;
     uint key;
 };
+
+// A cell's light beyond for what counts the emitters' light whole by itself (the raster grass): without theirs.
+AIR_INLINE float3 CacheBeyondEmitters(CacheCell cell)
+{
+    return max(float3(cell.beyond.x, cell.beyond.y, cell.beyond.z) - cell.emitted, float3(0.0f, 0.0f, 0.0f));
+}
 AIR_CONST float kCacheFastCap = 64.0f;
 AIR_CONST float kCacheFastBlend = 0.25f;
 
@@ -246,6 +297,9 @@ AIR_CONST uint kContinueStride = 64u;
 AIR_CONST uint kContinueHeader = 16u;
 AIR_CONST uint kContinueGroup = 64u;
 AIR_CONST uint kContinueBeyond = 1u; // the hit's cell does not know its light: the light beyond comes from here
+// The factors' share that is light through a thin leaf from behind, in bits 8-15: the light beyond is taken to be the
+// same there, an emitter the continuation reaches is not.
+AIR_CONST uint kContinueLeafShift = 8u;
 
 // Sample reuse (HybridIndirectSettings::reuse, docs/architecture.md §8.35; ReSTIR GI, Ouyang et al. 2021, §8.8): a GI
 // sample is the point x2 its ray found, x2's normal and the light x2 sends back towards the pixel's surface (its own
@@ -341,11 +395,12 @@ struct IndirectUpsampleConstants
     uint motionVectors;
     float3 originShift; // the previous render origin less this one
     float historyScale; // this frame's exposure over the previous frame's
+    uint primaryHits;   // StructuredBuffer<PrimaryHit>: the pixels the traced light is not for (kPrimaryHitCacheLit)
 };
 
 #ifdef __cplusplus
 static_assert(double(kCacheMaxSample) * kCacheFixedPoint * kCacheMaxCount < 4294967296.0, "the sums would overflow");
-static_assert(sizeof(CacheCell) == 36);
+static_assert(sizeof(CacheCell) == 48);
 static_assert(sizeof(IndirectConstants) == 128);
 static_assert(sizeof(IndirectFrame) == 144 && offsetof(IndirectFrame, originShift) == 112,
               "a float3 on a 16-byte boundary, as any HLSL packing places it");
@@ -355,7 +410,7 @@ static_assert(sizeof(IndirectReuseConstants) == 104 &&
                   offsetof(IndirectReuseConstants, cacheArgs) == offsetof(IndirectConstants, cacheArgs),
               "the shared code reads IndirectConstants' first fields");
 static_assert(sizeof(IndirectReuseConstants) <= 128, "push constants are limited to 128 bytes");
-static_assert(sizeof(IndirectUpsampleConstants) == 80 && offsetof(IndirectUpsampleConstants, originShift) == 64,
+static_assert(sizeof(IndirectUpsampleConstants) == 84 && offsetof(IndirectUpsampleConstants, originShift) == 64,
               "HLSL's packing: a float3 does not straddle 16 bytes");
 static_assert(sizeof(IndirectContinuation) == kContinueStride, "the queue's entries");
 static_assert(sizeof(IndirectUpsampleConstants) <= 128, "push constants are limited to 128 bytes");

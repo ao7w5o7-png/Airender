@@ -77,10 +77,12 @@
 //                    reads one as a volume would and reports its voxels
 //   aircli plant FILE.xml [--lods]   a plant model of the forest pack (JSON): skeleton, branches, twigs; --lods
 //                    its levels of detail and how the wind moves its bones (docs/architecture.md §8.42)
-//   aircli clusters FILE.gltf [--cache FILE] [--budget MTRIANGLES] [--meshes] [--only M,..] [--levels M,..]
-//                    clusters a glTF's meshes at many levels of detail (or loads its cache) and reports the
-//                    result (JSON); --only clusters just those meshes, in memory; --levels reports those
-//                    meshes per level: triangles, errors, how far the normals lean from the faces
+//   aircli clusters FILE.gltf [--cache FILE] [--budget MTRIANGLES] [--leaf-cards] [--meshes] [--only M,..]
+//                    [--levels M,..]   clusters a glTF's meshes at many levels of detail (or loads its cache) and
+//                    reports the result (JSON); --leaf-cards gives every cut out part of small pieces the levels of
+//                    leaf cards (a scene that asks for them finds only a cache made so); --only clusters just those
+//                    meshes, in memory; --levels reports those meshes per level: triangles, errors, how far the
+//                    normals lean from the faces
 //   aircli compare REF TEST [--diff out.ppm] [--max-rmse X] [--threshold T] [--max-differing F]
 //   aircli flicker IMAGE.ppm [--threshold LEVELS] [--min-spot PIXELS] [--ignore-bottom ROWS] [--map out.ppm]
 //                    [--top N]   the spots that flicker in the frames of `render --output IMAGE.ppm
@@ -120,6 +122,7 @@
 #include "air/renderer/Scene.h"
 #include "air/renderer/SceneFiles.h"
 #include "air/renderer/ShaderLoader.h"
+#include "air/renderer/Terrain.h"
 #include "air/renderer/Transfer.h"
 #include "air/renderer/Vdb.h"
 #include "air/renderer/World.h"
@@ -204,6 +207,7 @@ int Usage()
         "                [--leaves X,Y,Z,RADIUS,COUNT[,SEED]]...   (dry leaves dropped onto the scene) [--walker]\n"
         "                [--balls N] [--throw X,Y,Z,VX,VY,VZ[,RADIUS[,FRAME]]]... [--sim-step SECONDS]\n"
         "                [--walker-path X0,Y0,Z0,X1,Y1,Z1[,SPEED[,FRAME]]]   (the walker's eyes; m/s, 1.4)\n"
+        "                [--figure-path X,Z[,SPEED[,FRAME]]]   (the first figure walks there over the ground; m/s, 1)\n"
         "                [--leaf-dump FILE.csv]   (every leaf's state after the last frame)\n"
         "                [--sea LEVEL[,FETCH_KM[,CHOPPINESS[,DEPTH]]]|off] [--swell HEIGHT,PERIOD[,HEADING[,SPREAD]]]\n"
         "                                 (a sea at LEVEL metres, its waves from --wind; render only)\n"
@@ -244,8 +248,8 @@ int Usage()
         "  aircli features | scenes\n"
         "  aircli vdb FILE.vdb [--read GRID] [--max-resolution N]\n"
         "  aircli plant FILE.xml [--lods]\n"
-        "  aircli clusters FILE.gltf [--cache FILE] [--budget MTRIANGLES] [--meshes] [--only M,..] [--levels M,..]\n"
-        "                  (cluster LOD, JSON)\n"
+        "  aircli clusters FILE.gltf [--cache FILE] [--budget MTRIANGLES] [--leaf-cards] [--meshes] [--only M,..]\n"
+        "                  [--levels M,..]   (cluster LOD, JSON)\n"
         "  aircli compare REF TEST [--diff out.ppm] [--max-rmse X] [--threshold T] [--max-differing F]\n"
         "  aircli flicker IMAGE.ppm [--threshold LEVELS] [--min-spot PIXELS] [--ignore-bottom ROWS] [--map out.ppm]\n"
         "                 [--top N]   (the spots that flicker in the frames of render --output-frames N, JSON)\n"
@@ -544,6 +548,8 @@ template <typename T> bool ParseNonNegative(std::string_view value, T& out)
 //   camera; --balls N adds balls to throw (render --throw); render --walker-path X0,Y0,Z0,X1,Y1,Z1[,SPEED[,FRAME]]
 //   walks them from under the first point to under the second at SPEED m/s of simulated time (1.4), from frame
 //   FRAME on (0), whatever the camera does: a still camera watches the feet.
+//   --figure-path X,Z[,SPEED[,FRAME]] takes the first animated figure (--model FILE,X,Y,Z,HEIGHT,YAW) from where it
+//   stands to (X, Z) in the same way, on a terrain over its ground: its legs part the grass (--anim-step moves them).
 // A sea (OceanSettings.h, docs/architecture.md §8.36; the GPU makes it, render only): --sea LEVEL[,FETCH_KM[,CHOPPINESS
 // [,DEPTH]]] gives the scene a sea at LEVEL metres (or sets the scene's), its waves raised by the scene's wind (--wind)
 // over FETCH_KM kilometres of open water (100), CHOPPINESS (1) sharpening their crests, DEPTH metres deep (0: deep
@@ -1966,6 +1972,10 @@ int CommandClusters(Args& args)
         {
             options.buildTriangleBudget = u64(std::stod(std::string(args.Next())) * 1e6);
         }
+        else if (arg == "--leaf-cards")
+        {
+            options.leafCards = true;
+        }
         else if (arg == "--meshes")
         {
             perMesh = true;
@@ -2657,6 +2667,15 @@ int CommandRender(Args& args)
         u32 start = 0;
     };
     std::optional<WalkerPath> walkerPath;
+    // --figure-path: the first figure from where it stands to (x, z) at `speed` m/s, over a terrain on its ground.
+    struct FigurePath
+    {
+        float x = 0.0f;
+        float z = 0.0f;
+        float speed = 1.0f;
+        u32 start = 0;
+    };
+    std::optional<FigurePath> figurePath;
     std::filesystem::path leafDump; // --leaf-dump: every leaf's state after the last frame, as CSV
     SceneOptions sceneOptions;
     bool dumpCommands = false;
@@ -2835,6 +2854,19 @@ int CommandRender(Args& args)
             w.start = spec.size() >= 8 ? u32(std::stoul(spec[7])) : 0u;
             walkerPath = w;
             sceneOptions.walker = true;
+        }
+        else if (arg == "--figure-path")
+        {
+            const std::vector<std::string> spec = Split(args.Next(), ',');
+            if (spec.size() < 2)
+            {
+                AIR_LOG(Error, "aircli", "--figure-path expects X,Z[,SPEED[,FRAME]]");
+                return kExitUsage;
+            }
+            figurePath = {.x = std::stof(spec[0]),
+                          .z = std::stof(spec[1]),
+                          .speed = spec.size() >= 3 ? std::stof(spec[2]) : 1.0f,
+                          .start = spec.size() >= 4 ? u32(std::stoul(spec[3])) : 0u};
         }
         else if (arg == "--camera-motion")
         {
@@ -3086,6 +3118,13 @@ int CommandRender(Args& args)
             AIR_LOG(Error, "aircli", "--anim-step requires a scene that supports real-time skinning");
             return kExitUsage;
         }
+        if (figurePath && scene.Desc().figures.empty())
+        {
+            AIR_LOG(Error, "aircli", "--figure-path requires a scene with animated figures");
+            return kExitUsage;
+        }
+        const renderer::Instance figureStart =
+            figurePath ? scene.Desc().instances[scene.Desc().figures[0].FirstInstance()] : renderer::Instance{};
         renderer::Camera camera = scene.Desc().camera;
         scene.SetOriginReach(originReach);
         u32 originMoves = 0;
@@ -3266,6 +3305,26 @@ int CommandRender(Args& args)
                                          walkerPath->speed);
                 scene.SetWalker(true,
                                 local(length > 0.0f ? walkerPath->from + way * (walked / length) : walkerPath->from));
+            }
+            if (figurePath)
+            {
+                renderer::Instance figure = figureStart;
+                const float x = figure.transform[0][3];
+                const float z = figure.transform[2][3];
+                const float length = std::hypot(figurePath->x - x, figurePath->z - z);
+                const float walked =
+                    std::min(length, float(frame > figurePath->start ? frame - figurePath->start : 0u) * simStep *
+                                         figurePath->speed);
+                if (length > 0.0f)
+                {
+                    figure.transform[0][3] += (figurePath->x - x) * walked / length;
+                    figure.transform[2][3] += (figurePath->z - z) * walked / length;
+                }
+                if (const std::shared_ptr<const renderer::Terrain>& terrain = scene.Desc().terrain)
+                {
+                    figure.transform[1][3] = terrain->HeightAt(figure.transform[0][3], figure.transform[2][3]);
+                }
+                scene.SetMoverTransform(scene.Desc().figures[0].FirstInstance(), figure.transform);
             }
             // The render origin follows the camera (docs/architecture.md §8.29): it may move it back by its step.
             const bool originMoved = scene.FollowCamera(camera);

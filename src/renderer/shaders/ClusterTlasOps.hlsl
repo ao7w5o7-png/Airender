@@ -104,7 +104,9 @@ void Main(uint3 id : SV_DispatchThreadID)
         StructuredBuffer<float4> bounds = ResourceDescriptorHeap[g.bounds];
         float4 lo = inactive ? float4(0.0f, -1e7f, 0.0f, 0.0f) : bounds[i * 2u];
         float4 hi = inactive ? lo : bounds[i * 2u + 1u];
-        uint mask = (instance.flags & kClusterInstanceFoliage) != 0u ? kInstanceMaskFoliage : kInstanceMaskStatic;
+        uint mask = (instance.flags & kClusterInstanceFoliage) != 0u ? kInstanceMaskFoliage
+                    : (instance.flags & kClusterInstanceSways) != 0u ? kInstanceMaskSways
+                                                                       : kInstanceMaskStatic;
         uint opaque = (instance.flags & kClusterInstanceCutout) != 0u ? 0u : kForceOpaque; // cutouts: the CLAS say
         uint4 words = uint4(instance.tlasIndex & 0xFFFFFFu, mask, 0u, kCullDisable | opaque | kExplicitBounds);
         WriteInstance(asuint(instance.objectToWorld0), asuint(instance.objectToWorld1), asuint(instance.objectToWorld2),

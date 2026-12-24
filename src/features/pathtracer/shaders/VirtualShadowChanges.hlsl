@@ -10,6 +10,10 @@
 // instances given a slot or giving it back, dropped or shown again, an HLOD taking their place or leaving it:
 // slots::kClusterCasterChanges): the rendered pages under it dirty in every level, since what vanished leaves no new
 // cluster behind to find.
+// kVsmChangesMoving, a thread per chunk of the mesh instances: those of an instance that moves (kVsmChunkMoving) make
+// the pages dirty under where the pages show them and where they are, if that is not the same place, turn and pose. The
+// places are kept here (VirtualShadowPlace), not taken from the instance's transform of the frame before: a ball thrown
+// again starts without motion, and no pass runs in the frames between.
 
 #include "VirtualShadowCommon.hlsli"
 
@@ -39,6 +43,52 @@ void TerrainChanges(uint index)
     VsmInvalidate(d, VsmLightPosition(d, centre), radius + change, change);
 }
 
+void MovingChanges(uint index)
+{
+    if (index >= g.chunkCount)
+    {
+        return;
+    }
+    StructuredBuffer<VirtualShadowChunk> chunks = ResourceDescriptorHeap[g.chunks];
+    VirtualShadowChunk chunk = chunks[index];
+    // (A skinned instance's chunks all have its sphere: the first stands for them.)
+    if ((chunk.instance & kVsmChunkMoving) == 0u ||
+        ((chunk.instance & kVsmChunkSkinned) != 0u && (chunk.triangles >> 7u) != 0u))
+    {
+        return;
+    }
+    StructuredBuffer<InstanceData> instances = ResourceDescriptorHeap[g.instances];
+    RWStructuredBuffer<VirtualShadowPlace> places = ResourceDescriptorHeap[g.casting];
+    float3 extent;
+    VirtualShadowPlace now = VsmPlaceOf(chunk, instances[chunk.instance & kVsmChunkInstance], extent);
+    if (g.mode == kVsmChangesPlace)
+    {
+        places[index] = now;
+        return;
+    }
+    VirtualShadowPlace shown = places[index];
+    shown.centre += g.shift;
+    bool stands = VsmStands(shown, now);
+    if (stands)
+    {
+        now = shown;
+    }
+    places[index] = now;
+    if (stands)
+    {
+        return;
+    }
+    VirtualShadowData d = LoadShadowData();
+    if (shown.radius > 0.0f)
+    {
+        VsmInvalidate(d, VsmLightPosition(d, shown.centre), shown.radius, 3.4e38f);
+    }
+    if (now.radius > 0.0f)
+    {
+        VsmInvalidate(d, VsmLightPosition(d, now.centre), now.radius, 3.4e38f);
+    }
+}
+
 [numthreads(64, 1, 1)]
 void Main(uint3 groupId : SV_GroupID, uint thread : SV_GroupIndex)
 {
@@ -53,6 +103,11 @@ void Main(uint3 groupId : SV_GroupID, uint thread : SV_GroupIndex)
             VirtualShadowData d = LoadShadowData();
             VsmInvalidate(d, VsmLightPosition(d, 0.5f * (lo + hi)), 0.5f * length(hi - lo), 3.4e38f);
         }
+        return;
+    }
+    if (g.mode == kVsmChangesMoving || g.mode == kVsmChangesPlace)
+    {
+        MovingChanges(index);
         return;
     }
     uint clusterThreads = g.list != kInvalidIndex ? g.listCapacity : 0u;

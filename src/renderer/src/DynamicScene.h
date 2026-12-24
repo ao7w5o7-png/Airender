@@ -47,7 +47,7 @@ public:
     // have moved.
     DynamicScene(rhi::Device& device, const SceneDesc& desc, std::span<const u8> regularDescs,
                  std::span<const gpu::InstanceData> initial, rhi::BufferHandle instances, rhi::AccelStructHandle tlas,
-                 ClusterScene* clusters, u64* motionVersion, u32 tlasRefits);
+                 ClusterScene* clusters, u64* motionVersion, u64* castersVersion, u32 tlasRefits);
     ~DynamicScene() override;
     DynamicScene(const DynamicScene&) = delete;
     DynamicScene& operator=(const DynamicScene&) = delete;
@@ -97,6 +97,7 @@ private:
     TerrainScene* mTerrain = nullptr;
     OceanScene* mOcean = nullptr;
     u64* mMotionVersion = nullptr;
+    u64* mCastersVersion = nullptr;
     rhi::BufferHandle mInstances; // the scene's
     rhi::AccelStructHandle mTlas; // the scene's
     u32 mRegularCount = 0;
@@ -162,6 +163,7 @@ private:
     u32 mCoarseFrames = 0;   // frames since a clustered scene's coarsest groups came in
     u32 mSettledFrames = 0;  // of them, the last ones in a row with nothing streaming
     bool mMovedLast = false; // the last frame stepped: this one settles the motion vectors even when paused
+    u64 mBallsMoveUntil = 0; // the frames up to this one may move balls (castersVersion)
     u64 mMovingUntil = 0;    // the frames up to this one move instances: they build the TLAS and bump motionVersion
     DynamicsStats mStats;
     // Where the bodies may press a terrain this frame (TerrainScene::Handover), and the walker's last eyes.

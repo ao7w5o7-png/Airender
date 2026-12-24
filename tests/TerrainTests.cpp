@@ -1007,16 +1007,16 @@ TEST(Terrain_RasterDrawsTheCutOnNull)
         }
         const renderer::FrameResult result = h.Frame();
         EXPECT(result.validationErrors.empty());
-        EXPECT(TerrainHasPass(result.graphText, "PathTracer.Visibility"));
-        EXPECT(TerrainHasPass(result.graphText, "PathTracer.RasterCull"));
-        EXPECT(TerrainHasPass(result.graphText, "PathTracer.VisibilityLate"));
+        EXPECT(TerrainHasPass(result.graphText, "Raster.Visibility"));
+        EXPECT(TerrainHasPass(result.graphText, "Raster.Cull"));
+        EXPECT(TerrainHasPass(result.graphText, "Raster.VisibilityLate"));
         // The terrain's clusters split in halves (81 vertices): two thread groups each.
-        EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'PathTracer.VisibilityHalves'"));
-        EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'PathTracer.VisibilityClusters'"));
+        EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'Raster.VisibilityHalves'"));
+        EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'Raster.VisibilityClusters'"));
         if (frame == 0 || frame == 3)
         {
-            EXPECT(TerrainHasPass(result.graphText, "PathTracer.SunShadows"));
-            EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'PathTracer.SunShadowsClusters'"));
+            EXPECT(TerrainHasPass(result.graphText, "ShadowCascades.Render"));
+            EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'ShadowCascades.Clusters'"));
         }
     }
 }
@@ -1486,8 +1486,8 @@ TEST(Terrain_RenderOriginMovesOnlyItsInstanceOnNull)
 }
 
 // The virtual shadow maps (docs/architecture.md §8.32) draw the terrain's cut into their pages, culled per page like
-// the clusters (PathTracer.VirtualShadowCull, VirtualShadowRender, the clusters' mesh shader); the slots new to its cut
-// make the pages under them dirty (PathTracer.VirtualShadowChanges); a still camera's frames come to add no passes, and
+// the clusters (VirtualShadow.Cull, VirtualShadowRender, the clusters' mesh shader); the slots new to its cut
+// make the pages under them dirty (VirtualShadow.Changes); a still camera's frames come to add no passes, and
 // a move of the render origin keeps the pages (shifted: nothing starts again, nothing is dirty).
 TEST(Terrain_VirtualShadowsDrawTheTerrainOnNull)
 {
@@ -1507,34 +1507,33 @@ TEST(Terrain_VirtualShadowsDrawTheTerrainOnNull)
     };
     const std::string name = h.scene->Desc().name;
     frame();
-    EXPECT(!TerrainHasPass(r.graphText, "PathTracer.SunShadows"));
-    EXPECT(TerrainHasPass(r.graphText, "PathTracer.VirtualShadowCull"));
-    const std::string render = PassBlock(r.graphText, "PathTracer.VirtualShadowRender");
+    EXPECT(!TerrainHasPass(r.graphText, "ShadowCascades.Render"));
+    EXPECT(TerrainHasPass(r.graphText, "VirtualShadow.Cull"));
+    const std::string render = PassBlock(r.graphText, "VirtualShadow.Render");
     EXPECT(render.find(name + ".Terrain.DrawList as") != std::string::npos);
     EXPECT(render.find(name + ".Terrain.Vertices as") != std::string::npos);
-    EXPECT(ContainsLine(r.commands, "SetPipeline pipeline 'PathTracer.VirtualShadowDraw'"));
+    EXPECT(ContainsLine(r.commands, "SetPipeline pipeline 'VirtualShadow.Draw'"));
     const auto settleIdle = [&]
     {
-        for (int f = 0; f < 48 && TerrainHasPass(r.graphText, "PathTracer.VirtualShadowMark"); ++f)
+        for (int f = 0; f < 48 && TerrainHasPass(r.graphText, "VirtualShadow.Mark"); ++f)
         {
             frame();
-            EXPECT(!TerrainHasPass(r.graphText, "PathTracer.VirtualShadowReset"));
+            EXPECT(!TerrainHasPass(r.graphText, "VirtualShadow.Reset"));
         }
-        EXPECT(!TerrainHasPass(r.graphText, "PathTracer.VirtualShadowMark"));
+        EXPECT(!TerrainHasPass(r.graphText, "VirtualShadow.Mark"));
     };
     settleIdle();
     // Closer: the terrain's cut changes, and its new slots are compared.
     h.camera.position += h.camera.Forward() * 30.0f;
     frame();
     EXPECT(h.scene->GetTerrainStats().built);
-    EXPECT(PassBlock(r.graphText, "PathTracer.VirtualShadowChanges").find(name + ".Terrain.DrawList as") !=
-           std::string::npos);
+    EXPECT(PassBlock(r.graphText, "VirtualShadow.Changes").find(name + ".Terrain.DrawList as") != std::string::npos);
     settleIdle();
     // To the world's zero: the pages shift, nothing starts again.
     h.scene->SetOriginReach(0.0);
     frame();
-    EXPECT(moved && TerrainHasPass(r.graphText, "PathTracer.VirtualShadowShift"));
-    EXPECT(!TerrainHasPass(r.graphText, "PathTracer.VirtualShadowReset"));
+    EXPECT(moved && TerrainHasPass(r.graphText, "VirtualShadow.Shift"));
+    EXPECT(!TerrainHasPass(r.graphText, "VirtualShadow.Reset"));
     settleIdle();
 }
 

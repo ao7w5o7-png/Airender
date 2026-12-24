@@ -6,6 +6,7 @@
 // filters size the penumbra by it). For some rays it is a farther blocker's, nearly all of them in the umbra, which is
 // not filtered: the nearest hit changed no penumbra measurably and cost up to a fifth more (docs/architecture.md
 // §8.34). Grass blades are in no TLAS: what the camera sees of them stops a short march in screen space (GrassContact).
+// Under the grass's raster light its pixels send no rays: their share comes from shadow maps (GrassLight.hlsl).
 // Writes the share of the rays that reach the sun and the mean distance of the others' hits; -1 where no ray is wanted
 // (the sky, a side the sun does not light).
 
@@ -61,24 +62,30 @@ float Occluder(float3 origin, float3 direction)
     return query.CommittedStatus() == COMMITTED_NOTHING ? -1.0f : query.CommittedRayT();
 }
 
-// A grass blade's texel of the visibility buffer (GrassShared.h): its ids but its triangle's; 0 where no blade.
-uint2 GrassBladeIds(uint2 v)
+// Whose blade or leaf a texel of the visibility buffer shows (GrassShared.h): a blade by its ids but its triangle's, a
+// plant by its ids but its quad's and triangle's; 0 where none.
+uint2 GrassOwnerIds(uint2 v)
 {
-    bool blade = (v.x & kGrassHitBit) != 0u && v.x != 0xFFFFFFFFu;
-    return blade ? uint2(v.x, v.y & 0x00FFFFFFu) : uint2(0u, 0u);
+    if ((v.x & kGrassHitBit) == 0u || v.x == 0xFFFFFFFFu)
+    {
+        return uint2(0u, 0u);
+    }
+    return (v.x & kGrassPlantBit) != 0u ? uint2(v.x & ~0x1FFFFu, v.y) : uint2(v.x, v.y & 0x01FFFFFFu);
 }
 
-// The grass's contact shadow (GrassShared.h, docs/architecture.md §8.34): the blades are in neither the TLAS nor the
+// The grass's contact shadow (GrassShared.h, docs/architecture.md §8.34): the plants are in neither the TLAS nor the
 // sun's shadow maps (§8.31). A march from where the rays start towards the sun's centre, over the tallest blades'
 // height (longer under a low sun), each step's point projected into the frame (where the jittered samples lie): a
-// blade's texel in front of it by less than a blade's thickness stops it; the texels of the pixel's own blade, and
-// anything but blades (the rays see that), do not. What the camera does not see of the grass casts nothing. Returns how
-// far along the march it was stopped, or -1.
+// blade's or a leaf's texel in front of it by less than its thickness stops it; the texels of the pixel's own blade or
+// plant (each a hand's breadth thick to the march, they turned a shrub's crown black, whose shade its record holds:
+// GrassCrownLight), and anything but grass (the rays see that), do not. What the camera does not see of the grass casts
+// nothing: the records count that in (GrassSurfaces.hlsl), and all of it beyond GrassData::contact. Returns how far
+// along the march it was stopped, or -1.
 float GrassContact(FrameData f, float3 origin, uint2 pixel)
 {
     GrassData grass = f.grass;
     float3 eye = f.camera.position.xyz;
-    if (g.depth == kInvalidIndex || grass.enabled == 0u || length(origin - eye) > grass.radius + grass.height)
+    if (g.depth == kInvalidIndex || grass.enabled == 0u || length(origin - eye) > grass.contact)
     {
         return -1.0f;
     }
@@ -87,7 +94,7 @@ float GrassContact(FrameData f, float3 origin, uint2 pixel)
     float2 size = float2(f.width, f.height);
     float3 forward = f.camera.forward.xyz;
     float3 sun = f.sky.sunDirection;
-    uint2 own = GrassBladeIds(ids[pixel]);
+    uint2 own = GrassOwnerIds(ids[pixel]);
     float reach = kContactBlades * grass.height / max(sun.y, kContactLowestSun);
     float step = reach / float(kContactSteps);
     float stepDepth = step * abs(dot(sun, forward));
@@ -103,8 +110,8 @@ float GrassContact(FrameData f, float3 origin, uint2 pixel)
             break;
         }
         uint2 q = uint2(at);
-        uint2 blade = GrassBladeIds(ids[q]);
-        if (blade.x == 0u || all(blade == own))
+        uint2 owner = GrassOwnerIds(ids[q]);
+        if (owner.x == 0u || all(owner == own))
         {
             continue;
         }
@@ -142,11 +149,19 @@ void Main(uint2 id : SV_DispatchThreadID)
     }
     // At rate 2 a pixel traces every fourth frame: its own count of them runs the sequence.
     float2 shift = HybridDiscShift(pixel, g.rate == 2u ? f.frameIndex / 4u : f.frameIndex);
+    // The maps' soft shadows (HybridSurfaces), where they know (GrassLight.hlsl).
+    float share = -1.0f;
+    if (origin.w == 2.0f)
+    {
+        Texture2D<float> grassLight = ResourceDescriptorHeap[g.grassLight];
+        share = grassLight[pixel];
+    }
+    uint rays = share >= 0.0f ? 0u : g.rays;
     uint visible = 0u;
     float blocker = 0.0f;
-    for (uint i = 0u; i < g.rays; ++i)
+    for (uint i = 0u; i < rays; ++i)
     {
-        float2 u = frac(float2((float(i) + 0.5f) / float(g.rays), float(i) * 0.618033989f) + shift);
+        float2 u = frac(float2((float(i) + 0.5f) / float(rays), float(i) * 0.618033989f) + shift);
         float t = Occluder(origin.xyz, SampleSunDirection(f.sky, u));
         if (t < 0.0f)
         {
@@ -157,15 +172,17 @@ void Main(uint2 id : SV_DispatchThreadID)
             blocker += t;
         }
     }
-    uint stopped = g.rays - visible;
-    float share = float(visible) / float(g.rays);
+    uint stopped = rays - visible;
+    share = rays > 0u ? float(visible) / float(rays) : share;
     float distance = stopped > 0u ? blocker / float(stopped) : 0.0f;
     if (share > 0.0f)
     {
         float contact = GrassContact(f, origin.xyz, pixel);
         if (contact >= 0.0f)
         {
-            share = 0.0f;
+            // It fades out towards where the records take over.
+            float away = length(origin.xyz - f.camera.position.xyz);
+            share *= smoothstep(0.5f * f.grass.contact, f.grass.contact, away);
             distance = stopped > 0u ? min(distance, contact) : contact;
         }
     }

@@ -772,6 +772,10 @@ bool ClusterVegetation(SceneDesc& scene, VegetationLibrary& library, const std::
             fingerprint = HashSpan(fingerprint, header, sizeof(header));
             fingerprint = HashSpan(fingerprint, mesh.vertices.data(), mesh.vertices.size() * sizeof(gpu::Vertex));
             fingerprint = HashSpan(fingerprint, mesh.indices.data(), mesh.indices.size() * sizeof(u32));
+            if (const u32 version = a.leafCards ? LeafLevelsVersion(a.positions, mesh.indices) : 0)
+            {
+                fingerprint = HashSpan(fingerprint, &version, sizeof(version));
+            }
         }
     }
 

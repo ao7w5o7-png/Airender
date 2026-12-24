@@ -49,9 +49,14 @@ void Main(uint3 groupId : SV_GroupID, uint thread : SV_GroupIndex)
     {
         StructuredBuffer<VirtualShadowChunk> chunks = ResourceDescriptorHeap[g.chunks];
         VirtualShadowChunk chunk = chunks[index - clusters - terrain];
-        if ((instances[chunk.instance & ~kVsmChunkCutout].flags & kInstanceHidden) != 0u)
+        InstanceData instance = instances[chunk.instance & kVsmChunkInstance];
+        if ((instance.flags & kInstanceHidden) != 0u)
         {
             return;
+        }
+        if ((chunk.instance & kVsmChunkMoving) != 0u)
+        {
+            chunk.centre = VsmPlaceOf(chunk, instance, chunk.extent).centre;
         }
         centre = chunk.centre;
         extent = float2(dot(abs(d.right.xyz), chunk.extent), dot(abs(d.up.xyz), chunk.extent));

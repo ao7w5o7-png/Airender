@@ -152,6 +152,48 @@ char Reservoirs(const std::string& graph, std::string_view pass, std::string_vie
 
 } // namespace
 
+// A cell a pass asked for (CacheAsk) counts no hit for it, and traces rays of its own as long as it is asked for:
+// enough at once to show its light in the frame that found it, as many as the GI's young cells at least, and a few for
+// good.
+TEST(HybridIndirect_CellsAskedForTraceTheirOwnRays)
+{
+    using air::pt::gpu::CacheOwnRays;
+    using air::pt::gpu::CacheTrainedHits;
+    using air::pt::gpu::kCacheAsked;
+    EXPECT(CacheTrainedHits(kCacheAsked) == 0u && CacheTrainedHits(kCacheAsked | 5u) == 5u);
+    EXPECT(CacheTrainedHits(air::pt::gpu::kCacheMaxCount | kCacheAsked) == air::pt::gpu::kCacheMaxCount);
+    // Trained by hits alone: while it is young.
+    EXPECT(CacheOwnRays(3u, 0.0f, 32.0f, 4u) == 4u && CacheOwnRays(3u, 32.0f, 32.0f, 4u) == 0u);
+    for (uint32_t ownRays : {0u, 4u, 32u})
+    {
+        const uint32_t fresh = CacheOwnRays(kCacheAsked, 0.0f, 32.0f, ownRays);
+        const uint32_t young = CacheOwnRays(kCacheAsked | 2u, 16.0f, 32.0f, ownRays);
+        const uint32_t settled = CacheOwnRays(kCacheAsked, 1000.0f, 32.0f, ownRays);
+        EXPECT(fresh >= 8u && fresh >= young && young >= ownRays && young > settled && settled > 0u);
+    }
+    // The first to ask leaves the point, also where hits trained the cell a pass before (they leave none unless the
+    // cells trace by themselves), and lists the cell only where none did.
+    using air::pt::gpu::CacheAskLeavesPoint;
+    using air::pt::gpu::CacheAskLists;
+    EXPECT(CacheAskLeavesPoint(0u) && CacheAskLists(0u));
+    EXPECT(CacheAskLeavesPoint(5u) && !CacheAskLists(5u));
+    EXPECT(!CacheAskLeavesPoint(kCacheAsked | 5u) && !CacheAskLists(kCacheAsked));
+}
+
+// The raster grass has the lamps' light whole from its direct light: of a cell's light beyond it takes all but what
+// came straight from them, which the hits that read the cell need.
+TEST(HybridIndirect_CellsTellTheEmittersPartOfTheirLight)
+{
+    air::pt::gpu::CacheCell cell{};
+    cell.beyond = {5.0f, 4.0f, 3.0f, 32.0f};
+    cell.emitted = {2.0f, 1.0f, 0.0f};
+    const auto rest = air::pt::gpu::CacheBeyondEmitters(cell);
+    EXPECT(rest.x == 3.0f && rest.y == 3.0f && rest.z == 3.0f);
+    cell.emitted = {5.5f, 4.0f, 3.0f}; // rounded up at random
+    const auto none = air::pt::gpu::CacheBeyondEmitters(cell);
+    EXPECT(none.x == 0.0f && none.y == 0.0f && none.z == 0.0f);
+}
+
 TEST(HybridIndirect_ReprojectsMovingReceiversInThePreviousView)
 {
     using namespace motion;

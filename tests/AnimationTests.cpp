@@ -881,6 +881,8 @@ TEST(Animation_FiguresSkinAndRefitOnNull)
         EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
         const u64 version = scene.Get().version;
         const u64 geometry = scene.Get().geometryVersion;
+        u32 poses = scene.Get().posedInstances[0].pose + scene.Get().posedInstances[1].pose;
+        u64 casters = scene.Get().castersVersion;
         const auto frame = [&](u32 posed)
         {
             const u64 motion = scene.Get().motionVersion;
@@ -892,6 +894,13 @@ TEST(Animation_FiguresSkinAndRefitOnNull)
             EXPECT(stats.refits + stats.rebuilds == posed);
             EXPECT(stats.refitTriangles + stats.rebuildTriangles == posed);
             EXPECT(scene.Get().version == version && scene.Get().geometryVersion == geometry);
+            // Shadow maps learn how far each part reaches as it is posed, and which were posed.
+            const auto& bounds = scene.Get().posedInstances;
+            EXPECT(bounds.size() == 2 && bounds[0].instance == 0 && bounds[1].instance == 1);
+            EXPECT(bounds[0].pose + bounds[1].pose == poses + posed);
+            poses = bounds[0].pose + bounds[1].pose;
+            EXPECT((scene.Get().castersVersion > casters) == (posed > 0));
+            casters = scene.Get().castersVersion;
             const auto find = [&](std::string_view name)
             {
                 return std::ranges::find_if(result.commands, [&](const std::string& line)
@@ -931,6 +940,17 @@ TEST(Animation_FiguresSkinAndRefitOnNull)
         invalid.back().row0.w = std::numeric_limits<float>::quiet_NaN();
         EXPECT(!scene.SetFigurePose(1, invalid));
         frame(0);
+        EXPECT(scene.SetFigurePose(1, model));
+        frame(1);
+        const hlsl::float4 before = scene.Get().posedInstances[1].sphere;
+        std::vector<JointPose> away = leg.skeleton.rest;
+        away[0].translation.x += 4.0f; // the joints carry it, its instance's transform stays
+        auto carried = model;
+        renderer::ModelTransforms(leg.skeleton, away, carried);
+        EXPECT(scene.SetFigurePose(1, carried));
+        frame(1);
+        const hlsl::float4 after = scene.Get().posedInstances[1].sphere;
+        EXPECT(before.w > 0.0f && std::abs(after.x - before.x - 4.0f) < 1e-4f && std::abs(after.w - before.w) < 1e-4f);
         EXPECT(scene.SetFigurePose(1, model));
         frame(1);
         EXPECT(scene.SetFigurePose(1, model));

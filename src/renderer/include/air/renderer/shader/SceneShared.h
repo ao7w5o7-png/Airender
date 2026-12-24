@@ -55,7 +55,7 @@ struct MaterialData
     uint mirror;
     // A back face's texture coordinates move this far along u (renderer::Material::undersideOffset).
     float undersideOffset;
-    // The share of the sun's light a thin leaf lets through from behind (renderer::Material::translucency).
+    // The share of the light a thin leaf lets through from behind (renderer::Material::translucency).
     float translucency;
     // A water surface (renderer::Material::water, docs/architecture.md §8.37) where waterIor > 0 (its index relative
     // to the air above; 0: not water): a rough dielectric interface of roughness over the water behind its front face,
@@ -75,6 +75,9 @@ struct MaterialData
     uint plantCards;
     // The share of the dielectric's specular reflection left out (1 - renderer::Material::specular; 0: kept whole).
     float specularCut;
+    // The currents of running water (renderer::Material::flow, FlowShared.h): the ByteAddressBuffer of its flow map
+    // (kInvalidIndex: still water).
+    uint flow;
 };
 
 // A material's textures (renderer::MaterialTextures): bindless Texture2D<float4> indices on the GPU,
@@ -97,6 +100,9 @@ struct TextureSetData
 AIR_CONST uint kInstanceMoving = 2u;
 // Not there this frame (a body not launched yet): its TLAS instance has mask 0, raster views skip it.
 AIR_CONST uint kInstanceHidden = 4u;
+// A clustered plant that gives way to the wind as the camera's raster draws it (renderer::PlantSway): previousToWorld0
+// holds its foot from the instance's origin and its height, previousToWorld1.x its give. Rays keep it at rest.
+AIR_CONST uint kInstanceSways = 64u;
 
 // TLAS instance masks. The renderers' rays trace 0xFF; the dynamics' (kRayMaskStatic, Dynamics.h) only what holds
 // their bodies up, and a rasterized first surface's shadow rays against what moves (kInstanceMaskMovers) only that.
@@ -112,11 +118,14 @@ AIR_CONST uint kInstanceMaskFoliage = 0x08u;
 // (leaves float on a pond), the sea does not: they float on its own surface (DynamicsFrame::sea), their rays going on
 // past its instance (kInstanceOcean, DynamicsTrace). The grass maps see water.
 AIR_CONST uint kInstanceMaskWater = 0x10u;
+// A clustered plant that sways (kInstanceSways: trees, shrubs, reeds): it holds up what falls on it as other static
+// things do, but it is no ground, and the grass maps' rays straight down pass it by without a look at its leaves.
+AIR_CONST uint kInstanceMaskSways = 0x40u;
 // What a rasterized first surface traces the sun against where its shadow maps light it: what the maps leave out, the
 // dynamics' bodies and the sea, whose waves move every frame (never drawn into cached shadow pages). Still water is
 // static and in the maps as well: the ray meets nothing new there.
 AIR_CONST uint kInstanceMaskMovers = kInstanceMaskLeaf | kInstanceMaskBall | kInstanceMaskWater;
-AIR_CONST uint kRayMaskStatic = kInstanceMaskStatic | kInstanceMaskWater;
+AIR_CONST uint kRayMaskStatic = kInstanceMaskStatic | kInstanceMaskWater | kInstanceMaskSways;
 
 // One TLAS instance. InstanceID() indexes this array.
 struct InstanceData
@@ -217,7 +226,7 @@ struct LightTreeNode
 
 #ifdef __cplusplus
 static_assert(sizeof(Vertex) == 32);
-static_assert(sizeof(MaterialData) == 172);
+static_assert(sizeof(MaterialData) == 176);
 static_assert(sizeof(TextureSetData) == 20);
 static_assert(sizeof(InstanceData) == 160);
 static_assert(sizeof(LightTriangle) == 80);
