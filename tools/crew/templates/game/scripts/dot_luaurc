@@ -1,0 +1,7 @@
+{
+  "languageMode": "strict",
+  "aliases": {
+    "design": "../design",
+    "air": "../build/script-types/air"
+  }
+}

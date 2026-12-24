@@ -123,6 +123,9 @@ public:
     // One producer, normally the game thread. False on a bad slot/bus or a full command queue.
     // Generators and callback context are borrowed. Keep them alive until output has stopped.
     bool Start(unsigned slot, Generator& generator, VoiceParams params = {}) noexcept;
+    // Whether this generator may go or be changed: no voice plays it or fades it out, and no command that could name it
+    // is on its way. Asked by the producer; while nobody renders, what was started stays in use.
+    bool IsIdle(const Generator& generator) const noexcept;
     bool SetVoice(unsigned slot, VoiceParams params) noexcept;
     bool Stop(unsigned slot) noexcept;
     bool SetBus(Bus bus, float gain) noexcept;

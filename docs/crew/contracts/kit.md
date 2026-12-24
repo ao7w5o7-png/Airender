@@ -10,6 +10,7 @@ the integration branch (`crew kit publish`), named `<date>-<time>-<commit>`.
 | `bin/<app>/` | `aircli`, `aireditor` with the libraries they load | everyone who renders, checks or looks |
 | `shaders/` | the compiled shaders those executables read (`--shaders`) | the same |
 | `tools/` | `air.py` and the harnesses (`content`, `lighting`), the Blender add-on | content and design roles |
+| `docs/playbooks/scripting.md` | the handbook for whoever writes a game's scripts | gameplay |
 | `sdk/` | headers, libraries and a CMake package (planned: see below) | a game's code |
 | `kit.json` | the commit it was built from, when, what it holds | the tools |
 
@@ -22,6 +23,32 @@ the integration branch (`crew kit publish`), named `<date>-<time>-<commit>`.
   decision in `docs/crew/decisions/`.
 - Public headers are `src/*/include/**`. A change that breaks a caller is a `high` risk task that updates
   this contract in the same delivery, so that games pinned to older kits know what moving costs.
+
+- What scripts call (`air.*`, `@air/*`: `aircli script types` writes it all down) is a public interface like the
+  headers. So are the commands of `aircli script`, the format of a play and the fields of `Game.define`.
+
+## Scripts (2026-12-24)
+
+A game's rules can be scripts that the kit's `aircli` and `aireditor` run: a game made from the template compiles
+nothing and needs no SDK ([playbook](../../playbooks/scripting.md)). An existing game in C++ goes on as it is.
+
+New libraries, all optional: `air_script` (with `air_script_check` for tools), `air_gameplay` (with
+`air_gameplay_tool`) and `air_stage`. A game that adds C++ functions for its scripts links them.
+
+Added to `air/audio`: `Mixer::IsIdle`, `ReadWavInfo`, `ReadWav`, `Output::SetPaused`; to `air/physics`: `World::IsFull`,
+`World::JumpCount`, and an error text from `World::CreateBody`; to `air/renderer`: `Camera::cuts`, `Instance::hidden`,
+`Scene::PlaceMover`, `Scene::HideMover`, `GpuScene::moversMin` and `moversMax`, `VertexBounds`, `ParameterSet::Get`,
+`FrameRunner::GetParameter`. Nothing was removed or moved.
+`World::CreateBody` refuses a dynamic body whose mass is not between 1e-9 and 1e12 kg, and `MakeConvexHull` points in
+one plane, as its comment always said. `World::SetShape` with `updateMass` changes the inertia too, and refuses what
+`CreateBody` would.
+`physics::Version()` is 3: the principal moments of lopsided bodies (hulls, compounds of turned parts) are found in 64
+bits, small bodies (a marble, a coin) have their own, where they turned as slowly as balls of 1 m, and a mesh of
+triangles below a square millimetre is solid, where it had holes or no shape at all (`LoadShape` takes none that an older
+kit saved: cook them again). Replays recorded with 2 may not match where they have such bodies.
+`renderer::Validate` refuses an instance that is squeezed flat, which ended the program when its scene was made; the
+importers leave such parts out. `ClusterSceneMeshes` takes no movers, and does not ask `pick` about them. The first
+instance of a figure takes the others and what it carries along, also when it is placed or hidden.
 
 ## Analytic coast migration (ENG-4)
 
@@ -220,7 +247,8 @@ ground beyond is shaded as the sward. `plants` (`pathtracer.grassPlants`) leaves
 `Scene::SetGroundPressers` takes capsules that press the plants down, for what a game moves itself; the limbs of the
 scene's figures and the dynamics' bodies need no call. They hold until they are set again and keep their places in the
 world when the render origin moves. `GpuScene::serial` tells one scene of the process from every other: whoever keeps
-something for a scene over frames compares it, not `GpuScene::desc`, whose address the next scene may have.
+something for a scene over frames compares it, not `GpuScene::desc`, whose address the next scene may have. No two
+scenes share a `GpuScene::version` either.
 
 HLSL callers of `TerrainVirtualTexture` (`shader/TerrainSample.hlsli`) pass a last argument, `out float grass`: the
 grass layer's share of the ground there. The virtual texture's third normal channel holds it where it held an occlusion

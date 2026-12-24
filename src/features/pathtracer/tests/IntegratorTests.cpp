@@ -772,3 +772,18 @@ TEST(Integrator_ThinGlassShadowsAgreeWithBsdfAndRespectBlockers)
     PaneQuad(scene, {.name = "Blocker"}, 1.5f);
     EXPECT(mean() == 0.0);
 }
+
+// All of the scene is hidden, as a game's things are before it shows them: what is left is the light around it.
+TEST(Integrator_ShowsTheLightAroundASceneThatIsHidden)
+{
+    renderer::SceneDesc scene;
+    scene.environment = {2.0f, 2.0f, 2.0f};
+    scene.materials.push_back({.name = "Paint"});
+    scene.meshes.push_back(renderer::MakeBox("Box", {0.5f, 0.5f, 0.5f}));
+    scene.instances.push_back({.name = "Box", .hidden = true});
+    scene.moverCount = 1;
+    EXPECT(renderer::Validate(scene).empty());
+    TaskSystem tasks(2);
+    const Image image = pt::RenderReference(scene, scene.camera, Settings(tasks, 8, 4));
+    EXPECT(Near(MeanLuminance(image), 2.0, 1e-4, "the light around"));
+}

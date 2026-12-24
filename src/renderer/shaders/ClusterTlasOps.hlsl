@@ -23,6 +23,7 @@ static const uint kCullDisable = 0x1u; // rhi::kTlasInstanceFlag*
 static const uint kForceOpaque = 0x4u;
 static const uint kExplicitBounds = 0x40u; // rhi::kPtlasInstanceFlagExplicitBounds
 static const uint kGlobalPartition = 0xFFFFFFFFu; // rhi::kPtlasGlobalPartition
+static const float4 kParked = float4(0.0f, -1e7f, 0.0f, 0.0f); // where a hidden instance's box lies
 
 // `parked`: a hidden instance, disabled, into the global partition (a dropped one's slot names its cell's).
 void WriteInstance(uint4 row0, uint4 row1, uint4 row2, uint4 words, uint2 blas, uint index, bool parked, float4 lo,
@@ -74,9 +75,11 @@ void Main(uint3 id : SV_DispatchThreadID)
         held.Store4(at + 16u, d1);
         held.Store4(at + 32u, d2);
         held.Store4(at + 48u, d3);
-        // D3D12_RAYTRACING_INSTANCE_DESC's packed words, unpacked.
+        // D3D12_RAYTRACING_INSTANCE_DESC's packed words, unpacked. A mover out of sight has no BLAS (DynamicScene).
         uint4 words = uint4(d3.x & 0xFFFFFFu, d3.x >> 24u, d3.y & 0xFFFFFFu, d3.y >> 24u);
-        WriteInstance(d0, d1, d2, words, d3.zw, id.x, false, 0.0f, 0.0f);
+        bool hidden = all(d3.zw == 0u);
+        words.w |= hidden ? kExplicitBounds : 0u;
+        WriteInstance(d0, d1, d2, words, d3.zw, id.x, hidden, kParked, kParked);
         return;
     }
     uint i = id.x - g.regularCount;
@@ -102,7 +105,7 @@ void Main(uint3 id : SV_DispatchThreadID)
             return;
         }
         StructuredBuffer<float4> bounds = ResourceDescriptorHeap[g.bounds];
-        float4 lo = inactive ? float4(0.0f, -1e7f, 0.0f, 0.0f) : bounds[i * 2u];
+        float4 lo = inactive ? kParked : bounds[i * 2u];
         float4 hi = inactive ? lo : bounds[i * 2u + 1u];
         uint mask = (instance.flags & kClusterInstanceFoliage) != 0u ? kInstanceMaskFoliage
                     : (instance.flags & kClusterInstanceSways) != 0u ? kInstanceMaskSways

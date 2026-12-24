@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <span>
+#include <utility>
 
 namespace air::pgi
 {
@@ -477,15 +478,14 @@ void VoxelScene::UpdateSceneData(const renderer::GpuScene& scene)
         return;
     }
     // What the voxels hold: the instances (their meshes and places), the materials and the texture sets.
-    u64 key = 0xcbf29ce484222325ull;
-    const auto address = reinterpret_cast<std::uintptr_t>(desc); // another description is another scene
-    key = Hash(key, &address, sizeof(address));
-    for (const renderer::Instance& instance : desc->instances)
+    u64 key = Hash(0xcbf29ce484222325ull, &scene.serial, sizeof(scene.serial));
+    for (size_t i = 0; i < desc->instances.size(); ++i)
     {
-        // Keep the instance order in the key (voxel ranges index the scene), but a figure moving must
-        // not invalidate the static geometry. The depth source still sees the figure in its current pose.
+        // Keep the instance order in the key (voxel ranges index the scene), but a mover on its way must
+        // not invalidate the static geometry. The depth source still sees it in its current pose.
+        const renderer::Instance& instance = desc->instances[i];
         key = Hash(key, &instance.mesh, sizeof(instance.mesh));
-        if (desc->meshes[instance.mesh].skin != renderer::kNoSkin)
+        if (desc->IsMover(i))
         {
             continue;
         }
@@ -505,20 +505,19 @@ void VoxelScene::UpdateSceneData(const renderer::GpuScene& scene)
     key = Hash(key, &meshCount, sizeof(meshCount));
     const size_t setCount = desc->textureSets.size();
     key = Hash(key, &setCount, sizeof(setCount));
-    const bool newScene = desc != mDesc;
-    if (key == mGeometryKey && !newScene)
+    if (key == mGeometryKey)
     {
         return;
     }
     mGeometryKey = key;
-    mDesc = desc;
+    const bool newScene = std::exchange(mScene, scene.serial) != scene.serial;
     // Instance boxes and triangle counts.
     mInstanceBoxes.resize(desc->instances.size());
     for (size_t i = 0; i < desc->instances.size(); ++i)
     {
         const renderer::Instance& instance = desc->instances[i];
         const renderer::Mesh& mesh = desc->meshes[instance.mesh];
-        if (mesh.skin != renderer::kNoSkin)
+        if (desc->IsMover(i))
         {
             mInstanceBoxes[i] = {}; // Zero triangles exclude this instance without shifting subsequent indices.
             continue;
@@ -632,7 +631,7 @@ void VoxelScene::BeginFrame(const renderer::GpuScene& scene, const renderer::Cam
         mSource = settings.source;
         CreateResources(count, std::max(settings.voxelCapacity, 1024u));
         mGeometryKey = 0;
-        mDesc = nullptr;
+        mScene = 0;
     }
     if (mWorkCapacity == 0 || settings.workCapacity != mSettings.workCapacity)
     {
@@ -655,10 +654,10 @@ void VoxelScene::BeginFrame(const renderer::GpuScene& scene, const renderer::Cam
     {
         UpdateSceneData(scene);
     }
-    else if (scene.desc != mDesc)
+    else if (scene.serial != mScene)
     {
         // Another scene: what the voxels saw is gone. (Changes within it are the check points' to find.)
-        mDesc = scene.desc;
+        mScene = scene.serial;
         for (Cascade& c : mCascades)
         {
             c.full = true;

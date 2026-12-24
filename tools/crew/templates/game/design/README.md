@@ -4,7 +4,7 @@ Rules, systems, levels and tuning, as data that the game and the tools read.
 
 - One file per subject, JSON, with `"schema": N` at the top level: raise it when a reader must change.
 - The reasoning sits in a document of the same name beside the data (`combat.json`, `combat.md`).
-- A number lives in one place. Code and content refer to it; they do not copy it.
+- A number lives in one place. Scripts (`require("@design/rules.json")`) and content refer to it; they do not copy it.
 - What a file may hold stands in the schema beside it (`combat.schema.json`): types, ranges, choices, and a description
   of every name with its unit. Editors that know JSON Schema complete and explain the names while you type.
 - `python tools/project.py try walker.speed=2` runs the plays with another number and prints what came out differently.

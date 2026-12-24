@@ -14,7 +14,10 @@ namespace air::pt::reference
 
 Bvh::Bvh(std::vector<Triangle> triangles) : mTriangles(std::move(triangles))
 {
-    AIR_CHECK(!mTriangles.empty(), "reference renderer: scene has no triangles");
+    if (mTriangles.empty()) // all of the scene is hidden
+    {
+        return;
+    }
     mNodes.reserve(mTriangles.size() * 2);
     mNodes.emplace_back();
     Build(0, 0, u32(mTriangles.size()));
@@ -26,6 +29,10 @@ bool Bvh::Intersect(float3 origin, float3 direction, float tMax, bool anyHit, Hi
     const float3 inv(1.0f / direction.x, 1.0f / direction.y, 1.0f / direction.z);
     hit.hit = false;
     hit.t = tMax;
+    if (mNodes.empty())
+    {
+        return false;
+    }
     u32 stack[64];
     u32 top = 0;
     stack[top++] = 0;
@@ -162,7 +169,7 @@ SceneTables BuildSceneTables(const renderer::SceneDesc& scene)
         const bool cutout = (material.alphaCutoff > 0.0f && material.textures != renderer::kNoTextures) ||
                             material.plantCards != renderer::kNoPlantCards;         // cards: their micromaps' holes
         const u32 mask = material.water ? kInstanceMaskWater : kInstanceMaskStatic; // as Scene.cpp's TLAS, for water
-        for (u32 t = 0; t + 2 < mesh.indices.size(); t += 3)
+        for (u32 t = 0; t + 2 < mesh.indices.size() && !in.hidden; t += 3)
         {
             const float3 p0 = renderer::TransformPoint(in.transform, mesh.vertices[mesh.indices[t]].position);
             const float3 p1 = renderer::TransformPoint(in.transform, mesh.vertices[mesh.indices[t + 1]].position);

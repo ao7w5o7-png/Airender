@@ -31,6 +31,7 @@ Which folder a file belongs in: [repository-layout.md](repository-layout.md).
 ```
 core  ←  rhi  ←  rdg  ←  renderer  ←  features/<name>      apps / tests may depend on anything
                                    ←  scenes               (for apps and tests alone)
+core  ←  physics, audio, script  ←  gameplay  ←  stage     (stage: also on the renderer)
 ```
 
 - A module may only include modules to its left (lower layers); `tools/air.py layers` checks every
@@ -48,12 +49,18 @@ core  ←  rhi  ←  rdg  ←  renderer  ←  features/<name>      apps / tests 
   `SceneDesc.h` rather than `Scene.h`). Headers once taken apart are held apart by `KEEP_APART`
   (`tools/impact.py`), which `air.py check` tests.
 
+- What belongs to one game is a script in that game's repository; what any game may want is C++ here, with a function for
+  scripts where rules need it ([playbooks/scripting.md](playbooks/scripting.md)). The library that scripts require as
+  `@air/...` is Luau in `src/script/library` and `src/gameplay/library`: `--!strict`, a comment at the top of a file that
+  says what it is for with an example, `camelCase` names, `kName` for constants, `_name` for what callers leave alone.
+
 ## 2. Extension points
 
 | Goal | How | Core code changes? |
 |---|---|---|
 | New rendering algorithm / effect | `python3 tools/air.py new-feature <name>`, implement `RenderFeature` | No |
 | New tunable parameter | `mParameters.Add(...)` in the feature constructor; `--set <feature>.<param>=v` on the CLI | No |
+| New function for scripts | A C++ function and its line in `src/gameplay/src/Bind*.cpp` | No |
 | New RHI backend | Implement `rhi::Device` in `src/rhi/src/<backend>/`, add a case to `CreateDevice()` | Factory function only |
 | New resource format / state | Add the enum value in `RHITypes.h` and update its `ToString` | Yes (RHI vocabulary) |
 

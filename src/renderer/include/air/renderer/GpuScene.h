@@ -73,6 +73,10 @@ struct GpuScene
     std::vector<gpu::LightTriangle> lightTriangles;
     float3 boundsMin{}; // the box around the geometry (SceneBounds)
     float3 boundsMax{};
+    // The box around every place where movers were in sight, as far as 8 km from the render origin: it only grows.
+    // moversMin > moversMax while there was none.
+    float3 moversMin = float3(1e30f);
+    float3 moversMax = float3(-1e30f);
     gpu::SkyData sky{};         // the sun and how to read skyTable (uniform radiance when width == 0)
     rhi::BufferHandle skyTable; // StructuredBuffer<float>: 3 per texel, at least 3
     // The aerial perspective tables (RGBA16F Texture3D, SkyShared.h; none without a physical sky).
@@ -108,7 +112,7 @@ struct GpuScene
     std::vector<gpu::FogMedium> fog;
     rhi::BufferHandle fogTable;
     float3 fogWind{};
-    u64 version = 0; // bumped whenever anything that changes the image changes
+    u64 version = 0; // bumped whenever anything that changes the image changes; no two scenes share one
     // Bumped when clustered meshes' groups stream in or out (their level of detail changed): what is
     // rendered from the geometry itself starts again (accumulated images, shadow maps), but not the reuse
     // of earlier frames (ReSTIR, denoisers, radiance caches), whose per-pixel checks take a level of detail

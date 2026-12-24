@@ -27,6 +27,21 @@ float Component(const hlsl::float3& v, u32 axis)
 
 } // namespace
 
+InstanceBounds VertexBounds(std::span<const gpu::Vertex> vertices)
+{
+    InstanceBounds box;
+    if (!vertices.empty())
+    {
+        box = {vertices[0].position, vertices[0].position};
+    }
+    for (const gpu::Vertex& v : vertices)
+    {
+        box.min = hlsl::min(box.min, v.position);
+        box.max = hlsl::max(box.max, v.position);
+    }
+    return box;
+}
+
 InstanceBounds TransformBounds(const InstanceBounds& object, const float (&m)[3][4])
 {
     InstanceBounds world;

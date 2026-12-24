@@ -104,6 +104,20 @@ private:
     std::unique_ptr<State> mState;
 };
 
+// The depths along the sun the maps hold, metres from the world's zero: a box around the scene and the places its
+// movers came to (GpuScene::boundsMin, moversMin), and a metre more each way. They are kept while the box stays within,
+// as every page begins again with others. Where it grew they reach further than it does: something that flies away
+// would else begin the pages again in every frame.
+struct VirtualShadowDepths
+{
+    double lo = 1e300;
+    double hi = -1e300;
+    double box = 0.0; // the size of the box they began with
+
+    // The box reaches from boxLo to boxHi in this frame. `begin`: the sun or the scene is another one.
+    void Follow(double boxLo, double boxHi, bool begin);
+};
+
 // Whether a mesh instance casts into the maps. What moves by itself does with `movers`, blown leaves never: the pages
 // under them would be rendered again every frame. With `omitPanes` the panes of the glass layer do not.
 bool CastsVirtualShadow(const renderer::SceneDesc& desc, u32 instance, bool movers, bool omitPanes);

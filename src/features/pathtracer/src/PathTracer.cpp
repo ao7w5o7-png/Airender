@@ -448,8 +448,8 @@ void PathTracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     }
     mLastOrigin = scene.origin;
     const bool cameraChanged = !mLastCamera || !(*mLastCamera == camera);
-    const bool historyInvalid =
-        !mLastCamera || scene.version != mLastSceneVersion || !SameImage(mSettings, mLastSettings);
+    const bool historyInvalid = !mLastCamera || mLastCamera->cuts != camera.cuts ||
+                                scene.version != mLastSceneVersion || !SameImage(mSettings, mLastSettings);
     // Clustered meshes streaming (their level of detail) and the dynamics moving instances restart an accumulated
     // image, not the reuse of earlier frames (GpuScene::geometryVersion, motionVersion: motion vectors follow them).
     const bool cutChanged = scene.geometryVersion != mLastGeometryVersion;

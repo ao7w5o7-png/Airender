@@ -112,6 +112,8 @@ struct BodyExtra
     Pose previous;          // the pose at the start of step `previousStep`
     u64 previousStep = 0;   // 0: none stored
     u32 sequence = ~0u;     // of the id this slot was created with
+    u32 jumps = 0;          // World::JumpCount
+    u32 pending = 0;        // 1 + its place in Impl::forces; 0: none
     bool character = false; // a character's body: the character moves it, nobody else
 };
 
@@ -209,6 +211,12 @@ struct World::Impl
     }
     JPH::BodyInterface& Bodies() { return system.GetBodyInterfaceNoLock(); }
     const JPH::BodyInterface& Bodies() const { return system.GetBodyInterfaceNoLock(); }
+    // The body was put somewhere else: there is nothing to interpolate from.
+    void Jump(JPH::BodyID id)
+    {
+        extras[id.GetIndex()].previousStep = 0;
+        ++extras[id.GetIndex()].jumps;
+    }
     void FillState(const JPH::Body& body, BodyState& state) const;
     void StepModels(float dt, double time);
     void MergeContacts();

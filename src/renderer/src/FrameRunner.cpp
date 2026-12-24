@@ -215,6 +215,13 @@ bool FrameRunner::SetParameter(std::string_view qualifiedName, std::string_view 
     return feature->Parameters().Set(qualifiedName.substr(dot + 1), value, error);
 }
 
+std::optional<std::string> FrameRunner::GetParameter(std::string_view qualifiedName) const
+{
+    const size_t dot = std::min(qualifiedName.find('.'), qualifiedName.size() - 1);
+    const RenderFeature* feature = FindFeature(qualifiedName.substr(0, dot));
+    return feature ? feature->Parameters().Get(qualifiedName.substr(dot + 1)) : std::nullopt;
+}
+
 FrameResult FrameRunner::RenderFrame(const GpuScene& scene, const Camera& camera,
                                      const std::function<void(FrameContext&)>& extraPasses)
 {

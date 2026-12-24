@@ -43,7 +43,7 @@ using rhi::MemoryLocation;
 namespace
 {
 
-// Rows of the inverse transpose of the upper 3x3 (cofactor matrix / determinant).
+// Rows of the inverse transpose of the upper 3x3 (cofactor matrix / determinant). False: it leaves a thing no volume.
 bool NormalMatrix(const float m[3][4], hlsl::float4 out[3])
 {
     const float3 r0(m[0][0], m[0][1], m[0][2]);
@@ -53,7 +53,13 @@ bool NormalMatrix(const float m[3][4], hlsl::float4 out[3])
     const float3 c1 = hlsl::cross(r2, r0);
     const float3 c2 = hlsl::cross(r0, r1);
     const float det = hlsl::dot(r0, c0);
-    if (!std::isfinite(det) || std::abs(det) <= 1e-12f)
+    // Beside the box that its axes would span: a part may be modelled in units of a few micrometres.
+    float box = 1.0f;
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        box *= hlsl::length(float3(m[0][axis], m[1][axis], m[2][axis]));
+    }
+    if (!std::isnormal(det) || !(std::abs(det) > 1e-6f * box))
     {
         return false;
     }
@@ -339,6 +345,7 @@ Scene::Scene(rhi::Device& device, SceneDesc desc, const ClusterSettings& cluster
 {
     static std::atomic<u64> sScenes{0};
     mGpu.serial = ++sScenes;
+    mGpu.version = mGpu.serial << 32;
     const std::string problem = Validate(mDesc);
     AIR_CHECK(problem.empty(), "scene '{}': {}", mDesc.name, problem);
     // A multi-level figure currently uses its finest CPU snapshot.
@@ -353,6 +360,10 @@ Scene::Scene(rhi::Device& device, SceneDesc desc, const ClusterSettings& cluster
         mWorld = std::make_unique<WorldStreamer>(mDesc.world, *mDesc.clusterGeometry);
     }
     SceneBounds(mDesc, mGpu.boundsMin, mGpu.boundsMax);
+    if (mGpu.boundsMin.x > mGpu.boundsMax.x) // nothing but movers yet to be shown
+    {
+        mGpu.boundsMin = mGpu.boundsMax = float3(0.0f);
+    }
     mBoundsMin = mGpu.boundsMin;
     mBoundsMax = mGpu.boundsMax;
     mGpu.desc = &mDesc;
@@ -718,16 +729,7 @@ void Scene::Upload()
         std::vector<InstanceBounds> meshBounds(mDesc.meshes.size());
         for (size_t m = 0; m < mDesc.meshes.size(); ++m)
         {
-            const std::vector<gpu::Vertex>& vertices = mDesc.meshes[m].vertices;
-            if (!vertices.empty())
-            {
-                meshBounds[m] = {vertices[0].position, vertices[0].position};
-            }
-            for (const gpu::Vertex& v : vertices)
-            {
-                meshBounds[m].min = hlsl::min(meshBounds[m].min, v.position);
-                meshBounds[m].max = hlsl::max(meshBounds[m].max, v.position);
-            }
+            meshBounds[m] = VertexBounds(mDesc.meshes[m].vertices);
         }
         std::vector<InstanceBounds> bounds;
         std::vector<u8> global;
@@ -949,9 +951,8 @@ void Scene::Upload()
     mGpu.instances = mInstances;
     if (dynamic)
     {
-        mDynamics =
-            std::make_unique<DynamicScene>(mDevice, mDesc, regular, instances, mInstances, mGpu.tlas, mClusters.get(),
-                                           &mGpu.motionVersion, &mGpu.castersVersion, mClusterSettings.tlasRefits);
+        mDynamics = std::make_unique<DynamicScene>(mDevice, mDesc, regular, instances, mInstances, mGpu.tlas,
+                                                   mClusters.get(), mGpu, mClusterSettings.tlasRefits);
         mDynamics->SetFigures(mFigures.get());
         mGpu.framePasses = mDynamics.get(); // it runs the clustered meshes' passes after its own
         mGpu.movers = dynamics.leafCount > 0 || mDesc.moverCount > 0;
@@ -1052,9 +1053,8 @@ void Scene::MakeRegularInstance(size_t i, gpu::InstanceData& data, rhi::TlasInst
     }
     else if (mDesc.IsMover(i))
     {
-        // Same visibility as thrown rigid bodies: present in traced shadows, absent from static collision rays.
-        data.flags |= gpu::kInstanceMoving;
-        tlas.mask = gpu::kInstanceMaskBall;
+        data.flags |= gpu::kInstanceMoving | (in.hidden ? gpu::kInstanceHidden : 0u);
+        tlas.mask = in.hidden ? 0u : MoverMask(material);
         if (mFigures)
         {
             mFigures->Bind(u32(i), data, tlas);
@@ -1095,19 +1095,62 @@ const FigureStats& Scene::GetFigureStats() const
 
 bool Scene::SetMoverTransform(u32 instance, const float (&transform)[3][4])
 {
+    return MoveMover(instance, transform, false);
+}
+
+bool Scene::PlaceMover(u32 instance, const float (&transform)[3][4])
+{
+    return MoveMover(instance, transform, true);
+}
+
+bool Scene::MoveMover(u32 instance, const float (&transform)[3][4], bool atOnce)
+{
     if (!mDesc.IsMover(instance) || !ValidInstanceTransform(transform))
     {
         return false;
     }
-    auto& current = mDesc.instances[instance].transform;
-    if (!SameBits(current, transform))
+    Instance& mover = mDesc.instances[instance];
+    if (mover.hidden || atOnce || !SameBits(mover.transform, transform))
     {
-        std::memcpy(current, transform, sizeof(current));
-        if (mFigures)
+        std::memcpy(mover.transform, transform, sizeof(mover.transform));
+        ChangeMover(instance, false, atOnce);
+    }
+    return true;
+}
+
+// Tells the next frame of a mover whose description has its new transform, and of what goes with it.
+void Scene::ChangeMover(u32 instance, bool hidden, bool atOnce)
+{
+    const bool turns = mDesc.instances[instance].hidden != hidden; // it comes into sight, or goes
+    const auto change = [&](u32 changed)
+    {
+        Instance& mover = mDesc.instances[changed];
+        mover.hidden = turns ? hidden : mover.hidden;
+        mDynamics->ChangeMover(changed - mDesc.firstMover, atOnce || turns);
+    };
+    change(instance);
+    if (const Figure* figure = mFigures ? mFigures->Move(instance, atOnce || turns) : nullptr)
+    {
+        for (u32 i = 1; i < figure->InstanceCount(); ++i)
         {
-            mFigures->Move(instance);
+            change(instance + i);
         }
-        mDynamics->MarkMoversDirty();
+        for (const FigureAttachment& attachment : figure->attachments)
+        {
+            change(attachment.instance);
+        }
+    }
+}
+
+bool Scene::HideMover(u32 instance)
+{
+    if (!mDesc.IsMover(instance))
+    {
+        return false;
+    }
+    if (!mDesc.instances[instance].hidden)
+    {
+        ChangeMover(instance, true, true);
     }
     return true;
 }

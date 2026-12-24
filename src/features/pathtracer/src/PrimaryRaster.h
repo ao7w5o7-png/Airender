@@ -173,7 +173,6 @@ private:
     hlsl::float3 mDescriptionToGpu{}; // this frame's GpuScene::DescriptionToGpu (the render origin)
     bool mOmitPanes = false;
     u64 mInstancesVersion = ~0ull;
-    const renderer::SceneDesc* mInstancesDesc = nullptr;
     u64 mInstancesBuilt = 0; // how many times mInstances was made
     // The shadow maps persist: rendered again only when what they show changed (the camera's position, which
     // places the cascades and picks the clusters, the sun, the scene, the settings).

@@ -241,6 +241,27 @@ TEST(ProbeGi_AddsToTheDenoisersSignals)
     EXPECT(PassAccesses(view.graphText, "ProbeGi.Composite").find("Signal") == std::string::npos);
 }
 
+// The voxels hold what stands still: a mover on its way does not have them all made again in every frame.
+TEST(ProbeGi_MoversLeaveTheVoxelsAsTheyAre)
+{
+    Headless h({"pathtracer", "probe_gi"});
+    air::renderer::SceneDesc desc = h.scene->Desc();
+    desc.firstMover = air::u32(desc.instances.size());
+    desc.moverCount = 1;
+    desc.instances.push_back({.name = "Mover", .mesh = desc.instances[0].mesh, .material = 0});
+    h.scene = std::make_unique<air::renderer::Scene>(*h.device, std::move(desc));
+    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
+    EXPECT(ContainsLine(h.Frame().commands, "ProbeGi.Voxelize["));
+    air::renderer::Instance pose;
+    for (int i = 1; i <= 3; ++i)
+    {
+        pose.transform[1][3] = float(i);
+        EXPECT(h.scene->SetMoverTransform(h.scene->Desc().firstMover, pose.transform));
+        const auto moved = h.Frame();
+        EXPECT(moved.validationErrors.empty() && !ContainsLine(moved.commands, "ProbeGi.Voxelize["));
+    }
+}
+
 // A change of the lights (here the sky's radiance) lights every voxel and cache probe again at once.
 TEST(ProbeGi_RelightsWhenTheLightsChange)
 {

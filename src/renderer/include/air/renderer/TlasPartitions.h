@@ -7,7 +7,7 @@
 // by the surface area heuristic.)
 
 #include "air/core/Types.h"
-#include "air/renderer/shader/HlslCompat.h"
+#include "air/renderer/shader/SceneShared.h"
 
 #include <span>
 #include <vector>
@@ -34,6 +34,9 @@ struct TlasPartitions
 // partition instead.
 TlasPartitions PartitionInstances(std::span<const InstanceBounds> bounds, std::span<const u8> global,
                                   u32 perPartition = 256);
+
+// The box around a mesh's vertices in object space (a point without any).
+InstanceBounds VertexBounds(std::span<const gpu::Vertex> vertices);
 
 // An object-space box after a row-major 3x4 object-to-world transform: the box of its eight corners.
 InstanceBounds TransformBounds(const InstanceBounds& object, const float (&transform)[3][4]);

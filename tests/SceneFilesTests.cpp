@@ -4,6 +4,7 @@
 
 #include "TestHelpers.h"
 
+#include "air/core/Log.h"
 #include "air/renderer/Dynamics.h"
 #include "air/renderer/Glass.h"
 #include "air/renderer/River.h"
@@ -583,6 +584,41 @@ TEST(SceneFiles_ModelScene)
     // The disc's x scaled to 2 m, its -z (emitting) turned down to -y.
     EXPECT(std::abs(softbox.transform[0][0] - 2.0f) < 1e-5f && std::abs(softbox.transform[1][2] - 1.0f) < 1e-5f);
     EXPECT(renderer::Validate(*scene).empty());
+}
+
+// Parts of no volume are left out, meshes and lights alike, and the log says how many.
+TEST(SceneFiles_TellsWhatIsSqueezedFlat)
+{
+    if (!renderer::ModelFilesAvailable())
+    {
+        return;
+    }
+    const std::string light = R"("extras": {"airender": {"area": {"size": [2, 1], "nits": 1000}}})";
+    const std::filesystem::path file = TempDir("flat_parts") / "scene.gltf";
+    std::ofstream(file) << R"({"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0, 1, 2, 3]}],
+  "nodes": [{"mesh": 0}, {"mesh": 0, "scale": [1, 0, 1]}, {)" +
+                               light + R"(}, {"scale": [0, 0, 0], )" + light +
+                               R"(}],
+  "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+  "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]}],
+  "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}],
+  "buffers": [{"byteLength": 36, "uri": "data:application/octet-stream;base64,)"
+                               R"(AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA"}]})";
+    std::vector<std::string> warnings;
+    SetLogSink(
+        [&](LogLevel level, std::string_view, std::string_view message)
+        {
+            if (level == LogLevel::Warning)
+            {
+                warnings.emplace_back(message);
+            }
+        });
+    renderer::SceneDesc scene;
+    std::string error;
+    const std::optional<renderer::ImportedModel> model = renderer::ImportModel(scene, file, {}, &error);
+    SetLogSink({});
+    EXPECT(model && model->instanceCount == 2);
+    EXPECT(warnings.size() == 1 && warnings[0].find("2 of its parts are squeezed flat") != std::string::npos);
 }
 
 // An OBJ through ufbx: centimetres to metres by an override, texture coordinates counted from the

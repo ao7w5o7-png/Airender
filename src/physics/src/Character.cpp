@@ -3,6 +3,8 @@
 #include "CharacterImpl.h"
 #include "WorldImpl.h"
 
+#include "air/core/Assert.h"
+
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 
@@ -79,9 +81,11 @@ Character::Impl::Impl(World& owner, const CharacterDesc& characterDesc)
     character = new JPH::CharacterVirtual(&settings, ToJolt(desc.position), JPH::Quat::sIdentity(), desc.userData,
                                           &world.system);
     character->SetListener(this);
-    world.extras[character->GetInnerBodyID().GetIndex()] = {};
-    world.extras[character->GetInnerBodyID().GetIndex()].sequence = character->GetInnerBodyID().GetSequenceNumber();
-    world.extras[character->GetInnerBodyID().GetIndex()].character = true;
+    const JPH::BodyID inner = character->GetInnerBodyID();
+    AIR_CHECK(!inner.IsInvalid(), "Character: the world is full ({} bodies)", world.desc.maxBodies);
+    world.extras[inner.GetIndex()] = {};
+    world.extras[inner.GetIndex()].sequence = inner.GetSequenceNumber();
+    world.extras[inner.GetIndex()].character = true;
 
     update.mWalkStairsStepUp = JPH::Vec3(0.0f, desc.stepHeight + kStepGrace, 0.0f);
     update.mStickToFloorStepDown = JPH::Vec3(0.0f, -(desc.stepHeight + kStepGrace), 0.0f);
@@ -370,6 +374,7 @@ void Character::Teleport(Vec3 position)
 {
     Impl& impl = *mImpl;
     impl.character->SetPosition(ToJolt(position));
+    impl.world.Jump(impl.character->GetInnerBodyID());
     impl.previous = position;
     impl.Settle();
 }

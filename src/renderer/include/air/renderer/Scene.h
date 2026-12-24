@@ -118,7 +118,14 @@ public:
 
     // A mover's object-to-world transform in the description's coordinates, before FollowCamera / Update. Only
     // the last pose set between rendered frames contributes to motion. False for a bad index or invalid transform.
+    // One that was hidden comes into sight there, and frames only pay for the movers that changed. The first instance
+    // of a figure takes the others and what the figure carries with it, also out of sight and back.
     bool SetMoverTransform(u32 instance, const float (&transform)[3][4]);
+    // The same for a mover nobody saw on its way (it jumped, or something else stands in its place now): it has no
+    // motion in this frame, however far it came.
+    bool PlaceMover(u32 instance, const float (&transform)[3][4]);
+    // Takes a mover out of the camera's sight and of every ray's way, until it is given a transform again.
+    bool HideMover(u32 instance);
 
     // Absolute clip time, or an explicit set of model-space joint matrices. Like movers, only
     // the last pose submitted before rendering contributes to motion. SetFigureTime resumes clip playback.
@@ -150,6 +157,8 @@ public:
 
 private:
     friend class FigureScene;
+    bool MoveMover(u32 instance, const float (&transform)[3][4], bool atOnce);
+    void ChangeMover(u32 instance, bool hidden, bool atOnce);
     void Upload();
     // Instance i of the description as the GPU holds it, relative to the render origin.
     void MakeRegularInstance(size_t i, gpu::InstanceData& data, rhi::TlasInstance& tlas) const;

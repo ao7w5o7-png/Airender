@@ -1,13 +1,3 @@
 {
-  "about": "A game built on the engine's kits: design data, content made by rules, and code on the engine's interfaces.",
-  "cmakeArgs": [
-    "-DAIR_ENGINE_SDK={sdk:{{engine}}}",
-    "-DAIR_ENGINE_SOURCE={source:{{engine}}}"
-  ],
-  "inheritCmakeArgs": [
-    "-DAIR_DEPS_DIR="
-  ],
-  "copyFromEngine": [
-    ".clang-format"
-  ]
+  "about": "A game built on the engine's kits: design data, content made by rules, and rules in scripts. It compiles nothing."
 }

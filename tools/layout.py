@@ -20,7 +20,7 @@ FOLDERS = {
     "": {".claude", ".codex", ".gemini", ".github", "apps", "cmake", "docs", "src", "tests", "tools"},
     "apps": {"aircli", "aireditor"},
     "docs": {"clouds", "crew", "images", "playbooks"},
-    "src": {"audio", "core", "features", "physics", "rdg", "renderer", "rhi", "scenes"},
+    "src": {"audio", "core", "features", "gameplay", "physics", "rdg", "renderer", "rhi", "scenes", "script", "stage"},
     "tools": {"blender", "clouds", "content", "crew", "lighting", "shadows", "tests"},
 }
 ROOT_FILES = {".clang-format", ".clang-tidy", ".editorconfig", ".gitattributes", ".gitignore", "AGENTS.md", "CLAUDE.md",

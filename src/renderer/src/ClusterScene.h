@@ -167,15 +167,17 @@ public:
         rdg::BufferRef tlasToken;
     };
     Traced ImportTraced(rdg::RenderGraph& graph);
-    // `moved`: the regular instances' TLAS instances changed, so the TLAS is built even where the cut is kept;
-    // `instances` the scene's InstanceData they wrote, which the TLAS build declares reading (back in SRVCompute for
-    // the features, which read it untracked). `detailGrid` (bindless SRV `detailGridIndex`): the cells where the bodies
-    // rest on clustered geometry (BuildDetailGrid), whose cut is no coarser there than ClusterSettings::detailError
-    // whatever the camera sees; `detailVersion` changes when cells were set: the cut is built again. `terrainBlas`: the
-    // terrain's cluster BLAS, valid in frames that built it again (TerrainScene), when the TLAS is built after it.
+    // `moved`: the regular instances' TLAS instances changed, so the TLAS is built even where the cut is kept, and not
+    // refit where some of them `came`, went or jumped; `instances` the scene's InstanceData they wrote, which the TLAS
+    // build declares reading (back in SRVCompute for the features, which read it untracked). `detailGrid` (bindless SRV
+    // `detailGridIndex`): the cells where the bodies rest on clustered geometry (BuildDetailGrid), whose cut is no
+    // coarser there than ClusterSettings::detailError whatever the camera sees; `detailVersion` changes when cells were
+    // set: the cut is built again. `terrainBlas`: the terrain's cluster BLAS, valid in frames that built it again
+    // (TerrainScene), when the TLAS is built after it.
     struct DynamicInput
     {
         bool moved = false;
+        bool came = false;
         rdg::BufferRef instances;
         rdg::BufferRef detailGrid;
         u32 detailGridIndex = 0;

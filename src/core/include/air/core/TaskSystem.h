@@ -198,6 +198,9 @@ public:
     // The calling worker's index: [0, GetForegroundWorkerCount()) foreground, the rest background;
     // ~0u when the calling thread is not one of this system's workers.
     u32 GetCurrentWorker() const;
+    // How long (ns) the calling thread has run other tasks while it waited for one, in all: a limit on the time of a
+    // piece of work leaves out what this grew by meanwhile.
+    static u64 GetHelpedNs();
 
     // Counters since the system started (relaxed: approximate while tasks run).
     struct Stats

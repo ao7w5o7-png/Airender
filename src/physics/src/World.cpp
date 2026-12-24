@@ -17,7 +17,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <format>
 #include <tuple>
+#include <utility>
 
 namespace air::physics
 {
@@ -212,13 +214,47 @@ float CombineRestitution(const JPH::Body& a, const JPH::SubShapeID& subA, const 
     return std::max(RestitutionOf(a, subA), RestitutionOf(b, subB));
 }
 
+// --- Pushes ---------------------------------------------------------------------------------------
+
+namespace
+{
+// Bodies are kept from going faster than this by far. A push that asks for more is made to ask for this: beyond, the
+// squares of the velocities leave 32 bits. `change`: of the velocity for each unit of the push.
+JPH::Vec3 Tamed(Vec3 push, float change)
+{
+    constexpr float kFastest = 1e9f; // m/s, rad/s
+    const float largest = std::max({std::abs(push.x), std::abs(push.y), std::abs(push.z)});
+    return ToJolt(largest * change <= kFastest ? push
+                  : std::isfinite(largest)     ? push * (kFastest / change / largest)
+                                               : Vec3{});
+}
+
+float MoveOf(const JPH::Body& body)
+{
+    return body.GetMotionProperties()->GetInverseMass();
+}
+
+float TurnOf(const JPH::Body& body)
+{
+    return body.GetMotionProperties()->GetInverseInertiaDiagonal().ReduceMax();
+}
+
+// At once, and wakes the body.
+void PushAtPoint(JPH::BodyInterface& bodies, const JPH::Body& body, Vec3 impulse, Vec3 point)
+{
+    const Vec3 turn = Cross(point - FromJolt(body.GetCenterOfMassPosition()), impulse);
+    bodies.AddImpulse(body.GetID(), Tamed(impulse, MoveOf(body)));
+    bodies.AddAngularImpulse(body.GetID(), Tamed(turn, TurnOf(body)));
+}
+} // namespace
+
 // --- Models ---------------------------------------------------------------------------------------
 
 void ModelBody::AddImpulse(Vec3 impulseWorld, Vec3 pointWorld)
 {
-    world->Bodies().AddImpulse(id, ToJolt(impulseWorld), ToJolt(pointWorld)); // wakes the body
     if (const JPH::Body* body = world->system.GetBodyLockInterfaceNoLock().TryGetBody(id))
     {
+        PushAtPoint(world->Bodies(), *body, impulseWorld, pointWorld);
         state.velocity = FromJolt(body->GetLinearVelocity());
         state.angularVelocity = FromJolt(body->GetAngularVelocity());
         asleep = false;
@@ -330,8 +366,8 @@ void World::Impl::StepModels(float dt, double time)
         // A sleeping body's forces are dropped: its model let it rest.
         if (body->IsActive())
         {
-            body->AddForce(ToJolt(model.force));
-            body->AddTorque(ToJolt(model.torque));
+            body->AddForce(detail::Tamed(model.force, detail::MoveOf(*body) * dt));
+            body->AddTorque(detail::Tamed(model.torque, detail::TurnOf(*body) * dt));
         }
     }
 }
@@ -447,19 +483,68 @@ World::World(const WorldDesc& desc) : mImpl(std::make_unique<Impl>(desc)) {}
 
 World::~World() = default;
 
-BodyId World::CreateBody(const BodyDesc& desc)
+namespace
+{
+// What the squares and the products of a moving body's momentum leave room for in 32 bits.
+constexpr float kLightest = 1e-9f, kHeaviest = 1e12f;         // kg
+constexpr float kLeastInertia = 1e-18f, kMostInertia = 1e17f; // kg m^2
+
+JPH::Vec3 AtMost(JPH::Vec3 velocity, float fastest)
+{
+    const float speed = velocity.Length();
+    return speed > fastest ? velocity * (0.999999f * fastest / speed) : velocity; // not a bit above, once rounded
+}
+
+std::string FindFault(const detail::BodyMass& body)
+{
+    if (!(body.mass >= kLightest && body.mass <= kHeaviest))
+    {
+        return std::format("its mass is {:g} kg: a body that moves has between {:g} and {:g}", body.mass, kLightest,
+                           kHeaviest);
+    }
+    const float least = body.moments.ReduceMin(), most = body.moments.ReduceMax();
+    if (!(least >= kLeastInertia && most <= kMostInertia))
+    {
+        return std::format("its moment of inertia is {:g} kg m^2: a body that moves has between {:g} and {:g}",
+                           least >= kLeastInertia ? most : least, kLeastInertia, kMostInertia);
+    }
+    return {};
+}
+
+void SetMass(World::Impl& impl, JPH::Body& body, const detail::BodyMass& mass)
+{
+    JPH::MotionProperties& motion = *body.GetMotionProperties();
+    // The library takes moments of less than 1e-6 kg m^2 for a mistake, and those of a ball of 1 m in their place: it
+    // gets the mass, and the moments of a small body as of any other behind its back.
+    motion.SetMassProperties(motion.GetAllowedDOFs(), {mass.mass, JPH::Mat44::sIdentity()});
+    motion.SetInverseInertia(mass.moments.Reciprocal(), mass.axes);
+    impl.extras[body.GetID().GetIndex()].inertia = FromJolt(mass.inertia);
+}
+} // namespace
+
+BodyId World::CreateBody(const BodyDesc& desc, std::string* error)
 {
     Impl& impl = *mImpl;
+    const auto refuse = [&](std::string reason) -> BodyId
+    {
+        if (error != nullptr)
+        {
+            *error = std::move(reason);
+        }
+        else
+        {
+            AIR_LOG(Error, "Physics", "CreateBody: {}", reason);
+        }
+        return {};
+    };
     if (!desc.shape)
     {
-        AIR_LOG(Error, "Physics", "CreateBody: no shape");
-        return {};
+        return refuse("no shape");
     }
     JPH::RefConst<JPH::Shape> shape = ShapeAccess::Get(desc.shape);
     if (desc.motion == Motion::Dynamic && shape->MustBeStatic())
     {
-        AIR_LOG(Error, "Physics", "CreateBody: a mesh or a height field cannot be a dynamic body");
-        return {};
+        return refuse("a mesh or a height field cannot be a dynamic body");
     }
     if (desc.hasCentreOfMass)
     {
@@ -469,8 +554,7 @@ BodyId World::CreateBody(const BodyDesc& desc)
         const JPH::ShapeSettings::ShapeResult result = moved.Create();
         if (result.HasError())
         {
-            AIR_LOG(Error, "Physics", "CreateBody: centre of mass: {}", result.GetError().c_str());
-            return {};
+            return refuse(std::format("centre of mass: {}", result.GetError().c_str()));
         }
         shape = result.Get();
     }
@@ -479,8 +563,8 @@ BodyId World::CreateBody(const BodyDesc& desc)
                                                                        : JPH::EMotionType::Dynamic;
     JPH::BodyCreationSettings settings(shape, ToJolt(desc.pose.position), ToJolt(Normalize(desc.pose.orientation)),
                                        motion, JPH::ObjectLayer(desc.layer));
-    settings.mLinearVelocity = ToJolt(desc.velocity);
-    settings.mAngularVelocity = ToJolt(desc.angularVelocity);
+    settings.mLinearVelocity = AtMost(ToJolt(desc.velocity), settings.mMaxLinearVelocity);
+    settings.mAngularVelocity = AtMost(ToJolt(desc.angularVelocity), settings.mMaxAngularVelocity);
     settings.mUserData = desc.userData;
     settings.mIsSensor = desc.sensor;
     settings.mAllowSleeping = desc.canSleep;
@@ -493,38 +577,41 @@ BodyId World::CreateBody(const BodyDesc& desc)
         desc.sweep == Sweep::Never ? JPH::EMotionQuality::Discrete : JPH::EMotionQuality::LinearCast;
     // A spinning body keeps its angular momentum, not its angular velocity (as FreeBody does).
     settings.mApplyGyroscopicForce = true;
+    // A kinematic body moves as it is told: its mass never counts, and a mesh has none. A dynamic one gets its own
+    // below.
+    settings.mOverrideMassProperties = JPH::EOverrideMassProperties::MassAndInertiaProvided;
+    settings.mMassPropertiesOverride = {1.0f, JPH::Mat44::sIdentity()};
+    detail::BodyMass mass;
     if (desc.motion == Motion::Dynamic)
     {
         const bool givenInertia = desc.inertia.x > 0.0f && desc.inertia.y > 0.0f && desc.inertia.z > 0.0f;
         if (desc.mass > 0.0f && givenInertia)
         {
-            settings.mOverrideMassProperties = JPH::EOverrideMassProperties::MassAndInertiaProvided;
-            settings.mMassPropertiesOverride.mMass = desc.mass;
-            settings.mMassPropertiesOverride.mInertia = JPH::Mat44::sScale(ToJolt(desc.inertia));
+            mass.mass = desc.mass;
+            mass.inertia = mass.moments = ToJolt(desc.inertia);
         }
         else
         {
-            JPH::MassProperties mass = shape->GetMassProperties();
-            mass.ScaleToMass(desc.mass > 0.0f ? desc.mass : mass.mMass * desc.density / 1000.0f);
-            settings.mOverrideMassProperties = JPH::EOverrideMassProperties::MassAndInertiaProvided;
-            settings.mMassPropertiesOverride = mass;
+            mass = detail::BodyMassOf(
+                *shape, desc.mass > 0.0f ? desc.mass : shape->GetMassProperties().mMass * desc.density / 1000.0f);
+        }
+        if (std::string fault = FindFault(mass); !fault.empty())
+        {
+            return refuse(std::move(fault));
         }
     }
     const JPH::BodyID id = impl.Bodies().CreateAndAddBody(settings, desc.startAsleep ? JPH::EActivation::DontActivate
                                                                                      : JPH::EActivation::Activate);
     if (id.IsInvalid())
     {
-        AIR_LOG(Error, "Physics", "CreateBody: the world is full ({} bodies)", impl.desc.maxBodies);
-        return {};
+        return refuse(std::format("the world is full: it holds {} bodies", impl.desc.maxBodies));
     }
     detail::BodyExtra& extra = impl.extras[id.GetIndex()];
     extra = {};
     extra.sequence = id.GetSequenceNumber();
     if (desc.motion == Motion::Dynamic)
     {
-        const JPH::Body* body = impl.system.GetBodyLockInterfaceNoLock().TryGetBody(id);
-        const JPH::Mat44 inertia = body->GetMotionProperties()->GetLocalSpaceInverseInertia().Inversed3x3();
-        extra.inertia = {inertia(0, 0), inertia(1, 1), inertia(2, 2)};
+        SetMass(impl, *impl.system.GetBodyLockInterfaceNoLock().TryGetBody(id), mass);
     }
     return {id.GetIndexAndSequenceNumber()};
 }
@@ -538,7 +625,10 @@ void World::DestroyBody(BodyId body)
     }
     const JPH::BodyID id(body.value);
     std::erase_if(impl.models, [&](const std::unique_ptr<detail::ModelBody>& model) { return model->id == id; });
-    std::erase_if(impl.forces, [&](const detail::PendingForce& force) { return force.id == id; });
+    if (const u32 pending = std::exchange(impl.extras[id.GetIndex()].pending, 0))
+    {
+        impl.forces[pending - 1].id = {};
+    }
     impl.RemoveJointsOf(*impl.TryGet(body));
     impl.Bodies().RemoveBody(id);
     impl.Bodies().DestroyBody(id);
@@ -547,6 +637,11 @@ void World::DestroyBody(BodyId body)
 bool World::IsValid(BodyId body) const
 {
     return mImpl->TryGet(body) != nullptr;
+}
+
+bool World::IsFull() const
+{
+    return mImpl->system.GetNumBodies() >= mImpl->system.GetMaxBodies();
 }
 
 u32 World::BodyCount() const
@@ -571,6 +666,12 @@ Pose World::PreviousPose(BodyId body) const
     return extra.previousStep == mImpl->stepCount && extra.previousStep != 0
                ? extra.previous
                : Pose{FromJolt(jolt->GetPosition()), FromJolt(jolt->GetRotation())};
+}
+
+u32 World::JumpCount(BodyId body) const
+{
+    const JPH::Body* jolt = mImpl->TryGet(body);
+    return jolt != nullptr ? mImpl->extras[jolt->GetID().GetIndex()].jumps : 0;
 }
 
 BodyState World::State(BodyId body) const
@@ -643,7 +744,7 @@ void World::SetPose(BodyId body, const Pose& pose)
         impl.Bodies().SetPositionAndRotation(
             JPH::BodyID(body.value), ToJolt(pose.position), ToJolt(Normalize(pose.orientation)),
             jolt->IsStatic() ? JPH::EActivation::DontActivate : JPH::EActivation::Activate);
-        impl.extras[jolt->GetID().GetIndex()].previousStep = 0; // nothing to interpolate from
+        impl.Jump(jolt->GetID());
     }
 }
 
@@ -678,10 +779,32 @@ void World::SetLayer(BodyId body, Layer layer)
 
 void World::SetShape(BodyId body, const ShapeRef& shape, bool updateMass)
 {
-    if (mImpl->TryGetOwn(body) != nullptr && shape)
+    Impl& impl = *mImpl;
+    JPH::Body* const jolt = impl.TryGetOwn(body);
+    if (jolt == nullptr || !shape)
     {
-        mImpl->Bodies().SetShape(JPH::BodyID(body.value), ShapeAccess::Get(shape), updateMass,
-                                 JPH::EActivation::Activate);
+        return;
+    }
+    const JPH::Shape* next = ShapeAccess::Get(shape);
+    detail::BodyMass mass;
+    if (jolt->IsDynamic())
+    {
+        std::string fault = "a mesh or a height field cannot be a dynamic body";
+        if (!next->MustBeStatic())
+        {
+            mass = detail::BodyMassOf(*next, next->GetMassProperties().mMass);
+            fault = updateMass ? FindFault(mass) : std::string();
+        }
+        if (!fault.empty())
+        {
+            AIR_LOG(Error, "Physics", "SetShape: {}", fault);
+            return;
+        }
+    }
+    impl.Bodies().SetShape(jolt->GetID(), next, false, JPH::EActivation::Activate);
+    if (jolt->IsDynamic() && updateMass)
+    {
+        SetMass(impl, *jolt, mass);
     }
 }
 
@@ -696,17 +819,16 @@ void Push(World::Impl& impl, BodyId body, Vec3 force, Vec3 torque)
         return;
     }
     const JPH::BodyID id(body.value);
-    for (detail::PendingForce& pending : impl.forces)
+    u32& place = impl.extras[id.GetIndex()].pending;
+    if (place == 0)
     {
-        if (pending.id == id)
-        {
-            pending.force += force;
-            pending.torque += torque;
-            return;
-        }
+        impl.forces.push_back({id, {}, {}});
+        place = u32(impl.forces.size());
     }
-    impl.forces.push_back({id, force, torque});
+    impl.forces[place - 1].force += force;
+    impl.forces[place - 1].torque += torque;
 }
+
 } // namespace
 
 void World::AddForce(BodyId body, Vec3 forceWorld)
@@ -732,7 +854,7 @@ void World::AddImpulse(BodyId body, Vec3 impulseWorld)
     const JPH::Body* jolt = mImpl->TryGet(body);
     if (jolt != nullptr && jolt->IsDynamic())
     {
-        mImpl->Bodies().AddImpulse(JPH::BodyID(body.value), ToJolt(impulseWorld));
+        mImpl->Bodies().AddImpulse(jolt->GetID(), detail::Tamed(impulseWorld, detail::MoveOf(*jolt)));
     }
 }
 
@@ -741,7 +863,7 @@ void World::AddImpulse(BodyId body, Vec3 impulseWorld, Vec3 pointWorld)
     const JPH::Body* jolt = mImpl->TryGet(body);
     if (jolt != nullptr && jolt->IsDynamic())
     {
-        mImpl->Bodies().AddImpulse(JPH::BodyID(body.value), ToJolt(impulseWorld), ToJolt(pointWorld));
+        detail::PushAtPoint(mImpl->Bodies(), *jolt, impulseWorld, pointWorld);
     }
 }
 
@@ -750,7 +872,7 @@ void World::AddAngularImpulse(BodyId body, Vec3 impulseWorld)
     const JPH::Body* jolt = mImpl->TryGet(body);
     if (jolt != nullptr && jolt->IsDynamic())
     {
-        mImpl->Bodies().AddAngularImpulse(JPH::BodyID(body.value), ToJolt(impulseWorld));
+        mImpl->Bodies().AddAngularImpulse(jolt->GetID(), detail::Tamed(impulseWorld, detail::TurnOf(*jolt)));
     }
 }
 
@@ -863,9 +985,10 @@ void World::Step()
         impl.StepModels(dt, time);
         for (const detail::PendingForce& pending : impl.forces)
         {
-            if (impl.system.GetBodyLockInterfaceNoLock().TryGetBody(pending.id) != nullptr)
+            if (const JPH::Body* body = impl.system.GetBodyLockInterfaceNoLock().TryGetBody(pending.id))
             {
-                impl.Bodies().AddForceAndTorque(pending.id, ToJolt(pending.force), ToJolt(pending.torque));
+                impl.Bodies().AddForceAndTorque(pending.id, detail::Tamed(pending.force, detail::MoveOf(*body) * dt),
+                                                detail::Tamed(pending.torque, detail::TurnOf(*body) * dt));
             }
         }
         const JPH::EPhysicsUpdateError error = impl.system.Update(dt, 1, impl.temp.get(), jobs);
@@ -873,6 +996,13 @@ void World::Step()
         {
             AIR_LOG(Warning, "Physics", "step {}: the world's tables are full (error {}): contacts were dropped", step,
                     u32(error));
+        }
+    }
+    for (const detail::PendingForce& pending : impl.forces)
+    {
+        if (!pending.id.IsInvalid())
+        {
+            impl.extras[pending.id.GetIndex()].pending = 0;
         }
     }
     impl.forces.clear();

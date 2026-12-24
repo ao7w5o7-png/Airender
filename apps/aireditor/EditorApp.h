@@ -18,6 +18,7 @@
 #include "air/renderer/Scene.h"
 #include "air/renderer/ShaderHotReload.h"
 #include "air/scenes/Scenes.h"
+#include "air/stage/Player.h"
 
 #include <chrono>
 #include <deque>
@@ -31,8 +32,12 @@
 #include <utility>
 #include <vector>
 
+struct ImFont;
+
 namespace air::editor
 {
+
+class GameView;
 
 // DLSS Ray Reconstruction modes: output / render ratio as in NGX (DLAA renders at the output size). Auto picks
 // one by the output's height as NVIDIA recommends: Quality up to 1080 lines, Balanced up to 1440, Performance
@@ -87,6 +92,11 @@ struct EditorOptions
     // (renderer::Clouds, docs/architecture.md §8.10), its base above the scene's highest point; the Scene panel's
     // checkbox takes it away. aireditor --no-clouds: none.
     bool defaultClouds = true;
+    // A game made of scripts in place of `scene`: its scripts, its assets and what it is heard through
+    // (docs/architecture.md §12.4). They are watched, and changed ones are taken over while it runs.
+    std::optional<stage::PlayerDesc> game;
+    ImFont* gameFont = nullptr; // of the words that a game writes over its picture; null: the panels' own
+    bool panels = true;         // off: the viewport fills the window, until F1 brings the panels
 };
 
 inline constexpr const char* kHtmlProfilerWindow = "Profiler (HTML)";
@@ -143,6 +153,11 @@ public:
     // name (a test's); false, and the scene kept, where it cannot be loaded.
     bool LoadScene(const std::string& name);
     bool LoadScene(const std::string& name, renderer::SceneDesc desc);
+    // The game of EditorOptions::game; null: there is none. StartGame begins it anew, in a new scene where it takes
+    // one, and brings it back into a viewport that shows another. False: its scripts failed, and are tried again when
+    // they have been mended.
+    GameView* GetGame() const { return mGame.get(); }
+    bool StartGame();
     enum class WeatherPreset
     {
         Scene,
@@ -213,8 +228,16 @@ public:
 
 private:
     void CreateRunner(u32 width, u32 height);
+    // Shows this scene as it is, under this name.
+    void SetScene(const std::string& name, renderer::SceneDesc desc);
+    // Why the device cannot draw a scene; empty: it can.
+    std::string FindFault(const renderer::SceneDesc& desc) const;
+    void UpdateGame(float deltaSeconds);
+    void HandleShortcuts();
     void BuildMenuBar();
+    void BuildPanels();
     void BuildViewport(float deltaSeconds);
+    std::string DescribePicture() const;
     void BuildScenePanel();
     void BuildRenderPanel();
     void BuildDebugPanel();
@@ -259,6 +282,8 @@ private:
     float mSceneFileTimer = 0.0f;
     renderer::Camera mSceneFileCamera;
     renderer::Camera mCamera;
+    std::unique_ptr<GameView> mGame;
+    bool mGameShown = false; // the viewport is the game's, or waits for its scripts to be mended
     std::unique_ptr<renderer::FrameRunner> mRunner;
     std::vector<std::string> mActiveFeatures;
     renderer::FrameResult mLastResult;
@@ -332,6 +357,7 @@ private:
     std::string mFocusWindow;
 
     // Windows.
+    bool mShowGame = true;
     bool mShowScene = true;
     bool mShowRender = true;
     bool mShowDebug = true;

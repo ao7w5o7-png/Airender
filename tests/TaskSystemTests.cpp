@@ -4,11 +4,13 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <numeric>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace air;
@@ -259,6 +261,72 @@ TEST(TaskSystem_FrameThreadWaitingForHighWorkSkipsBackgroundWork)
     }
     EXPECT(backgroundHere.load() == 0);
     blocker.Wait();
+}
+
+// What a thread does for others while it waits is told apart from the wait itself, and once where waits nest.
+TEST(TaskSystem_TellsHowLongAThreadHelped)
+{
+    using Clock = std::chrono::steady_clock;
+    const auto rest = [] { std::this_thread::sleep_for(std::chrono::milliseconds(60)); };
+    TaskSystem tasks(1);
+    // Runs on the worker, sends `errand` and ends once the thread that waits for it has taken that up.
+    const auto sendAndWait = [&](auto errand)
+    {
+        std::atomic<bool> taken{false};
+        const auto send = [&]
+        {
+            tasks.Launch("Errand", [&] { taken = true, errand(); });
+            while (!taken)
+            {
+                std::this_thread::yield();
+            }
+        };
+        std::atomic<bool> begun{false};
+        const TaskHandle awaited = tasks.Launch("Awaited", [&] { begun = true, send(); });
+        while (!begun)
+        {
+            std::this_thread::yield();
+        }
+        awaited.Wait();
+    };
+    const auto helped = [&](auto work)
+    {
+        const u64 before = TaskSystem::GetHelpedNs();
+        const auto begin = Clock::now();
+        work();
+        const double all = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+        return std::pair(double(TaskSystem::GetHelpedNs() - before) * 1e-6, all);
+    };
+    const auto [once, onceAll] = helped([&] { sendAndWait(rest); });
+    EXPECT(once >= 55.0 && once <= onceAll);
+    const auto [nested, nestedAll] = helped([&] { sendAndWait([&] { sendAndWait(rest); }); });
+    EXPECT(nested >= 55.0 && nested <= nestedAll);
+    const auto [own, ownAll] = helped([&] { tasks.ParallelFor(2, [&](u32) { rest(); }); });
+    EXPECT(own < 30.0 && ownAll >= 55.0);
+    // A prerequisite is another task, the one that is waited for is not, though it follows at once on this thread.
+    std::atomic<bool> blocked{false}, done{false};
+    const TaskHandle block = tasks.Launch("Block",
+                                          [&]
+                                          {
+                                              blocked = true;
+                                              while (!done)
+                                              {
+                                                  std::this_thread::yield();
+                                              }
+                                          });
+    while (!blocked)
+    {
+        std::this_thread::yield();
+    }
+    const auto [chained, chainedAll] = helped(
+        [&]
+        {
+            const TaskHandle first = tasks.Launch("First", rest);
+            tasks.Launch("Second", rest, {&first, 1}).Wait();
+        });
+    done = true;
+    block.Wait();
+    EXPECT(chained >= 55.0 && chained + 55.0 <= chainedAll);
 }
 
 TEST(TaskSystem_ParallelForWithContextGivesEachThreadItsOwn)

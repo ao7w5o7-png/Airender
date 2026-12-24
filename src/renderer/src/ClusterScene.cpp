@@ -3261,8 +3261,8 @@ void ClusterScene::AddFramePasses(FrameContext& context, const std::filesystem::
         // A refit of the last build's tree (TlasRefits) where the instances are that build's: none came, went, was
         // hidden or moved by the CPU (the render origin: a frame of instance updates, sceneInstances), and each has had
         // a BLAS since (the coarse BLAS, which instances without picks take, built anew: before it they had none).
-        const bool refit = mTlasRefits.Next(!sceneInstances.IsValid() && mCoarseBuilt && !buildCoarse && !buildShared &&
-                                            !mSettings.validate);
+        const bool refit = mTlasRefits.Next(!sceneInstances.IsValid() && !dynamic.came && mCoarseBuilt &&
+                                            !buildCoarse && !buildShared && !mSettings.validate);
         mStats.tlasRefit = refit;
         graph.AddPass(
             "Clusters.Instances", rdg::PassFlags::Compute,

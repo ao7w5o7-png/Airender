@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <utility>
 
 namespace air::renderer
 {
@@ -115,25 +116,29 @@ void FigureScene::AddPressers(const FrameContext& context)
     for (u32 i = 0; i < mRigs.size(); ++i)
     {
         auto& rig = mRigs[i];
-        const auto world = ToMatrix(scene.instances[scene.figures[i].FirstInstance()].transform);
-        if (rig.limbs.empty() || Distance(Translation(world) + toGpu, context.camera.position) > kReach)
+        const Instance& first = scene.instances[scene.figures[i].FirstInstance()];
+        const auto world = ToMatrix(first.transform);
+        if (rig.limbs.empty() || first.hidden || Distance(Translation(world) + toGpu, context.camera.position) > kReach)
         {
             rig.limbsBefore.clear();
             continue;
         }
         const bool moved = rig.limbsBefore.size() == rig.limbs.size() && seconds > 0.0f;
         rig.limbsBefore.resize(rig.limbs.size());
-        for (size_t l = 0; l < rig.limbs.size() && out.size() < kMost; ++l)
+        for (size_t l = 0; l < rig.limbs.size(); ++l)
         {
             const Limb& limb = rig.limbs[l];
             const float3 end = Translation(Mul(world, rig.model[limb.to]));
-            gpu::Collider c{};
-            c.a = Translation(Mul(world, rig.model[limb.from])) + toGpu;
-            c.b = end + toGpu;
-            c.radius = limb.radius;
-            c.velocity = moved ? (end - rig.limbsBefore[l]) * (1.0f / seconds) : float3(0.0f);
-            out.push_back(c);
-            rig.limbsBefore[l] = end;
+            const float3 before = std::exchange(rig.limbsBefore[l], end); // one too many now may press the next time
+            if (out.size() < kMost)
+            {
+                gpu::Collider c{};
+                c.a = Translation(Mul(world, rig.model[limb.from])) + toGpu;
+                c.b = end + toGpu;
+                c.radius = limb.radius;
+                c.velocity = moved ? (end - before) * (1.0f / seconds) : float3(0.0f);
+                out.push_back(c);
+            }
         }
     }
 }
@@ -266,23 +271,33 @@ float FigureScene::PreviousIndex(u32 instance) const
     return mRigs[part.rig].changed ? float(mDevice.GetBindlessSRV(part.previous)) : -1.0f;
 }
 
-void FigureScene::Move(u32 instance)
+const hlsl::float4& FigureScene::PosedSphere(u32 instance) const
+{
+    return mOwner.mGpu.posedInstances[mByInstance[instance]].sphere;
+}
+
+const Figure* FigureScene::Move(u32 instance, bool atOnce)
 {
     // A rigid change still needs to carry the other parts and sockets. Their joints do not change.
     const u32 index = mByInstance[instance];
     if (index == ~0u)
-        return;
+        return nullptr;
     const auto& part = mParts[index];
     auto& scene = mOwner.mDesc;
     const auto& f = scene.figures[part.rig];
     if (instance != f.FirstInstance())
-        return;
-    const auto& rig = mRigs[part.rig];
+        return nullptr;
+    auto& rig = mRigs[part.rig];
+    if (atOnce)
+    {
+        rig.limbsBefore.clear();
+    }
     const auto world = ToMatrix(scene.instances[instance].transform);
     for (u32 i = 1; i < f.InstanceCount(); ++i)
         FromMatrix(world, scene.instances[instance + i].transform);
     for (const auto& a : f.attachments)
         FromMatrix(Mul(Mul(world, rig.model[a.joint]), ToMatrix(a.transform)), scene.instances[a.instance].transform);
+    return &f;
 }
 
 void FigureScene::SetTime(u32 figure, float seconds)

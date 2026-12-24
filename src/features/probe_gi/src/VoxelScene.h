@@ -280,7 +280,7 @@ private:
 
     // The scene as last seen: instance boxes and triangle counts (in the description's coordinates), the materials' GI
     // textures, and the render origin the cascades' origins are relative to (GpuScene::origin).
-    const renderer::SceneDesc* mDesc = nullptr;
+    u64 mScene = 0; // GpuScene::serial
     renderer::WorldPosition mOrigin;
     u64 mGeometryKey = 0; // instances, meshes, materials, textures: what the voxels hold
     struct InstanceBox

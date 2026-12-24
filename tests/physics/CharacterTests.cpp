@@ -70,6 +70,26 @@ TEST(Character_StandsWhereItIsPut)
     EXPECT(character.State().footing == Footing::Ground);
 }
 
+// What is drawn of a person follows their body: between two steps, and at once where they are put elsewhere.
+TEST(Character_ItsBodyIsDrawnBetweenTheSteps)
+{
+    World world;
+    AddGround(world);
+    Character character(world, {});
+    Run(world, 120); // long enough to fall asleep
+    character.SetInput({kLeft, Gait::Jog, false});
+    Run(world, 60);
+    const Vec3 before = world.BodyPose(character.Body()).position;
+    world.Step();
+    const Vec3 now = world.BodyPose(character.Body()).position;
+    EXPECT(Near(now.x - before.x, 3.2f * kStepSeconds, 1e-3f));
+    EXPECT(world.PreviousPose(character.Body()).position == before);
+    const u32 jumps = world.JumpCount(character.Body());
+    character.Teleport({-5.0f, 0.0f, 0.0f});
+    EXPECT(world.PreviousPose(character.Body()).position == world.BodyPose(character.Body()).position);
+    EXPECT(world.JumpCount(character.Body()) == jumps + 1);
+}
+
 TEST(Character_WalksJogsAndSprintsAtItsSpeeds)
 {
     // DIRECTION.md section 6: walks 1.4 m/s, jogs 3.2, sprints 6.
@@ -608,4 +628,20 @@ TEST(Character_TwoRunsAgreeInEveryBit)
     run(first);
     run(second);
     EXPECT(first.size() == 480 && first == second);
+}
+
+TEST(Character_StandsInTheWorldAsABody)
+{
+    // The world has a place for each body it may hold, a character's included, and says when none is left.
+    World world({.maxBodies = 3});
+    AddGround(world);
+    EXPECT(!world.IsFull());
+    {
+        const Character first(world, {.position = {0.0f, 0.0f, 0.0f}});
+        const Character second(world, {.position = {5.0f, 0.0f, 0.0f}});
+        EXPECT(world.BodyCount() == 3 && world.IsFull());
+        EXPECT(!AddBox(world, {0.0f, 5.0f, 0.0f}, {0.5f, 0.5f, 0.5f}).IsValid());
+    }
+    EXPECT(world.BodyCount() == 1 && !world.IsFull());
+    EXPECT(AddBox(world, {0.0f, 5.0f, 0.0f}, {0.5f, 0.5f, 0.5f}).IsValid());
 }

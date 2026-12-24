@@ -88,7 +88,8 @@
       "tools/lighting",
       "tools/content",
       "tools/blender/airender",
-      "tools/blender/export.py"
+      "tools/blender/export.py",
+      "docs/playbooks/scripting.md"
     ]
   },
   "gates": {
@@ -192,6 +193,24 @@
         ],
         "python": [
           "{file}"
+        ]
+      },
+      {
+        "name": "the game template, which the engine's tests check and play",
+        "paths": [
+          "tools/crew/templates/game/**"
+        ],
+        "targets": [
+          "air_gameplay_tests"
+        ],
+        "tests": [
+          [
+            "air_gameplay_tests",
+            "Tool"
+          ]
+        ],
+        "python": [
+          "tools/tests/test_crew_build.py"
         ]
       },
       {
@@ -349,6 +368,47 @@
         ]
       },
       {
+        "name": "scripts",
+        "paths": [
+          "src/script/**",
+          "tests/script/**"
+        ],
+        "targets": [
+          "air_script_tests",
+          "air_gameplay_tests",
+          "aircli"
+        ],
+        "tests": [
+          [
+            "air_script_tests"
+          ],
+          [
+            "air_gameplay_tests"
+          ]
+        ]
+      },
+      {
+        "name": "gameplay",
+        "paths": [
+          "src/gameplay/**",
+          "tests/gameplay/**"
+        ],
+        "targets": [
+          "air_gameplay_tests",
+          "aircli",
+          "air_tests"
+        ],
+        "tests": [
+          [
+            "air_gameplay_tests"
+          ],
+          [
+            "air_tests",
+            "Stage_"
+          ]
+        ]
+      },
+      {
         "name": "engine and apps",
         "paths": [
           "src/**",
@@ -374,7 +434,9 @@
         "aircli",
         "air_tests",
         "air_physics_tests",
-        "air_audio_tests"
+        "air_audio_tests",
+        "air_script_tests",
+        "air_gameplay_tests"
       ],
       "optionalTargets": [
         "aireditor"
@@ -388,6 +450,12 @@
         ],
         [
           "air_audio_tests"
+        ],
+        [
+          "air_script_tests"
+        ],
+        [
+          "air_gameplay_tests"
         ]
       ],
       "optionalTests": [],

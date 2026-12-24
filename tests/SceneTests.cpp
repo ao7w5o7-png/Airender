@@ -9,6 +9,8 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <format>
+#include <optional>
 #include <set>
 #include <thread>
 
@@ -287,6 +289,58 @@ TEST(Scene_AsyncRebuildsSwapInWhatFinishedAndEndLikeSynchronousOnes)
     }
     device->WaitIdle();
     EXPECT(device->GetMemoryStats().liveBuffers == 0 && device->GetMemoryStats().liveTextures == 0);
+}
+
+// A scene may lie in memory where the last one did, with as many instances (the next one in the editor, a game's after
+// its scripts change it): it is not taken for that one.
+TEST(Scene_IsNotTakenForTheLastInItsPlace)
+{
+    Headless h({"pathtracer", "probe_gi", "tonemap"});
+    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
+    EXPECT(h.runner->SetParameter("pathtracer.raster", "1"));
+    EXPECT(h.runner->SetParameter("pathtracer.rasterMeshlets", "0")); // a mesh's indices are in its draw
+    std::optional<renderer::Scene> scene;
+    for (const renderer::Mesh& mesh :
+         {renderer::MakeBox("Box", {0.5f, 0.5f, 0.5f}), renderer::MakeSphere("Ball", 0.5f, 16)})
+    {
+        renderer::SceneDesc desc;
+        desc.materials.push_back({.name = "Paint"});
+        desc.meshes.push_back(mesh);
+        desc.instances.push_back({.name = "Thing"});
+        desc.camera.position = {0.0f, 0.0f, 5.0f};
+        h.device->WaitIdle();
+        scene.emplace(*h.device, std::move(desc));
+        scene->Update();
+        const renderer::FrameResult frame = h.runner->RenderFrame(scene->Get(), scene->Desc().camera);
+        EXPECT(frame.validationErrors.empty());
+        EXPECT(ContainsLine(frame.commands, std::format("Draw {} vertices", mesh.indices.size())));
+        EXPECT(ContainsLine(frame.commands, "ProbeGi.Voxelize["));
+    }
+}
+
+TEST(Scene_IsNotTakenForTheLastByWhatWasSeen)
+{
+    Headless h({"pathtracer", "probe_gi", "tonemap"});
+    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
+    EXPECT(h.runner->SetParameter("probe_gi.source", "1"));
+    std::optional<renderer::Scene> scene;
+    for (int i = 0; i < 2; ++i)
+    {
+        renderer::SceneDesc desc;
+        desc.materials.push_back({.name = "Paint"});
+        desc.meshes.push_back(renderer::MakeBox("Box", {0.5f, 0.5f, 0.5f}));
+        desc.instances.push_back({.name = "Thing"});
+        desc.camera.position = {0.0f, 0.0f, 5.0f};
+        h.device->WaitIdle();
+        scene.emplace(*h.device, std::move(desc));
+        for (const bool first : {true, false, false})
+        {
+            scene->Update();
+            const renderer::FrameResult frame = h.runner->RenderFrame(scene->Get(), scene->Desc().camera);
+            EXPECT(frame.validationErrors.empty());
+            EXPECT(ContainsLine(frame.commands, "ProbeGi.Cache[0].Reset") == first);
+        }
+    }
 }
 
 // Volumes are built and uploaded when they change and released when they go, each on its own: one

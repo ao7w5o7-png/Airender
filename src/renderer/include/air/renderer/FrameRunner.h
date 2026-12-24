@@ -12,6 +12,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -106,6 +107,8 @@ public:
     RenderFeature* FindFeature(std::string_view name) const;
     // "feature.parameter" = value, e.g. SetParameter("pathtracer.maxBounces", "4", &error).
     bool SetParameter(std::string_view qualifiedName, std::string_view value, std::string* error = nullptr);
+    // As text that SetParameter takes; empty: there is none of this name.
+    std::optional<std::string> GetParameter(std::string_view qualifiedName) const;
 
     // `extraPasses` runs after every feature, in the same graph (e.g. an editor drawing its UI
     // into the swapchain while reading the output).

@@ -71,6 +71,9 @@ add_subdirectory(src/scenes EXCLUDE_FROM_ALL) # built for whoever links it
 add_subdirectory(src/features)
 add_subdirectory(src/physics)
 add_subdirectory(src/audio)
+add_subdirectory(src/script)
+add_subdirectory(src/gameplay)
+add_subdirectory(src/stage)
 
 if(AIR_BUILD_APPS)
     add_subdirectory(apps/aircli)

@@ -1068,6 +1068,9 @@ def cmd_kit(args) -> int:
             f"file through your task")
         return 0
     repo = office.pick_repo(args.repo)
+    if args.action == "path" and args.names:
+        say(kit.Tools(office, repo, office.checkout).kit_root(args.names[0]).as_posix())
+        return 0
     if args.action in ("publish", "prune"):
         manager(office, args)  # what every repository built on this one runs: the integrator's, or the director's
     if args.action == "publish":
@@ -1491,7 +1494,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--config", default="Release")
     p = add("kit", cmd_kit, "prebuilt binaries: publish a repository's, list them, pin the one a repository uses")
     p.add_argument("action", choices=("publish", "list", "path", "pin", "prune"))
-    p.add_argument("names", nargs="*", help="pin: the repository used, and a kit's name (default: its newest)")
+    p.add_argument("names", nargs="*", help="pin: the repository used, and a kit's name (default: its newest); "
+                   "path: the repository used, for the kit in use (default: the caller's own newest)")
     p.add_argument("--repo")
     p.add_argument("--from", dest="source", help="publish: a build directory (default: the integration worktree's)")
     p.add_argument("--config", default="Release")

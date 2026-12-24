@@ -21,12 +21,17 @@ public:
         mSettings.rebuildDistance = distance;
         mSettings.rebuildTriangles = triangles;
     }
-    void Move(u32 instance);
+    // Moves the other parts of a figure and what it carries to where its first instance is now: that figure, or null
+    // for any other instance.
+    const Figure* Move(u32 instance, bool atOnce = false); // `atOnce`: nobody saw it on the way
     void SetTime(u32 figure, float seconds);
     bool SetPose(u32 figure, std::span<const gpu::JointMatrix> model);
     bool Prepare(FrameContext& context, const std::filesystem::path& shaderRoot);
+    std::span<const u32> Posed() const { return mUpdates; } // the figures that Prepare gave another pose
     void AddPasses(FrameContext& context, rdg::BufferRef token);
     float PreviousIndex(u32 instance) const;
+    // Around a skinned instance's triangles as it is posed, in its coordinates (GpuScene::posedInstances).
+    const hlsl::float4& PosedSphere(u32 instance) const;
     const FigureStats& Stats() const { return mStats; }
 
 private:

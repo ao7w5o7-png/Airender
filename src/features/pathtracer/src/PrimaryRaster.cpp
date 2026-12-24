@@ -324,14 +324,12 @@ bool PrimaryRaster::ClustersAvailable() const
 
 void PrimaryRaster::UpdateInstances(const renderer::SceneDesc& desc, u64 version, bool omitPanes)
 {
-    if (omitPanes == mOmitPanes && version == mInstancesVersion && &desc == mInstancesDesc &&
-        mInstances.size() == desc.instances.size())
+    if (omitPanes == mOmitPanes && version == mInstancesVersion && mInstances.size() == desc.instances.size())
     {
         return;
     }
     mOmitPanes = omitPanes;
     mInstancesVersion = version;
-    mInstancesDesc = &desc;
     ++mInstancesBuilt;
     std::vector<float3> meshLo(desc.meshes.size(), float3(1e30f));
     std::vector<float3> meshHi(desc.meshes.size(), float3(-1e30f));

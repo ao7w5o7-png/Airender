@@ -43,6 +43,13 @@ bool ParameterSet::Has(std::string_view name) const
     return Find(name) != nullptr;
 }
 
+std::optional<std::string> ParameterSet::Get(std::string_view name) const
+{
+    const Entry* entry = Find(name);
+    return entry ? std::optional(std::visit([](const auto* value) { return std::format("{}", *value); }, entry->value))
+                 : std::nullopt;
+}
+
 bool ParameterSet::Set(std::string_view name, std::string_view text, std::string* error)
 {
     auto fail = [&](std::string message)

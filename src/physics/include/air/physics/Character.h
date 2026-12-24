@@ -93,6 +93,7 @@ struct CharacterState
 class Character
 {
 public:
+    // The world has room for one more (World::IsFull): a character stands in it as a body.
     Character(World& world, const CharacterDesc& desc);
     ~Character();
     Character(const Character&) = delete;

@@ -266,6 +266,15 @@ class Kits(CrewCase):
 
         second = self.publish("two")
         self.assertNotEqual(second["name"], first["name"])
+        # What the game's own tool asks: the lock's kit where there is a lock, else the newest.
+        for folder, used in ((tree, first), (self.worktree("integrator", "game"), second)):
+            os.chdir(folder)
+            try:
+                self.assertEqual(Path(self.ok("kit", "path", "engine").strip()),
+                                 kit.kit_path(self.office, "engine", used["name"]))
+                self.assertIn("no kit of nothing", self.refused("kit", "path", "nothing"))
+            finally:
+                os.chdir(self.repo)
         game = self.office.repo("game")
         self.assertEqual(kit.Tools(self.office, game, tree).app("aircli").read_text(), "one",
                          "the lock decides, not what is newest")

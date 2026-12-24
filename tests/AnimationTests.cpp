@@ -233,6 +233,22 @@ TEST(Animation_MatricesAndPosesAgree)
                                           renderer::TransformPoint(renderer::ToMatrix(mirrored), p)) < 1e-5f);
 }
 
+TEST(Animation_TellsAMatrixThatIsNoPose)
+{
+    JointPose pose{{35.3f, -1.2f, 2.0f}, renderer::AxisAngle({0.4f, -0.3f, 1.0f}, 2.1f), {-1.5f, 0.7f, 2.0f}};
+    EXPECT(!renderer::HasShear(renderer::ToMatrix(pose)));
+    // However small. Beside their place, all of such axes is lost in the rounding.
+    for (const float3 scale : {float3(1.0f / 3000.0f), float3(1e-6f), float3(1e-7f, 3.0f, 1e-7f)})
+    {
+        pose.scale = scale;
+        EXPECT(!renderer::HasShear(renderer::ToMatrix(pose)));
+    }
+    gpu::JointMatrix sheared = renderer::ToMatrix(JointPose{.translation = pose.translation, .scale = float3(1e-6f)});
+    EXPECT(!renderer::HasShear(sheared));
+    sheared.row1.x = 1e-8f; // the x axis leans by a hundredth of itself
+    EXPECT(renderer::HasShear(sheared));
+}
+
 TEST(Animation_SamplesStepLinearAndCubicKeys)
 {
     renderer::Skeleton skeleton;

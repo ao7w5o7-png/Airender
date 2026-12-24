@@ -16,10 +16,13 @@ playbooks missing from the index, documents and scripts that no document names. 
 | What several features or the scene need | `src/renderer` |
 | Tasks, memory, files, math / the graphics API / the render graph | `src/core` / `src/rhi` / `src/rdg` |
 | Simulation, sound | `src/physics`, `src/audio`: beside the renderer, on `src/core` alone |
+| The script machine, its binding, its checker, the library that knows no engine | `src/script`, on `src/core` alone |
+| What scripts call, the session of a scripted game, plays, the command line for scripts | `src/gameplay`, without the renderer |
+| A scripted game in the renderer | `src/stage` |
 | The interface of a module | `src/<module>/include/air/<module>/`; everything else stays in its `src/` |
 | Command line, editor | `apps/aircli`, `apps/aireditor`: a user interface over the libraries, no algorithms |
 | Build logic, third-party versions | `cmake/`; the packages are fetched into `.deps/`, never copied into the repository |
-| Tests of a feature / of the engine / of physics or audio / of the Python tools | `src/features/<name>/tests/` / `tests/` / `tests/physics/`, `tests/audio/` / `tools/tests/` |
+| Tests of a feature / of the engine / of physics, audio, scripts or gameplay / of the Python tools | `src/features/<name>/tests/` / `tests/` / `tests/physics/`, `tests/audio/`, `tests/script/`, `tests/gameplay/` (`library/*.test.luau`: in Luau) / `tools/tests/`. The game that the tests of `src/stage` play: `tests/stage/` |
 | What only tests use: fixtures, set-ups, reference implementations | beside those tests, never in a library or its public headers |
 
 A new `.cpp` file is added to the list in its `CMakeLists.txt` (`src/physics` and `tests/physics` are globbed).

@@ -210,7 +210,7 @@ PrimaryRaster::Sway Grass::BeginFrame(rdg::RenderGraph& graph, const renderer::G
     mPending = {};
     frame.grass = {};
     frame.grass.sway = air::gpu::kInvalidIndex;
-    const bool other = scene.serial != mScene; // (every scene's versions count from 1)
+    const bool other = scene.serial != mScene;
     mScene = scene.serial;
     const bool grows = settings.enabled && scene.desc && Grows(*scene.desc);
     const bool sways = settings.sway && HasSwayingPlants(scene);

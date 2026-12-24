@@ -693,6 +693,74 @@ TEST(VirtualShadow_PassesRunHeadless)
     EXPECT(status.find("\"virtualShadows\"") != std::string::npos);
 }
 
+// The depths the pages hold stay while what is in sight lies within them. What flies away leaves them again and again,
+// and begins the pages again a few times.
+TEST(VirtualShadow_DepthsReachPastWhatMoves)
+{
+    pt::VirtualShadowDepths depths;
+    depths.Follow(0.0, 10.0, true);
+    EXPECT(depths.lo == -1.0 && depths.hi == 11.0);
+    depths.Follow(-0.9, 10.9, false); // the same one, rounded where the render origin moved
+    EXPECT(depths.lo == -1.0 && depths.hi == 11.0);
+    depths.Follow(3.0, 4.0, false);
+    EXPECT(depths.lo == 2.0 && depths.hi == 5.0);
+    u32 begun = 0;
+    for (double y = 3.0; y > -8192.0; y -= 1.5) // 90 m/s
+    {
+        const double before = depths.lo;
+        depths.Follow(y, 4.0, false);
+        EXPECT(depths.lo <= y && depths.hi == 5.0);
+        begun += depths.lo != before ? 1u : 0u;
+    }
+    EXPECT(begun > 0 && begun < 16);
+    depths.Follow(-5.0, 5.0, true);
+    EXPECT(depths.lo == -6.0 && depths.hi == 6.0);
+}
+
+// A mover that comes into sight beyond those depths begins the pages again, or what it stands on would have no shadow;
+// flying on, it does not. The cascades draw no mover, and stay whatever it does.
+TEST(VirtualShadow_PagesReachWhereMoversComeHeadless)
+{
+    Headless h({"pathtracer"});
+    h.device->WaitIdle();
+    renderer::SceneDesc desc = BuiltinScene("sunset");
+    const u32 crate = u32(desc.instances.size());
+    desc.instances.push_back({.name = "Crate", .mesh = u32(desc.meshes.size()), .hidden = true});
+    desc.meshes.push_back(renderer::MakeBox("Crate", {0.5f, 0.5f, 0.5f}));
+    desc.firstMover = crate;
+    desc.moverCount = 1;
+    h.scene = std::make_unique<renderer::Scene>(*h.device, std::move(desc));
+    h.camera = h.scene->Desc().camera;
+    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
+    EXPECT(h.runner->SetParameter("pathtracer.raster", "1"));
+    EXPECT(h.runner->SetParameter("pathtracer.virtualShadows", "1"));
+    const auto draws = [&](std::string_view pass)
+    {
+        const renderer::FrameResult frame = h.Frame();
+        EXPECT(frame.validationErrors.empty());
+        return HasPass(frame.graphText, pass);
+    };
+    EXPECT(draws("VirtualShadow.Reset"));
+    EXPECT(!draws("VirtualShadow.Reset"));
+    const renderer::GpuScene& scene = h.scene->Get();
+    const float size = hlsl::length(scene.boundsMax - scene.boundsMin);
+    auto fly = [&, metres = 0.0f]() mutable
+    {
+        renderer::Instance pose;
+        renderer::SetTransform(pose, scene.sky.sunDirection * (size + 10.0f + metres++), 0.0f);
+        return h.scene->SetMoverTransform(crate, pose.transform);
+    };
+    for (int i = 0; i < 30; ++i)
+    {
+        EXPECT(fly() && draws("VirtualShadow.Reset") == (i == 0));
+    }
+    EXPECT(h.runner->SetParameter("pathtracer.virtualShadows", "0"));
+    for (int i = 0; i < 5; ++i)
+    {
+        EXPECT(fly() && draws("ShadowCascades.Render") == (i == 0));
+    }
+}
+
 // What moves is found to have moved by where its pages show it (VirtualShadowPlace): a step, a turn on the spot,
 // another pose, its coming and going; not by the rounding of a render origin's move.
 TEST(VirtualShadow_MoversStandWhereTheirPagesShowThem)

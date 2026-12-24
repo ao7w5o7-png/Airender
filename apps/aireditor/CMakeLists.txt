@@ -6,16 +6,17 @@
 add_library(air_editor_ui
     EditorApp.cpp
     DiagnosticsPanels.cpp
+    GameView.cpp
     Widgets.cpp
 )
 target_include_directories(air_editor_ui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(air_editor_ui PUBLIC air_builtin_features air_scenes air_imgui_core)
+target_link_libraries(air_editor_ui PUBLIC air_builtin_features air_scenes air_stage air_imgui_core)
 target_compile_definitions(air_editor_ui PUBLIC AIR_DEFAULT_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders")
 air_target_defaults(air_editor_ui)
 
 if(AIR_RHI_D3D12)
-    add_executable(aireditor WIN32 MainWin32.cpp PipelineWarmup.cpp Dx12Ui.cpp)
-    target_link_libraries(aireditor PRIVATE air_editor_ui air_imgui)
+    add_executable(aireditor WIN32 MainWin32.cpp PipelineWarmup.cpp Dx12Ui.cpp GameDevices.cpp)
+    target_link_libraries(aireditor PRIVATE air_editor_ui air_imgui xinput9_1_0 imm32)
     if(TARGET air_feature_pathtracer)
         target_compile_definitions(aireditor PRIVATE AIR_WARMUP_PATHTRACER=1)
         target_link_libraries(aireditor PRIVATE air_feature_pathtracer)

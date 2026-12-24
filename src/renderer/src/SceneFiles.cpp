@@ -308,6 +308,15 @@ std::string ToString(ufbx_string s)
     return std::string(s.data, s.length);
 }
 
+void TellFlat(const std::string& path, u32 parts)
+{
+    if (parts > 0)
+    {
+        AIR_LOG(Warning, "Scene", "{}: {} of its parts are squeezed flat where they are placed, and left out", path,
+                parts);
+    }
+}
+
 std::optional<ImportedModel> ImportUfbx(SceneDesc& scene, const std::filesystem::path& file,
                                         const ImportOptions& options, std::string* error)
 {
@@ -481,6 +490,7 @@ std::optional<ImportedModel> ImportUfbx(SceneDesc& scene, const std::filesystem:
     model.firstInstance = u32(scene.instances.size());
     model.boundsMin = float3(1e30f);
     model.boundsMax = float3(-1e30f);
+    u32 flat = 0;
     for (const auto& [key, node] : placements)
     {
         const Part& part = parts.at(key);
@@ -498,12 +508,18 @@ std::optional<ImportedModel> ImportUfbx(SceneDesc& scene, const std::filesystem:
         instance.mesh = meshBase + part.mesh;
         instance.material = (*materials)[part.material];
         Compose(options.transform, local, instance.transform);
+        if (!ValidInstanceTransform(instance.transform)) // squeezed flat, as some hide what they do not want
+        {
+            ++flat;
+            continue;
+        }
         for (const gpu::Vertex& v : scene.meshes[instance.mesh].vertices)
         {
             GrowBounds(model, TransformPoint(instance.transform, v.position));
         }
         scene.instances.push_back(std::move(instance));
     }
+    TellFlat(path, flat);
     model.instanceCount = u32(scene.instances.size()) - model.firstInstance;
     return model;
 }
@@ -1251,6 +1267,7 @@ std::optional<ImportedModel> ImportGltf(SceneDesc& scene, const std::filesystem:
     model.firstInstance = u32(scene.instances.size());
     model.boundsMin = float3(1e30f);
     model.boundsMax = float3(-1e30f);
+    u32 flat = 0;
     for (const auto& [made, world] : placements)
     {
         float local[3][4];
@@ -1266,6 +1283,11 @@ std::optional<ImportedModel> ImportGltf(SceneDesc& scene, const std::filesystem:
         instance.mesh = meshBase + made.first;
         instance.material = (*materials)[made.second];
         Compose(options.transform, local, instance.transform);
+        if (!ValidInstanceTransform(instance.transform)) // squeezed flat, as some hide what they do not want
+        {
+            ++flat;
+            continue;
+        }
         for (const gpu::Vertex& v : scene.meshes[instance.mesh].vertices)
         {
             GrowBounds(model, TransformPoint(instance.transform, v.position));
@@ -1352,15 +1374,22 @@ std::optional<ImportedModel> ImportGltf(SceneDesc& scene, const std::filesystem:
         {
             continue;
         }
-        float local[3][4];
+        float local[3][4], placed[3][4];
         Compose(world, shape, local);
+        Compose(options.transform, local, placed);
+        if (!ValidInstanceTransform(placed))
+        {
+            ++flat;
+            continue;
+        }
         Instance& instance = detail::AddInstance(scene, light.name, mesh, detail::AddMaterial(scene, light));
-        Compose(options.transform, local, instance.transform);
+        std::memcpy(instance.transform, placed, sizeof(placed));
         for (const gpu::Vertex& v : scene.meshes[mesh].vertices)
         {
             GrowBounds(model, TransformPoint(instance.transform, v.position));
         }
     }
+    TellFlat(path, flat);
     model.instanceCount = u32(scene.instances.size()) - model.firstInstance;
 
     // The view: the camera the scene's settings name (the add-on: Blender's active one), else the first.

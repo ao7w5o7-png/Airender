@@ -30,6 +30,26 @@ BodyId AddGround(World& world, Surface surface = Surface::Concrete)
 }
 } // namespace
 
+TEST(World_ANewShapeBringsItsMass)
+{
+    World world;
+    const BodyId body = world.CreateBody({.shape = MakeBox({0.5f, 0.5f, 0.5f})});
+    const BodyState small = world.State(body);
+    const BodyState big = world.State(world.CreateBody({.shape = MakeBox({1.0f, 1.0f, 1.0f})}));
+    world.SetShape(body, MakeBox({1.0f, 1.0f, 1.0f}), false);
+    EXPECT(world.State(body).mass == small.mass && world.State(body).inertia == small.inertia);
+    world.SetShape(body, MakeBox({1.0f, 1.0f, 1.0f}), true);
+    EXPECT(Near(world.State(body).mass, big.mass, 1e-3f * big.mass));
+    EXPECT(Near(world.State(body).inertia, big.inertia, 1e-3f * big.inertia.x));
+    // What no body that moves can be is not taken.
+    const std::vector<Vec3> corners{{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, {1.0f, 0.0f, 0.0f}};
+    const std::vector<u32> indices{0, 1, 2};
+    world.SetShape(body, MakeMesh({.vertices = corners, .indices = indices}), true);
+    world.SetShape(body, MakeBox({1e5f, 1e5f, 1e5f}), true);
+    EXPECT(Near(world.State(body).mass, big.mass, 1e-3f * big.mass));
+    world.Step();
+}
+
 TEST(World_ForcesAndImpulsesActAtPoints)
 {
     WorldDesc space;
@@ -135,8 +155,9 @@ TEST(World_ThePreviousPoseIsWhereTheStepBegan)
     EXPECT(Near(half.position, (first.position + now.position) * 0.5f, 1e-6f));
     EXPECT(Near(now.position.x - first.position.x, 3.0f * kStepSeconds, 1e-5f));
     // A teleport leaves nothing to draw between.
+    EXPECT(world.JumpCount(ball) == 0);
     world.SetPose(ball, {{100.0f, 5.0f, 0.0f}, {}});
-    EXPECT(Near(world.PreviousPose(ball).position, {100.0f, 5.0f, 0.0f}, 0.0f));
+    EXPECT(Near(world.PreviousPose(ball).position, {100.0f, 5.0f, 0.0f}, 0.0f) && world.JumpCount(ball) == 1);
     EXPECT(world.StepCount() == 2 && Near(float(world.Time()), 2.0f * kStepSeconds, 1e-6f));
 }
 
@@ -311,4 +332,110 @@ TEST(World_OfTwoEqualHitsTheLowerBodyIsNamed)
         EXPECT(world.CastSphere({0.0f, 2.0f, 0.0f}, 0.25f, -kUp, 5.0f, {}, hit) && hit.body == first);
         EXPECT(world.CastRay({0.0f, 2.0f, 0.0f}, -kUp, 5.0f, {kSolidLayers, first}, hit) && hit.body == second);
     }
+}
+
+TEST(World_PushesBeyondMeasureLeaveBodiesSound)
+{
+    World world;
+    BodyDesc desc;
+    desc.shape = MakeSphere(0.01f);
+    desc.pose.position = {0.0f, 100.0f, 0.0f};
+    const BodyId grain = world.CreateBody(desc);
+    desc.pose.position = {0.0f, 100.0f, 50.0f};
+    const BodyId other = world.CreateBody(desc);
+    // Made faster than anything goes, it is as fast as things go.
+    for (int i = 0; i < 64; ++i)
+    {
+        desc.pose.position = {0.0f, 100.0f, 100.0f + float(i)};
+        desc.velocity = {700.0f + 13.7f * float(i), 311.0f, -97.3f * float(i)};
+        desc.angularVelocity = {77.0f, -3.3f * float(i), 1.7f * float(i)};
+        const BodyState fast = world.State(world.CreateBody(desc));
+        EXPECT(Near(Length(fast.velocity), 500.0f, 0.01f) && Near(Length(fast.angularVelocity), 47.12f, 0.01f));
+    }
+    desc.velocity = desc.angularVelocity = {};
+    const float huge = 1e30f;
+    for (int i = 0; i < 3; ++i)
+    {
+        world.AddForce(grain, {huge, 0.0f, 0.0f});
+        world.AddForce(grain, {huge, 0.0f, 0.0f}, {0.0f, 1e6f, 0.0f});
+        world.AddTorque(grain, {0.0f, huge, 0.0f});
+        world.AddImpulse(grain, {huge, 0.0f, 0.0f});
+        world.AddImpulse(grain, {huge, 0.0f, 0.0f}, {0.0f, 0.0f, 1e6f});
+        world.AddAngularImpulse(grain, {0.0f, huge, 0.0f});
+        world.Step();
+        const BodyState state = world.State(grain);
+        EXPECT(std::isfinite(Length(state.position)) && std::isfinite(Length(state.angularVelocity)));
+        EXPECT(state.velocity.x > 100.0f && Length(state.velocity) < 1000.0f); // as fast as bodies go, and there
+    }
+    // One body's push is nobody else's, also where a body that was pushed is gone before the step.
+    world.AddForce(grain, {1.0f, 0.0f, 0.0f});
+    world.AddForce(other, {0.0f, 0.0f, 1.0f});
+    world.DestroyBody(grain);
+    desc.pose.position = {-5.0f, 100.0f, 0.0f};
+    const BodyId next = world.CreateBody(desc); // in the place of the one that is gone
+    world.AddForce(next, {0.0f, 0.0f, -1.0f});
+    world.Step();
+    EXPECT(world.State(other).velocity.z > 0.1f && std::abs(world.State(other).velocity.x) < 1e-6f);
+    EXPECT(world.State(next).velocity.z < -0.1f && std::abs(world.State(next).velocity.x) < 1e-6f);
+    const float before = world.State(next).velocity.z;
+    world.Step();
+    EXPECT(std::abs(world.State(next).velocity.z - before) < 1e-3f); // for one step only
+}
+
+// A model is held to the same measure, whichever way it pushes: by its body, or by the world in the midst of a step.
+TEST(World_AModelBeyondMeasureLeavesItsBodySound)
+{
+    struct Wild final : Dynamics
+    {
+        void Step(Body& body, float, double) override
+        {
+            const float huge = 1e30f;
+            const Vec3 aside = body.State().position + Vec3{0.0f, 0.0f, 1e6f};
+            switch (way)
+            {
+            case 0: body.AddForce({huge, 0.0f, 0.0f}, aside); break;
+            case 1: body.AddTorque({0.0f, huge, 0.0f}); break;
+            case 2: body.AddImpulse({huge, 0.0f, 0.0f}, aside); break;
+            default: world->AddForce(id, {huge, 0.0f, 0.0f}, aside); break;
+            }
+        }
+        World* world = nullptr;
+        BodyId id;
+        int way = 0;
+    };
+    for (int way = 0; way < 4; ++way)
+    {
+        World world;
+        Wild wild;
+        wild.world = &world;
+        wild.way = way;
+        wild.id = world.CreateBody({.shape = MakeBox({0.1f, 0.2f, 0.3f})});
+        world.AddDynamics(wild.id, wild);
+        for (int i = 0; i < 3; ++i)
+        {
+            world.Step();
+        }
+        const BodyState state = world.State(wild.id);
+        EXPECT(std::isfinite(Length(state.position)) && Length(state.velocity) < 1000.0f);
+        EXPECT(way == 1 || state.velocity.x > 100.0f);
+        EXPECT(Length(state.angularVelocity) > 10.0f && Length(state.angularVelocity) < 100.0f);
+    }
+}
+
+// A platform of any shape: a mesh has no mass, and what moves as it is told needs none.
+TEST(World_AMeshCanMoveAsItIsTold)
+{
+    World world;
+    const std::vector<Vec3> corners{{-2.0f, 0.0f, -2.0f}, {-2.0f, 0.0f, 2.0f}, {2.0f, 0.0f, 2.0f}, {2.0f, 0.0f, -2.0f}};
+    const std::vector<u32> indices{0, 1, 2, 0, 2, 3};
+    const BodyId lift =
+        world.CreateBody({.shape = MakeMesh({.vertices = corners, .indices = indices}), .motion = Motion::Kinematic});
+    const BodyId box = world.CreateBody({.shape = MakeBox({0.5f, 0.5f, 0.5f}), .pose = {{0.0f, 0.51f, 0.0f}, {}}});
+    EXPECT(world.IsValid(lift) && world.State(lift).mass == 0.0f);
+    for (int i = 1; i <= 120; ++i)
+    {
+        world.MoveKinematic(lift, {{0.0f, float(i) * kStepSeconds, 0.0f}, {}});
+        world.Step();
+    }
+    EXPECT(Near(world.BodyPose(lift).position.y, 2.0f, 1e-3f) && Near(world.BodyPose(box).position.y, 2.5f, 0.05f));
 }

@@ -1,6 +1,6 @@
 {
   "name": "{{name}}",
-  "about": "{{title}}: a game built on the {{engine}} repository's kits. Design, content and game code live here; engine changes are tasks in the engine's repository.",
+  "about": "{{title}}: a game built on the {{engine}} repository's kits. Design, content and the game's scripts live here; engine changes are tasks in the engine's repository.",
   "integration": "crew/main",
   "protected": [
     "main",
@@ -30,10 +30,8 @@
       "docs/design/**"
     ],
     "gameplay": [
-      "game/**",
+      "scripts/**",
       "tests/**",
-      "CMakeLists.txt",
-      "cmake/**",
       "docs/tech/**"
     ],
     "tools": [
@@ -41,14 +39,11 @@
       "content/rulebooks/**",
       "content/generators/**",
       "content/README.md",
-      "CMakeLists.txt",
-      "cmake/**",
       "engine.lock.json",
       "crew.json",
       "AGENTS.md",
       "CLAUDE.md",
       "GEMINI.md",
-      ".clang-format",
       "docs/tech/**"
     ],
     "art-model": [
@@ -82,16 +77,6 @@
       "docs/qa/**"
     ]
   },
-  "kit": {
-    "apps": {
-      "game": "game"
-    },
-    "required": [
-      "game"
-    ],
-    "shaders": "shaders",
-    "source": []
-  },
   "gates": {
     "static": {
       "maxFileBytes": 1048576,
@@ -111,10 +96,7 @@
         "*.blend"
       ],
       "binaryAllowed": [],
-      "clangFormat": [
-        "game/**",
-        "tests/**"
-      ],
+      "clangFormat": [],
       "checks": [
         {
           "name": "design data",
@@ -127,6 +109,58 @@
             "design"
           ],
           "show": "^design"
+        },
+        {
+          "name": "scripts",
+          "when": [
+            "scripts/**",
+            "design/**/*.json",
+            "engine.lock.json"
+          ],
+          "run": [
+            "{aircli}",
+            "script",
+            "check",
+            "scripts"
+          ],
+          "show": "error:|FAIL"
+        },
+        {
+          "name": "script tests",
+          "when": [
+            "scripts/**",
+            "design/**/*.json",
+            "content/**/*.wav",
+            "engine.lock.json"
+          ],
+          "run": [
+            "{aircli}",
+            "script",
+            "test",
+            "scripts",
+            "--assets",
+            "content"
+          ]
+        },
+        {
+          "name": "plays",
+          "when": [
+            "scripts/**",
+            "design/**/*.json",
+            "tests/plays/**",
+            "content/**/*.wav",
+            "engine.lock.json"
+          ],
+          "run": [
+            "{aircli}",
+            "script",
+            "play",
+            "scripts",
+            "tests/plays",
+            "--assets",
+            "content"
+          ],
+          "show": "FAIL|^  "
         },
         {
           "name": "content manifests",
@@ -147,46 +181,11 @@
     },
     "affected": [
       {
-        "name": "tuning and plays",
+        "name": "scripts and plays",
         "paths": [
-          "design/rules.json",
-          "tests/plays/**"
-        ],
-        "targets": [
-          "game"
-        ],
-        "tests": [
-          [
-            "game",
-            "--play",
-            "design/rules.json",
-            "tests/plays"
-          ]
-        ]
-      },
-      {
-        "name": "game code",
-        "paths": [
-          "game/**",
+          "scripts/**",
           "tests/**",
-          "CMakeLists.txt",
-          "cmake/**",
           "engine.lock.json"
-        ],
-        "targets": [
-          "game",
-          "game_tests"
-        ],
-        "tests": [
-          [
-            "game_tests"
-          ],
-          [
-            "game",
-            "--play",
-            "design/rules.json",
-            "tests/plays"
-          ]
         ]
       },
       {
@@ -217,28 +216,14 @@
           "*.md",
           "crew.json",
           ".gitignore",
-          ".gitattributes",
-          ".clang-format"
+          ".gitattributes"
         ]
       }
     ],
     "integration": {
       "config": "Release",
-      "targets": [
-        "game",
-        "game_tests"
-      ],
-      "tests": [
-        [
-          "game_tests"
-        ],
-        [
-          "game",
-          "--play",
-          "design/rules.json",
-          "tests/plays"
-        ]
-      ],
+      "targets": [],
+      "tests": [],
       "smoke": []
     }
   }

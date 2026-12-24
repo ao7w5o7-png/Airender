@@ -6,8 +6,11 @@
 #include "TerrainScene.h"
 #include "air/core/Log.h"
 #include "air/core/Profiler.h"
+#include "air/core/TaskSystem.h"
+#include "air/renderer/Glass.h"
 #include "air/renderer/RenderFeature.h"
 #include "air/renderer/UploadQueue.h"
+#include "air/renderer/shader/GlassShared.h"
 
 #include <algorithm>
 #include <cmath>
@@ -16,6 +19,7 @@
 #include <numbers>
 #include <optional>
 #include <unordered_map>
+#include <utility>
 
 namespace air::renderer
 {
@@ -33,15 +37,37 @@ constexpr float kDetailCell = 0.25f;
 constexpr u64 kDetailFrames = 16;
 constexpr hlsl::float3 kDetailMargin{24.0f, 6.0f, 24.0f};
 
+// Where a TLAS instance (rhi::kTlasInstanceBytes) holds its ID and mask, and the address of its BLAS.
+constexpr u32 kIdInDesc = 48;
+constexpr u32 kBlasInDesc = 56;
+
+// DynamicScene::mMoverChanges.
+constexpr u8 kMoverMoved = 1;   // since the last frame
+constexpr u8 kMoverAtOnce = 2;  // and nobody saw it on the way
+constexpr u8 kMoverSettles = 4; // it moved in the last frame: its motion is over
+
+// Movers that stay as they are between two that changed are copied with them up to this many: a copy command of its own
+// costs more.
+constexpr u32 kMoverGap = 32;
+// From this many on they are written on several threads.
+constexpr u32 kParallelMovers = 1024;
+// Metres from the render origin along each axis to which GpuScene::moversMin and moversMax follow movers. What falls
+// out of the world goes on for ever, and shadow maps whose depths reached after it would lose the shadows near the
+// camera.
+constexpr float kMoverReach = 8192.0f;
+
 } // namespace
+
+u32 MoverMask(const Material& material)
+{
+    return IsLayerPane(material) ? gpu::kInstanceMaskPane : gpu::kInstanceMaskBall;
+}
 
 DynamicScene::DynamicScene(rhi::Device& device, const SceneDesc& desc, std::span<const u8> regularDescs,
                            std::span<const gpu::InstanceData> initial, rhi::BufferHandle instances,
-                           rhi::AccelStructHandle tlas, ClusterScene* clusters, u64* motionVersion, u64* castersVersion,
-                           u32 tlasRefits)
-    : mDevice(device), mClusters(clusters), mMotionVersion(motionVersion), mCastersVersion(castersVersion),
-      mInstances(instances), mTlas(tlas), mRegularCount(u32(regularDescs.size() / rhi::kTlasInstanceBytes)),
-      mTlasRefits(tlasRefits)
+                           rhi::AccelStructHandle tlas, ClusterScene* clusters, GpuScene& shown, u32 tlasRefits)
+    : mDevice(device), mClusters(clusters), mShown(shown), mInstances(instances), mTlas(tlas),
+      mRegularCount(u32(regularDescs.size() / rhi::kTlasInstanceBytes)), mTlasRefits(tlasRefits)
 {
     if (desc.moverCount > 0)
     {
@@ -51,6 +77,28 @@ DynamicScene::DynamicScene(rhi::Device& device, const SceneDesc& desc, std::span
                                                 u64(desc.moverCount) * rhi::kTlasInstanceBytes);
         mMoverData.assign(data.begin(), data.end());
         mMoverDescs.assign(descs.begin(), descs.end());
+        mMoverBlas.resize(desc.moverCount);
+        mMoverChanges.resize(desc.moverCount);
+        mMeshBounds.resize(desc.meshes.size());
+        std::vector<u8> bounded(desc.meshes.size());
+        for (u32 i = 0; i < desc.moverCount; ++i)
+        {
+            const Instance& mover = desc.instances[desc.firstMover + i];
+            if (std::exchange(bounded[mover.mesh], u8(1)) == 0)
+            {
+                mMeshBounds[mover.mesh] = VertexBounds(desc.meshes[mover.mesh].vertices);
+            }
+            std::memcpy(&mMoverBlas[i], descs.data() + u64(i) * rhi::kTlasInstanceBytes + kBlasInDesc, sizeof(u64));
+            if (mover.hidden)
+            {
+                ChangeMover(i, true); // out of the TLAS
+            }
+            else if (!(mMoverData[i].flags & gpu::kInstanceSkinned)) // (a figure's come with its first pose)
+            {
+                AddPlace(desc, i, mover.transform, desc.origin, mMoverPlaces);
+            }
+        }
+        ShowPlaces();
     }
     if (mClusters && !desc.dynamics.Any()) // The cluster scene already owns both buffers.
     {
@@ -325,53 +373,189 @@ void DynamicScene::ReadStats(u64 frame)
     }
 }
 
+void DynamicScene::ChangeMover(u32 mover, bool atOnce)
+{
+    mMoverChanges[mover] |= u8(kMoverMoved | (atOnce ? kMoverAtOnce : 0u));
+    mMoversDirty = true;
+    mMoversCame = mMoversCame || atOnce;
+}
+
+// Adds where a mover in sight is, `local` its transform as the GPU has it: relative to the render origin.
+void DynamicScene::AddPlace(const SceneDesc& scene, u32 mover, const float (&local)[3][4], const WorldPosition& origin,
+                            WorldBox& box) const
+{
+    const u32 instance = scene.firstMover + mover;
+    InstanceBounds at = mMeshBounds[scene.instances[instance].mesh];
+    if (mMoverData[mover].flags & gpu::kInstanceSkinned)
+    {
+        const hlsl::float4 sphere = mFigures->PosedSphere(instance);
+        const float3 centre(sphere.x, sphere.y, sphere.z);
+        at = {centre - sphere.w, centre + sphere.w};
+    }
+    at = TransformBounds(at, local);
+    at = {hlsl::max(at.min, float3(-kMoverReach)), hlsl::min(at.max, float3(kMoverReach))};
+    if (at.min.x <= at.max.x && at.min.y <= at.max.y && at.min.z <= at.max.z)
+    {
+        box.Add({origin + at.min, origin + at.max});
+    }
+}
+
+// GpuScene::moversMin and moversMax, relative to the render origin the movers were written for.
+void DynamicScene::ShowPlaces()
+{
+    mShown.moversMin = (mMoverPlaces.lo - mMoverOrigin).ToFloat();
+    mShown.moversMax = (mMoverPlaces.hi - mMoverOrigin).ToFloat();
+}
+
+void DynamicScene::WriteMover(const SceneDesc& scene, u32 mover, const WorldPosition& origin, WorldBox& box)
+{
+    const u32 instance = scene.firstMover + mover;
+    const Instance& source = scene.instances[instance];
+    // Only the transform and material enter MakeInstanceData. Copying the name could allocate every frame.
+    Instance pose;
+    pose.material = source.material;
+    std::memcpy(pose.transform, source.transform, sizeof(pose.transform));
+    const float3 point(pose.transform[0][3], pose.transform[1][3], pose.transform[2][3]);
+    const float3 local = (scene.origin + point - origin).ToFloat();
+    pose.transform[0][3] = local.x;
+    pose.transform[1][3] = local.y;
+    pose.transform[2][3] = local.z;
+
+    // Out of sight it has no BLAS: the TLAS leaves such an instance out, wherever it lies.
+    u8* const desc = mMoverDescs.data() + u64(mover) * rhi::kTlasInstanceBytes;
+    const u32 id = instance | (source.hidden ? 0u : MoverMask(scene.materials[source.material])) << 24;
+    const u64 blas = source.hidden ? 0u : mMoverBlas[mover];
+    std::memcpy(desc, pose.transform, sizeof(pose.transform));
+    std::memcpy(desc + kIdInDesc, &id, sizeof(id));
+    std::memcpy(desc + kBlasInDesc, &blas, sizeof(blas));
+
+    gpu::InstanceData& last = mMoverData[mover];
+    gpu::InstanceData next = MakeInstanceData(pose, last.vertexBuffer, last.indexBuffer);
+    next.flags = (last.flags & ~gpu::kInstanceHidden) | (source.hidden ? gpu::kInstanceHidden : 0u);
+    if (next.flags & gpu::kInstanceSkinned)
+    {
+        next.normalToWorld0.w = mFigures->PreviousIndex(instance);
+    }
+    if (!source.hidden)
+    {
+        AddPlace(scene, mover, pose.transform, origin, box);
+    }
+    u8& changes = mMoverChanges[mover];
+    if ((changes & (kMoverMoved | kMoverAtOnce)) == kMoverMoved)
+    {
+        // The previous camera has already been rebased to this origin. Apply the same change to the previous pose.
+        const float3 previous(last.objectToWorld0.w, last.objectToWorld1.w, last.objectToWorld2.w);
+        const float3 rebased = (mMoverOrigin + previous - origin).ToFloat();
+        next.previousToWorld0 = last.objectToWorld0;
+        next.previousToWorld1 = last.objectToWorld1;
+        next.previousToWorld2 = last.objectToWorld2;
+        next.previousToWorld0.w = rebased.x;
+        next.previousToWorld1.w = rebased.y;
+        next.previousToWorld2.w = rebased.z;
+    }
+    changes = changes & kMoverMoved ? kMoverSettles : u8(0);
+    last = next;
+}
+
 void DynamicScene::UploadMovers(FrameContext& context, rdg::BufferRef descs, rdg::BufferRef instances)
 {
+    AIR_PROFILE_SCOPE("Dynamics.UploadMovers");
     const SceneDesc& scene = *context.scene.desc;
     const WorldPosition origin = context.scene.origin;
-    for (size_t i = 0; i < mMoverData.size(); ++i)
+    const u32 count = u32(mMoverData.size());
+    const bool all = mMoverOrigin != origin;
+    const bool moved = mMoversDirty || all; // else motion ends, and the TLAS is as it was
+    mMoverRuns.clear();
+    u32 changed = 0;
+    for (u32 i = 0; i < count; ++i)
     {
-        const Instance& source = scene.instances[scene.firstMover + i];
-        // Only the transform and material enter MakeInstanceData. Copying the name could allocate every frame.
-        Instance pose;
-        pose.material = source.material;
-        std::memcpy(pose.transform, source.transform, sizeof(pose.transform));
-        const float3 point(pose.transform[0][3], pose.transform[1][3], pose.transform[2][3]);
-        const float3 local = (scene.origin + point - origin).ToFloat();
-        pose.transform[0][3] = local.x;
-        pose.transform[1][3] = local.y;
-        pose.transform[2][3] = local.z;
-        std::memcpy(mMoverDescs.data() + i * rhi::kTlasInstanceBytes, pose.transform, sizeof(pose.transform));
-
-        gpu::InstanceData& last = mMoverData[i];
-        gpu::InstanceData next = MakeInstanceData(pose, last.vertexBuffer, last.indexBuffer);
-        next.flags = last.flags;
-        if (next.flags & gpu::kInstanceSkinned)
+        if (!all && mMoverChanges[i] == 0)
         {
-            next.normalToWorld0.w = mFigures->PreviousIndex(scene.firstMover + u32(i));
+            continue;
         }
-        // The previous camera has already been rebased to this origin. Apply the same change to the previous pose.
-        if (mMoversDirty)
+        ++changed;
+        if (mMoverRuns.empty() || i - mMoverRuns.back().second > kMoverGap)
         {
-            const float3 previous(last.objectToWorld0.w, last.objectToWorld1.w, last.objectToWorld2.w);
-            const float3 rebased = (mMoverOrigin + previous - origin).ToFloat();
-            next.previousToWorld0 = last.objectToWorld0;
-            next.previousToWorld1 = last.objectToWorld1;
-            next.previousToWorld2 = last.objectToWorld2;
-            next.previousToWorld0.w = rebased.x;
-            next.previousToWorld1.w = rebased.y;
-            next.previousToWorld2.w = rebased.z;
+            mMoverRuns.emplace_back(i, i + 1);
         }
-        last = next;
+        mMoverRuns.back().second = i + 1;
     }
-    context.graph.UploadToBuffer(instances, u64(scene.firstMover) * sizeof(gpu::InstanceData), mMoverData.data(),
-                                 mMoverData.size() * sizeof(gpu::InstanceData));
-    if (mMoversDirty || mMoverOrigin != origin)
+    const auto write = [&](WorldBox& box, u32 i)
     {
-        context.graph.UploadToBuffer(descs, u64(scene.firstMover) * rhi::kTlasInstanceBytes, mMoverDescs.data(),
-                                     mMoverDescs.size());
+        if (all || mMoverChanges[i] != 0)
+        {
+            WriteMover(scene, i, origin, box);
+        }
+    };
+    if (changed >= kParallelMovers)
+    {
+        context.tasks.ParallelForWithContext(count, mMoverBoxes, write, 256);
     }
+    else
+    {
+        mMoverBoxes.assign(1, {});
+        for (const auto& [first, end] : mMoverRuns)
+        {
+            for (u32 i = first; i < end; ++i)
+            {
+                write(mMoverBoxes.front(), i);
+            }
+        }
+    }
+    u32 total = 0;
+    for (const auto& [first, end] : mMoverRuns)
+    {
+        total += end - first;
+    }
+    const auto upload = [&](const void* data, u64 stride)
+    {
+        const rdg::UploadAllocator::Allocation memory = context.graph.AllocateUpload(total * stride, 16);
+        u8* out = static_cast<u8*>(memory.cpu);
+        for (const auto& [first, end] : mMoverRuns)
+        {
+            std::memcpy(out, static_cast<const u8*>(data) + first * stride, (end - first) * stride);
+            out += (end - first) * stride;
+        }
+        return memory;
+    };
+    const rdg::UploadAllocator::Allocation data = upload(mMoverData.data(), sizeof(gpu::InstanceData));
+    const rdg::UploadAllocator::Allocation tlas =
+        moved ? upload(mMoverDescs.data(), rhi::kTlasInstanceBytes) : rdg::UploadAllocator::Allocation{};
+    context.graph.AddPass(
+        "Dynamics.Movers", rdg::PassFlags::Copy,
+        [&](rdg::PassBuilder& b)
+        {
+            b.Write(instances, Access::CopyDst);
+            if (moved)
+            {
+                b.Write(descs, Access::CopyDst);
+            }
+        },
+        [data, tlas, descs, instances, moved, firstMover = u64(scene.firstMover),
+         runs = std::span<const std::pair<u32, u32>>(mMoverRuns)](rdg::PassContext& ctx)
+        {
+            const auto copy = [&](rdg::BufferRef buffer, const rdg::UploadAllocator::Allocation& from, u64 stride)
+            {
+                u64 at = from.offset;
+                for (const auto& [first, end] : runs)
+                {
+                    const u64 bytes = (end - first) * stride;
+                    ctx.cmd.CopyBuffer(ctx.Get(buffer), (firstMover + first) * stride, from.buffer, at, bytes);
+                    at += bytes;
+                }
+            };
+            copy(instances, data, sizeof(gpu::InstanceData));
+            if (moved)
+            {
+                copy(descs, tlas, rhi::kTlasInstanceBytes);
+            }
+        });
     mMoverOrigin = origin;
+    for (const WorldBox& box : mMoverBoxes)
+    {
+        mMoverPlaces.Add(box);
+    }
+    ShowPlaces();
     mMoversMovedLast = mMoversDirty;
     mMoversDirty = false;
 }
@@ -610,15 +794,16 @@ void DynamicScene::AddFramePasses(FrameContext& context, const std::filesystem::
         UploadRegularMoves(graph, regularDescs, sceneInstances, mRegularData, mRegularMoves, mRegularRanges);
         return true;
     };
-    // The TLAS from the regular instances (without clustered meshes): a refit (TlasRefits) unless the render origin
-    // moved them (`originMoved`; the bodies hide with a mask of 0, keeping their BLAS).
+    // The TLAS from the regular instances (without clustered meshes): a refit (TlasRefits) unless its instances are
+    // `others` than the last build's: the render origin moved them all, or movers came, went or jumped (the bodies hide
+    // with a mask of 0, keeping their BLAS).
     const auto buildTlas = [&](rdg::BufferRef descs, rdg::BufferRef token, rdg::BufferRef instances,
-                               rdg::BufferRef terrainBlas, rdg::BufferRef oceanBlas, bool originMoved)
+                               rdg::BufferRef terrainBlas, rdg::BufferRef oceanBlas, bool others)
     {
         const rdg::BufferRef scratch = import(mTlasScratch, Access::UAVCompute);
         const rhi::AccelStructHandle tlas = mTlas;
         const u32 count = mRegularCount;
-        const bool refit = mTlasRefits.Next(!originMoved);
+        const bool refit = mTlasRefits.Next(!others);
         graph.AddPass(
             "Dynamics.BuildTlas", rdg::PassFlags::Compute | rdg::PassFlags::NeverCull,
             [&](rdg::PassBuilder& b)
@@ -666,7 +851,19 @@ void DynamicScene::AddFramePasses(FrameContext& context, const std::filesystem::
     const bool shift = mSimulated && (mShift.x != 0.0f || mShift.y != 0.0f || mShift.z != 0.0f);
     if (mFigures && mFigures->Prepare(context, shaderRoot))
     {
-        mMoversDirty = true;
+        const SceneDesc& scene = *context.scene.desc;
+        for (const u32 posed : mFigures->Posed())
+        {
+            const Figure& figure = scene.figures[posed];
+            for (u32 i = 0; i < figure.InstanceCount(); ++i)
+            {
+                ChangeMover(figure.FirstInstance() + i - scene.firstMover, false);
+            }
+            for (const FigureAttachment& attachment : figure.attachments)
+            {
+                ChangeMover(attachment.instance - scene.firstMover, false);
+            }
+        }
     }
     const bool uploadMovers =
         !mMoverData.empty() && (mMoversDirty || mMoversMovedLast || mMoverOrigin != context.scene.origin);
@@ -829,12 +1026,13 @@ void DynamicScene::AddFramePasses(FrameContext& context, const std::filesystem::
     }
     if (moving || mMoversDirty)
     {
-        ++*mMotionVersion;
+        ++mShown.motionVersion;
     }
     if (mMoversDirty || (steps && frame <= mBallsMoveUntil))
     {
-        ++*mCastersVersion;
+        ++mShown.castersVersion;
     }
+    const bool moversCame = std::exchange(mMoversCame, false);
     if (uploadMovers)
     {
         // After the simulation has traced the previous frame. The first still frame also writes the poses, to
@@ -846,6 +1044,7 @@ void DynamicScene::AddFramePasses(FrameContext& context, const std::filesystem::
     if (mClusters)
     {
         clusterInput.moved = clusterInput.moved || moving || uploadMovers;
+        clusterInput.came = moversCame;
         clusterInput.instances = instances;
         clusterInput.terrainBlas = terrainBlas;
         clusterInput.oceanBlas = oceanBlas;
@@ -858,7 +1057,7 @@ void DynamicScene::AddFramePasses(FrameContext& context, const std::filesystem::
         {
             descs = import(mRegularDescs, Access::SRVCompute);
         }
-        buildTlas(descs, token, instances, terrainBlas, oceanBlas, originMoved);
+        buildTlas(descs, token, instances, terrainBlas, oceanBlas, originMoved || moversCame);
     }
 }
 

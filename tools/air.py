@@ -8,7 +8,7 @@ unambiguous answer (every step prints `ok` / `FAIL`, the exit code is non-zero o
     python3 tools/air.py check              # format + layering + layout + build + all tests (the pre-push gate)
     python3 tools/air.py check --full       # + clang-tidy + ThreadSanitizer run
     python3 tools/air.py test [filter]      # build and run the C++ tests, side by side (substring filter)
-    python3 tools/air.py test --suite physics|audio|engine|tools [filter]   # one suite; tools: the Python tests
+    python3 tools/air.py test --suite physics|script|engine|tools|... [filter]  # one suite; tools: the Python tests
     python3 tools/air.py shaders [filter]   # compile every HLSL shader with the build's dxc commands
     python3 tools/air.py run -- render --features pathtracer --frames 2 --report out/report.json
     python3 tools/air.py lighting tools/lighting/examples/materials.json --plan
@@ -60,6 +60,9 @@ LAYERS = {
     "scenes": {"core", "rhi", "rdg", "renderer", "scenes"},
     "physics": {"core", "physics"},
     "audio": {"core", "audio"},
+    "script": {"core", "script"},
+    "gameplay": {"core", "script", "physics", "audio", "gameplay"},
+    "stage": {"core", "script", "physics", "audio", "gameplay", "rhi", "rdg", "renderer", "stage"},
 }
 
 RESULTS: list[dict] = []
@@ -213,7 +216,8 @@ def build(preset: str, targets: list[str] | None = None) -> bool:
 
 
 # The C++ test programs. Physics and audio build without the renderer: seconds instead of minutes.
-SUITES = {"engine": "air_tests", "physics": "air_physics_tests", "audio": "air_audio_tests"}
+SUITES = {"engine": "air_tests", "physics": "air_physics_tests", "audio": "air_audio_tests",
+          "script": "air_script_tests", "gameplay": "air_gameplay_tests"}
 TOOL_TESTS = "tools"  # the suite of the Python tests in tools/tests
 SHOWN_LINES = 40  # of a failed test's output
 

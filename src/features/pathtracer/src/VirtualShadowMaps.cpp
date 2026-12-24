@@ -251,6 +251,24 @@ bool VirtualShadowMaps::IsAvailable() const
            mDrawCutout.IsAvailable();
 }
 
+void VirtualShadowDepths::Follow(double boxLo, double boxHi, bool begin)
+{
+    const double size = boxHi - boxLo;
+    if (begin || size + 2.0 < 0.5 * (box + 2.0))
+    {
+        lo = boxLo - 1.0;
+        hi = boxHi + 1.0;
+        box = size;
+    }
+    else if (boxLo < lo || boxHi > hi)
+    {
+        const double room = std::max(64.0, 0.5 * size);
+        lo = boxLo < lo ? boxLo - room : lo;
+        hi = boxHi > hi ? boxHi + room : hi;
+        box = size;
+    }
+}
+
 bool CastsVirtualShadow(const renderer::SceneDesc& desc, u32 instance, bool movers, bool omitPanes)
 {
     const bool leaf =
@@ -476,11 +494,12 @@ VirtualShadowMaps::Output VirtualShadowMaps::AddPasses(rdg::RenderGraph& graph, 
         (clusters && clusterCutouts) || std::any_of(mChunks.begin(), mChunks.end(), [](const gpu::VirtualShadowChunk& c)
                                                     { return (c.instance & gpu::kVsmChunkCutout) != 0; });
 
-    // Light space: across the sun, depth along it over the scene's extent (a metre more each way). Both are the
+    // Light space: across the sun, depth along it over the scene's extent (VirtualShadowDepths). Both are the
     // world's: the render origin (docs/architecture.md §8.29) moves the GPU's positions by whole steps, which are no
     // whole number of pages in every level, so the levels' grids are placed in the world's light space (double)
-    // and the depths measured from the world's zero; a move leaves every page valid. The scene's box comes relative
-    // to the render origin in floats, rounded again at each move: the range is kept while the box stays within it.
+    // and the depths measured from the world's zero; a move leaves every page valid. The boxes of the scene and of
+    // where its movers came are relative to the render origin in floats, rounded again at each move: the range is kept
+    // while they stay within it.
     const float3 toSun = hlsl::normalize(sky.sunDirection);
     float3 right;
     float3 up;
@@ -489,24 +508,22 @@ VirtualShadowMaps::Output VirtualShadowMaps::AddPasses(rdg::RenderGraph& graph, 
     const double originDepth = Dot(origin, toSun);
     double depthLo = 1e300;
     double depthHi = -1e300;
-    for (u32 k = 0; k < 8; ++k)
+    const std::pair<float3, float3> boxes[] = {{scene.boundsMin, scene.boundsMax}, {scene.moversMin, scene.moversMax}};
+    for (const auto& [lo, hi] : boxes)
     {
-        const float3 corner((k & 1) ? scene.boundsMax.x : scene.boundsMin.x,
-                            (k & 2) ? scene.boundsMax.y : scene.boundsMin.y,
-                            (k & 4) ? scene.boundsMax.z : scene.boundsMin.z);
-        depthLo = std::min(depthLo, Dot(corner, toSun) + originDepth);
-        depthHi = std::max(depthHi, Dot(corner, toSun) + originDepth);
+        for (u32 k = 0; k < 8 && lo.x <= hi.x; ++k)
+        {
+            const float3 corner((k & 1) ? hi.x : lo.x, (k & 2) ? hi.y : lo.y, (k & 4) ? hi.z : lo.z);
+            depthLo = std::min(depthLo, Dot(corner, toSun) + originDepth);
+            depthHi = std::max(depthHi, Dot(corner, toSun) + originDepth);
+        }
     }
-    if (!(toSun == mDepthSun) || scene.version != mDepthVersion || scene.serial != mDepthScene || depthLo < mDepthLo ||
-        depthHi > mDepthHi || depthHi - depthLo + 2.0 < 0.5 * (mDepthHi - mDepthLo))
-    {
-        mDepthSun = toSun;
-        mDepthVersion = scene.version;
-        mDepthScene = scene.serial;
-        mDepthLo = depthLo - 1.0;
-        mDepthHi = depthHi + 1.0;
-    }
-    const double depthRange = std::max(mDepthHi - mDepthLo, 1.0);
+    mDepths.Follow(depthLo, depthHi,
+                   !(toSun == mDepthSun) || scene.version != mDepthVersion || scene.serial != mDepthScene);
+    mDepthSun = toSun;
+    mDepthVersion = scene.version;
+    mDepthScene = scene.serial;
+    const double depthRange = std::max(mDepths.hi - mDepths.lo, 1.0);
 
     // Every page starts again with another sun, scene, depth range or kind of casters, or after frames without the
     // cache (its pages missed what changed meanwhile, its cluster bits are not last frame's).
@@ -514,8 +531,8 @@ VirtualShadowMaps::Output VirtualShadowMaps::AddPasses(rdg::RenderGraph& graph, 
     key.clear();
     key.reserve(kKeyWords);
     AddKey(key, {toSun.x, toSun.y, toSun.z});
-    AddKey(key, std::bit_cast<u64>(mDepthLo));
-    AddKey(key, std::bit_cast<u64>(mDepthHi));
+    AddKey(key, std::bit_cast<u64>(mDepths.lo));
+    AddKey(key, std::bit_cast<u64>(mDepths.hi));
     AddKey(key, scene.version);
     AddKey(key, scene.serial); // (not its description's address: the next scene may have it)
     AddKey(key, u64((use.movers ? 1u : 0u) | (use.omitPanes ? 2u : 0u)));
@@ -624,7 +641,7 @@ VirtualShadowMaps::Output VirtualShadowMaps::AddPasses(rdg::RenderGraph& graph, 
     gpu::VirtualShadowData data{};
     data.right = float4(right, gpu::kVsmFinestTexel);
     data.up = float4(up, float(1.0 / depthRange));
-    data.toSun = float4(toSun, float((Dot(eye, toSun) + originDepth - mDepthLo) / depthRange));
+    data.toSun = float4(toSun, float((Dot(eye, toSun) + originDepth - mDepths.lo) / depthRange));
     data.anchor = float4(eye, 2.0f * tanHalf / float(height));
     data.cameraForward = float4(Xyz(camera.forward), kNearPlane);
     data.cameraRight = float4(Xyz(camera.right) * (tanHalf * aspect), settings.virtualShadowLodBias);

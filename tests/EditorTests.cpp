@@ -2,9 +2,11 @@
 // Null device, and the real EditorApp. Catches ImGui asserts (ID clashes, unbalanced Begin/End),
 // broken panels and render graph validation errors in editor-driven frames.
 
+#include "Await.h"
 #include "TestHelpers.h"
 
 #include "EditorApp.h"
+#include "GameView.h"
 #include "Widgets.h"
 #include "air/renderer/SceneFiles.h"
 #include "air/renderer/World.h"
@@ -15,6 +17,11 @@
 #include <filesystem>
 #include <fstream>
 #include <imgui.h>
+#include <imgui_internal.h> // FindWindowByName, ActivateItemByID
+#include <map>
+#include <memory>
+#include <string>
+#include <utility>
 #include <vector>
 
 using namespace air;
@@ -773,4 +780,377 @@ TEST(Editor_ReloadsAChangedModelFile)
     EXPECT(app.GetScene()->GetTriangleCount() == triangles + 1);
     EXPECT(app.MutableCamera().yaw == yaw);
     EXPECT(app.GetLastResult().validationErrors.empty());
+}
+
+// --- A game made of scripts (EditorOptions::game) ------------------------------------------------------------------
+
+namespace
+{
+
+using gameplay::Key;
+
+// Tells what it hears of the devices. `boxes`: what its scene has room for. `look`: the control that turns it. It
+// stands in a closed box, for which no sky has to be made.
+std::string ListeningGame(const std::string& boxes = "1", const std::string& look = "mouse = 0.01")
+{
+    return R"(
+        return {
+            controls = {
+                go = { keys = { "W" } },
+                look = { )" +
+           look + R"( },
+                shoot = { keys = { "MouseLeft" } },
+                menu = { keys = { "Escape" } },
+            },
+            scene = {
+                level = "cornell_box",
+                models = { box = { shape = "box", count = )" +
+           boxes + R"( } },
+                parameters = { ["pathtracer.maxBounces"] = 3 },
+            },
+            start = function()
+                air.scene.setCamera(vector.create(0, 2, 8), vector.zero)
+                air.scene.show("box", vector.zero)
+                return { steps = 0, gone = 0, turned = 0, shots = 0, menus = 0 }
+            end,
+            step = function(state)
+                state.steps += 1
+                state.gone += air.input.value("go")
+                state.turned += air.input.vector("look").x
+                state.shots += if air.input.wasPressed("shoot") then 1 else 0
+                state.menus += if air.input.wasPressed("menu") then 1 else 0
+                air.scene.write("steps", `{state.steps} steps`, 0.1, 0.1, 0.1)
+            end,
+            values = function(state) return state end,
+        }
+    )";
+}
+
+// The editor with a game in its viewport, and what a person does there.
+struct GameEditor
+{
+    explicit GameEditor(const std::string& main, editor::EditorOptions options = SmallOptions(),
+                        const rhi::DeviceDesc& gpu = {.backend = rhi::Backend::Null})
+        : device(rhi::CreateDevice(gpu)),
+          source(std::make_shared<script::MemorySource>(std::map<std::string, std::string>{{"main.luau", main}}))
+    {
+        options.game.emplace().session.scripts = source;
+        app = std::make_unique<editor::EditorApp>(*device, tasks, options);
+        Frames(4); // until the windows are there and the viewport has the focus
+    }
+
+    editor::GameView& Game() { return *app->GetGame(); }
+    stage::Player& Player() { return Game().GetPlayer(); }
+    double Value(const char* name)
+    {
+        const auto value = Player().GetValues().find(name);
+        return value == Player().GetValues().end() ? std::nan("") : value->second;
+    }
+
+    void Frames(int count)
+    {
+        for (int i = 0; i < count; ++i)
+        {
+            Game().SetDevices(devices, focused);
+            ui.Frame(*app, float(gameplay::Session::kStep));
+            EXPECT(app->GetLastResult().validationErrors.empty());
+        }
+    }
+    template <typename Done> bool Await(const Done& done)
+    {
+        return airtest::Await(done, [&] { Frames(1); });
+    }
+
+    void Hold(Key key, bool down) { devices.down[size_t(key)] = down; }
+    void Click(const char* window = "Viewport")
+    {
+        const ImGuiWindow* found = ImGui::FindWindowByName(window);
+        ImGui::GetIO().AddMousePosEvent(found->Pos.x + found->Size.x * 0.5f, found->Pos.y + found->Size.y * 0.5f);
+        Frames(1);
+        for (const bool down : {true, false})
+        {
+            ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, down);
+            Hold(Key::MouseLeft, down);
+            Frames(2);
+        }
+    }
+    void Press(const char* button, const char* window = "Game")
+    {
+        ImGui::ActivateItemByID(ImGui::FindWindowByName(window)->GetID(button));
+        Frames(3);
+    }
+    void Type(ImGuiKey key)
+    {
+        for (const bool down : {true, false})
+        {
+            ImGui::GetIO().AddKeyEvent(key, down);
+            Frames(1);
+        }
+    }
+    static bool IsShown(const char* window)
+    {
+        const ImGuiWindow* found = ImGui::FindWindowByName(window);
+        return found && found->Active;
+    }
+
+    std::unique_ptr<rhi::Device> device;
+    TaskSystem tasks{2};
+    HeadlessUi ui;
+    std::shared_ptr<script::MemorySource> source;
+    std::unique_ptr<editor::EditorApp> app;
+    gameplay::Devices devices;
+    bool focused = true;
+};
+
+} // namespace
+
+TEST(Editor_GivesAGameTheDevices)
+{
+    GameEditor editor(ListeningGame());
+    ImGuiIO& io = ImGui::GetIO();
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    EXPECT(editor.Player().IsRunning() && editor.Game().IsPlayed() && !editor.Game().HoldsMouse());
+    EXPECT(editor.Player().GetLabels().at("steps").text.ends_with(" steps"));
+    // The keyboard is the game's at once, the mouse once it was clicked into the picture.
+    editor.devices.mouse = {5.0f, 0.0f};
+    editor.Hold(Key::W, true);
+    editor.Frames(4);
+    EXPECT(editor.Value("gone") > 0.0 && editor.Value("turned") == 0.0);
+    editor.Type(ImGuiKey_P); // the profiler's pause, but for a game
+    EXPECT(!editor.app->Diagnostics().IsPaused());
+    editor.Click();
+    EXPECT(editor.Game().HoldsMouse() && (io.ConfigFlags & ImGuiConfigFlags_NoMouse));
+    editor.Frames(3);
+    EXPECT(editor.Value("turned") > 0.0 && editor.Value("shots") == 0.0); // the click that took the mouse is none
+    editor.Hold(Key::MouseLeft, true);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    editor.Frames(4);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    editor.Frames(2);
+    EXPECT(editor.Value("shots") == 1.0 && editor.Game().IsPlayed() && editor.Game().HoldsMouse());
+    // Escape gives the mouse back and says nothing to the game, which keeps the keyboard. Pressed again, it does.
+    editor.Hold(Key::Escape, true);
+    editor.Frames(4);
+    EXPECT(!editor.Game().HoldsMouse() && editor.Game().IsPlayed() && editor.Value("menus") == 0.0);
+    EXPECT(!(io.ConfigFlags & ImGuiConfigFlags_NoMouse));
+    const double turned = editor.Value("turned");
+    editor.Hold(Key::Escape, false);
+    editor.Frames(2);
+    editor.Hold(Key::Escape, true);
+    editor.Frames(4);
+    EXPECT(editor.Value("menus") == 1.0 && editor.Value("turned") == turned);
+    editor.Hold(Key::Escape, false);
+    // In another window of the editor nothing reaches the game, which goes on. A key that is still held then has to be
+    // pressed anew.
+    editor.app->FocusWindow("Scene");
+    editor.Frames(3);
+    EXPECT(!editor.Game().IsPlayed() && (io.ConfigFlags & ImGuiConfigFlags_NavEnableKeyboard));
+    const double gone = editor.Value("gone"), steps = editor.Value("steps");
+    editor.app->FocusWindow("Viewport");
+    editor.Frames(5);
+    EXPECT(editor.Game().IsPlayed() && !(io.ConfigFlags & ImGuiConfigFlags_NavEnableKeyboard));
+    EXPECT(editor.Value("gone") == gone && editor.Value("steps") > steps);
+    editor.Hold(Key::W, false);
+    editor.Frames(1);
+    editor.Hold(Key::W, true);
+    editor.Frames(3);
+    EXPECT(editor.Value("gone") > gone);
+    // Another program has the keyboard: the mouse is given back as well.
+    editor.Click();
+    EXPECT(editor.Game().HoldsMouse());
+    editor.focused = false;
+    editor.Frames(1);
+    EXPECT(!editor.Game().HoldsMouse() && !editor.Game().IsPlayed());
+}
+
+// A game that takes clicks, but does not follow the mouse, leaves the pointer to the editor, and hears of the clicks
+// into its picture alone.
+TEST(Editor_KeepsOtherClicksFromAGame)
+{
+    GameEditor editor(ListeningGame("1", "stick = 'right'"));
+    editor.Click();
+    EXPECT(editor.Value("shots") == 1.0 && editor.Game().IsPlayed() && !editor.Game().HoldsMouse());
+    editor.Click("Game");
+    editor.app->FocusWindow("Viewport");
+    editor.Frames(4);
+    EXPECT(editor.Value("shots") == 1.0 && editor.Game().IsPlayed());
+    editor.Click();
+    EXPECT(editor.Value("shots") == 2.0);
+}
+
+TEST(Editor_PausesAGameAndFliesThroughIt)
+{
+    GameEditor editor(ListeningGame());
+    renderer::Camera& camera = editor.app->MutableCamera();
+    EXPECT(camera.position.z == 8.0f);
+    editor.Press("Pause");
+    const double steps = editor.Value("steps");
+    EXPECT(editor.Player().IsPaused());
+    editor.Frames(5);
+    EXPECT(editor.Value("steps") == steps);
+    editor.Press("Step");
+    EXPECT(editor.Value("steps") == steps + 1.0 && editor.Player().IsPaused());
+    editor.Press("Play");
+    editor.Frames(5);
+    EXPECT(editor.Value("steps") > steps + 4.0);
+    editor.Press("Restart");
+    EXPECT(editor.Value("steps") < 4.0 && editor.Player().IsRunning());
+    // The free camera stays where it is flown to, while the game goes on without the devices.
+    editor.app->FocusWindow("Viewport");
+    editor.Frames(3);
+    EXPECT(editor.Game().IsPlayed());
+    editor.Press("Game's camera");
+    editor.app->FocusWindow("Viewport");
+    camera.position.x = 3.0f;
+    const u32 cuts = camera.cuts;
+    const double before = editor.Value("steps");
+    editor.Frames(4);
+    EXPECT(editor.Game().IsCameraFree() && !editor.Game().IsPlayed());
+    EXPECT(camera.position.x == 3.0f && camera.cuts == cuts && editor.Value("steps") > before);
+    editor.Press("Game's camera");
+    EXPECT(camera.position.x == 0.0f && camera.position.z == 8.0f && camera.cuts != cuts);
+}
+
+// A camera is exposed for the sky that the game has made meanwhile, when the game takes it back and when a reload has
+// put another scene under it.
+TEST(Editor_ExposesACameraForTheGamesSky)
+{
+    const auto main = [](const std::string& scene)
+    {
+        return R"(
+            return {
+                controls = { dawn = { keys = { "W" } } },
+                scene = { )" +
+               scene + R"( },
+                start = function() return {} end,
+                step = function()
+                    if air.input.wasPressed("dawn") then air.scene.setSky({ sunElevation = 60 }) end
+                end,
+            }
+        )";
+    };
+    const std::string box = "level = 'cornell_box', solidLevel = false";
+    GameEditor editor(main(box));
+    renderer::Camera& camera = editor.app->MutableCamera();
+    const float room = camera.ev100;
+    // Where somebody has flown to, another level is exposed as its own camera is.
+    editor.Press("Game's camera");
+    camera.position.x = 3.0f;
+    editor.source->Set("main.luau", main("models = { box = { shape = 'box' } }"));
+    EXPECT(editor.Await([&] { return editor.app->GetScene()->Desc().moverCount == 1; }));
+    const float day = camera.ev100;
+    EXPECT(day > room + 1.0f && camera.position.x == 3.0f);
+    editor.source->Set("main.luau", main(box));
+    EXPECT(editor.Await([&] { return editor.app->GetScene()->Desc().moverCount == 0; }));
+    EXPECT(camera.ev100 == room && camera.position.x == 3.0f);
+    // Day breaks in the game, and a camera that is put back has the exposure for it, whatever somebody has set.
+    editor.Press("Game's camera");
+    editor.app->FocusWindow("Viewport");
+    editor.Frames(3);
+    editor.Hold(Key::W, true);
+    editor.Frames(3);
+    EXPECT(camera.ev100 == day && camera.position.x == 0.0f);
+    for (const auto& [back, window] : {std::pair("Reset camera", "Scene"), std::pair("Game's camera", "Game")})
+    {
+        editor.Game().SetCameraFree(true);
+        editor.Frames(1);
+        camera.position.x = 3.0f;
+        camera.ev100 = 1.0f;
+        editor.Press(back, window);
+        EXPECT(camera.ev100 == day && camera.position.x == 0.0f);
+    }
+    // A game that can no longer be shown leaves what was seen of it last, and the exposure for that.
+    editor.source->Set("main.luau", main(box + ", models = { box = { file = 'none.glb' } }"));
+    EXPECT(editor.Await([&] { return !editor.Player().GetErrors().empty(); }) && !editor.Player().IsRunning());
+    for (int i = 0; i < 2; ++i) // also when it was tried again
+    {
+        camera.position.x = 3.0f;
+        camera.ev100 = 1.0f;
+        editor.Press("Reset camera", "Scene");
+        EXPECT(camera.ev100 == day && camera.position.x == 0.0f);
+        editor.Press("Restart");
+    }
+    // In another scene's place it is that scene's.
+    EXPECT(editor.app->LoadScene("cornell_box"));
+    editor.Frames(2);
+    editor.Press("Play");
+    camera.ev100 = 1.0f;
+    editor.Press("Reset camera", "Scene");
+    EXPECT(camera.ev100 == room && !editor.Player().IsRunning());
+}
+
+TEST(Editor_TakesChangedScriptsOver)
+{
+    // Scripts that cannot be read from the start: there is a sky to be seen until they can.
+    GameEditor editor("return {");
+    const auto movers = [&] { return editor.app->GetScene()->Desc().moverCount; };
+    const auto failed = [&] { return !editor.Player().GetErrors().empty(); };
+    EXPECT(!editor.Player().IsRunning() && editor.Player().GetErrors().size() == 1);
+    const float sky = std::exchange(editor.app->MutableCamera().ev100, 1.0f);
+    editor.Press("Reset camera", "Scene");
+    EXPECT(sky > 10.0f && editor.app->MutableCamera().ev100 == sky);
+    editor.source->Set("main.luau", ListeningGame());
+    EXPECT(editor.Await([&] { return editor.Player().IsRunning(); }) && !failed());
+    EXPECT(movers() == 1 && editor.app->GetParameter("pathtracer", "maxBounces") == "3");
+    // Another scene, and the view that somebody has flown to stays.
+    editor.Press("Game's camera");
+    editor.app->MutableCamera().position.x = 3.0f;
+    editor.source->Set("main.luau", ListeningGame("3"));
+    EXPECT(editor.Await([&] { return movers() == 3; }));
+    EXPECT(editor.Player().IsRunning() && editor.app->MutableCamera().position.x == 3.0f);
+    // What cannot be shown is told, and the game comes back with the mended scripts.
+    editor.source->Set("main.luau", ListeningGame("0"));
+    EXPECT(editor.Await(failed) && !editor.Player().IsRunning());
+    editor.source->Set("main.luau", ListeningGame("2"));
+    EXPECT(editor.Await([&] { return movers() == 2; }) && editor.Player().IsRunning() && !failed());
+    // Another scene in the viewport: the game ends, and leaves the renderer's parameters as they were.
+    EXPECT(editor.app->LoadScene("furnace") && !editor.Player().IsRunning());
+    EXPECT(movers() == 0 && editor.app->GetParameter("pathtracer", "maxBounces") != "3");
+    editor.Frames(2);
+    editor.Press("Play");
+    EXPECT(movers() == 2 && editor.Player().IsRunning() && editor.app->GetParameter("pathtracer", "maxBounces") == "3");
+}
+
+// A scene that this device cannot draw is refused as one that cannot be read: the devices and the renderer are the
+// editor's again, and other scripts bring the game back.
+TEST(Editor_RefusesAGameItCannotDraw)
+{
+    GameEditor editor(ListeningGame(), SmallOptions(), {.backend = rhi::Backend::Null, .clusteredGeometry = false});
+    const auto& errors = editor.Player().GetErrors();
+    editor.Click();
+    EXPECT(editor.Player().IsRunning() && editor.Game().HoldsMouse());
+    std::string terrain = ListeningGame();
+    const std::string_view room = "cornell_box";
+    terrain.replace(terrain.find(room), room.size(), "terrain_patch");
+    editor.source->Set("main.luau", terrain);
+    EXPECT(editor.Await([&] { return !errors.empty(); }));
+    EXPECT(errors.size() == 1 && errors[0].message.find("clustered geometry") != std::string::npos);
+    editor.Frames(2);
+    EXPECT(!editor.Player().IsRunning() && !editor.Game().HoldsMouse());
+    EXPECT(editor.app->GetParameter("pathtracer", "maxBounces") != "3");
+    editor.source->Set("main.luau", ListeningGame("2"));
+    EXPECT(editor.Await([&] { return editor.Player().IsRunning(); }) && errors.empty());
+}
+
+TEST(Editor_PlaysWithoutPanels)
+{
+    editor::EditorOptions options = SmallOptions();
+    options.panels = false;
+    GameEditor editor(ListeningGame(), options);
+    const char* const kFull = "##Viewport without the panels";
+    EXPECT(editor.Game().IsPlayed() && editor.IsShown(kFull) && !editor.IsShown("Viewport") && !editor.IsShown("Game"));
+    editor.Frames(30);
+    EXPECT(editor.app->GetRunner()->GetDesc().width == 1600 && editor.app->GetRunner()->GetDesc().height == 900);
+    editor.Click(kFull);
+    EXPECT(editor.Game().HoldsMouse());
+    editor.Type(ImGuiKey_F1);
+    editor.Frames(3);
+    EXPECT(editor.IsShown("Viewport") && editor.IsShown("Game") && editor.IsShown("Scene") && !editor.IsShown(kFull));
+    EXPECT(editor.Game().IsPlayed() && !editor.Game().HoldsMouse()); // the panels take the mouse
+    const float width = ImGui::FindWindowByName("Viewport")->Size.x;
+    EXPECT(width > 100.0f && width < 1200.0f);
+    editor.Type(ImGuiKey_F1);
+    editor.Type(ImGuiKey_F1);
+    editor.Frames(3);
+    EXPECT(ImGui::FindWindowByName("Viewport")->Size.x == width); // where it was
 }

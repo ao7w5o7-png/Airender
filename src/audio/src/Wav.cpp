@@ -31,6 +31,57 @@ float Decode(const u8* p) noexcept
     const int value = int(U16(p));
     return float(value >= 32768 ? value - 65536 : value) * (1.f / 32768);
 }
+
+struct Wav
+{
+    std::span<const u8> pcm;
+    unsigned channels = 0;
+    unsigned rate = 0;
+
+    size_t FrameBytes() const noexcept { return channels * size_t(2); }
+    float Mono(size_t offset) const noexcept
+    {
+        const u8* p = pcm.data() + offset;
+        return channels == 2 ? .5f * (Decode(p) + Decode(p + 2)) : Decode(p);
+    }
+};
+
+bool Parse(std::span<const u8> bytes, Wav& wav)
+{
+    if (bytes.size() < 12 || std::memcmp(bytes.data(), "RIFF", 4) != 0 || std::memcmp(bytes.data() + 8, "WAVE", 4) != 0)
+        return false;
+    const size_t extent = U32(bytes.data() + 4);
+    if (extent < 4 || extent > bytes.size() - 8)
+        return false;
+    const size_t end = extent + 8;
+    for (size_t i = 12; i + 8 <= end;)
+    {
+        const u8* chunk = bytes.data() + i;
+        const size_t size = U32(chunk + 4);
+        i += 8;
+        if (size > end - i)
+            return false;
+        const u8* data = bytes.data() + i;
+        if (!std::memcmp(chunk, "fmt ", 4))
+        {
+            if (size < 16 || wav.channels || U16(data) != 1 || U16(data + 14) != 16)
+                return false;
+            wav.channels = U16(data + 2);
+            wav.rate = U32(data + 4);
+            if ((wav.channels != 1 && wav.channels != 2) || wav.rate < 8000 || wav.rate > 192000 ||
+                U16(data + 12) != wav.channels * 2 || U32(data + 8) != wav.rate * wav.channels * 2)
+                return false;
+        }
+        else if (!std::memcmp(chunk, "data", 4))
+        {
+            if (!wav.pcm.empty())
+                return false;
+            wav.pcm = bytes.subspan(i, size);
+        }
+        i += size + (size & 1u);
+    }
+    return wav.channels && !wav.pcm.empty() && wav.pcm.size() % wav.FrameBytes() == 0;
+}
 } // namespace
 
 bool WriteWav(const std::filesystem::path& path, std::span<const float> stereo)
@@ -73,6 +124,29 @@ bool WriteWav(const std::filesystem::path& path, std::span<const float> stereo)
     return bool(out);
 }
 
+bool ReadWavInfo(const std::filesystem::path& path, WavInfo& info)
+{
+    MappedFile file;
+    Wav wav;
+    if (!file.Open(path) || !Parse(file.Bytes(), wav))
+        return false;
+    info = {wav.channels, wav.rate, wav.pcm.size() / wav.FrameBytes()};
+    return true;
+}
+
+bool ReadWav(const std::filesystem::path& path, std::vector<float>& mono, unsigned& sampleRate)
+{
+    MappedFile file;
+    Wav wav;
+    if (!file.Open(path) || !Parse(file.Bytes(), wav))
+        return false;
+    mono.resize(wav.pcm.size() / wav.FrameBytes());
+    for (size_t i = 0; i < mono.size(); ++i)
+        mono[i] = wav.Mono(i * wav.FrameBytes());
+    sampleRate = wav.rate;
+    return true;
+}
+
 struct WavStream::Impl
 {
     static constexpr unsigned kPackets = 16;
@@ -85,8 +159,7 @@ struct WavStream::Impl
     SnapshotQueue<Packet, kPackets> queue;
     // Producer-owned. The file map and page faults never reach the audio thread.
     MappedFile file;
-    std::span<const u8> pcm;
-    unsigned channels = 0;
+    Wav wav;
     bool loop = false;
     size_t offset = 0;
     double ratio = 1;
@@ -99,46 +172,6 @@ struct WavStream::Impl
     bool primed = false;
     bool missing = false;
     std::atomic<unsigned> underruns{0};
-
-    bool Parse()
-    {
-        const auto bytes = file.Bytes();
-        if (bytes.size() < 12 || std::memcmp(bytes.data(), "RIFF", 4) != 0 ||
-            std::memcmp(bytes.data() + 8, "WAVE", 4) != 0)
-            return false;
-        const size_t extent = U32(bytes.data() + 4);
-        if (extent < 4 || extent > bytes.size() - 8)
-            return false;
-        const size_t end = extent + 8;
-        for (size_t i = 12; i + 8 <= end;)
-        {
-            const u8* chunk = bytes.data() + i;
-            const size_t size = U32(chunk + 4);
-            i += 8;
-            if (size > end - i)
-                return false;
-            const u8* data = bytes.data() + i;
-            if (!std::memcmp(chunk, "fmt ", 4))
-            {
-                if (size < 16 || channels || U16(data) != 1 || U16(data + 14) != 16)
-                    return false;
-                channels = U16(data + 2);
-                const unsigned rate = U32(data + 4);
-                if ((channels != 1 && channels != 2) || rate < 8000 || rate > 192000 ||
-                    U16(data + 12) != channels * 2 || U32(data + 8) != rate * channels * 2)
-                    return false;
-                ratio = double(rate) / kSampleRate;
-            }
-            else if (!std::memcmp(chunk, "data", 4))
-            {
-                if (!pcm.empty())
-                    return false;
-                pcm = bytes.subspan(i, size);
-            }
-            i += size + (size & 1u);
-        }
-        return channels && !pcm.empty() && pcm.size() % (channels * 2) == 0;
-    }
 
     float Read() noexcept
     {
@@ -177,8 +210,9 @@ WavStream::~WavStream() = default;
 bool WavStream::Open(const std::filesystem::path& path, bool loop)
 {
     auto source = std::make_unique<Impl>();
-    if (!source->file.Open(path) || !source->Parse())
+    if (!source->file.Open(path) || !Parse(source->file.Bytes(), source->wav))
         return false;
+    source->ratio = double(source->wav.rate) / kSampleRate;
     source->loop = loop;
     mImpl = std::move(source);
     Pump();
@@ -188,19 +222,19 @@ bool WavStream::Open(const std::filesystem::path& path, bool loop)
 void WavStream::Pump()
 {
     Impl& s = *mImpl;
-    for (unsigned i = 0; i < Impl::kPackets && s.offset < s.pcm.size(); ++i)
+    const size_t size = s.wav.pcm.size();
+    for (unsigned i = 0; i < Impl::kPackets && s.offset < size; ++i)
     {
         Impl::Packet packet;
         size_t offset = s.offset;
-        while (packet.frames < packet.data.size() && offset < s.pcm.size())
+        while (packet.frames < packet.data.size() && offset < size)
         {
-            const u8* p = s.pcm.data() + offset;
-            packet.data[packet.frames++] = s.channels == 2 ? .5f * (Decode(p) + Decode(p + 2)) : Decode(p);
-            offset += s.channels * 2;
-            if (s.loop && offset == s.pcm.size())
+            packet.data[packet.frames++] = s.wav.Mono(offset);
+            offset += s.wav.FrameBytes();
+            if (s.loop && offset == size)
                 offset = 0;
         }
-        packet.last = offset == s.pcm.size();
+        packet.last = offset == size;
         if (!s.queue.Push(packet))
             break;
         s.offset = offset;

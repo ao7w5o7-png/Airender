@@ -222,7 +222,19 @@ struct Mixer::Impl
     void* context = nullptr;
     Callback render = nullptr;
 
+    // What the last block left in use, for the producer: written before `applied`, read after it.
+    std::array<std::atomic<const Generator*>, 2 * kVoices> used{};
+    std::atomic<unsigned> applied{0};
+    unsigned pushed = 0; // the producer's
+
     Impl() { std::fill_n(buses, kBuses, 1.f); }
+
+    bool Push(const Command& cmd) noexcept
+    {
+        const bool taken = commands.Push(cmd);
+        pushed += taken ? 1 : 0;
+        return taken;
+    }
 
     void Apply(const Command& cmd) noexcept
     {
@@ -271,7 +283,8 @@ struct Mixer::Impl
     {
         // Bound command work even if the producer floods a running callback.
         Command cmd{};
-        for (unsigned n = 0; n < kMaxCommands && commands.Pop(cmd); ++n)
+        unsigned taken = 0;
+        for (; taken < kMaxCommands && commands.Pop(cmd); ++taken)
             Apply(cmd);
         std::fill_n(out, frames * 2, 0.f);
         if (render)
@@ -286,6 +299,12 @@ struct Mixer::Impl
             if (slot.live.generator)
                 Mix(slot.live, listener, right, buses[unsigned(slot.live.params.bus)], out, wet, frames);
         }
+        for (unsigned i = 0; i < kVoices; ++i)
+        {
+            used[2 * i].store(slots[i].live.generator, std::memory_order_relaxed);
+            used[2 * i + 1].store(slots[i].release.generator, std::memory_order_relaxed);
+        }
+        applied.fetch_add(taken, std::memory_order_release);
         for (unsigned i = 0; i < frames; ++i)
         {
             float left = Clean(out[2 * i]), r = Clean(out[2 * i + 1]);
@@ -304,32 +323,37 @@ Mixer::Mixer() : mImpl(std::make_unique<Impl>()) {}
 Mixer::~Mixer() = default;
 bool Mixer::Start(unsigned slot, Generator& generator, VoiceParams params) noexcept
 {
-    return slot < kVoices && unsigned(params.bus) < kBuses &&
-           mImpl->commands.Push({Operation::Start, slot, params, &generator});
+    return slot < kVoices && unsigned(params.bus) < kBuses && mImpl->Push({Operation::Start, slot, params, &generator});
+}
+bool Mixer::IsIdle(const Generator& generator) const noexcept
+{
+    return mImpl->applied.load(std::memory_order_acquire) == mImpl->pushed &&
+           std::none_of(mImpl->used.begin(), mImpl->used.end(), [&](const std::atomic<const Generator*>& used)
+                        { return used.load(std::memory_order_relaxed) == &generator; });
 }
 bool Mixer::SetVoice(unsigned slot, VoiceParams params) noexcept
 {
-    return slot < kVoices && unsigned(params.bus) < kBuses && mImpl->commands.Push({Operation::Change, slot, params});
+    return slot < kVoices && unsigned(params.bus) < kBuses && mImpl->Push({Operation::Change, slot, params});
 }
 bool Mixer::Stop(unsigned slot) noexcept
 {
-    return slot < kVoices && mImpl->commands.Push({Operation::Stop, slot});
+    return slot < kVoices && mImpl->Push({Operation::Stop, slot});
 }
 bool Mixer::SetBus(Bus bus, float gain) noexcept
 {
-    return unsigned(bus) < kBuses && mImpl->commands.Push({Operation::Gain, unsigned(bus), {.gain = gain}});
+    return unsigned(bus) < kBuses && mImpl->Push({Operation::Gain, unsigned(bus), {.gain = gain}});
 }
 bool Mixer::SetListener(Listener listener) noexcept
 {
-    return mImpl->commands.Push({.op = Operation::Move, .listener = listener});
+    return mImpl->Push({.op = Operation::Move, .listener = listener});
 }
 bool Mixer::SetEnvironment(Environment place) noexcept
 {
-    return unsigned(place) < std::size(Reverb::kPresets) && mImpl->commands.Push({Operation::Place, unsigned(place)});
+    return unsigned(place) < std::size(Reverb::kPresets) && mImpl->Push({Operation::Place, unsigned(place)});
 }
 bool Mixer::SetCallback(void* context, Callback render) noexcept
 {
-    return mImpl->commands.Push({.op = Operation::Direct, .context = context, .render = render});
+    return mImpl->Push({.op = Operation::Direct, .context = context, .render = render});
 }
 void Mixer::Render(float* stereo, unsigned frames) noexcept
 {

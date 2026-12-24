@@ -224,6 +224,7 @@ TEST(Mixer_ReplayAndNullPullAgree)
     second.Render(q.data(), kBlockFrames);
     EXPECT(p == q && Energy(p) > .1f);
     Output unopened;
+    unopened.SetPaused(true);
     unopened.Close();
     EXPECT(!unopened.Running() && unopened.LatencyMs() == 0);
 }
@@ -341,4 +342,33 @@ TEST(Mixer_RestartDuringCrossfadeKeepsOneClockPerSource)
     mixer.Render(block.data(), kBlockFrames);
     EXPECT(primary.generated == kBlockFrames * 2 + 20);
     EXPECT(other.generated == 20 + 192);
+}
+
+TEST(Audio_Mixer_SaysWhenAGeneratorMayGo)
+{
+    Mixer mixer;
+    Block out;
+    Constant first, second, never;
+    EXPECT(mixer.IsIdle(first));
+    EXPECT(mixer.Start(3, first));
+    EXPECT(!mixer.IsIdle(first)); // the command that names it has not been read
+    mixer.Render(out.data(), kBlockFrames);
+    EXPECT(!mixer.IsIdle(first));
+    EXPECT(mixer.IsIdle(never));
+    // Another takes the slot: the first is faded out before it is let go.
+    EXPECT(mixer.Start(3, second));
+    EXPECT(!mixer.IsIdle(never)); // a command nobody has read could name it
+    mixer.Render(out.data(), 16);
+    EXPECT(!mixer.IsIdle(first) && !mixer.IsIdle(second));
+    for (int i = 0; i < 20; ++i)
+    {
+        mixer.Render(out.data(), kBlockFrames);
+    }
+    EXPECT(mixer.IsIdle(first) && !mixer.IsIdle(second));
+    EXPECT(mixer.Stop(3));
+    for (int i = 0; i < 20; ++i)
+    {
+        mixer.Render(out.data(), kBlockFrames);
+    }
+    EXPECT(mixer.IsIdle(second));
 }

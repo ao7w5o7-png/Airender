@@ -126,12 +126,12 @@ std::optional<ImportedClusters> ImportClusteredModel(SceneDesc& scene, const std
 // Clustering a scene's mesh instances (docs/architecture.md §8.22): each (mesh, material) pair of the instances taken
 // becomes a clustered mesh of one part with the mesh's normals and, for a textured material, its texture coordinates
 // (models of any format ImportModel reads, with their textures, normal maps and cutouts). The instances move from
-// SceneDesc::instances to clusterInstances (the dynamics' indices follow), meshes no instance uses any more are
-// dropped, and scene.clusterGeometry is set: a scene without clustered meshes only.
+// SceneDesc::instances to clusterInstances (the dynamics' and movers' indices follow), meshes no instance uses any more
+// are dropped, and scene.clusterGeometry is set: a scene without clustered meshes only.
 struct ClusterMeshOptions
 {
-    // Which of SceneDesc::instances to cluster. Null: all but the dynamics' (leaves, balls) and those of emissive or
-    // mirror materials, which clustered meshes do not have.
+    // Which of SceneDesc::instances to cluster, never asked for the dynamics' (leaves, balls) and the movers, which
+    // stay. Null: all but those of emissive or mirror materials, which clustered meshes do not have.
     std::function<bool(u32 instance)> pick;
     // A cache file of the clusters (LoadClusterCache; its fingerprint the meshes' contents). Empty: built in memory.
     std::filesystem::path cache;

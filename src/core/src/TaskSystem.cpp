@@ -308,9 +308,47 @@ struct ThreadContext
     u32 waitDepth = 0;
     u32 inlineDepth = 0;
     u32 random = 0x9e3779b9u;
+    u64 helpedNs = 0; // TaskSystem::GetHelpedNs
 };
 
 thread_local ThreadContext tlsContext;
+
+// Adds the time that a waiting thread spends on other tasks to ThreadContext::helpedNs. The clock is read before the
+// first of a row of them and after the last, not around each: they may be tiny.
+class HelpedTime
+{
+public:
+    explicit HelpedTime(ThreadContext& context) : mContext(context) {}
+    HelpedTime(const HelpedTime&) = delete;
+    HelpedTime& operator=(const HelpedTime&) = delete;
+    ~HelpedTime() { Stop(); }
+
+    void Start()
+    {
+        if (!mRuns)
+        {
+            mRuns = true;
+            mBefore = mContext.helpedNs;
+            mSince = std::chrono::steady_clock::now();
+        }
+    }
+    void Stop()
+    {
+        if (mRuns)
+        {
+            mRuns = false;
+            // What those tasks have helped with themselves lies within their own time.
+            const std::chrono::nanoseconds spent = std::chrono::steady_clock::now() - mSince;
+            mContext.helpedNs = mBefore + u64(spent.count());
+        }
+    }
+
+private:
+    ThreadContext& mContext;
+    std::chrono::steady_clock::time_point mSince;
+    u64 mBefore = 0;
+    bool mRuns = false;
+};
 
 thread_local const Pipe::Scope* tlsPipeScope = nullptr; // innermost pipe whose task this thread runs
 
@@ -680,10 +718,11 @@ struct TaskSystem::Impl
     }
 
     // Runs the task here if it is queued and nobody started it. True once it completed.
-    bool TryRetract(TaskState* task)
+    bool TryRetract(TaskState* task, HelpedTime& helpedTime)
     {
         if (task->state.load(std::memory_order_acquire) == detail::kStateQueued && Claim(task))
         {
+            helpedTime.Stop();
             retracted.fetch_add(1, std::memory_order_relaxed);
             Execute(task, false); // its queue entry stays behind, stale
             return true;
@@ -719,15 +758,18 @@ struct TaskSystem::Impl
         node.wake = self ? &self->wake : &node.ownWake;
         bool registered = false;
         u32 idle = 0;
-        while (!TryRetract(task))
+        HelpedTime helpedTime(ctx);
+        while (!TryRetract(task, helpedTime))
         {
             if (TaskState* work = help ? FindWork(self, helpPriority) : nullptr)
             {
                 (self ? self->helped : externalHelped).fetch_add(1, std::memory_order_relaxed);
+                helpedTime.Start();
                 Execute(work, true);
                 idle = 0;
                 continue;
             }
+            helpedTime.Stop();
             if (++idle < kWaitSpinRounds)
             {
                 SpinPause(idle);
@@ -1025,6 +1067,11 @@ bool TaskSystem::IsWorkerThread() const
 u32 TaskSystem::GetCurrentWorker() const
 {
     return tlsContext.impl == mImpl ? tlsContext.worker->index : ~0u;
+}
+
+u64 TaskSystem::GetHelpedNs()
+{
+    return tlsContext.helpedNs;
 }
 
 u32 TaskSystem::GetMaxParallelism() const

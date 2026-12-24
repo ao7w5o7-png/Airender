@@ -141,6 +141,14 @@ TEST(Audio_StreamsBoundedPCMThroughPacketAndLoopBoundaries)
     }
     EXPECT(WriteWav(file.path, input));
     EXPECT(std::filesystem::file_size(file.path) == 44 + input.size() * 2);
+    std::vector<float> whole;
+    unsigned rate = 0;
+    EXPECT(ReadWav(file.path, whole, rate));
+    EXPECT(whole.size() == frames && rate == kSampleRate);
+    WavInfo info;
+    EXPECT(ReadWavInfo(file.path, info));
+    EXPECT(info.channels == 2 && info.frames == frames && info.sampleRate == kSampleRate);
+    EXPECT(std::abs(whole[1234] - .5f * (input[2468] + input[2469])) < .00005f);
     WavStream sound;
     EXPECT(sound.Open(file.path, true));
     std::array<float, 481> result{};
@@ -190,6 +198,11 @@ TEST(Audio_RejectsCorruptWaveAndPadsEndWithSilence)
     }
     std::filesystem::resize_file(file.path, 45);
     EXPECT(!sound.Open(file.path));
+    std::vector<float> whole;
+    unsigned rate = 0;
+    EXPECT(!ReadWav(file.path, whole, rate));
+    WavInfo info;
+    EXPECT(!ReadWavInfo(file.path, info));
     std::ofstream(file.path, std::ios::binary).write("RIFF\xff\xff\xff\xffWAVE", 12);
     EXPECT(!sound.Open(file.path));
 }

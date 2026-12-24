@@ -1,0 +1,15 @@
+{
+  "about": "The walker takes coins on its way across the yard while the camera turns.",
+  "seed": 1,
+  "seconds": 6,
+  "input": [
+    { "from": 0.5, "to": 1.5, "move": [0, 1] },
+    { "from": 1.5, "to": 3.5, "move": [1, 0] },
+    { "from": 3.5, "to": 6, "move": [-1, 0.2] },
+    { "from": 4, "to": 4.5, "look": [0.05, 0.005] }
+  ],
+  "expect": [
+    { "at": 6, "value": "coins", "min": 4 },
+    { "at": 6, "value": "falling", "min": 20 }
+  ]
+}

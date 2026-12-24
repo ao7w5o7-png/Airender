@@ -346,10 +346,12 @@ void ClusterBounds(const SceneDesc& desc, float3& lo, float3& hi)
 namespace
 {
 
-// The balls to throw (Dynamics.h) are out of sight until thrown: where the description puts them does not count.
-bool HiddenUntilThrown(const SceneDesc& desc, size_t instance)
+// Movers that wait for their place and the balls to throw (Dynamics.h), until they are thrown: where the description
+// puts them does not count.
+bool OutOfSight(const SceneDesc& desc, size_t instance)
 {
-    return instance >= desc.dynamics.firstBall && instance - desc.dynamics.firstBall < desc.dynamics.ballCount;
+    return desc.instances[instance].hidden ||
+           (instance >= desc.dynamics.firstBall && instance - desc.dynamics.firstBall < desc.dynamics.ballCount);
 }
 
 } // namespace
@@ -360,7 +362,7 @@ float HighestPoint(const SceneDesc& desc)
     for (size_t i = 0; i < desc.instances.size(); ++i)
     {
         const Instance& instance = desc.instances[i];
-        if (instance.mesh >= desc.meshes.size() || HiddenUntilThrown(desc, i))
+        if (instance.mesh >= desc.meshes.size() || OutOfSight(desc, i))
         {
             continue;
         }
@@ -389,7 +391,7 @@ float HighestPointNear(const SceneDesc& desc, float3 centre, float radius)
     for (size_t i = 0; i < desc.instances.size(); ++i)
     {
         const Instance& instance = desc.instances[i];
-        if (instance.mesh >= desc.meshes.size() || HiddenUntilThrown(desc, i))
+        if (instance.mesh >= desc.meshes.size() || OutOfSight(desc, i))
         {
             continue;
         }
@@ -464,7 +466,7 @@ void SceneBounds(const SceneDesc& desc, float3& lo, float3& hi)
     for (size_t i = 0; i < desc.instances.size(); ++i)
     {
         const Instance& instance = desc.instances[i];
-        if (instance.mesh >= desc.meshes.size() || HiddenUntilThrown(desc, i))
+        if (instance.mesh >= desc.meshes.size() || OutOfSight(desc, i))
         {
             continue;
         }
@@ -696,11 +698,20 @@ std::string Validate(const SceneDesc& desc)
             return std::format("textures '{}' need {}x{} colour and surface texels", t.name, t.width, t.height);
         }
     }
-    for (const Instance& instance : desc.instances)
+    for (size_t i = 0; i < desc.instances.size(); ++i)
     {
+        const Instance& instance = desc.instances[i];
         if (instance.mesh >= desc.meshes.size() || instance.material >= desc.materials.size())
         {
             return std::format("instance '{}' references a missing mesh or material", instance.name);
+        }
+        if (!ValidInstanceTransform(instance.transform))
+        {
+            return std::format("instance '{}' has no volume where it is placed, or no place", instance.name);
+        }
+        if (instance.hidden && !desc.IsMover(i))
+        {
+            return std::format("instance '{}' is hidden, and nothing could show it: it is no mover", instance.name);
         }
     }
     if (desc.forest)

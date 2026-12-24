@@ -15,7 +15,7 @@ from .store import CrewError
 
 TEMPLATES = Path(__file__).resolve().parent / "templates"
 SETTINGS = "template.json"  # the template's own settings: read, not copied
-TEXT_SUFFIXES = {".md", ".json", ".txt", ".py", ".cmake", ".toml", ".yml", ".yaml", ".cpp", ".h", ".hlsl", ""}
+TEXT_SUFFIXES = {".md", ".json", ".txt", ".py", ".cmake", ".toml", ".yml", ".yaml", ".cpp", ".h", ".hlsl", ".luau", ""}
 
 
 def templates() -> list[str]:

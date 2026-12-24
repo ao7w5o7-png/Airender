@@ -404,6 +404,22 @@ JointPose ToPose(const gpu::JointMatrix& m)
     return pose;
 }
 
+bool HasShear(const gpu::JointMatrix& m)
+{
+    const JointPose pose = ToPose(m);
+    const float3 axes[3] = {{1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}};
+    for (int i = 0; i < 3; ++i)
+    {
+        // The axes alone: beside a place far away, those of a small scale are lost in the rounding.
+        const float3 axis = Column(m, i);
+        if (hlsl::length(axis - Rotate(pose.rotation, axes[i] * pose.scale)) > 1e-3f * hlsl::length(axis))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 u32 Skeleton::FindJoint(std::string_view jointName) const
 {
     for (u32 j = 0; j < u32(jointNames.size()); ++j)

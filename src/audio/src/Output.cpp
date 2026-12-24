@@ -63,6 +63,7 @@ struct Output::Impl final : IXAudio2VoiceCallback, IXAudio2EngineCallback
     IXAudio2SourceVoice* source = nullptr;
     bool registered = false;
     bool ownsCom = false;
+    bool paused = false;
     std::atomic<unsigned> errors{0};
     std::atomic<bool> failed{false};
 
@@ -152,6 +153,7 @@ void Output::Close() noexcept
         s.audio->Release();
         s.audio = nullptr;
     }
+    s.paused = false;
     s.mixer = nullptr;
     s.buffers.Flush();
     if (s.ownsCom)
@@ -159,6 +161,18 @@ void Output::Close() noexcept
         CoUninitialize();
         s.ownsCom = false;
     }
+}
+void Output::SetPaused(bool paused) noexcept
+{
+    Impl& s = *mImpl;
+    if (!s.audio || paused == s.paused)
+        return;
+    // Neither waits for the device, as closing and opening it would.
+    if (paused)
+        s.audio->StopEngine();
+    else if (FAILED(s.audio->StartEngine()))
+        s.OnCriticalError(E_FAIL);
+    s.paused = paused;
 }
 bool Output::Running() const noexcept
 {
@@ -185,6 +199,7 @@ bool Output::Open(Mixer&)
     return false;
 }
 void Output::Close() noexcept {}
+void Output::SetPaused(bool) noexcept {}
 bool Output::Running() const noexcept
 {
     return false;

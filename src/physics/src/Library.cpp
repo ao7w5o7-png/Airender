@@ -42,8 +42,8 @@ void Trace(const char* format, ...)
 #ifdef JPH_ENABLE_ASSERTS
 bool AssertFailed(const char* expression, const char* message, const char* file, JPH::uint line)
 {
-    AIR_LOG(Error, "Physics", "{}:{}: assert failed: {} {}", file, line, expression, message ? message : "");
-    return true; // break into the debugger
+    AIR_LOG(Fatal, "Physics", "{}:{}: assert failed: {} {}", file, line, expression, message ? message : "");
+    return true; // break into the debugger, which ends a process that has none
 }
 #endif
 

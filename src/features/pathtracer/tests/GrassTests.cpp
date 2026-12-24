@@ -759,15 +759,36 @@ TEST(Grass_FiguresAndSetPressersReachTheGrass)
     frame();
     EXPECT(pressers.size() == 2 && std::abs(pressers[0].velocity.z - 0.05f * 60.0f) < 1e-2f);
 
+    // Put elsewhere at once it did not sweep over what lies between, and out of sight it presses nothing.
+    walker.transform[2][3] = -2.0f;
+    EXPECT(h.scene->PlaceMover(1, walker.transform));
+    frame();
+    EXPECT(pressers.size() == 2 && pressers[0].velocity.z == 0.0f);
+    EXPECT(h.scene->HideMover(1));
+    frame();
+    EXPECT(pressers.empty());
+    walker.transform[2][3] = 0.0f;
+    EXPECT(h.scene->SetMoverTransform(1, walker.transform));
+    frame();
+    EXPECT(pressers.size() == 2 && pressers[0].velocity.z == 0.0f);
+
     // Capsules of the game's own come before the figures', until set again.
     const gpu::Collider wheel{.a = {-0.2f, 0.4f, 2.0f}, .radius = 0.4f, .b = {0.2f, 0.4f, 2.0f}};
     h.scene->SetGroundPressers({&wheel, 1});
     frame();
     frame();
     EXPECT(pressers.size() == 3 && pressers[0].radius == 0.4f);
+    // Limbs that find no place among them have not come from far away when they do.
+    const std::vector<gpu::Collider> wheels(64, wheel);
+    EXPECT(h.scene->HideMover(1));
+    frame();
+    h.scene->SetGroundPressers(wheels);
+    EXPECT(h.scene->SetMoverTransform(1, walker.transform));
+    frame();
+    EXPECT(pressers.size() == 64 && pressers.back().radius == 0.4f);
     h.scene->SetGroundPressers({});
     frame();
-    EXPECT(pressers.size() == 2);
+    EXPECT(pressers.size() == 2 && pressers[0].velocity.x == 0.0f && pressers[1].velocity.x == 0.0f);
 }
 
 // The scene's clustered plants give way to the wind as the camera's raster draws them (renderer::PlantSway): its draws

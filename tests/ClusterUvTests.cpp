@@ -493,6 +493,44 @@ TEST(Cluster_ImportKeepsTheCoordinatesOfTexturedParts)
     std::filesystem::remove_all(dir, ec);
 }
 
+// The instances that stay close up; whoever names one of them follows, and a caller cannot pick a mover.
+TEST(Cluster_SceneMeshesLeaveMoversAndFigures)
+{
+    renderer::SceneDesc desc;
+    desc.materials.push_back({.name = "Paint"});
+    desc.meshes.push_back(renderer::MakeBox("Box", {0.5f, 0.5f, 0.5f}));
+    desc.meshes.push_back(renderer::MakeBox("Body", {0.3f, 1.0f, 0.2f}));
+    desc.meshes[1].skin = 0;
+    desc.meshes[1].influences.assign(desc.meshes[1].vertices.size(), {0, 0, 65535, 0});
+    desc.skeletons.push_back({.jointNames = {"Hips"}, .parents = {renderer::kNoJoint}, .rest = {{}}});
+    desc.skins.push_back({0, {0}, {renderer::IdentityMatrix()}});
+    for (const char* name : {"Wall", "Lamp", "Floor", "Crate", "Near", "Far", "Sword"})
+    {
+        desc.instances.push_back({.name = name});
+    }
+    desc.instances[4].mesh = desc.instances[5].mesh = 1;
+    desc.firstMover = 3;
+    desc.moverCount = 4;
+    desc.figures.push_back({.levels = {{4, 1, 0.2f}, {5, 1, 0.0f}}, .attachments = {{.instance = 6}}});
+    EXPECT(renderer::Validate(desc).empty());
+    std::string problem;
+    const auto pick = [&](u32 instance)
+    {
+        EXPECT(instance < 3); // never asked for the others
+        return instance != 1;
+    };
+    const std::optional<renderer::ClusteredMeshes> clustered =
+        renderer::ClusterSceneMeshes(desc, {.pick = pick, .cache = {}}, &problem);
+    EXPECT(clustered && clustered->instances == 2 && problem.empty());
+    EXPECT(desc.instances.size() == 5 && desc.instances[0].name == "Lamp" && desc.clusterInstances.size() == 2);
+    EXPECT(desc.firstMover == 1 && desc.moverCount == 4 && desc.instances[1].name == "Crate");
+    const renderer::Figure& figure = desc.figures[0];
+    EXPECT(desc.instances[figure.levels[0].firstInstance].name == "Near");
+    EXPECT(desc.instances[figure.levels[1].firstInstance].name == "Far");
+    EXPECT(desc.instances[figure.attachments[0].instance].name == "Sword");
+    EXPECT(renderer::Validate(desc).empty());
+}
+
 TEST(Cluster_SceneMeshesAreClusteredWithTheirTexturesHeadless)
 {
     renderer::SceneDesc desc = *scenes::MakeBuiltinScene("textured");
@@ -501,6 +539,13 @@ TEST(Cluster_SceneMeshesAreClusteredWithTheirTexturesHeadless)
         m.alphaCutoff = m.name == "Bricks" ? 0.5f : m.alphaCutoff; // a cutout: non-opaque clusters, alpha-tested raster
     }
     const size_t instances = desc.instances.size();
+    const auto addMover = [](renderer::SceneDesc& scene)
+    {
+        scene.firstMover = u32(scene.instances.size());
+        scene.moverCount = 1;
+        scene.instances.push_back({.name = "Mover", .mesh = 0, .material = scene.instances[0].material});
+    };
+    addMover(desc);
     const std::filesystem::path cache = TempFile("air_cluster_uv_test.clusters");
     std::error_code ec;
     std::filesystem::remove(cache, ec);
@@ -508,7 +553,8 @@ TEST(Cluster_SceneMeshesAreClusteredWithTheirTexturesHeadless)
     const std::optional<renderer::ClusteredMeshes> clustered =
         renderer::ClusterSceneMeshes(desc, {.cache = cache}, &problem);
     EXPECT(clustered && clustered->built && clustered->instances == instances && problem.empty());
-    EXPECT(desc.instances.empty() && desc.meshes.empty() && desc.clusterInstances.size() == instances);
+    EXPECT(desc.instances.size() == 1 && desc.meshes.size() == 1 && desc.clusterInstances.size() == instances);
+    EXPECT(desc.firstMover == 0 && desc.moverCount == 1 && desc.instances[0].name == "Mover"); // a mesh as before
     EXPECT(renderer::Validate(desc).empty());
     for (const ClusteredMesh& mesh : desc.clusterGeometry->meshes)
     {
@@ -519,6 +565,7 @@ TEST(Cluster_SceneMeshesAreClusteredWithTheirTexturesHeadless)
     }
     // The cache holds them: the same scene loads them again.
     renderer::SceneDesc again = *scenes::MakeBuiltinScene("textured");
+    addMover(again);
     for (renderer::Material& m : again.materials)
     {
         m.alphaCutoff = m.name == "Bricks" ? 0.5f : m.alphaCutoff;

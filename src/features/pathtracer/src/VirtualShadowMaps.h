@@ -174,9 +174,7 @@ private:
     bool mChunksUploaded = false;
     hlsl::float3 mChunkOffset{}; // GpuScene::DescriptionToGpu when uploaded: the chunks' boxes are the description's
 
-    // The depth range along the sun in the world (docs/architecture.md §8.29), kept while the scene's box stays in it.
-    double mDepthLo = 1e300;
-    double mDepthHi = -1e300;
+    VirtualShadowDepths mDepths; // for this sun and scene
     hlsl::float3 mDepthSun{};
     u64 mDepthVersion = ~0ull;
     u64 mDepthScene = ~0ull;

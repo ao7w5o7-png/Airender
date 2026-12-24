@@ -461,9 +461,10 @@ growth beyond that is a leak.
   publish`, which builds the integration head first, so that a kit carries what its commit builds):
   executables with their runtime, compiled shaders, the tools that go with them. Design, art and review
   agents run that. Nothing relinks an executable under a running agent.
-- **A game builds against a pinned engine.** `crew configure` passes the kit's SDK to the game's CMake;
-  for a kit without one, the engine's source at the kit's commit, which the game's build tree then builds
-  once (`docs/crew/contracts/kit.md`).
+- **A game compiles nothing.** Its rules are scripts that the pinned kit's programs check, test and run
+  (`docs/playbooks/scripting.md`), so its gate takes seconds. One that has C++ of its own builds against the
+  pinned engine: `crew configure` passes the kit's SDK to its CMake; for a kit without one, the engine's
+  source at the kit's commit, which the game's build tree then builds once (`docs/crew/contracts/kit.md`).
 - **Reviewers run what the gate built.** The program and the shaders a delivery's gate built are kept in
   `deliveries/<ID>` until the next delivery or the end of the task, and the reviewer's brief names them. (Nine
   reviews of one task had each built the engine again, up to eighteen minutes.) Its test program is not kept:
@@ -622,8 +623,8 @@ where the caller is not in its own worktree.
    shared third-party folder and `--gpu-lock-dir` to share an existing GPU lock). It creates `crew/main` at
    the current commit and installs the tools into the office.
 2. `crew repo new GAME --path DIR` makes the game's repository from the template, or `crew repo add` brings
-   an existing one in. A new one starts with a placeholder game that builds, plays and is tested headless: `python
-   tools/project.py check` there is the loop of every role (`docs/roles.md`).
+   an existing one in. A new one starts with a placeholder game, all in scripts, that plays and is tested headless:
+   `python tools/project.py check` there is the loop of every role (`docs/roles.md`).
 3. `crew agent add ...` for each agent; `crew doctor` checks the vendors' command lines.
 4. `crew plan apply docs/crew/backlog.json` seeds the first tasks, or write your own.
 5. `crew launch AGENT` runs one session, `crew dispatch` one round of them, and `crew run` keeps the board

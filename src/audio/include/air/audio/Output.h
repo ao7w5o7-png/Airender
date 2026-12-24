@@ -37,6 +37,8 @@ public:
     Output& operator=(const Output&) = delete;
     bool Open(Mixer& mixer);
     void Close() noexcept;
+    // Holds every sound where it is, and lets them go on. An output that is not open takes no notice.
+    void SetPaused(bool paused) noexcept;
     bool Running() const noexcept;
     float LatencyMs() const noexcept; // host-reported output latency, excludes simulation and command scheduling
     unsigned Errors() const noexcept;

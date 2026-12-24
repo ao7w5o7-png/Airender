@@ -157,6 +157,7 @@ struct Instance
     u32 mesh = 0;
     u32 material = 0;
     float transform[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}; // row-major object-to-world
+    bool hidden = false; // a mover (SceneDesc::firstMover) out of sight until the scene is told where it is
 };
 
 // How a plant made of clustered meshes gives way to the wind of the scene's dynamics and, a low one, to what walks
@@ -255,8 +256,8 @@ struct SceneDesc
     OceanDesc sea;
     // Optional analytic shelter, shore and local weather geometry, in absolute world metres.
     coast::CoastParameters coast{};
-    // A contiguous batch of regular instances driven by Scene::SetMoverTransform. They cannot be lights, water
-    // surfaces or GPU-simulated bodies. The mesh, material assignment and instance indices stay fixed.
+    // A contiguous batch of regular instances driven by Scene::SetMoverTransform, PlaceMover and HideMover. They cannot
+    // be lights, water surfaces or GPU-simulated bodies. The mesh, material assignment and instance indices stay fixed.
     u32 firstMover = 0;
     u32 moverCount = 0;
     // Animated parts occupy consecutive movers. The CPU reference bakes a copy with PoseFigures.
@@ -310,14 +311,14 @@ struct MaterialTextureMips
 MaterialTextureMips BuildMaterialTextureMips(const MaterialTextures& set);
 // Checks indices, references and values. Returns the first problem or an empty string.
 std::string Validate(const SceneDesc& desc);
-// The highest y of any instance's vertices (clustered instances' and the terrain's by their boxes).
+// The highest y of the vertices of any instance in sight (clustered instances' and the terrain's by their boxes).
 float HighestPoint(const SceneDesc& desc);
 // The highest y of the geometry within `radius` (horizontally) of `centre`, and of `centre` itself: what a
 // scene's clouds should open above (the editor's default clouds). Meshes by their vertices, clustered
 // instances by their boxes (only those no wider than the circle: a backdrop of mountains around the scene
 // may reach into the layer), the terrain by its heights.
 float HighestPointNear(const SceneDesc& desc, float3 centre, float radius);
-// The box around every instance's geometry (lo > hi without any).
+// The box around the geometry of every instance in sight (lo > hi without any).
 void SceneBounds(const SceneDesc& desc, float3& lo, float3& hi);
 
 // The tables a GpuScene is made of, also used by the CPU reference renderer.
@@ -333,6 +334,7 @@ std::vector<gpu::LightGroup> BuildLightGroups(const std::vector<gpu::LightTriang
 // depth. Lights without power are left out; with none, the tree is one leaf without power.
 std::vector<gpu::LightTreeNode> BuildLightTree(std::vector<gpu::LightTriangle>& lights);
 gpu::InstanceData MakeInstanceData(const Instance& instance, u32 vertexBuffer, u32 indexBuffer);
+// Whether it places a thing somewhere without squeezing it flat, however small it makes it.
 bool ValidInstanceTransform(const float transform[3][4]);
 float3 TransformPoint(const float transform[3][4], float3 p);
 

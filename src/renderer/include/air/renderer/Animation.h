@@ -83,6 +83,7 @@ float3 TransformPoint(const gpu::JointMatrix& m, float3 p);
 float3 Translation(const gpu::JointMatrix& m);
 // The pose a matrix without shear is (a mirroring one gets a negative x scale).
 JointPose ToPose(const gpu::JointMatrix& m);
+bool HasShear(const gpu::JointMatrix& m); // by more than a thousandth of an axis: it is no pose
 
 struct Skeleton
 {

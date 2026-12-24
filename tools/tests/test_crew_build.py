@@ -15,7 +15,7 @@ from unittest import mock
 from crewtest import CrewCase, git
 
 from content import harness as content_harness  # noqa: E402
-from crew import buildtools, gitops, kit, locks, processes, store  # noqa: E402
+from crew import buildtools, gitops, kit, locks, processes, scaffold, store  # noqa: E402
 from crew.store import CrewError, FileLock  # noqa: E402
 
 BUILD_LOG = r"""
@@ -246,15 +246,29 @@ class Machine(CrewCase):
 
 
 class Scaffold(CrewCase):
-    def test_a_new_game_repository_starts_with_the_crew_in_it(self) -> None:
+    def test_a_template_says_what_it_shares_with_the_engine(self) -> None:
+        """What a repository with code of its own asks for: the engine's settings of this machine, files of its style."""
         self.write(".clang-format", "BasedOnStyle: LLVM\n")
         task = self.new_task(role="tools", title="A style", paths=(".clang-format",), force=True)
         self.carry("tool", task, {".clang-format": "BasedOnStyle: LLVM\nColumnLimit: 120\n"})
-        office = self.office
-        machine = office.machine()
+        machine = self.office.machine()
         machine["cmakeArgs"] = {"engine": ["-DAIR_DEPS_DIR={root}/deps", "-DOTHER=1"]}
-        (office.dir / "machine.json").write_text(json.dumps(machine), encoding="utf-8")
+        (self.office.dir / "machine.json").write_text(json.dumps(machine), encoding="utf-8")
+        source = self.base / "templates" / "native"
+        source.mkdir(parents=True)
+        (source / "template.json").write_text(json.dumps({
+            "cmakeArgs": ["-DAIR_ENGINE_SDK={sdk:{{engine}}}", "-DAIR_ENGINE_SOURCE={source:{{engine}}}"],
+            "inheritCmakeArgs": ["-DAIR_DEPS_DIR="], "copyFromEngine": [".clang-format"]}), encoding="utf-8")
+        (source / "dot_gitignore").write_text("build/\n", encoding="utf-8")
+        with mock.patch.object(scaffold, "TEMPLATES", source.parent):
+            self.ok("repo", "new", "seagame", "--path", self.base / "seagame", "--template", "native")
+        self.assertEqual((self.base / "seagame" / ".clang-format").read_text(),
+                         "BasedOnStyle: LLVM\nColumnLimit: 120\n", "as the engine's integration branch has it")
+        self.assertEqual(self.office.machine()["cmakeArgs"]["seagame"],
+                         ["-DAIR_ENGINE_SDK={sdk:engine}", "-DAIR_ENGINE_SOURCE={source:engine}",
+                          "-DAIR_DEPS_DIR={root}/deps"])
 
+    def test_a_new_game_repository_starts_with_the_crew_in_it(self) -> None:
         path = self.base / "seagame"
         text = self.ok("repo", "new", "seagame", "--path", path, "--title", "Sea Game")
         self.assertIn("repository 'seagame' integrates on crew/main", text)
@@ -263,21 +277,16 @@ class Scaffold(CrewCase):
         self.assertEqual((path / "CLAUDE.md").read_text(), "@AGENTS.md\n")
         self.assertTrue((path / ".gitignore").is_file())
         self.assertFalse((path / "template.json").exists())
-        self.assertEqual((path / ".clang-format").read_text(), "BasedOnStyle: LLVM\nColumnLimit: 120\n",
-                         "the engine's style, as its integration branch has it")
         rules = json.loads((path / "crew.json").read_text(encoding="utf-8"))
         self.assertEqual((rules["name"], rules["uses"]), ("seagame", [{"repo": "engine", "lock": "engine.lock.json"}]))
-        for name in ("AGENTS.md", "README.md", "game/src/Main.cpp"):
+        for name in ("AGENTS.md", "README.md", "scripts/main.luau", "tools/project.py"):
             body = (path / name).read_text(encoding="utf-8")
             self.assertNotIn("{{", body, name)
             self.assertNotIn("\r", body, name)
         self.assertIn("Sea Game", (path / "AGENTS.md").read_text(encoding="utf-8"))
-        self.assertEqual(self.office.machine()["cmakeArgs"]["seagame"],
-                         ["-DAIR_ENGINE_SDK={sdk:engine}", "-DAIR_ENGINE_SOURCE={source:engine}",
-                          "-DAIR_DEPS_DIR={root}/deps"])
         self.assertIn("exists and is not empty", self.refused("repo", "new", "other", "--path", path))
 
-        # The project's own tools pass on what the template holds, before anything is built.
+        # The project's own tools pass on what the template holds, without an engine.
         for command in (["tools/project.py", "design"], ["-m", "unittest", "discover", "-s", "tools/tests"]):
             done = subprocess.run([sys.executable, *command], cwd=path, capture_output=True, text=True)
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
@@ -286,7 +295,7 @@ class Scaffold(CrewCase):
         # A designer's first task in it passes the project's own check, and a broken file does not.
         self.ok("agent", "add", "game1", "--role", "gameplay", "--vendor", "mock")
         self.assertIn("role 'engine' has no work in repository 'seagame'", self.refused(
-            "task", "new", "--repo", "seagame", "--role", "engine", "--title", "x", "--paths", "game/**",
+            "task", "new", "--repo", "seagame", "--role", "engine", "--title", "x", "--paths", "scripts/**",
             "--accept", "y"))
         task = self.new_task(repo="seagame", paths=("design/**",), title="The sea's rules")
         packet = self.ok("next", "--agent", "des", "--repo", "seagame")
@@ -297,7 +306,14 @@ class Scaffold(CrewCase):
         self.assertEqual(code, 1, text)
         self.assertIn("FAIL design data", text)
         self.assertIn("design/sea.json: the top level must be an object", text)
+        # Numbers change what the rules do: the plays run them, on the kit that this office does not have.
         self.write("design/sea.json", '{"schema": 1, "tide": 2}\n', tree)
+        code, text = self.crew("gate", "--agent", "des")
+        self.assertEqual(code, 1, text)
+        self.assertNotIn("FAIL design data", text)
+        self.assertRegex(text, r"FAIL plays(.|\n)*ask the integrator for a kit")
+        (tree / "design/sea.json").unlink()
+        self.write("design/sea.md", "# The sea\n", tree)
         self.assertIn("PASS", self.ok("gate", "--agent", "des"))
         self.deliver("des", task)
 

@@ -13,7 +13,7 @@ debuggability and AI friendliness**.
 ## 1. Layers
 
 ```
- apps/aircli            command line driver: render / features / compare, JSON reports
+ apps/aircli            command line driver: render / features / compare / script, JSON reports
  tools/air.py           developer harness: check / test / run / golden-update / new-feature / layers
       │
  features/<name>        rendering feature plugins: pathtracer (GPU path tracing), example (template) ...
@@ -31,9 +31,10 @@ debuggability and AI friendliness**.
 
 Dependencies point strictly downwards: a layer only depends on the layers below it, `core` knows
 no graphics API, and features never depend on each other. `python3 tools/air.py layers` checks
-every `#include "air/..."` against this rule and runs in CI. `physics` and `audio` stand beside the
-renderer: each depends on `core` alone, and nothing of the renderer includes them. `scenes` stands on the renderer;
-nothing of the engine includes it, so a game that brings its own scenes does not build it.
+every `#include "air/..."` against this rule and runs in CI. `physics`, `audio` and `script` stand beside the
+renderer: each depends on `core` alone, and nothing of the renderer includes them. `gameplay` runs a game made of
+scripts on these three, without a renderer; `stage` shows it, on `gameplay` and the renderer. `scenes` stands on the
+renderer; nothing of the engine includes it, so a game that brings its own scenes does not build it.
 
 | Module | Directory | Contents |
 |---|---|---|
@@ -47,6 +48,9 @@ nothing of the engine includes it, so a game that brings its own scenes does not
 | Path tracer | `src/features/pathtracer` | Progressive hardware ray traced path tracer |
 | Physics | `src/physics` | Rigid-body world, queries, characters, and the dynamics of vehicles, hulls and wings |
 | Audio | `src/audio` | Mixer, WAV files, XAudio2 output |
+| Scripts | `src/script` | The Luau machine, the binding of C++ functions, modules with hot reload, jobs, the library `@air`; `check/`: the type checker (§11) |
+| Gameplay | `src/gameplay` | A scripted game without a renderer: fixed steps, what scripts call, plays; `tool/`: `aircli script` (§12) |
+| Stage | `src/stage` | A scripted game on the screen: its things as movers of a scene, its steps beside the rendering (§12.4) |
 
 ---
 
@@ -115,6 +119,8 @@ at two things: use every core when there is work, and keep threads out of each o
   at least as urgent as the awaited one (the frame thread waiting for High recording never picks up a
   Background bake); helping stops 32 waits deep (bounded stacks); 3. spin, then sleep until the task
   completes. A sleeping waiting worker stays registered as a sleeper, so new work still wakes it.
+  `TaskSystem::GetHelpedNs` tells how long a thread has helped so far: a limit on the time of a piece of work leaves
+  that out (§11.2).
 - **Shutdown**: the destructor runs what is queued until nothing is queued or running, then joins the
   workers; tasks still waiting for prerequisites that never complete are reported.
 
@@ -151,6 +157,7 @@ These are how the engine avoids locks; follow them in new code.
 | CPU precomputation | Sky tables, cloud bakes, volume bricks, texture decoding of file scenes, CPU reference rendering, network training: `ParallelFor` on the current scheduler (no thread is created per call). |
 | Shader hot reload | Background file scans and cache validations run one at a time. Task completion hands results to the frame thread. An atomic revision notifies persistent scene pipelines. |
 | D3D12 pipeline cache | A device mutex guards lookup and eviction. A mutex per entry serializes creation of the same state. An exclusive file lease protects merging and replacement at shutdown. |
+| Scripts | A game's rules run as one task; what they start in the engine (physics, casts, `air.jobs`) spreads over the workers (§11.6). The files of a check, a test run or a set of plays are worked on side by side. |
 | RHI lookups while recording | Handle lookups, descriptor views and slots, command allocators and deferred deletes are lock-free (§2.6). |
 
 ### 2.5 Measuring
@@ -190,6 +197,7 @@ variable notified for every task):
 | `LinearAllocator` | One thread at a time (a render graph's is its building thread's) |
 | `renderer::Scene` / `FrameRunner` / `RenderFeature` / `ParameterSet` | Called on the thread that drives the frame loop; parameters change only between frames |
 | `renderer::UploadQueue` | Thread-safe; owned by one `Scene` in practice |
+| `script::Vm`, `gameplay::Session` and what belongs to them | One thread at a time; machines and sessions on different threads share nothing they write (§11.6) |
 | `Profiler` | Thread-safe; each thread records into its own buffer without a lock or an allocation per scope, `EndFrame` reads behind them |
 
 The locks that remain are off the hot paths, each next to what it guards ("guards ..."):
@@ -888,9 +896,10 @@ right and, if not, what is wrong, without a GPU and without looking at a screen.
 | Tool | Command | Output |
 |---|---|---|
 | Gate | `python3 tools/air.py check [--full]` | `ok/FAIL` per step, the tail of the output on failure, `--json` summary, exit code |
-| Unit tests | `python3 tools/air.py test [filter]` | Tests for core / rhi / rdg / renderer / every feature, all on the Null backend, and of physics and audio; spread over processes, so that a crash costs one test its result and no other |
-| One suite | `python3 tools/air.py test --suite physics\|audio\|engine\|tools [filter]` | The same, building that suite's program only; `tools`: the Python tests of the tools |
-| A game's loop | `python tools/project.py check \| try \| play` in its repository | Design data against its schemas, tests, plays (scripted input and what must come of it), what another number would change ([roles.md](roles.md)) |
+| Unit tests | `python3 tools/air.py test [filter]` | Tests for core / rhi / rdg / renderer / every feature, all on the Null backend, and of physics, audio, scripts and gameplay; spread over processes, so that a crash costs one test its result and no other |
+| One suite | `python3 tools/air.py test --suite physics\|audio\|script\|gameplay\|engine\|tools [filter]` | The same, building that suite's program only; `tools`: the Python tests of the tools |
+| A game's loop | `python tools/project.py check \| try \| play \| run` in its repository | Design data against its schemas, the scripts' types and tests, plays (input as data and what must come of it), what another number would change ([roles.md](roles.md)); seconds, for nothing is compiled |
+| A game's scripts | `aircli script check \| test \| play \| bench \| types \| pack` | What the line above is made of, on any folder of scripts (§12.5, [playbook](playbooks/scripting.md)) |
 | Render | `python3 tools/air.py run -- render ... --report r.json` | JSON report: per-frame pass / barrier / aliasing stats, feature parameters and status, validation errors, memory leaks after shutdown |
 | Command stream | `aircli render --dump-commands` | Every GPU command of a frame (barriers, dispatches, events) with resource names |
 | Snapshots | `tests/golden/*.txt` + `air.py golden-update` | Render graph and command stream of reference scenarios; any behaviour change is a reviewable text diff |
@@ -4450,6 +4459,18 @@ Files: `renderer/Dynamics.h` (the description, scene building), `renderer/Wind.h
   and the sun's visibility from the maps is multiplied by a ray traced against the movers alone
   (`kInstanceMaskMovers`, `kFlagRasterMovers`), its direction across the sun's disc, so that a leaf's shadow is as
   sharp as a leaf near the ground casts.
+- **Movers**: instances that the program moves, `[firstMover, firstMover + moverCount)`: a figure's parts (§8.40), a
+  scripted game's things (§12.4). They are regular instances of one contiguous range, neither lights nor water.
+  `Scene::SetMoverTransform` moves one, with motion from its last rendered pose; `PlaceMover` puts it somewhere at once,
+  without motion; `HideMover` takes it out of sight, and `Instance::hidden` says so from the start. A figure moves,
+  jumps, comes and goes whole, with what it carries, by its first instance. A hidden one lies in
+  no bounds, has the TLAS mask 0 and no BLAS, so that rays never come near it wherever it lies, and is culled by
+  `kInstanceHidden` where it would be rasterized. `Dynamics.Movers` writes the records of those that changed and of
+  those whose motion ended, in runs, and none in a frame without either. The TLAS is refit when they moved, and built
+  anew when one came, went or jumped. `GpuScene::moversMin` and `moversMax` are the box around every place where one was
+  in sight, as far as 8 km from the render origin: the scene's own box (`boundsMin`) is around what it was made with,
+  nothing in a game without a level, and the sun's pages (§8.32) have to reach what stands anywhere. The probes'
+  voxels (§8.21) leave movers out.
 - **Clustered scenes**: a clustered scene's ground is there once its coarsest groups are (nothing steps before),
   and the dropped leaves are put down once the view's streaming has settled (or after 240 frames), from a TLAS built
   since. Out of the camera's sight the cut is 4 times coarser (`offscreenLodScale`): a cut 33 cm coarse behind the
@@ -5274,7 +5295,7 @@ micromaps on their cut out clusters) and stream with a world's cells (§8.29) ov
   grass layer lies (the virtual texture holds its share), not on its soil, rock, scree or snow.
 - **What presses it down**: the dynamics' colliders (`slots::kDynamicsColliders`, §8.28: balls as deep as they come
   into the blades; the walker's feet stand for its legs, which part the whole sward around them), the limbs of the
-  scene's figures (`FigureScene::AddPressers`: the joints of the legs below the knee, from their poses) and the
+  scene's figures in sight (`FigureScene::AddPressers`: the joints of the legs below the knee, from their poses) and the
   capsules a game sets (`Scene::SetGroundPressers`), away from them and along their motion. Pressed plants spring back
   half way within a second and rise for good over the next minute, so a trail stays behind who walks there.
 - **Wind**: the plants follow the scene's wind through a low pass: each wave of the field is weakened by how fast it
@@ -5537,8 +5558,11 @@ have moved (`GpuScene::castersVersion`), which can be idle like any other.
 | `VirtualShadow.Readback` | the counters, read a few frames late (the report's `virtualShadows`) |
 
 - **Layout**: light space keeps its axes while the sun stands still, its depth running along the sun over the
-  scene's extent. Level L has texels of 2^L / 512 m (2 mm at level 0, 64 m at 15) and a window of 128 x 128 pages
-  centred on the camera and snapped to pages; its table is addressed modulo the window (a page keeps its entry while
+  extent of the scene and of the places its movers came to (§8.28, `VirtualShadowDepths`). A mover that leaves it
+  begins the pages again, with room for 64 m or half the extent more on that side: something that falls out of the
+  world does so about a dozen times on its first 8 km, not in every frame. Level L has texels of 2^L / 512 m (2 mm
+  at level 0, 64 m at 15) and a window of 128 x 128 pages centred on the camera and snapped to pages; its table is
+  addressed modulo the window (a page keeps its entry while
   the window scrolls; an entry remembers its absolute page). Physical pages are tiles of 130 x 130 texels in one
   D32 atlas (a ring of their neighbours' texels: the filter's bilinear taps never cross a tile), 64 to a row;
   `virtualShadowPages` (2048) of them, of which a frame renders `virtualShadowBudget` (384, see Measured) at most
@@ -8026,6 +8050,20 @@ and the trace's cost following the pixels traced); `--features` replaces the fea
 new feature or an async compute pass in the editor; `--focus "Profiler (HTML)"` selects that
 window's dock tab at startup (handy for screenshots, as nothing else selects a tab without a click).
 
+A game made of scripts (§12) may take the scene's place:
+`aireditor --scripts DIR [--assets DIR] [--alias NAME=DIR]... [--play-only]`. `GameView` plays it in the viewport with a
+`stage::Player` (§12.4). The Game panel pauses it, moves it on by one step and starts it anew. It shows the game's
+values, its errors with their traces, what the last change of its scripts did and what a step costs. Scripts that are
+saved are taken over while the game runs; where they change what there is to be seen, the scene is made again and the
+game starts anew. The keyboard and a gamepad reach the game while the viewport has the focus. A game that follows the
+mouse has it from a click into the picture until Escape; another one hears the clicks into its picture. Keys go by their
+place, whatever the keyboard's language: `GameDevices` reads them where the window lives, and tests hand
+`GameView::SetDevices` their own. With "Game's camera" off the editor's camera flies through the game, which goes on
+without input. Its words are drawn over the picture, and its sounds go through `audio::Output`, which rests while the
+game does. `--play-only` starts with the viewport alone, as a player would see the game; F1 brings the panels and hides
+them, also for a scene without a game. `--camera` opens with the free camera there, and `--set` goes before the
+parameters that the game sets.
+
 GPU captures with PIX, through WinPixEventRuntime's `pix3.h` (cmake/AirThirdParty.cmake: `air_pix`,
 linked by the D3D12 backend only; `WinPixEventRuntime.dll` is copied next to every D3D12 executable):
 `aireditor --pix` loads PIX's GPU capturer (`PIXLoadLatestWinPixGpuCapturerLibrary`,
@@ -8338,7 +8376,267 @@ executables.
 
 ---
 
-## 11. Next Steps
+## 11. Scripts
+
+Files: `src/script` (the machine; on `core` alone), `src/script/library` (the framework, in Luau),
+`src/script/check` (the type checker, for tools). How to write scripts: [the playbook](playbooks/scripting.md).
+
+The rules of one game change every day and belong to that game; a mechanism changes seldom and serves every game.
+So the engine keeps the mechanisms in C++, and a game's rules are scripts in the game's repository. A script calls
+the engine's functions, is type checked before it runs, and is replaced while the game runs. A game compiles
+nothing: the engine's own programs run it.
+
+### 11.1 The language
+
+Scripts are Luau 0.751 (MIT): Lua's small core with static types that are inferred, a `vector` value type that
+allocates nothing, string interpolation, a compiler that inlines and unrolls, native code for x64 and arm64, and
+no way out of its sandbox. What was measured before choosing it (i7-13700K, ns, one machine at one moment: only
+the factors count):
+
+| | update a vector | branchy update | allocate a table | call the engine | engine calls script |
+|---|---|---|---|---|---|
+| C# (CoreCLR) | 1.5 | 1.4 | 7.0 | 3.1 | 6.5 |
+| Luau, native code | 20.8 | 12.0 | 39.5 | 31.8 | 31.2 |
+| Luau, interpreted | 22.6 | 24.9 | 51.6 | 33.9 | 31.2 |
+| LuaJIT | 14.8 | 4.9 | 61.4 | 46.1 | 19.5 |
+| Lua 5.4 | 92.8 | 42.3 | 134.3 | 81.1 | 31.9 |
+| Python 3 | 133.4 | 72.4 | 156.3 | 131.3 | 43.5 |
+| AngelScript | 201.6 | 122.6 | 112.2 | 153.8 | 165.8 |
+| QuickJS | 260.0 | 147.6 | 204.1 | 275.1 | 23.5 |
+
+C# computes faster by an order of magnitude and brings a runtime of tens of megabytes, a collector of its own
+threads, and a build. LuaJIT has no types, no sandbox and no release. For rules, which mostly ask the engine and
+decide, Luau is fast enough by far: what computes over thousands of things belongs to the engine anyway.
+
+### 11.2 The machine
+
+`script::Vm` is one Luau state. One thread owns it; machines on different threads run side by side. An error ends
+the call that met it and is reported with the calls that led there and their locals; nothing else stops. Scripts
+reach what the `Api` names and nothing of the system: no files, no clock, no network, and globals are read-only,
+so that no module can disturb another (and calls to library functions need no lookup). `require` and the names of
+sounds and models stay below their folders (`script::IsInside`). Memory has a limit, and the collector runs in the
+time a frame gives it. A call can have a limit too (`VmDesc::callLimit`): an endless loop ends as an error, in a job as
+well, and with it the program (`script::Program`), which would stand still for as long at the next step. A call that
+waits, for jobs or for casts, runs other tasks of the engine meanwhile (§2.2); their time does not count.
+The same calls give the same results, natively or interpreted.
+
+A module that starts with `--!native` becomes machine code. It pays where a loop computes with numbers; a loop
+that walks tables gains little, and machine code takes some 17 times the memory of bytecode.
+
+### 11.3 Binding the engine
+
+One line registers a C++ function, and gives it its type and its description:
+
+```cpp
+api.Module("air.physics", "Rigid bodies and what they meet.")
+    .Function<&CastRay>("castRay", "origin, direction, reach", "The nearest body a ray meets ...");
+```
+
+Templates convert the parameters and results (`Type.h`), name their Luau types and write the declaration that the
+checker and code editors read (`Api::WriteDefinitions`), so the three cannot disagree. A parameter that is a
+non-const reference is a *service*: the object the host gave the machine, which scripts do not see. That is how
+one set of functions works on the world of whichever game calls them, and no global state exists. Handles
+(`Body`, `Visual`) are values with a kind and a generation: a stale one, or one of another kind, is an error at
+the line that used it and never memory of somebody else. So is a number that is none, or a vector with an infinite
+part: `vector.normalize(vector.zero)` stops where it is handed over, not in the physics a second later.
+
+Numbers have limits: `Field("mass", &BodySetup::mass, "kg", kMassLimits)` in a record, `Within(kForceLimits, force, "the
+force")` for a parameter. They are not a game's rules but what the engine can compute with, and they are said once: the
+reading checks them, and the definitions name them after the description. What only the whole shows (a hull whose points
+lie in one plane, a body whose size and density make a mass beyond 32 bits) the physics refuses, and the error says why.
+
+Vectors, numbers, handles and enum names cross without an allocation; a record is a table each time. Functions
+that are called often return several values rather than a record.
+
+### 11.4 Modules and hot reload
+
+A module is a file that runs once and returns a value; `require` finds it by a path or an alias and works only
+while a module loads, so the graph of modules is known. When files change, the changed ones and all that lead to
+them run again beside the old ones, and take their place only if every one of them worked: a mistake leaves the
+running code as it is and is reported. A file that nothing requires any more is forgotten. Compiling happens on a
+background task.
+
+This is why code and state are apart. `script::Program` holds the state that `start` returned and hands it to
+every call; modules return read-only values, and the checker warns about state in a module's locals. New code goes
+on with the old state. Only a task that waits (§11.5) ends with the code it was started with; a job that it starts is
+named by its module and runs the code of now.
+
+### 11.5 The framework
+
+`@air/world` is where a game's state lives. An entity is a plain table of components. A system is a table with a
+name, the components it works on, and functions for steps, pictures and events; it gets the list of the entities
+that have them all. What is spawned, changed, removed or emitted while a system runs takes effect when it is done,
+in the order it happened, so no list changes under a loop and no system sees half of another's work. A component
+may stand for something of the engine (`@air/components`: a body, a picture, a sound), which goes when the entity
+does. `@air/tasks` lets a rule wait in simulation time (`task:wait(2)`), also for work on another core
+(`task:run(job, input, 0.25)`), `@air/random` gives reproducible numbers, `@air/test` says what a test expects. The
+library is embedded in the program that runs it (`air_embed_scripts`, `Api::AddLibrary`) and is Luau as a game's own:
+readable, checked and tested the same way.
+
+### 11.6 Threads
+
+The rules of a game run on one thread, as one task: they decide about one shared state, and in an order. Heavy
+work under them is parallel in the engine, where it is safe: a physics step, `air.physics.castRays`, the renderer.
+A computation of the game's own goes to every core as a job: `air.jobs.map(score, enemies)` runs a script function
+over many inputs, `air.jobs.start` one in the background. Each thread borrows a machine from a pool, made from the
+bytecode the program runs; inputs and results are copied. Nothing is shared, so there is nothing to lock, and no
+result depends on which thread did what: a job draws its random numbers from the game's seed and its own number, and
+nothing says whether one is done, since that differs between machines. A game that must not wait gives a job a time
+(`task:run(job, input, 0.25)`): its result is taken at that moment of the simulation, on every machine. Everything
+goes through the engine's one scheduler (§2): scripts create no threads and cannot block one, because a waiting
+`finish` helps with other tasks.
+
+| Object | Rule |
+|---|---|
+| `script::Api` | Filled by one thread before the first machine, then read by any |
+| `script::Vm`, `Modules`, `Program`, `gameplay::Session` | One thread at a time: whoever runs the step |
+| `script::Source` | Any thread |
+| `script::Jobs` | Called by its program's thread; the jobs run on any |
+| `script::CheckScripts`, `RunTests` | Any thread; files are tested side by side, a machine each |
+
+### 11.7 Checking and testing
+
+`air_script_check` runs Luau's type checker over a game and the library with the engine's definitions: a misspelt
+field, a wrong argument or a nil that nobody looked at is found without running anything, in a tenth of a second
+for a small game. It adds what the language's checker lets pass and a game suffers from: fields a table's type does
+not have, constants of the wrong type inside optional tables, writes to globals, state that a reload would lose.
+JSON files are typed by their content, so a renamed number in the design data is an error in the script that reads
+it. Tests (`*.test.luau`) run each in a machine of its own.
+
+Nothing a script does may end the program. The storm (`tests/gameplay/storm`) holds the engine to that: it reads the
+definitions and calls every function in them at random, with numbers no game would use, with things that are gone and
+with values of other types, while the game steps and sounds. A new function is in it without a word.
+
+### 11.8 What it costs
+
+`aircli script bench` measures the machine, `aircli script bench DIR` a game's steps, both interpreted and as
+machine code (i7-13700K, Release, ns; twice that beside work that fills the machine):
+
+| | interpreted | native |
+|---|---|---|
+| move one of 10,000 entities in a system | 14 | 8 |
+| spawn and remove an entity | 140 | 108 |
+| allocate a table of three fields | 30 | 25 |
+| add up a square root | 4.7 | 1.5 |
+| the same as jobs on all cores | 0.4 | 0.1 |
+| ask the engine for a body's position | 20 | 20 |
+| cast a ray | 172 | 164 |
+| call a script function from the engine | 51 | 52 |
+
+`aircli script bench DIR` also names the functions of the game that take the time (`Vm::StartProfile`). The machine stops
+at every call, return and turn of a loop; there the profile reads the processor's counter, and every 10 us or so, at
+random, it gives the time that passed to the calls it finds. What the stops cost is measured first and taken off.
+Without a profile none of this is there.
+
+So a step that moves ten thousand entities in scripts takes 0.14 ms of the 16 ms a frame has, beside the rendering
+(§12.1). Entities that follow a body cost scripts nothing at all: the stage reads the body (§12.3).
+
+---
+
+## 12. A Game Made of Scripts
+
+Files: `src/gameplay` (the session and the functions scripts call; on `core`, `script`, `physics` and `audio`),
+`src/gameplay/library` (`@air/game`, `@air/components`, `@air/play`), `src/gameplay/tool` (`aircli script`),
+`src/stage` (a game on the screen; on `gameplay` and the renderer).
+
+### 12.1 The session
+
+`gameplay::Session` runs a game without a window: scripts, physics, sounds and input move on together in fixed
+steps of 1/60 s. A step reads the input, calls the scripts, moves the physics, and tells the scripts what touched.
+`Advance(seconds, input)` runs the steps that are due, at most six, and then the scripts' `frame` for what is only
+to be seen. The picture lies between the last two steps, so motion is smooth at any rate and rules never see it.
+
+The same scripts, seed and input give the same game bit by bit (`Session::GetHash`): tests, plays and replays rely
+on it. A program that renders runs the steps as a task beside the rendering of the picture before (§12.4).
+
+### 12.2 What scripts call
+
+| Module | Offers |
+|---|---|
+| `air.physics` | bodies, forces, rays and shapes cast, overlaps; `castRays` on all cores |
+| `air.character` | people on foot: steer, jump, what they stand on, who ran into them |
+| `air.rotation` | rotations as vectors: apply, combine, look at |
+| `air.scene` | models shown, moved, hidden, following a body; the camera, words, the sky, the renderer's parameters |
+| `air.audio` | sounds at a place, with a body or everywhere; volumes, echoes |
+| `air.input` | the actions a game named: value, vector, held, pressed, released |
+| `air.jobs`, `air.json`, `air.log`, `air.debug` | jobs, data as text, lines in the log, hashes and guarded calls |
+| `air.testing` | for tests: a world of their own, moved on by hand |
+
+`main.luau` returns what `Game.define` makes: the controls (which keys and sticks make which action), the scene
+(which models may be shown, how many at a time), the systems, the start, and the values that tests see. A game that
+needs a function of its own in C++ registers it beside these (`gameplay::AddModules`, `SessionDesc::api`) and hands
+the same `Api` to the tool library `air_gameplay_tool`, so that its checks and tests know it too.
+
+### 12.3 Input, stage and sounds are data
+
+Rules ask for actions and never for a key; they show models and never touch a renderer; they play sounds that end by
+the game's time. `Controls`, `Stage` and `Sounds` hold these as data that a host may use or leave alone. So a test, a
+server and a player's machine run the same code, and a play gives the actions a player would.
+
+A visual that follows a body is read from the physics when a picture is taken (`Stage::Capture`): thousands of
+falling things cost the scripts nothing. The room for all things of a model is made when the scene is, so showing one
+allocates nothing.
+
+### 12.4 On the screen
+
+`stage::StageScene` makes a renderer's scene of what a game wants to be seen: the level, a file or a scene that the
+program makes by its name, then an instance for every mesh of every thing that may be shown, all hidden. These are the
+scene's movers (§8.28), so showing, moving and hiding a thing writes its record and nothing else. Without a level the
+things stand under a clear day. A thing may be a file of several meshes and materials; it is no light and no water, and
+a figure stands as it was modelled, for scripts play no clips yet.
+
+The level is solid as it is drawn: a shape for each mesh, shared by its instances, and height fields for a terrain.
+Water and plants give way, and clustered meshes (§8.22) are not solid yet, which the log says. A session asks for
+these bodies through `SessionDesc::level`. The game on the screen has those of its scene; a play, a test or a server,
+which draws nothing, reads the same level with `stage::LoadLevels`, as `aircli script` does. So all of them run in the
+same world and end with the same hash.
+
+`stage::Player` runs the two side by side. Its `Update`, once a picture, waits for the steps that ran beside the last
+one, takes what is to be seen of them, and starts the next as a task:
+
+```
+frame's thread | take what steps n - 1 made, start steps n | build and record picture n ...
+a worker       |                                           | steps n ...
+```
+
+The game costs the frame's thread only what it shows, and what is seen is one picture old. It never shows less than the
+whole of a step, and the same input makes the same game as without a renderer. Values, words, timings and errors are
+copied out at the same moment, so that no window waits for the game. Between two `Update` the session belongs to the
+task: `Wait` hands it to whoever must ask it something.
+
+A thing that is shown, hidden or put somewhere at once has no motion there: `Picture::Thing::jumps` tells such a change
+from a movement, and the denoisers find no trail to follow. A camera that cuts (`renderer::Camera::cuts`) starts their
+histories anew. A host that moves the camera itself (`View::cameraFree`) gets its exposure from the game's sky all the
+same, and asks `GetExposure` for it where it puts a camera back. The sky is changed when a game says something new of it,
+and is rebuilt beside the frames. The renderer's parameters that a game names are set when they change, and have their
+old values again when it names them no longer or is left. Those that the host has set itself (`PlayerDesc::kept`) stay as
+they are.
+
+Changed scripts are taken over while the game runs, or while it is paused. Another sky and other parameters go into the
+scene that is there. Anything else in `scene` needs a new one: the game stands still, and `NeedsLoad` tells the host, as
+it does when scripts that could not be loaded are mended. An error is kept once, with its trace, until the scripts that
+made it are gone.
+
+A thing costs the frame's thread something when it changes. Of 10,000 things (Release, RTX 5070, D3D12, 1280 x 720, a
+hybrid frame of 1.8 ms) those that rest cost 0.05 ms together, 100 that move 0.07 ms, and all of them 0.85 ms: 0.5 to
+take their places over and 0.35 to write them for the GPU, whose frame takes as long either way.
+
+`aircli render --scripts DIR --play FILE` renders a game with the input of a play, or with none. A frame moves it on by
+`--sim-step`, and every step has the play's input for it, however long a frame is. So the report's `game` ends with the
+values and the hash that `aircli script play` finds without a renderer. Pictures need `--backend d3d12`, as with any
+scene.
+
+### 12.5 Plays and tools
+
+A play (`gameplay::RunPlay`) is a test as data: what the player does from second to second, and what must hold of
+the game's values at a time, by a time or always. Designers and testers write them without programming, and a
+number tried in the design data shows at once which of them it breaks. `aircli script` checks, tests, plays,
+measures and packs a game ([playbook](playbooks/scripting.md)); the game template's `tools/project.py` wraps it.
+A pack is one file of bytecode and data (`script::WritePack`, `OpenPack`) for a game that ships.
+
+---
+
+## 13. Next Steps
 
 1. Vulkan backend (ray tracing pipeline, bindless descriptor buffers).
 2. Environment map importance sampling.

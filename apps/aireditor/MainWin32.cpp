@@ -7,8 +7,14 @@
 //             [--camera EX,EY,EZ,TX,TY,TZ[,FOV]]   (eye, target, degrees: the view the scene opens with)
 //             [--no-clouds]   (no default cloud layer over scenes under the physical sky)
 //             [--prewarm-pipelines game|all|collected|compute|graphics|raytracing|nrd|feature/filename.dxil]
-//             [--recipes FILE] [--no-pso-capture]
+//             [--recipes FILE] [--no-pso-capture] [--play-only]
+//   aireditor --scripts DIR [--assets DIR] [--alias NAME=DIR]... [...]   (a game made of scripts in place of --scene)
 //
+// --scripts plays a game (docs/architecture.md §12.4): a click into the viewport gives it the keyboard, the mouse and
+// the gamepad, Escape gives the mouse back, and scripts that are saved are taken over while it runs. --assets names the
+// folder of its models and sounds, --alias one that its scripts require files from (in place of the one in .luaurc).
+// --camera opens with the free camera there, and --set goes before the parameters that the game sets.
+// --play-only starts with the viewport alone, as a player would see the game; F1 brings the panels and hides them.
 // --pix loads PIX's GPU capturer before the device is created, so PIX (Attach) can capture the running
 // editor, and File > Capture GPU frame (PIX) writes the next frame's capture to out/captures; without
 // it PIX can only capture an editor it launched itself.
@@ -29,16 +35,21 @@
 
 #include "Dx12Ui.h"
 #include "EditorApp.h"
+#include "GameDevices.h"
+#include "GameView.h"
 #include "PipelineWarmup.h"
 #if AIR_WITH_WEBVIEW2
 #include "WebViewHost.h"
 #endif
 
+#include "air/audio/Mixer.h"
+#include "air/audio/Output.h"
 #include "air/core/CrashHandler.h"
 #include "air/core/Log.h"
 #include "air/core/Profiler.h"
 #include "air/rhi/PipelineRecipes.h"
 #include "air/rhi/RHIDevice.h"
+#include "air/script/Source.h"
 
 #include <imgui.h>
 #include <imgui_impl_win32.h>
@@ -52,6 +63,7 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <map>
 #include <optional>
 #include <string>
 #include <system_error>
@@ -100,6 +112,7 @@ struct WindowState
     bool loading = false;
 };
 WindowState gWindow;
+editor::GameDevices* gDevices = nullptr; // while there is a game to play
 
 void PaintLoading(HWND hwnd)
 {
@@ -145,6 +158,10 @@ bool PumpMessages()
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
+    if (gDevices)
+    {
+        gDevices->HandleMessage(msg, wParam, lParam);
+    }
     if (ImGui_ImplWin32_WndProcHandler(hwnd, msg, wParam, lParam))
     {
         return 1;
@@ -218,6 +235,23 @@ void ApplyStyle(float dpiScale)
     style.FontScaleDpi = dpiScale;
 }
 
+// For what a game writes over its picture: letters of any size, and of the languages that Windows brings. Null: the
+// fonts are not there.
+ImFont* AddGameFont()
+{
+    wchar_t windows[MAX_PATH] = {};
+    GetWindowsDirectoryW(windows, MAX_PATH);
+    const std::string fonts = Narrow(windows) + "\\Fonts\\";
+    ImFontAtlas& atlas = *ImGui::GetIO().Fonts;
+    atlas.AddFontDefault(); // the panels' stays the first
+    ImFontConfig config;
+    config.Flags |= ImFontFlags_NoLoadError;
+    ImFont* font = atlas.AddFontFromFileTTF((fonts + "segoeui.ttf").c_str(), 0.0f, &config);
+    config.MergeMode = font != nullptr;
+    ImFont* more = atlas.AddFontFromFileTTF((fonts + "msyh.ttc").c_str(), 0.0f, &config);
+    return font ? font : more;
+}
+
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
@@ -236,6 +270,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     u32 warmupPart = 1, warmupParts = 1;
     bool explicitShaderRoot = false;
     std::vector<float> camera; // --camera: eye, target[, vertical field of view in degrees]
+    std::filesystem::path scripts, assets;
+    std::map<std::string, std::filesystem::path> aliases;
 #ifdef NDEBUG
     deviceDesc.enableValidation = false;
 #endif
@@ -252,6 +288,24 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
             if (arg == "--scene" && i + 1 < argc)
             {
                 options.scene = Narrow(argv[++i]);
+            }
+            else if (arg == "--scripts" && i + 1 < argc)
+            {
+                scripts = argv[++i];
+            }
+            else if (arg == "--assets" && i + 1 < argc)
+            {
+                assets = argv[++i];
+            }
+            else if (arg == "--alias" && i + 1 < argc)
+            {
+                const std::wstring alias = argv[++i];
+                const size_t split = std::min(alias.find(L'='), alias.size());
+                aliases[Narrow(alias.substr(0, split).c_str())] = alias.substr(std::min(split + 1, alias.size()));
+            }
+            else if (arg == "--play-only")
+            {
+                options.panels = false;
             }
             else if (arg == "--shaders" && i + 1 < argc)
             {
@@ -419,6 +473,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         }
         LocalFree(static_cast<HLOCAL>(argv));
     }
+    std::optional<audio::Mixer> mixer; // goes after the game that is heard through it
+    if (!scripts.empty())
+    {
+        stage::PlayerDesc& game = options.game.emplace();
+        game.session.scripts = script::OpenFolder(scripts, aliases);
+        game.session.assets = assets;
+        game.session.mixer = &mixer.emplace();
+        if (!game.session.scripts)
+        {
+            AIR_LOG(Error, "Editor", "--scripts {}: no such folder", Narrow(scripts.c_str()));
+            CoUninitialize();
+            return 1;
+        }
+    }
     // Profile reports open in the default browser.
     options.openFile = [](const std::filesystem::path& path)
     { ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL); };
@@ -510,6 +578,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_DockingEnable;
     io.ConfigDpiScaleFonts = true;
     ApplyStyle(dpiScale);
+    options.gameFont = options.game ? AddGameFont() : nullptr;
     TaskSystem& tasks = TaskSystem::Global(); // the one scheduler the renderer's own work runs on too
     TaskHandle checkpoint;
     auto nextCheckpoint = std::chrono::steady_clock::now();
@@ -517,6 +586,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     {
         editor::Dx12Ui ui(*device, rhi::Format::BGRA8_UNORM);
         std::unique_ptr<editor::EditorApp> session;
+        audio::Output sound; // goes before the game whose sounds it plays
         bool running = true;
         // Scene construction bakes the initial sky and cloud volumes. Keep the
         // window responsive while the worker owns the device.
@@ -547,6 +617,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
                     view.verticalFov = camera[6] * 3.14159265f / 180.0f;
                 }
             }
+            editor::GameView* game = app.GetGame();
+            std::optional<editor::GameDevices> devices;
+            if (game)
+            {
+                gDevices = &devices.emplace(hwnd);
+                game->SetCameraFree(!camera.empty());
+                if (!sound.Open(*mixer))
+                {
+                    AIR_LOG(Warning, "Editor", "there is no sound device: the game is silent");
+                }
+            }
             if (dlss)
             {
                 app.SetDlssEnabled(true);
@@ -560,8 +641,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
             auto last = std::chrono::steady_clock::now();
             while (!app.WantsQuit() && PumpMessages())
             {
+                // A game that stands still is silent.
+                sound.SetPaused(game &&
+                                (gWindow.minimized || !game->GetPlayer().IsRunning() || game->GetPlayer().IsPaused()));
                 if (gWindow.minimized)
                 {
+                    if (devices)
+                    {
+                        devices->Lend(false, false);
+                    }
                     Sleep(16);
                     continue;
                 }
@@ -581,7 +669,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
                 ui.NewFrame();
                 ImGui_ImplWin32_NewFrame();
                 ImGui::NewFrame();
+                if (game)
+                {
+                    game->SetDevices(devices->Read(), devices->IsFocused());
+                }
                 app.BuildUi(dt);
+                if (game)
+                {
+                    devices->Lend(game->IsPlayed(), game->HoldsMouse());
+                }
                 const auto nowForRecipes = std::chrono::steady_clock::now();
                 if (recorder && nowForRecipes >= nextCheckpoint)
                 {
@@ -604,6 +700,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
                     break;
                 }
             }
+            gDevices = nullptr;
             ImGui_ImplWin32_Shutdown();
         }
         device->WaitIdle();

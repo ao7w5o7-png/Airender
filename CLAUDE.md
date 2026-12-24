@@ -10,7 +10,7 @@ docs/architecture.md. Do not name or reference other game engines anywhere in th
 - Gate before pushing: `python3 tools/air.py check` (format + layering + layout + build + all tests). Add
   `--full` (clang-tidy + TSAN) after touching concurrent code.
 - Run a subset of tests: `python3 tools/air.py test <name substring>`; one suite, building only what it needs:
-  `test --suite physics|audio|engine|tools [substring]`.
+  `test --suite physics|audio|script|gameplay|engine|tools [substring]`.
 - Build only what you run: `python3 tools/air.py build air_tests` (or `aircli`, `aireditor`). It is incremental, uses
   every free core below the priority of the person's own work, and shares them with other sessions' builds: do not start
   `cmake --build` or a compiler beside it (docs/architecture.md §10).
@@ -51,6 +51,7 @@ Additions to a subsystem's iteration loop belong in its playbook, not in CLAUDE.
 - [Thin glass](docs/playbooks/glass.md): Glass fixtures, transmission masks, layer ownership and performance comparisons.
 - [Physics](docs/playbooks/physics.md): Test groups, determinism, manoeuvres that judge a vehicle.
 - [Audio](docs/playbooks/audio.md): Audio thread rules, tests by rendering, listening to a result.
+- [Scripts](docs/playbooks/scripting.md): A game's rules in Luau: checking, testing, measuring, new functions for scripts.
 - [Memory](docs/playbooks/memory.md): GPU pools, transient aliasing, CPU allocations, residency and small buffers.
 
 ## New algorithm = new feature

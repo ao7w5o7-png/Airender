@@ -12,6 +12,7 @@
 #include "air/core/Json.h"
 #include "air/core/Types.h"
 
+#include <optional>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -32,6 +33,8 @@ public:
     // Parses `text` and assigns it. Returns false and fills `error` on unknown name / bad value / out of range.
     bool Set(std::string_view name, std::string_view text, std::string* error = nullptr);
     bool Has(std::string_view name) const;
+    // Its value as text that Set takes; empty: unknown name.
+    std::optional<std::string> Get(std::string_view name) const;
 
     // Incremented on every successful Set(); features compare it to react to changes.
     u64 GetVersion() const { return mVersion; }

@@ -20,6 +20,7 @@
 #   mimalloc                    3.5.3                                  the engine's general allocator (AIR_MIMALLOC)
 #   meshoptimizer               1.3                                    clustered geometry (cluster LOD), glTF meshopt decoding
 #   Jolt Physics                5.7.0           AIR_JOLT_DIR           air_physics: the rigid-body world, built from source
+#   Luau                        0.751           AIR_LUAU_DIR           air_script: the language of game scripts, built from source
 #
 # Targets / functions defined here:
 #   air_agility_sdk               INTERFACE: Agility SDK headers (must win over the Windows SDK ones)
@@ -35,6 +36,8 @@
 #   air_mimalloc                  STATIC: mimalloc (AIR_MIMALLOC), linked by air_core
 #   air_meshoptimizer             STATIC: meshoptimizer and its cluster LOD builder (AIR_WITH_MESHOPTIMIZER=1)
 #   Jolt                          STATIC: Jolt Physics as configured below (only air_physics links it)
+#   Luau.VM, .Compiler, .CodeGen  STATIC: running scripts (only air_script links them)
+#   Luau.Analysis                 STATIC: checking their types (only air_script_check links it)
 
 set(AIR_DEPS_DIR "${PROJECT_SOURCE_DIR}/.deps" CACHE PATH "Download cache for third-party SDKs")
 
@@ -62,6 +65,7 @@ set(AIR_DIRECTSTORAGE_SHA256 0838e7f71b14acfbd1ac7ecc5e943f6c95e4f4e679e8a67f8ff
 set(AIR_MIMALLOC_TAG v3.5.3)
 set(AIR_MESHOPTIMIZER_TAG v1.3)
 set(AIR_JOLT_TAG v5.7.0)
+set(AIR_LUAU_TAG 0.751)
 
 # Downloads url to dest unless it already exists. Sets <outVar> to TRUE on success.
 function(air_download url dest outVar)
@@ -616,6 +620,54 @@ if(joltDir AND EXISTS "${joltDir}/Jolt/Jolt.cmake")
     message(STATUS "Airender: Jolt Physics ${AIR_JOLT_TAG} (${AIR_PHYSICS_SIMD})")
 else()
     message(FATAL_ERROR "Airender: could not download Jolt Physics; set AIR_JOLT_DIR")
+endif()
+
+# ---------------------------------------------------------------------------
+# Luau (MIT): the language of game scripts. air_script (src/script) alone sees its virtual machine, compiler and native
+# code generator, air_script_check its type checker. Built from source by its own CMake file, without its command line
+# tools and tests; what no program links is not built. The configuration, on purpose:
+#   * Errors are C++ exceptions, which run the destructors of the engine functions they pass. None leaves script::Vm.
+#   * Vectors are three floats, a value type of the language: the engine's own.
+#   * No fused multiply-adds, as in the engine: scripts compute the same bits on every platform's build.
+#   * Its warnings are off, and its headers are system headers for the engine.
+# ---------------------------------------------------------------------------
+set(AIR_LUAU_DIR "" CACHE PATH "Local Luau source (github.com/luau-lang/luau)")
+# A function: the options are plain variables, which must not leak into our targets.
+function(air_add_luau luauDir)
+    set(CMAKE_POLICY_DEFAULT_CMP0077 NEW) # its option() calls take the variables below
+    foreach(off LUAU_BUILD_CLI LUAU_BUILD_TESTS LUAU_BUILD_WEB LUAU_WERROR LUAU_STATIC_CRT LUAU_EXTERN_C
+                LUAU_BUILD_SHARED LUAU_VECTOR_DOUBLE LUAU_VECTOR_FOUR_WIDE)
+        set(${off} OFF)
+    endforeach()
+    add_subdirectory("${luauDir}" "${CMAKE_BINARY_DIR}/luau" EXCLUDE_FROM_ALL)
+    foreach(target Luau.Common Luau.Ast Luau.Bytecode Luau.Inliner Luau.Compiler Luau.Config Luau.Analysis Luau.CodeGen
+                   Luau.VM)
+        get_target_property(includes ${target} INTERFACE_INCLUDE_DIRECTORIES)
+        set_target_properties(${target} PROPERTIES INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${includes}"
+                                                   POSITION_INDEPENDENT_CODE ON FOLDER "ThirdParty")
+        if(MSVC)
+            target_compile_options(${target} PRIVATE /W0 /MP /Zc:__cplusplus)
+        else()
+            target_compile_options(${target} PRIVATE -w -ffp-contract=off)
+            if(AIR_ENABLE_ASAN)
+                target_compile_options(${target} PRIVATE -fsanitize=address -fno-omit-frame-pointer)
+            endif()
+            if(AIR_ENABLE_TSAN)
+                target_compile_options(${target} PRIVATE -fsanitize=thread)
+            endif()
+        endif()
+    endforeach()
+endfunction()
+set(luauDir "${AIR_LUAU_DIR}")
+if(NOT luauDir)
+    air_fetch_github_archive("https://github.com/luau-lang/luau/archive/refs/tags/${AIR_LUAU_TAG}.zip"
+                             luau-${AIR_LUAU_TAG} luauDir)
+endif()
+if(luauDir AND EXISTS "${luauDir}/VM/include/lua.h")
+    air_add_luau("${luauDir}")
+    message(STATUS "Airender: Luau ${AIR_LUAU_TAG}")
+else()
+    message(FATAL_ERROR "Airender: could not download Luau; set AIR_LUAU_DIR")
 endif()
 
 function(air_target_dlss_runtime target)

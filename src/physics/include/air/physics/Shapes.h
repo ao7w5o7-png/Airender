@@ -62,7 +62,7 @@ ShapeRef MakeSphere(float radius, Surface surface = Surface::Concrete);
 ShapeRef MakeCapsule(float halfHeight, float radius, Surface surface = Surface::Concrete);
 ShapeRef MakeCylinder(float halfHeight, float radius, Surface surface = Surface::Concrete,
                       float rounding = kDefaultRounding);
-// The convex hull of the points (at least 4, not in one plane). Empty on failure.
+// The convex hull of the points (at least 4, not in one plane), right to a millimetre. Empty on failure.
 ShapeRef MakeConvexHull(std::span<const Vec3> points, Surface surface = Surface::Concrete,
                         float rounding = kDefaultRounding);
 
@@ -81,7 +81,8 @@ ShapeRef MakeScaled(const ShapeRef& shape, Vec3 scale);
 
 // A triangle mesh for static and kinematic bodies (a dynamic body needs a convex or compound shape: a mesh
 // has no volume). A triangle is solid on the side Cross(v1 - v0, v2 - v0) points to, as the renderer's are;
-// what comes from behind passes through it.
+// what comes from behind passes through it. Triangles with sides below a millimetre are left out where they make up
+// less than a thousandth of the surface: a finely modelled cup is solid, the smallest details of a big mesh are not.
 struct MeshDesc
 {
     std::span<const Vec3> vertices;

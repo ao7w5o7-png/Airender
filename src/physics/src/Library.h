@@ -9,6 +9,7 @@
 
 #include <Jolt/Jolt.h>
 
+#include <Jolt/Physics/Body/MassProperties.h>
 #include <Jolt/Physics/Collision/PhysicsMaterial.h>
 #include <Jolt/Physics/Collision/Shape/Shape.h>
 
@@ -47,5 +48,15 @@ struct ShapeAccess
     // Takes a reference of its own.
     static ShapeRef Make(const JPH::Shape* shape);
 };
+
+// How heavy a body is and how it resists turning, kg and kg m^2.
+struct BodyMass
+{
+    float mass = 1.0f;
+    JPH::Vec3 inertia = JPH::Vec3::sOne();   // about the body's own axes
+    JPH::Vec3 moments = JPH::Vec3::sOne();   // about its principal axes
+    JPH::Quat axes = JPH::Quat::sIdentity(); // from those to its own
+};
+BodyMass BodyMassOf(const JPH::Shape& shape, float mass);
 
 } // namespace air::physics::detail

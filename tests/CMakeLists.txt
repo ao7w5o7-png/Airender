@@ -32,6 +32,8 @@ add_executable(air_tests
     CloudTests.cpp
     DynamicsTests.cpp
     MoverTests.cpp
+    StageTests.cpp
+    ${PROJECT_SOURCE_DIR}/apps/aircli/RenderedGame.cpp
     VegetationTests.cpp
     ForestTests.cpp
     OpacityMicromapTests.cpp
@@ -50,7 +52,7 @@ add_executable(air_tests
 target_include_directories(air_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(air_tests PRIVATE AIR_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
                                              AIR_BUILD_SHADER_DIR="${AIR_SHADER_OUTPUT_DIR}")
-target_link_libraries(air_tests PRIVATE air_builtin_features air_scenes)
+target_link_libraries(air_tests PRIVATE air_builtin_features air_scenes air_stage)
 air_target_defaults(air_tests)
 air_use_engine_allocator(air_tests)
 air_target_d3d12_runtime(air_tests)
@@ -88,6 +90,10 @@ endif()
 if(TARGET air_editor_ui)
     target_sources(air_tests PRIVATE EditorTests.cpp)
     target_link_libraries(air_tests PRIVATE air_editor_ui)
+    if(WIN32)
+        target_sources(air_tests PRIVATE GameDevicesTests.cpp ${PROJECT_SOURCE_DIR}/apps/aireditor/GameDevices.cpp)
+        target_link_libraries(air_tests PRIVATE xinput9_1_0 imm32)
+    endif()
 endif()
 
 # The physics library's tests in an executable of their own: it links air_physics and air_core only, so the
@@ -109,3 +115,25 @@ target_link_libraries(air_audio_tests PRIVATE air_audio)
 air_target_defaults(air_audio_tests)
 air_use_engine_allocator(air_audio_tests)
 add_test(NAME air_audio_tests COMMAND air_audio_tests)
+
+# The script machine and the framework written in it, without the renderer.
+file(GLOB air_script_test_sources CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/script/*.cpp
+                                                  ${CMAKE_CURRENT_SOURCE_DIR}/script/*.h)
+add_executable(air_script_tests TestMain.cpp ${air_script_test_sources})
+target_include_directories(air_script_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(air_script_tests PRIVATE AIR_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_link_libraries(air_script_tests PRIVATE air_script_check)
+air_target_defaults(air_script_tests)
+air_use_engine_allocator(air_script_tests)
+add_test(NAME air_script_tests COMMAND air_script_tests)
+
+# Games made of scripts, without a renderer: sessions and what scripts call of the engine.
+file(GLOB air_gameplay_test_sources CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gameplay/*.cpp
+                                                    ${CMAKE_CURRENT_SOURCE_DIR}/gameplay/*.h)
+add_executable(air_gameplay_tests TestMain.cpp ${air_gameplay_test_sources})
+target_include_directories(air_gameplay_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(air_gameplay_tests PRIVATE AIR_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_link_libraries(air_gameplay_tests PRIVATE air_gameplay_tool air_script_check)
+air_target_defaults(air_gameplay_tests)
+air_use_engine_allocator(air_gameplay_tests)
+add_test(NAME air_gameplay_tests COMMAND air_gameplay_tests)

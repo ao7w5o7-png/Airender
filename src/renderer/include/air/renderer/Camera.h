@@ -20,6 +20,9 @@ struct Camera
     // Exposure value at ISO 100 (EV100 = log2(N^2 / t) for f-number N and shutter time t seconds).
     // Bright daylight is ~15, an office ~7.
     float ev100 = 8.0f;
+    // Another number than in the frame before: it did not move here, and nothing of that frame is seen in this one
+    // (slots::kHistoryReset).
+    u32 cuts = 0;
 
     float3 Forward() const;
     float3 Right() const;

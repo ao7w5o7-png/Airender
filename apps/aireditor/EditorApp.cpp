@@ -1,7 +1,9 @@
 #include "EditorApp.h"
 
+#include "GameView.h"
 #include "Widgets.h"
 
+#include "air/core/Assert.h"
 #include "air/core/Log.h"
 #include "air/renderer/Diagnostics.h"
 #include "air/renderer/Dynamics.h"
@@ -36,6 +38,8 @@ constexpr u32 kMaxShaderLogLines = 40;
 // Metres around a scene's camera whose geometry the default clouds open above.
 constexpr float kCloudsAround = 2000.0f;
 constexpr float kCloudClearance = 200.0f;
+constexpr const char* kFullViewport = "##Viewport without the panels";
+constexpr double kLongestCall = 5.0; // s that a game's scripts may take for a call: an endless loop ends the game
 
 // Leave the sun, wind, seed and high ice layer alone when changing the lower clouds.
 void ConfigureCloudLayer(renderer::Clouds& c, EditorApp::CloudLayer layer, float terrain)
@@ -131,7 +135,22 @@ EditorApp::EditorApp(rhi::Device& device, TaskSystem& tasks, EditorOptions optio
             }
         });
     Profiler::Get().SetEnabled(true);
-    if (!LoadScene(mOptions.scene))
+    if (mOptions.game)
+    {
+        stage::PlayerDesc game = *mOptions.game;
+        game.session.tasks = &mTasks;
+        game.session.watch = true;
+        game.session.callLimit = kLongestCall;
+        game.scene.makeLevel = scenes::MakeScene;
+        for (const auto& [name, value] : mOptions.parameters)
+        {
+            game.kept.insert(name);
+        }
+        mGame = std::make_unique<GameView>(game, mOptions.gameFont);
+        StartGame();
+        mFocusWindow = mFocusWindow.empty() ? "Viewport" : mFocusWindow;
+    }
+    else if (!LoadScene(mOptions.scene))
     {
         LoadScene("cornell_box");
     }
@@ -151,6 +170,7 @@ EditorApp::EditorApp(rhi::Device& device, TaskSystem& tasks, EditorOptions optio
 EditorApp::~EditorApp()
 {
     mDevice.WaitIdle();
+    mGame.reset();
     mRunner.reset();
     mScene.reset();
     SetLogSink({});
@@ -168,19 +188,30 @@ bool EditorApp::LoadScene(const std::string& name)
     return LoadScene(name, std::move(*desc));
 }
 
+std::string EditorApp::FindFault(const renderer::SceneDesc& desc) const
+{
+    if ((!desc.clusterInstances.empty() || desc.world || desc.terrain || desc.sea.enabled) &&
+        !mDevice.GetCapabilities().clusteredGeometry)
+    {
+        return "it has clustered meshes, a terrain or a sea: they need DXR clustered geometry (D3D12 with the preview "
+               "Agility SDK and a driver that supports it; docs/architecture.md §8.22, §8.30, §8.36)";
+    }
+    return {};
+}
+
 bool EditorApp::LoadScene(const std::string& name, renderer::SceneDesc desc)
 {
     std::error_code ec;
     const std::filesystem::file_time_type fileTime =
         renderer::IsModelFile(name) ? std::filesystem::last_write_time(name, ec) : std::filesystem::file_time_type{};
-    if ((!desc.clusterInstances.empty() || desc.world || desc.terrain || desc.sea.enabled) &&
-        !mDevice.GetCapabilities().clusteredGeometry)
+    if (const std::string fault = FindFault(desc); !fault.empty())
     {
-        AIR_LOG(Error, "Editor",
-                "scene '{}' has clustered meshes, a terrain or a sea: they need DXR clustered geometry (D3D12 with "
-                "the preview Agility SDK and a driver that supports it; docs/architecture.md §8.22, §8.30, §8.36)",
-                name);
+        AIR_LOG(Error, "Editor", "scene '{}': {}", name, fault);
         return false;
+    }
+    if (std::exchange(mGameShown, false))
+    {
+        mGame->Leave(*mRunner);
     }
     // The default clouds over a sky that has none, at the layer's own default heights unless the scene around its
     // camera stands higher: then 200 m above it. A backdrop of mountains further out reaches into the layer, as real
@@ -226,15 +257,22 @@ bool EditorApp::LoadScene(const std::string& name, renderer::SceneDesc desc)
     {
         renderer::AddBalls(desc, gpu::kMaxBalls);
     }
+    SetScene(name, std::move(desc));
+    mSceneFileTime = fileTime;
+    mLeafDrops = std::move(drops);
+    return true;
+}
+
+void EditorApp::SetScene(const std::string& name, renderer::SceneDesc desc)
+{
     mDevice.WaitIdle(); // the GPU may still read the old scene
     mScene.reset();
     mScene = std::make_unique<renderer::Scene>(mDevice, std::move(desc), mOptions.clusters);
     mScene->SetAsyncRebuilds(mOptions.asyncSceneRebuilds);
     mSceneName = name;
-    mLeafDrops = std::move(drops);
+    mLeafDrops.clear();
     mDevice.SetCrashContext("scene", name); // named in a GPU crash dump
     mCamera = mScene->Desc().camera;
-    mSceneFileTime = fileTime;
     mSceneFileCamera = mCamera;
     mSceneTop = renderer::HighestPointNear(mScene->Desc(), mScene->Desc().camera.position, kCloudsAround);
     mInitialSky = mScene->Desc().sky;
@@ -247,7 +285,62 @@ bool EditorApp::LoadScene(const std::string& name, renderer::SceneDesc desc)
     AIR_LOG(Info, "Editor", "scene '{}': {} triangles, {} instances, {} clustered instances, {} materials", name,
             mScene->GetTriangleCount(), mScene->Desc().instances.size(), mScene->Desc().clusterInstances.size(),
             mScene->Desc().materials.size());
-    return true;
+}
+
+bool EditorApp::StartGame()
+{
+    if (!mGame)
+    {
+        return false;
+    }
+    stage::Player& player = mGame->GetPlayer();
+    if (mGameShown && player.IsLoaded() && !player.NeedsLoad())
+    {
+        return player.Start();
+    }
+    std::optional<renderer::Camera> flown; // the free camera's place in a scene that is only made again
+    if (mGameShown && mGame->IsCameraFree())
+    {
+        flown = mCamera;
+        flown->position = ToDescription(mCamera.position);
+    }
+    std::optional<renderer::SceneDesc> desc = player.Load();
+    if (const std::string fault = desc ? FindFault(*desc) : std::string(); !fault.empty())
+    {
+        player.Refuse(std::format("scene: {}", fault));
+        desc.reset();
+    }
+    mGameShown = true; // scripts that failed are tried again where the game would be
+    const bool loaded = desc.has_value();
+    if (!loaded && !mScene)
+    {
+        std::string error;
+        std::optional<stage::StageScene> sky = stage::StageScene::Make({}, {}, error); // something has to be seen
+        AIR_CHECK(sky, "a game without a scene: {}", error);
+        desc = sky->TakeDesc();
+    }
+    if (desc)
+    {
+        SetScene("game", std::move(*desc));
+        if (flown)
+        {
+            flown->ev100 = mCamera.ev100; // it may have another sky than the last one
+            mCamera = *flown;
+        }
+    }
+    return loaded && player.Start();
+}
+
+void EditorApp::UpdateGame(float deltaSeconds)
+{
+    if (mGame && (mGame->TakeRestart() || (mGameShown && mGame->GetPlayer().NeedsLoad())))
+    {
+        StartGame();
+    }
+    if (mGameShown)
+    {
+        mGame->Update(deltaSeconds, {*mScene, mCamera, *mRunner});
+    }
 }
 
 bool EditorApp::ReloadScene()
@@ -273,7 +366,7 @@ bool EditorApp::ThrowBall()
 
 bool EditorApp::DropLeaves(u32 count, float radius)
 {
-    if (!mScene || mScene->Desc().forest || count == 0 || !(radius > 0.0f))
+    if (!mScene || mScene->Desc().forest || mGameShown || count == 0 || !(radius > 0.0f))
     {
         return false;
     }
@@ -905,9 +998,16 @@ void EditorApp::BuildUi(float deltaSeconds)
         mResizeTimer = 0.0f;
         mSettledFrames = 0;
     }
-    BuildMenuBar();
-    const ImGuiID dockspace = ImGui::DockSpaceOverViewport(0, ImGui::GetMainViewport());
-    if (!mDockLayoutBuilt)
+    UpdateGame(deltaSeconds);
+    HandleShortcuts();
+    if (mOptions.panels)
+    {
+        BuildMenuBar();
+    }
+    // Hidden panels keep their places.
+    const ImGuiID dockspace = ImGui::DockSpaceOverViewport(
+        0, ImGui::GetMainViewport(), mOptions.panels ? ImGuiDockNodeFlags_None : ImGuiDockNodeFlags_KeepAliveOnly);
+    if (!mDockLayoutBuilt && mOptions.panels)
     {
         mDockLayoutBuilt = true;
         // Default layout on first run (imgui.ini overrides it afterwards).
@@ -918,6 +1018,12 @@ void EditorApp::BuildUi(float deltaSeconds)
             ImGui::DockBuilderSplitNode(center, ImGuiDir_Right, 0.28f, &right, &center);
             ImGui::DockBuilderSplitNode(center, ImGuiDir_Down, 0.30f, &bottom, &center);
             ImGui::DockBuilderSplitNode(center, ImGuiDir_Left, 0.22f, &left, &center);
+            if (mGame)
+            {
+                ImGuiID above = 0;
+                ImGui::DockBuilderSplitNode(left, ImGuiDir_Up, 0.5f, &above, &left);
+                ImGui::DockBuilderDockWindow("Game", above);
+            }
             ImGui::DockBuilderDockWindow("Viewport", center);
             ImGui::DockBuilderDockWindow("Scene", left);
             ImGui::DockBuilderDockWindow("Render", right);
@@ -930,6 +1036,33 @@ void EditorApp::BuildUi(float deltaSeconds)
         }
     }
     BuildViewport(deltaSeconds);
+    if (mOptions.panels)
+    {
+        BuildPanels();
+    }
+    else if (mHtmlView)
+    {
+        mHtmlView->SetBounds(0, 0, 0, 0, false);
+    }
+    // Once the window exists (it may take a frame), focus it: a docked window's tab gets selected.
+    if (!mFocusWindow.empty() && ImGui::FindWindowByName(mFocusWindow.c_str()))
+    {
+        ImGui::SetWindowFocus(mFocusWindow.c_str());
+        mFocusWindow.clear();
+    }
+}
+
+void EditorApp::BuildPanels()
+{
+    if (mGame && mShowGame)
+    {
+        // A layout saved before there was a game: with the scene's.
+        if (const ImGuiWindow* scene = ImGui::FindWindowByName("Scene"); scene && scene->DockId != 0)
+        {
+            ImGui::SetNextWindowDockID(scene->DockId, ImGuiCond_FirstUseEver);
+        }
+        mGame->BuildWindow(&mShowGame);
+    }
     if (mShowScene)
     {
         BuildScenePanel();
@@ -969,12 +1102,6 @@ void EditorApp::BuildUi(float deltaSeconds)
     if (mShowImGuiDemo)
     {
         ImGui::ShowDemoWindow(&mShowImGuiDemo);
-    }
-    // Once the window exists (it may take a frame), focus it: a docked window's tab gets selected.
-    if (!mFocusWindow.empty() && ImGui::FindWindowByName(mFocusWindow.c_str()))
-    {
-        ImGui::SetWindowFocus(mFocusWindow.c_str());
-        mFocusWindow.clear();
     }
 }
 
@@ -1075,6 +1202,10 @@ void EditorApp::BuildMenuBar()
     }
     if (ImGui::BeginMenu("Scene"))
     {
+        if (mGame && ImGui::MenuItem("Game", nullptr, mGameShown))
+        {
+            StartGame();
+        }
         for (const std::string& name : scenes::SceneNames())
         {
             if (ImGui::MenuItem(name.c_str(), nullptr, name == mSceneName))
@@ -1086,6 +1217,12 @@ void EditorApp::BuildMenuBar()
     }
     if (ImGui::BeginMenu("Window"))
     {
+        ImGui::MenuItem("All windows", "F1", &mOptions.panels);
+        ImGui::Separator();
+        if (mGame)
+        {
+            ImGui::MenuItem("Game", nullptr, &mShowGame);
+        }
         ImGui::MenuItem("Scene", nullptr, &mShowScene);
         ImGui::MenuItem("Render", nullptr, &mShowRender);
         ImGui::MenuItem("Debug", nullptr, &mShowDebug);
@@ -1104,6 +1241,19 @@ void EditorApp::BuildMenuBar()
     ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::CalcTextSize(stats.c_str()).x - 12.0f);
     ImGui::TextDisabled("%s", stats.c_str());
     ImGui::EndMainMenuBar();
+}
+
+void EditorApp::HandleShortcuts()
+{
+    if (ImGui::IsKeyPressed(ImGuiKey_F1, false))
+    {
+        mOptions.panels = !mOptions.panels;
+        mFocusWindow = mOptions.panels ? "Viewport" : kFullViewport;
+        if (mGame && mOptions.panels)
+        {
+            mGame->GiveMouseBack(); // the panels are no use without it
+        }
+    }
     if (ImGui::IsKeyPressed(ImGuiKey_F12, false))
     {
         SaveScreenshot(std::format("airender_{:03}", mScreenshotCounter++));
@@ -1111,6 +1261,10 @@ void EditorApp::BuildMenuBar()
     if (ImGui::IsKeyPressed(ImGuiKey_F11, false))
     {
         CaptureGpuFrame();
+    }
+    if (mGame && mGame->IsPlayed())
+    {
+        return; // the other keys are the game's
     }
     // P is a plain letter: ignore it while a text field has focus.
     if (ImGui::IsKeyPressed(ImGuiKey_Pause, false) ||
@@ -1128,7 +1282,24 @@ void EditorApp::BuildMenuBar()
 void EditorApp::BuildViewport(float deltaSeconds)
 {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-    const bool visible = ImGui::Begin("Viewport");
+    bool visible = true;
+    if (mOptions.panels)
+    {
+        visible = ImGui::Begin("Viewport");
+    }
+    else
+    {
+        // A window of its own, so that the docked one keeps its place.
+        const ImGuiViewport* window = ImGui::GetMainViewport();
+        ImGui::SetNextWindowPos(window->Pos);
+        ImGui::SetNextWindowSize(window->Size);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+        ImGui::Begin(kFullViewport, nullptr,
+                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                         ImGuiWindowFlags_NoDocking);
+        ImGui::PopStyleVar(2);
+    }
     ImGui::PopStyleVar();
     if (!visible)
     {
@@ -1157,23 +1328,23 @@ void EditorApp::BuildViewport(float deltaSeconds)
     const ImVec2 imageMin = ImGui::GetCursorScreenPos();
     ImGui::Image(ImTextureRef(TextureId(mDevice, mRunner->GetOutput())), size);
     mViewportHovered = ImGui::IsItemHovered();
+    if (mGameShown)
+    {
+        mGame->BuildPicture(imageMin, size);
+    }
+    const bool flying = !mGameShown || mGame->IsCameraFree();
 
-    // Overlay: progress and the controls hint.
-    std::string overlay = std::format("{}x{}", desc.width, desc.height);
-    if (mRunner->GetRenderWidth() != desc.width || mRunner->GetRenderHeight() != desc.height)
-    {
-        overlay = std::format("scene {}x{} -> {}", mRunner->GetRenderWidth(), mRunner->GetRenderHeight(), overlay);
-    }
-    if (renderer::RenderFeature* pt = mRunner->FindFeature("pathtracer"))
-    {
-        overlay += "  " + pt->GetStatus().Dump(0);
-    }
-    overlay += std::format("  |  {:.1f} Mspp/s", mDiagnostics.GetSamplesPerSecond() / 1e6f);
+    // Overlay: progress and the controls hint, unless the picture is to be seen as it is.
+    const bool overlaid = flying && mOptions.panels;
     ImDrawList* draw = ImGui::GetWindowDrawList();
-    draw->AddRectFilled(ImVec2(imageMin.x, imageMin.y),
-                        ImVec2(imageMin.x + ImGui::CalcTextSize(overlay.c_str()).x + 12.0f, imageMin.y + 22.0f),
-                        IM_COL32(0, 0, 0, 140));
-    draw->AddText(ImVec2(imageMin.x + 6.0f, imageMin.y + 4.0f), IM_COL32(230, 230, 230, 255), overlay.c_str());
+    if (overlaid)
+    {
+        const std::string overlay = DescribePicture();
+        draw->AddRectFilled(ImVec2(imageMin.x, imageMin.y),
+                            ImVec2(imageMin.x + ImGui::CalcTextSize(overlay.c_str()).x + 12.0f, imageMin.y + 22.0f),
+                            IM_COL32(0, 0, 0, 140));
+        draw->AddText(ImVec2(imageMin.x + 6.0f, imageMin.y + 4.0f), IM_COL32(230, 230, 230, 255), overlay.c_str());
+    }
     if (mShaderFailed)
     {
         const std::string banner =
@@ -1183,12 +1354,30 @@ void EditorApp::BuildViewport(float deltaSeconds)
                             IM_COL32(150, 20, 20, 220));
         draw->AddText(ImVec2(imageMin.x + 6.0f, imageMin.y + 28.0f), IM_COL32(255, 235, 235, 255), banner.c_str());
     }
-    if (mViewportHovered)
+    if (mViewportHovered && overlaid)
     {
         ImGui::SetItemTooltip("WASD/QE: move, hold right mouse: look around, wheel: speed, Shift: fast");
     }
-    UpdateCamera(deltaSeconds);
+    if (flying)
+    {
+        UpdateCamera(deltaSeconds);
+    }
     ImGui::End();
+}
+
+std::string EditorApp::DescribePicture() const
+{
+    const auto& desc = mRunner->GetDesc();
+    std::string text = std::format("{}x{}", desc.width, desc.height);
+    if (mRunner->GetRenderWidth() != desc.width || mRunner->GetRenderHeight() != desc.height)
+    {
+        text = std::format("scene {}x{} -> {}", mRunner->GetRenderWidth(), mRunner->GetRenderHeight(), text);
+    }
+    if (renderer::RenderFeature* pt = mRunner->FindFeature("pathtracer"))
+    {
+        text += "  " + pt->GetStatus().Dump(0);
+    }
+    return text + std::format("  |  {:.1f} Mspp/s", mDiagnostics.GetSamplesPerSecond() / 1e6f);
 }
 
 void EditorApp::UpdateCamera(float deltaSeconds)
@@ -1405,8 +1594,15 @@ void EditorApp::BuildScenePanel()
     ImGui::DragFloat("Move speed", &mMoveSpeed, 0.05f, 0.01f, 1000.0f, "%.2f m/s", ImGuiSliderFlags_Logarithmic);
     if (ImGui::Button("Reset camera"))
     {
-        mCamera = mScene->Desc().camera;
-        mCamera.position = FromDescription(mCamera.position);
+        if (mGameShown)
+        {
+            mGame->ResetCamera();
+        }
+        else
+        {
+            mCamera = mScene->Desc().camera;
+            mCamera.position = FromDescription(mCamera.position);
+        }
     }
 
     ImGui::SeparatorText("Weather");
@@ -1934,6 +2130,11 @@ void EditorApp::BuildDynamicsSection()
     if (mScene->Desc().forest)
     {
         ImGui::TextDisabled("A forest's plants sway in this wind; it takes no leaves, balls or walker.");
+        return;
+    }
+    if (mGameShown)
+    {
+        ImGui::TextDisabled("A game says itself what there is: no leaves, balls or walker from here.");
         return;
     }
     bool walker = dynamics.walker;

@@ -19,6 +19,7 @@
 
 #include <memory>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace air
@@ -218,17 +219,23 @@ public:
     World& operator=(const World&) = delete;
 
     // --- Bodies ---------------------------------------------------------------------------------------
-    // An invalid id when the shape is empty or the world is full.
-    BodyId CreateBody(const BodyDesc& desc);
+    // An invalid id when it is refused: the shape is empty or cannot move, the mass or the inertia is more or less than
+    // 32 bits compute with, or the world is full. Why is in `error`, or in the log without one.
+    BodyId CreateBody(const BodyDesc& desc, std::string* error = nullptr);
     void DestroyBody(BodyId body); // its models and constraints go with it
     bool IsValid(BodyId body) const;
     u32 BodyCount() const;
+    // It takes no body more, and no character: WorldDesc::maxBodies.
+    bool IsFull() const;
 
     // The shape's frame in the world: where the model of the thing is drawn.
     Pose BodyPose(BodyId body) const;
     // The same at the start of the last step: draw at Interpolate(PreviousPose, BodyPose, alpha), alpha the
     // part of a step that has passed since the last one.
     Pose PreviousPose(BodyId body) const;
+    // How often it was put somewhere else at once (SetPose, Character::Teleport). Another number than a picture ago:
+    // nobody saw it on the way.
+    u32 JumpCount(BodyId body) const;
     // Position, velocity and mass about the centre of mass, as models see it.
     BodyState State(BodyId body) const;
     // The centre of mass in the shape's frame: State().position == ToWorld(BodyPose(), CentreOfMass()).
@@ -242,10 +249,13 @@ public:
 
     // Puts the body somewhere else at once (a teleport: nothing in between is hit) and wakes it.
     void SetPose(BodyId body, const Pose& pose);
+    // Nothing moves faster than 500 m/s or turns faster than 47 rad/s, whoever asks for it and however.
     void SetVelocity(BodyId body, Vec3 velocity, Vec3 angularVelocity);
     // A kinematic body travels to the pose over the next step, pushing what is in its way.
     void MoveKinematic(BodyId body, const Pose& target);
     void SetLayer(BodyId body, Layer layer);
+    // `updateMass`: a dynamic body weighs from now on what this shape does at 1000 kg/m^3; else it stays as heavy as it
+    // was. A shape that CreateBody would refuse is not taken, which the log says.
     void SetShape(BodyId body, const ShapeRef& shape, bool updateMass);
 
     // Forces act over the next step (every one of its substeps) and are cleared by it; impulses act at once.

@@ -49,6 +49,10 @@ CPU profiler, memory and the log. Shaders reload while it runs.
   machine.
 - Audio: a mixer, WAV files and an output.
 
+**Game rules in scripts**
+- A game's rules are Luau: type checked, tested without a window, replaced while the game runs. They call physics,
+  characters, sounds, input and the scene; heavy work spreads over all cores ([§11](docs/architecture.md#11-scripts)).
+
 **Under it**
 - A lock-free work-stealing task system, a render graph with automatic barriers, memory aliasing and async compute,
   and a GPU memory allocator.
@@ -66,6 +70,13 @@ flowchart TD
     rhi --> core["<b>core</b><br/>tasks · memory · files · images"]
     physics["<b>physics</b>"] --> core
     audio["<b>audio</b>"] --> core
+    script["<b>script</b><br/>Luau machine"] --> core
+    gameplay["<b>gameplay</b><br/>a scripted game, headless"] --> physics
+    gameplay --> audio
+    gameplay --> script
+    stage["<b>stage</b><br/>the same game on the screen"] --> gameplay
+    stage --> renderer
+    apps --> stage
 ```
 
 A layer depends only on those below it, and features never on each other; `air.py layers` checks both.
@@ -79,8 +90,10 @@ A layer depends only on those below it, and features never on each other; `air.p
 | `src/features/*` | Rendering techniques as plugins, each with its shaders and tests |
 | `src/scenes` | The scenes the tools and tests show the engine with; a game does not link them |
 | `src/physics`, `src/audio` | Simulation and sound, on `src/core` alone |
+| `src/script` | The script machine, the binding of C++ functions, the type checker, the library `@air`, on `src/core` alone |
+| `src/gameplay`, `src/stage` | A game made of scripts: its steps and what it may call; the same game in the renderer |
 | `apps/aireditor` | Editor: viewport, scene and render settings, debug views, GPU and CPU profiler, memory |
-| `apps/aircli` | Command line: render, CPU reference, image comparison, flicker measurement, JSON reports |
+| `apps/aircli` | Command line: render, CPU reference, image comparison, flicker, scripts (check, test, play), JSON reports |
 | `tools/air.py` | Developer commands: build, test, check, format, new features, scene downloads |
 | `tests/` | Unit tests and golden snapshots |
 

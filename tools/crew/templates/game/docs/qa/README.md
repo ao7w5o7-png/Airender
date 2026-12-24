@@ -2,7 +2,7 @@
 
 ## Plays
 
-A play is input and what must come of it, as data: `tests/plays/NAME.json`. Anyone can write one, no C++ needed.
+A play is input and what must come of it, as data: `tests/plays/NAME.json`. Anyone can write one, without programming.
 `python tools/project.py play NAME` runs it, headless and faster than real time.
 
 ```json
@@ -20,17 +20,25 @@ A play is input and what must come of it, as data: `tests/plays/NAME.json`. Anyo
 }
 ```
 
-- `input`: what the player does from one second to another. Where two overlap, the later line counts; outside them the
-  player does nothing.
+- `input`: what the player does from one second to another, by the names of `controls` in `scripts/main.luau`: a number
+  from -1 to 1, `true` for a button that is held, `[x, y]` for a stick. Where two overlap, the later line counts;
+  outside them the player does nothing.
 - `expect`: a value within `min` and `max` at a time (`at`), at some time until then (`by`), or in every step (`always`).
-  The values are the names `Simulation::Values()` returns; flags are 0 or 1.
+  The values are the names that `values` in `scripts/main.luau` returns; flags are 0 or 1.
 - A play states an intent of the design ("a careless player still finishes"), not every number the game happens to
   produce: those change with the tuning, and rightly.
 - A misspelt name, a play without expectations and an expectation after the end all fail: a play cannot pass by
   testing nothing.
 
-`game --play design/rules.json tests/plays/NAME.json --report build/report.json` also writes every value once a second:
-read it to see how a failure came about.
+`aircli script play scripts tests/plays/NAME.json --report build/report.json` (the engine's program, in its kit's `bin/`)
+also writes every value once a second: read it to see how a failure came about. To see a play instead of reading it:
+`python tools/project.py picture NAME SECONDS` writes `build/NAME.png` (it needs the graphics card), or play the game
+yourself with `python tools/project.py run`.
+
+## Tests in scripts
+
+What a play cannot say (which entity, how many are left, what happens after the end) is a test in Luau beside the rule it
+holds: `scripts/**.test.luau`, `python tools/project.py test`.
 
 ## Reporting a bug
 

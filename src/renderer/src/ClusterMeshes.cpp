@@ -77,12 +77,11 @@ std::optional<ClusteredMeshes> ClusterSceneMeshes(SceneDesc& scene, const Cluste
         return fail(
             std::format("scene '{}' has clustered meshes already (one clustered geometry per scene)", scene.name));
     }
-    const Dynamics& dynamics = scene.dynamics;
     auto picked = [&](u32 i)
     {
         const Instance& in = scene.instances[i];
         if (in.mesh >= scene.meshes.size() || scene.meshes[in.mesh].indices.size() < 3 ||
-            in.material >= scene.materials.size())
+            in.material >= scene.materials.size() || scene.IsDynamic(i))
         {
             return false;
         }
@@ -91,9 +90,7 @@ std::optional<ClusteredMeshes> ClusterSceneMeshes(SceneDesc& scene, const Cluste
             return options.pick(i);
         }
         const Material& m = scene.materials[in.material];
-        const bool moving = (i >= dynamics.firstLeaf && i - dynamics.firstLeaf < dynamics.leafCount) ||
-                            (i >= dynamics.firstBall && i - dynamics.firstBall < dynamics.ballCount);
-        return !moving && !(m.emissionNits > 0.0f) && !m.mirror;
+        return !(m.emissionNits > 0.0f) && !m.mirror;
     };
 
     // The clustered meshes, one per (mesh, material) pair: a clustered mesh's instances share its materials.
@@ -284,7 +281,7 @@ std::optional<ClusteredMeshes> ClusterSceneMeshes(SceneDesc& scene, const Cluste
                                 toCluster.size()));
     }
 
-    // The instances move; the dynamics' (after them all) keep their places among those that stay.
+    // The instances move; the dynamics' and the movers (after them all) keep their places among those that stay.
     std::vector<u32> newIndex(scene.instances.size(), ~0u);
     std::vector<Instance> kept;
     for (u32 i = 0; i < scene.instances.size(); ++i)
@@ -307,6 +304,18 @@ std::optional<ClusteredMeshes> ClusterSceneMeshes(SceneDesc& scene, const Cluste
     };
     scene.dynamics.firstLeaf = moved(scene.dynamics.firstLeaf, scene.dynamics.leafCount);
     scene.dynamics.firstBall = moved(scene.dynamics.firstBall, scene.dynamics.ballCount);
+    scene.firstMover = moved(scene.firstMover, scene.moverCount);
+    for (Figure& figure : scene.figures)
+    {
+        for (FigureLevel& level : figure.levels)
+        {
+            level.firstInstance = newIndex[level.firstInstance];
+        }
+        for (FigureAttachment& attachment : figure.attachments)
+        {
+            attachment.instance = newIndex[attachment.instance];
+        }
+    }
     scene.instances = std::move(kept);
     // Meshes no instance uses any more are dropped.
     std::vector<u32> meshIndex(scene.meshes.size(), ~0u);

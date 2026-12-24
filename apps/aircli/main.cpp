@@ -16,6 +16,10 @@
 //                   [--gpu-validation]   (D3D12 GPU-based validation, slow)
 //                   [--crash-dumps off|on|full]   (D3D12: what a GPU crash leaves in out/crashes, .dxdmp)
 //                   [--scene NAME] [--output image.pfm|image.ppm]   (aircli scenes lists them; test scenes by name)
+//                   [--scripts DIR [--assets DIR] [--alias NAME=DIR]... [--play FILE] [--play-from SECONDS]]
+//                                    (a game made of scripts is the scene: every frame moves it on by --sim-step, with
+//                                    a play's input or none, from SECONDS into the game on. --camera and
+//                                    --camera-motion go before the game's camera, --set before its parameters)
 //                   [--output-frames N]   (also the N - 1 frames before the last: image.<frame>.pfm)
 //                   [--camera-motion RIGHT,UP,FORWARD[,YAW[,PITCH[,FRAMES[,START]]]]]...   (every frame: metres,
 //                                    degrees; FRAMES: only so many, then still; START: still for so many first;
@@ -99,6 +103,7 @@
 // deviceLost names the crash dump it left).
 
 #include "CaptureWarmup.h"
+#include "RenderedGame.h"
 
 #include "air/core/Assert.h"
 #include "air/core/CrashHandler.h"
@@ -109,6 +114,7 @@
 #include "air/core/Profiler.h"
 #include "air/core/TaskSystem.h"
 #include "air/features/pathtracer/ReferenceRenderer.h"
+#include "air/gameplay/Tool.h"
 #include "air/renderer/ClusterGeometry.h"
 #include "air/renderer/Diagnostics.h"
 #include "air/renderer/Forest.h"
@@ -181,6 +187,9 @@ int Usage()
         "                [--gpu-validation]   (D3D12 GPU-based validation, slow)\n"
         "                [--crash-dumps off|on|full]   (D3D12: GPU crash dumps in out/crashes, .dxdmp)\n"
         "                [--scene NAME] [--output image.pfm|image.ppm] [--output-frames N]\n"
+        "                [--scripts DIR [--assets DIR] [--alias NAME=DIR]... [--play FILE] [--play-from SECONDS]]\n"
+        "                                 (a game made of scripts as the scene: a frame moves it on by --sim-step,\n"
+        "                                 with a play's input or none, from SECONDS into the game on)\n"
         "                [--camera-motion RIGHT,UP,FORWARD[,YAW[,PITCH[,FRAMES[,START]]]]]...   (every frame: metres,\n"
         "                                 degrees; FRAMES: only so many, then still; START: still for so many first;\n"
         "                                 repeated: one after another)\n"
@@ -257,6 +266,7 @@ int Usage()
         "  aircli ocean-check [--backend d3d12] [--shaders DIR] [--frames N] [--shelter]\n"
         "  aircli tasks-bench [--workers N] [--foreground N] [--runs N]   (task system overheads, JSON)\n",
         stderr);
+    std::fwrite(gameplay::kToolUsage.data(), 1, gameplay::kToolUsage.size(), stderr);
     return kExitUsage;
 }
 
@@ -2641,7 +2651,8 @@ int CommandRender(Args& args)
     std::string dumpGraph;
     std::string reportPath;
     std::string htmlPath;
-    std::string sceneName = "cornell_box";
+    std::string sceneName;
+    cli::GameOptions gameOptions;
     std::string outputPath;
     u32 outputFrames = 0;
     // Per frame: metres right, up, forward; degrees of yaw, pitch; then the frames it moves for (0: all) and the
@@ -2996,7 +3007,7 @@ int CommandRender(Args& args)
         {
             outputPath = args.Next();
         }
-        else if (sceneOptions.Parse(arg, args))
+        else if (sceneOptions.Parse(arg, args) || gameOptions.Parse(arg, [&] { return args.Next(); }))
         {
         }
         else
@@ -3009,6 +3020,18 @@ int CommandRender(Args& args)
     {
         return Usage();
     }
+    if (const std::string fault = gameOptions.FindFault(); !fault.empty())
+    {
+        AIR_LOG(Error, "aircli", "{}", fault);
+        return kExitUsage;
+    }
+    gameOptions.camera = {!sceneOptions.camera.empty(), !cameraMotions.empty(), sceneOptions.ev100};
+    if (!gameOptions.scripts.empty() && !sceneName.empty())
+    {
+        AIR_LOG(Error, "aircli", "--scripts: the game says itself what its scene is, without --scene");
+        return kExitUsage;
+    }
+    sceneName = !gameOptions.scripts.empty() ? gameOptions.scripts : sceneName.empty() ? "cornell_box" : sceneName;
     desc.captureCommands = dumpCommands;
     Profiler::Get().SetEnabled(desc.profile);
     Profiler::Get().SetThreadName("Main");
@@ -3049,7 +3072,21 @@ int CommandRender(Args& args)
         renderer::RegisterBuiltinFeatures(registry);
         renderer::FrameRunner runner(*device, tasks, desc);
         std::string sceneError;
-        std::optional<renderer::SceneDesc> sceneDesc = sceneOptions.MakeScene(sceneName, &sceneError);
+        std::optional<renderer::SceneDesc> sceneDesc;
+        std::unique_ptr<cli::RenderedGame> game;
+        if (gameOptions.scripts.empty())
+        {
+            sceneDesc = sceneOptions.MakeScene(sceneName, &sceneError);
+        }
+        else
+        {
+            game = cli::RenderedGame::Open(gameOptions, sets, sceneError);
+            sceneDesc = game ? game->Load() : std::nullopt;
+            if (game && !sceneDesc)
+            {
+                return kExitCheckFailed; // why is in the log
+            }
+        }
         if (!sceneDesc)
         {
             AIR_LOG(Error, "aircli", "{}", sceneError);
@@ -3169,6 +3206,15 @@ int CommandRender(Args& args)
             return kExitUsage;
         }
 
+        if (game)
+        {
+            if (!game->Start())
+            {
+                return kExitCheckFailed;
+            }
+            game->Update(0.0, {scene, camera, runner});
+        }
+
         // Writes the frame's output; the frame output is left in SRVCompute by FrameRunner. It is
         // display-encoded when the tonemap feature ran last (as the editor shows it), so a .ppm then takes
         // its values as they are: encoding them again washed out every image.
@@ -3285,6 +3331,10 @@ int CommandRender(Args& args)
             {
                 memory::TakeCallSites(0); // count this frame alone
                 memory::SetCallSiteTracking(true);
+            }
+            if (game && frame > 0)
+            {
+                game->Update(simStep, {scene, camera, runner});
             }
             // (Given in the scene's coordinates: the scene takes them relative to the render origin, like the camera.)
             const auto local = [&](hlsl::float3 p)
@@ -3405,6 +3455,10 @@ int CommandRender(Args& args)
                 failed = true;
             }
             json::Value frameJson = result.ToJson();
+            if (game)
+            {
+                frameJson["game"] = game->DescribeFrame();
+            }
             if (!scene.Desc().figures.empty())
             {
                 const float time =
@@ -3515,6 +3569,15 @@ int CommandRender(Args& args)
             frameReports.Push(std::move(frameJson));
         }
         report["frames"] = std::move(frameReports);
+        if (game)
+        {
+            report["game"] = game->Describe();
+            for (const script::Error& error : game->GetErrors())
+            {
+                errors.Push("the game: " + error.message);
+                failed = true;
+            }
+        }
         if (!scene.Desc().fog.fluids.empty())
         {
             const renderer::FluidStats s = scene.GetFluidStats();
@@ -4021,6 +4084,12 @@ int main(int argc, char** argv)
     if (command == "clusters")
     {
         return CommandClusters(args);
+    }
+    if (command == "script")
+    {
+        return gameplay::RunTool(std::span(args.items).subspan(args.index), gameplay::GetApi(),
+                                 [](const std::filesystem::path& assets)
+                                 { return stage::LoadLevels({.assets = assets, .makeLevel = scenes::MakeScene}); });
     }
     if (command == "tasks-bench")
     {

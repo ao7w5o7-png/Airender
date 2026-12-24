@@ -124,6 +124,28 @@ TEST(PathTracer_CaptureSamplingIgnoresWarmup)
     }
 }
 
+TEST(PathTracer_ACameraThatCutsStartsTheHistoriesAnew)
+{
+    Headless h({"pathtracer"});
+    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
+    const auto reset = [&]
+    {
+        h.scene->Update();
+        double value = -1.0;
+        const auto result =
+            h.runner->RenderFrame(h.scene->Get(), h.camera, [&](air::renderer::FrameContext& context)
+                                  { value = context.blackboard.GetValue(air::renderer::slots::kHistoryReset, -1.0); });
+        EXPECT(result.validationErrors.empty());
+        return value;
+    };
+    EXPECT(reset() == 1.0 && reset() == 0.0);
+    h.camera.position.x += 5.0f; // however far it moves
+    EXPECT(reset() == 0.0);
+    h.camera.position.x -= 5.0f;
+    ++h.camera.cuts;
+    EXPECT(reset() == 1.0 && reset() == 0.0);
+}
+
 TEST(PathTracer_CaptureRestartsRealtimeJitter)
 {
     double firstX = 0, firstY = 0;
