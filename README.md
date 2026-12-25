@@ -2,8 +2,8 @@
 
 ![A courtyard with a long pool under a glass vault, a domed palace behind it](docs/images/zorah.jpg)
 
-Airender is an engine for large games, built around ray tracing: one GPU path tracer renders both the real-time frame
-and the converged reference it is judged by. Around it stand streamed worlds, a sea, weather, physics and audio. It is
+Airender is an engine for large games, built around ray tracing: the real-time frame rasterizes its direct light
+and traces its global illumination and reflections, and the engine's own path tracer is the reference it is judged by. Around it stand streamed worlds, a sea, weather, physics and audio. It is
 written in C++20 on Direct3D 12, and made so that an AI agent can write code for it, run it, measure it and debug it
 from the command line, without looking at a screen.
 
@@ -31,7 +31,7 @@ CPU profiler, memory and the log. Shaders reload while it runs.
 
 **Rendering**
 - A path tracer with energy-conserving materials: rough metals and dielectrics, clear coats, subsurface scattering,
-  water, glass and volumes ([§8](docs/architecture.md#8-gpu-path-tracer-physically-based-energy-conserving)).
+  water, glass and volumes ([§8](docs/architecture.md#8-ray-tracing-the-hybrid-frame-and-the-path-tracer-physically-based-energy-conserving)).
 - Many lights in real time through a light tree and ReSTIR, for direct and indirect light.
 - A hybrid frame: rasterized first surface and virtual shadow maps, ray-traced global illumination and reflections.
   Probe GI and screen-space reflections do without ray tracing for the indirect light.
@@ -61,7 +61,7 @@ CPU profiler, memory and the log. Shaders reload while it runs.
 
 ```mermaid
 flowchart TD
-    apps["<b>apps</b><br/>aireditor · aircli"] --> features["<b>features</b><br/>pathtracer · probe_gi · ssr · dlss · nrd · taa · exposure · tonemap ..."]
+    apps["<b>apps</b><br/>aireditor · aircli"] --> features["<b>features</b><br/>raytracing · probegi · ssr · dlss · nrd · taa · exposure · tonemap ..."]
     apps --> scenes["<b>scenes</b><br/>built-in test scenes"]
     features --> renderer["<b>renderer</b><br/>scene · streaming · feature registry · frame runner"]
     scenes --> renderer
@@ -162,12 +162,12 @@ scaled down:
 
 ```bash
 aircli render --backend d3d12 --shaders build/shaders --scene SCENE --width 1920 --height 1160 --render-scale 0.667 \
-  --features pathtracer,dlss,exposure,tonemap --set pathtracer.accumulate=0 --set pathtracer.hybridIndirect=1 \
+  --features raytracing,dlss,exposure,tonemap --set raytracing.accumulate=0 --set raytracing.hybridIndirect=1 \
   --frames 120 --output out/SCENE.ppm
 ```
 
-`glass` instead averages 500 frames of the path tracer at 1920 x 1080: `--features pathtracer,tonemap --set
-pathtracer.accumulate=1 --frames 500`.
+`glass` instead averages 500 frames of the path tracer at 1920 x 1080: `--features raytracing,tonemap --set
+raytracing.accumulate=1 --frames 500`.
 
 `zorah` is the geometry of NVIDIA's RTX Kit sample and `woods` NVIDIA's forest content pack, both under the MIT
 license. The plants of `forest_fog` and the lilies and leaves in `zorah` are made from photos on Wikimedia Commons;

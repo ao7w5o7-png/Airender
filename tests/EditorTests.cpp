@@ -88,15 +88,15 @@ editor::EditorOptions SmallOptions()
 TEST(Editor_RenderCategories)
 {
     using editor::RenderCategory;
-    EXPECT(RenderCategory("pathtracer", "", "spp") == "Path Tracing");
-    EXPECT(RenderCategory("pathtracer", "Sampling", "ser") == "Path Tracing");
-    EXPECT(RenderCategory("pathtracer", "Clouds", "cloudNeuralSegments") == "Clouds");
-    EXPECT(RenderCategory("pathtracer", "Fog", "fog") == "Fog");
-    EXPECT(RenderCategory("pathtracer", "Raster", "raster") == "Raster");
-    EXPECT(RenderCategory("pathtracer", "Raster", "virtualShadows") == "Shadows");
-    EXPECT(RenderCategory("pathtracer", "Raster", "grass") == "Grass");
-    EXPECT(RenderCategory("pathtracer", "Materials", "glassView") == "Materials");
-    EXPECT(RenderCategory("pathtracer", "Materials", "waterRefract") == "Water");
+    EXPECT(RenderCategory("raytracing", "", "spp") == "Path Tracing");
+    EXPECT(RenderCategory("raytracing", "Sampling", "ser") == "Path Tracing");
+    EXPECT(RenderCategory("raytracing", "Clouds", "cloudNeuralSegments") == "Clouds");
+    EXPECT(RenderCategory("raytracing", "Fog", "fog") == "Fog");
+    EXPECT(RenderCategory("raytracing", "Raster", "raster") == "Raster");
+    EXPECT(RenderCategory("raytracing", "Raster", "virtualShadows") == "Shadows");
+    EXPECT(RenderCategory("raytracing", "Raster", "grass") == "Grass");
+    EXPECT(RenderCategory("raytracing", "Materials", "glassView") == "Materials");
+    EXPECT(RenderCategory("raytracing", "Materials", "waterRefract") == "Water");
     EXPECT(RenderCategory("other", "Raster", "grass") == "other");
 }
 
@@ -107,7 +107,7 @@ TEST(Editor_RunsFramesHeadless)
     {
         HeadlessUi ui;
         editor::EditorApp app(*device, tasks, SmallOptions());
-        // nrd needs D3D12 and declines here: pathtracer, taa, exposure, tonemap.
+        // nrd needs D3D12 and declines here: raytracing, taa, exposure, tonemap.
         EXPECT(app.GetActiveFeatures().size() == 4);
         for (int i = 0; i < 4; ++i)
         {
@@ -127,14 +127,14 @@ TEST(Editor_StartsWithParameters)
     TaskSystem tasks(2);
     HeadlessUi ui;
     editor::EditorOptions options = SmallOptions();
-    options.parameters = {{"pathtracer.maxBounces", "5"}, {"pathtracer.volumeMarch", "2"}};
+    options.parameters = {{"raytracing.maxBounces", "5"}, {"raytracing.volumeMarch", "2"}};
     editor::EditorApp app(*device, tasks, options);
-    EXPECT(app.GetParameter("pathtracer", "maxBounces") == "5");
-    EXPECT(app.GetParameter("pathtracer", "volumeMarch") == "2");
+    EXPECT(app.GetParameter("raytracing", "maxBounces") == "5");
+    EXPECT(app.GetParameter("raytracing", "volumeMarch") == "2");
     ui.Frame(app);
     EXPECT(app.GetLastResult().validationErrors.empty());
     app.Resize(128, 72); // later runners keep the current values
-    EXPECT(app.GetParameter("pathtracer", "volumeMarch") == "2");
+    EXPECT(app.GetParameter("raytracing", "volumeMarch") == "2");
 }
 
 TEST(Editor_ResizeKeepsParameters)
@@ -143,7 +143,7 @@ TEST(Editor_ResizeKeepsParameters)
     TaskSystem tasks(2);
     HeadlessUi ui;
     editor::EditorApp app(*device, tasks, SmallOptions());
-    EXPECT(app.GetRunner()->SetParameter("pathtracer.maxBounces", "3"));
+    EXPECT(app.GetRunner()->SetParameter("raytracing.maxBounces", "3"));
     EXPECT(app.GetRunner()->SetParameter("tonemap.operator", "2"));
     rdg::RenderGraph::Config graphConfig = app.GetRunner()->GetDesc().graphConfig;
     graphConfig.enableAsyncCompute = false; // the Debug panel's "Async compute" checkbox
@@ -151,7 +151,7 @@ TEST(Editor_ResizeKeepsParameters)
     app.Resize(128, 72);
     EXPECT(app.GetRunner()->GetDesc().width == 128 && app.GetRunner()->GetDesc().height == 72);
     EXPECT(!app.GetRunner()->GetDesc().graphConfig.enableAsyncCompute);
-    for (const auto& entry : app.GetRunner()->FindFeature("pathtracer")->Parameters().Entries())
+    for (const auto& entry : app.GetRunner()->FindFeature("raytracing")->Parameters().Entries())
     {
         if (entry.name == "maxBounces")
         {
@@ -170,10 +170,10 @@ TEST(Editor_SwitchesScenesAndDebugViews)
     editor::EditorApp app(*device, tasks, SmallOptions());
     EXPECT(app.LoadScene("furnace"));
     EXPECT(!app.LoadScene("missing"));
-    EXPECT(app.GetRunner()->SetParameter("pathtracer.furnace", "true"));
+    EXPECT(app.GetRunner()->SetParameter("raytracing.furnace", "true"));
     for (int view = 0; view < 10; ++view)
     {
-        EXPECT(app.GetRunner()->SetParameter("pathtracer.debugView", std::to_string(view)));
+        EXPECT(app.GetRunner()->SetParameter("raytracing.debugView", std::to_string(view)));
         ui.Frame(app);
         EXPECT(app.GetLastResult().validationErrors.empty());
     }
@@ -469,14 +469,14 @@ TEST(Editor_DlssToggleRestoresAccumulation)
     TaskSystem tasks(2);
     HeadlessUi ui;
     editor::EditorApp app(*device, tasks, SmallOptions());
-    EXPECT(app.GetRunner()->SetParameter("pathtracer.spp", "8"));
+    EXPECT(app.GetRunner()->SetParameter("raytracing.spp", "8"));
     app.SetDlssEnabled(true); // on the Null device the dlss feature declines to initialize
     EXPECT(app.IsDlssEnabled());
-    EXPECT(app.GetParameter("pathtracer", "accumulate") == "false" && app.GetParameter("pathtracer", "spp") == "1");
+    EXPECT(app.GetParameter("raytracing", "accumulate") == "false" && app.GetParameter("raytracing", "spp") == "1");
     ui.Frame(app);
     app.SetDlssEnabled(false);
     EXPECT(!app.IsDlssEnabled());
-    EXPECT(app.GetParameter("pathtracer", "accumulate") == "true" && app.GetParameter("pathtracer", "spp") == "8");
+    EXPECT(app.GetParameter("raytracing", "accumulate") == "true" && app.GetParameter("raytracing", "spp") == "8");
     ui.Frame(app);
     EXPECT(app.GetLastResult().validationErrors.empty());
 }
@@ -491,7 +491,7 @@ TEST(Editor_DenoiserChoice)
     HeadlessUi ui;
     editor::EditorApp app(*device, tasks, SmallOptions());
     EXPECT(app.GetDenoiser() == editor::EditorApp::Denoiser::Accumulate);
-    EXPECT(app.GetParameter("pathtracer", "accumulate") == "true");
+    EXPECT(app.GetParameter("raytracing", "accumulate") == "true");
     auto active = [&](const char* name)
     {
         const auto& features = app.GetActiveFeatures();
@@ -503,14 +503,14 @@ TEST(Editor_DenoiserChoice)
     EXPECT(nrd == active("nrd"));
     app.SetDenoiser(editor::EditorApp::Denoiser::Dlss);
     EXPECT(app.GetDenoiser() == editor::EditorApp::Denoiser::Dlss);
-    EXPECT(app.GetParameter("pathtracer", "accumulate") == "false");
+    EXPECT(app.GetParameter("raytracing", "accumulate") == "false");
     EXPECT(!active("taa") && !active("nrd")); // DLSS replaces them: they leave the chain
     EXPECT(app.IsNrdAvailable() == nrd);
     ui.Frame(app);
     app.SetDenoiser(editor::EditorApp::Denoiser::Accumulate);
     EXPECT(!app.IsDlssEnabled());
     EXPECT(active("taa")); // back where it was
-    EXPECT(app.GetParameter("pathtracer", "accumulate") == "true");
+    EXPECT(app.GetParameter("raytracing", "accumulate") == "true");
     ui.Frame(app);
     EXPECT(app.GetLastResult().validationErrors.empty());
 }
@@ -584,7 +584,7 @@ TEST(Editor_DefaultClouds)
     EXPECT(!app.GetScene()->Desc().clouds.enabled);
 }
 
-// The Render panel's Hybrid switch (pathtracer.hybrid, docs/architecture.md §8.34, §8.35), on from the start:
+// The Render panel's Hybrid switch (raytracing.hybrid, docs/architecture.md §8.34, §8.35), on from the start:
 // accumulating the path tracer stays the reference and the editor says why; in real time the frame is the hybrid's
 // own, its three parts on (the rasterized first surface, its direct light, its traced GI and reflections) and ReSTIR GI
 // aside, through the panels' frames.
@@ -606,13 +606,13 @@ TEST(Editor_HybridSwitch)
         EXPECT(app.GetLastResult().validationErrors.empty());
     }
     EXPECT(app.IsHybrid() && app.GetHybridFallback().empty());
-    const auto status = [&] { return app.GetRunner()->FindFeature("pathtracer")->GetStatus(); };
+    const auto status = [&] { return app.GetRunner()->FindFeature("raytracing")->GetStatus(); };
     EXPECT(status()["hybrid"]["direct"].AsString() == "on" && status()["hybrid"]["ownFrame"].AsBool());
     EXPECT(status()["hybridIndirect"].AsBool() && !status()["restirGi"].AsBool());
     // The preset turns them on without changing them.
-    EXPECT(app.GetParameter("pathtracer", "raster") == "false");
-    EXPECT(app.GetParameter("pathtracer", "hybridDirect") == "false");
-    EXPECT(app.GetParameter("pathtracer", "hybridIndirect") == "0");
+    EXPECT(app.GetParameter("raytracing", "raster") == "false");
+    EXPECT(app.GetParameter("raytracing", "hybridDirect") == "false");
+    EXPECT(app.GetParameter("raytracing", "hybridIndirect") == "0");
     app.SetHybrid(false);
     ui.Frame(app);
     EXPECT(!app.IsHybrid() && app.GetHybridFallback().empty());
@@ -621,7 +621,7 @@ TEST(Editor_HybridSwitch)
 }
 
 // The editor's start (docs/architecture.md §8.34): the hybrid frame where the device can run it, kept by later runners;
-// the startup parameters still decide (aireditor --set pathtracer.hybrid=false).
+// the startup parameters still decide (aireditor --set raytracing.hybrid=false).
 TEST(Editor_StartsWithTheHybridFrame)
 {
     auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
@@ -629,7 +629,7 @@ TEST(Editor_StartsWithTheHybridFrame)
     HeadlessUi ui;
     {
         editor::EditorApp app(*device, tasks, SmallOptions());
-        EXPECT(app.GetRunner()->FindFeature("pathtracer")->GetStatus()["hybridSupport"].AsString() == "yes");
+        EXPECT(app.GetRunner()->FindFeature("raytracing")->GetStatus()["hybridSupport"].AsString() == "yes");
         EXPECT(app.IsHybrid() && app.GetHybridFallback().empty());
         app.Resize(128, 72);
         EXPECT(app.IsHybrid());
@@ -637,7 +637,7 @@ TEST(Editor_StartsWithTheHybridFrame)
         EXPECT(app.GetLastResult().validationErrors.empty());
     }
     editor::EditorOptions options = SmallOptions();
-    options.parameters = {{"pathtracer.hybrid", "false"}};
+    options.parameters = {{"raytracing.hybrid", "false"}};
     editor::EditorApp app(*device, tasks, options);
     EXPECT(!app.IsHybrid() && app.GetHybridFallback().empty());
 }
@@ -706,6 +706,23 @@ TEST(Editor_ResizeWaitsForAStableViewport)
         ui.Frame(app);
     }
     EXPECT(app.GetRunner()->GetDesc().width != 96); // followed the viewport after it settled
+    EXPECT(app.GetLastResult().validationErrors.empty());
+}
+
+// A feature by the name it once had (a shortcut's command line) is the same feature.
+TEST(Editor_TakesTheNameAFeatureOnceHad)
+{
+    auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
+    TaskSystem tasks(2);
+    HeadlessUi ui;
+    editor::EditorOptions options = SmallOptions();
+    options.features = {"pathtracer", "taa", "tonemap"};
+    options.parameters = {{"pathtracer.spp", "3"}};
+    editor::EditorApp app(*device, tasks, options);
+    EXPECT(app.GetParameter("raytracing", "spp") == "3");
+    app.SetDlssEnabled(true);
+    EXPECT(app.IsDlssEnabled() && app.GetParameter("raytracing", "accumulate") == "false");
+    ui.Frame(app);
     EXPECT(app.GetLastResult().validationErrors.empty());
 }
 
@@ -806,7 +823,7 @@ std::string ListeningGame(const std::string& boxes = "1", const std::string& loo
                 level = "cornell_box",
                 models = { box = { shape = "box", count = )" +
            boxes + R"( } },
-                parameters = { ["pathtracer.maxBounces"] = 3 },
+                parameters = { ["raytracing.maxBounces"] = 3 },
             },
             start = function()
                 air.scene.setCamera(vector.create(0, 2, 8), vector.zero)
@@ -1091,7 +1108,7 @@ TEST(Editor_TakesChangedScriptsOver)
     EXPECT(sky > 10.0f && editor.app->MutableCamera().ev100 == sky);
     editor.source->Set("main.luau", ListeningGame());
     EXPECT(editor.Await([&] { return editor.Player().IsRunning(); }) && !failed());
-    EXPECT(movers() == 1 && editor.app->GetParameter("pathtracer", "maxBounces") == "3");
+    EXPECT(movers() == 1 && editor.app->GetParameter("raytracing", "maxBounces") == "3");
     // Another scene, and the view that somebody has flown to stays.
     editor.Press("Game's camera");
     editor.app->MutableCamera().position.x = 3.0f;
@@ -1105,10 +1122,10 @@ TEST(Editor_TakesChangedScriptsOver)
     EXPECT(editor.Await([&] { return movers() == 2; }) && editor.Player().IsRunning() && !failed());
     // Another scene in the viewport: the game ends, and leaves the renderer's parameters as they were.
     EXPECT(editor.app->LoadScene("furnace") && !editor.Player().IsRunning());
-    EXPECT(movers() == 0 && editor.app->GetParameter("pathtracer", "maxBounces") != "3");
+    EXPECT(movers() == 0 && editor.app->GetParameter("raytracing", "maxBounces") != "3");
     editor.Frames(2);
     editor.Press("Play");
-    EXPECT(movers() == 2 && editor.Player().IsRunning() && editor.app->GetParameter("pathtracer", "maxBounces") == "3");
+    EXPECT(movers() == 2 && editor.Player().IsRunning() && editor.app->GetParameter("raytracing", "maxBounces") == "3");
 }
 
 // A scene that this device cannot draw is refused as one that cannot be read: the devices and the renderer are the
@@ -1127,7 +1144,7 @@ TEST(Editor_RefusesAGameItCannotDraw)
     EXPECT(errors.size() == 1 && errors[0].message.find("clustered geometry") != std::string::npos);
     editor.Frames(2);
     EXPECT(!editor.Player().IsRunning() && !editor.Game().HoldsMouse());
-    EXPECT(editor.app->GetParameter("pathtracer", "maxBounces") != "3");
+    EXPECT(editor.app->GetParameter("raytracing", "maxBounces") != "3");
     editor.source->Set("main.luau", ListeningGame("2"));
     EXPECT(editor.Await([&] { return editor.Player().IsRunning(); }) && errors.empty());
 }

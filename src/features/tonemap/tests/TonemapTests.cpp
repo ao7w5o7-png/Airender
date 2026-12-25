@@ -4,7 +4,7 @@ using namespace airtest;
 
 TEST(Tonemap_RunsInPlaceAfterPathTracer)
 {
-    Headless h({"pathtracer", "tonemap"});
+    Headless h({"raytracing", "tonemap"});
     const auto result = h.Frame();
     EXPECT(result.validationErrors.empty());
     EXPECT(ContainsLine(result.commands, "BeginEvent 'Tonemap'"));

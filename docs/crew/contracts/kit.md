@@ -237,6 +237,11 @@ The guide layouts and the two-channel motion input to ray reconstruction are unc
 `scenes::MakeBuiltinScene("pool")` finds none. `still_sea` has water a camera can dive into; a scene of one's own gets
 clear water from `MakeWaterMaterial(name, MakeWaterMedium(WaterKind::Clear))`.
 
+## The feature `probe_gi` is called `probegi` (2026-12-24)
+
+Its name in a feature list, its settings (`probegi.view`, ...), its CMake target (`air_feature_probegi`) and its shader
+folder follow. The old name finds nothing. Pass and resource names (`ProbeGi.*`) are unchanged.
+
 ## What grows on a scene's ground
 
 `SceneDesc::groundCover` (`renderer/GroundCover.h`) says what grass a scene grows and which plants stand in it, wherever
@@ -297,3 +302,25 @@ Changed:
 - `RasterSettings::sunShadowMaps` (`pathtracer.rasterShadows`, on) holds for the hybrid frame too: its first surfaces take
   the sun's shadows from virtual shadow maps, whose edges are filtered, not traced, and into which characters and balls
   cast, blown leaves not. Off: rays, as before. `virtualShadowCutTolerance` is 24 texels, not 6.
+- The shaders' shared shading code is in `air/renderer/shader/`: `Integrator.hlsli`, `Bsdf.hlsli`, `Camera.hlsli`, `Cutout.hlsli`,
+  `PathTracerShared.h` (the frame's data), `Sampling.hlsli`, `SceneAccess.hlsli`, `SkinnedMotion.hlsli` and what they
+  include. It changes with the renderer: no contract, as the feature's own shaders were none.
+- `air/features/pathtracer/VirtualShadows.h` is `air/renderer/VirtualShadows.h`, its names in `air::pt` as before; the
+  passes are `air/renderer/VirtualShadowMaps.h`, with `VirtualShadowSettings` (`RasterSettings::VirtualShadows()` makes
+  them of the feature's). `RasterSettings` and the parameters are the same.
+- `CloudMarchSettings`, `FogSettings`, `VolumeMarchSettings` and their constants are in
+  `air/renderer/AtmosphereSettings.h`, which `PathTracer.h` includes, their names in `air::pt` as before; the passes are
+  `air/renderer/CloudMarcher.h`, `FroxelFog.h` and `VolumeMarcher.h`.
+- `RasterSettings` is in `air/renderer/RasterSettings.h`, which `PathTracer.h` includes, and
+  `air/features/pathtracer/RasterMeshlets.h` is `air/renderer/RasterMeshlets.h`, their names in `air::pt` as before; the
+  passes are `air/renderer/PrimaryRaster.h`. So is `GrassSettings`: `air/renderer/GrassSettings.h`, `Grass.h`.
+- The feature `pathtracer` is `raytracing`: `air/features/pathtracer/` is `air/features/raytracing/`, `PathTracer.h` there is
+  `Raytracer.h`, `pt::PathTracer` and `pt::PathTracerSettings` are `pt::Raytracer` and `pt::RaytracerSettings`, the library is
+  `air_feature_raytracing`, the shaders' folder `shaders/raytracing`, and `air/renderer/shader/PathTracerShared.h` is
+  `RaytracerShared.h`. `--features pathtracer`, `--set pathtracer.*` and `FrameRunner::FindFeature` and
+  the scripts' `setParameter` take the old name too (`renderer::CurrentFeatureName`, `CurrentSettingName`); reports say `raytracing`, and who reads them by name takes the new one.
+- Passes and resources are named after what they do: `PathTracer.Hybrid*` are `Hybrid.*`, `PathTracer.Indirect.*` `Indirect.*`,
+  `PathTracer.ReSTIR*` `ReSTIR*`, `PathTracer.Water*` and `MirrorSea*` `Water.*`, `PathTracer.Fog*` `Fog.*` (`PathTracer.Fog`
+  itself `Fog.Light`), `PathTracer.GlassLayer` `Glass.Layer`, `PathTracer.CoastComposite` `Coast.Composite`,
+  `PathTracer.DirectLight` `Hybrid.SurfaceLight`, and the frame's own (`PathTracer.Resolve`, the guides, the signals)
+  `Frame.*`. `PathTracer.Trace*`, `WaterBranch*`, `Aux*` stay.

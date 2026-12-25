@@ -894,7 +894,7 @@ TEST(Animation_FiguresSkinAndRefitOnNull)
         renderer::RegisterBuiltinFeatures(registry);
         renderer::FrameRunner runner(*device, tasks,
                                      {.width = 64, .height = 32, .shaderRoot = "no-shaders", .captureCommands = true});
-        EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
+        EXPECT(runner.AddFeature("raytracing", registry.Create("raytracing")));
         const u64 version = scene.Get().version;
         const u64 geometry = scene.Get().geometryVersion;
         u32 poses = scene.Get().posedInstances[0].pose + scene.Get().posedInstances[1].pose;

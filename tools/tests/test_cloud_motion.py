@@ -178,7 +178,7 @@ def report(frames=160, first=256, wind=0, cloud_time=0):
     return {"passed": True, "errors": [], "frames": [{"validationErrors": []} for _ in range(frames)],
             "captureSampling": {"firstFrameIndex": first, "measuredFrames": frames, "warmupFrames": 0,
                                 "resetAfterStreaming": True, "simulationStep": 0},
-            "features": [{"name": "pathtracer", "parameters": params,
+            "features": [{"name": "raytracing", "parameters": params,
                           "status": {"nextSamplingFrameIndex": first + frames}}],
             "finalCamera": "0,2000,0,0,2000,-1,60"}
 

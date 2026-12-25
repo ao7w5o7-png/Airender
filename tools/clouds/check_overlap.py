@@ -21,12 +21,12 @@ def render(steps, segments=False, stratocumulus=False):
         # Look along the inversion through the gaps between two nearby banks.
         camera = "0,1840,0,-64.12218,1833.02435,-76.41784,20"
     args = ["build/apps/aircli/Release/aircli.exe", "render", "--backend", "d3d12",
-            "--shaders", "build/shaders", "--features", "pathtracer,tonemap",
+            "--shaders", "build/shaders", "--features", "raytracing,tonemap",
             "--scene", "cumulus_golden", "--camera", camera,
-            "--set", "pathtracer.accumulate=0", "--set", "pathtracer.cloudMarch=2",
-            "--set", "pathtracer.cloudTime=75", "--set", "pathtracer.cloudWindStep=0",
-            "--set", f"pathtracer.cloudNeuralSegments={int(segments)}",
-            "--set", f"pathtracer.cloudSteps={steps}", "--set", "pathtracer.spp=1",
+            "--set", "raytracing.accumulate=0", "--set", "raytracing.cloudMarch=2",
+            "--set", "raytracing.cloudTime=75", "--set", "raytracing.cloudWindStep=0",
+            "--set", f"raytracing.cloudNeuralSegments={int(segments)}",
+            "--set", f"raytracing.cloudSteps={steps}", "--set", "raytracing.spp=1",
             "--width", "800", "--height", "374", "--frames", "16",
             "--no-validation", "--output", str(image)]
     if stratocumulus:

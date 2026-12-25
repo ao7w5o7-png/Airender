@@ -1,12 +1,12 @@
 # Ray-traced GI and reflections
 
-- Ray-traced GI and reflections (`--set pathtracer.hybridIndirect=1`, real time; `2` also when accumulating;
+- Ray-traced GI and reflections (`--set raytracing.hybridIndirect=1`, real time; `2` also when accumulating;
   docs/architecture.md §8.35): the kernel computes the first surface's direct light alone, compute passes add a GI ray
   per pixel while the camera stands still and one of each two while it moves (`indirectRate=0`, the default: over
   `indirectMotionPixels` a frame, with a hysteresis; `1|2|4` fix the rate; at 2 and 4 the others take their own ray of
   the previous frame or the traced pixels around them that fit their surfaces) and reflections (the screen first, rays
   where it has no answer), their hits shaded by `HitShading.hlsli` with a world radiance cache for the light beyond.
-  Check each lobe accumulated (`hybridIndirect=2 --set pathtracer.accumulate=1`,
+  Check each lobe accumulated (`hybridIndirect=2 --set raytracing.accumulate=1`,
   `debugView=26` / `27` against the paths' `16` / `17`; `many_lights` for the hits' light sampling next to small bright
   emitters, where samples of unbounded value were clipped), the white furnace (must reach 0.18 once the cache has
   settled: its bounces take frames, some 256 in the closed cornell_box), the mean of 32 real-time frames, and flicker
@@ -20,11 +20,11 @@
   at every pixel's surface, at rest and moving; at the full resolution it runs only where every pixel traces: at rest
   under the automatic rate, every frame at `indirectRate=1`; `indirectReuseVisibility` 0 / 1 / 2: visibility marched
   on the screen / a ray for the spatial partner / every test a ray): keep it unbiased by accumulating it
-  (`indirectReuse=2 --set pathtracer.hybridIndirect=2 --set pathtracer.accumulate=1`, 2000 frames) against
+  (`indirectReuse=2 --set raytracing.hybridIndirect=2 --set raytracing.accumulate=1`, 2000 frames) against
   `indirectReuse=0`, 16 x 16 block by block (a weight that misses a domain, or a pixel without a sample of its own,
   loses light in some regions only: half the resolution's resolve loses the near field, canopies 5 - 10%), a moving
   camera's last frame at `indirectRate=1` against the reference at its `finalCamera`, and judge its noise through
-  `pathtracer,nrd,taa,exposure,tonemap` and `pathtracer,taa,exposure,tonemap` (flicker, trails after a stop; at half
+  `raytracing,nrd,taa,exposure,tonemap` and `raytracing,taa,exposure,tonemap` (flicker, trails after a stop; at half
   the resolution NRD accumulates twice as long, `slots::kSignalSampleRate`; a long `indirectReuseHistory` makes the
   frames it averages share samples, which stay as blotches; and `indirectReuseOutliers` empties a
   block's outlier reservoirs, which NRD widened into squares after a disocclusion). The GI's and the

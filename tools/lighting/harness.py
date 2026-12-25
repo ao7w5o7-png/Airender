@@ -14,7 +14,7 @@ import time
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 METRICS = ("mean", "p10", "p50", "p95", "p99", "clipped")
-FEATURES = ["pathtracer", "exposure", "tonemap"]
+FEATURES = ["raytracing", "exposure", "tonemap"]
 
 
 def require(condition, message):
@@ -186,12 +186,12 @@ def arguments(spec, view, light, control):
     if "aerosols" in light:
         args += ["--aerosols", str(light["aerosols"])]
     args += ["--fog", "off" if fog == "off" else csv(fog)]
-    params = {"pathtracer.accumulate": 1, "pathtracer.spp": spec["spp"],
-              "pathtracer.targetSamples": spec["spp"] * spec["frames"],
-              "pathtracer.fog": 0 if fog == "off" else 2, "exposure.autoExposure": 0,
+    params = {"raytracing.accumulate": 1, "raytracing.spp": spec["spp"],
+              "raytracing.targetSamples": spec["spp"] * spec["frames"],
+              "raytracing.fog": 0 if fog == "off" else 2, "exposure.autoExposure": 0,
               "exposure.compensation": 0, "exposure.local": int("contrast" in light), "tonemap.srgb": 1}
     if "multiple" in light:
-        params["pathtracer.fogMultiple"] = light["multiple"]
+        params["raytracing.fogMultiple"] = light["multiple"]
     if "contrast" in light:
         params["exposure.highlightContrast"], params["exposure.shadowContrast"] = light["contrast"]
     for key, value in params.items():
@@ -232,7 +232,7 @@ def verify(report, job, spec, camera):
     if exposure["applied"]:
         ev = exposure.get("ev100", exposure["cameraEv100"])
         require(abs(ev - float(args[args.index("--ev") + 1])) < 0.001, "Exposure drift")
-    status = features["pathtracer"]["status"]
+    status = features["raytracing"]["status"]
     require(status["accumulatedSamples"] == spec["spp"] * spec["frames"], "Incomplete accumulation")
     fog = status.get("fog", {}).get("mode", "off")
     expected = "off" if args[args.index("--fog") + 1] == "off" else "froxels"

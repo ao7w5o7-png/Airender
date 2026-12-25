@@ -228,7 +228,7 @@ u32 CellsWithinReach(const renderer::WorldDesc& world, const renderer::WorldPosi
 // refit `tlasRefits` times in a row at most).
 struct WorldHarness
 {
-    explicit WorldHarness(renderer::SceneDesc desc, std::vector<std::string> features = {"pathtracer"},
+    explicit WorldHarness(renderer::SceneDesc desc, std::vector<std::string> features = {"raytracing"},
                           bool partitionedTlas = false, u32 tlasRefits = 0)
         : device(rhi::CreateDevice({.backend = rhi::Backend::Null}))
     {
@@ -301,7 +301,7 @@ renderer::WorldPosition Eye(const WorldHarness& h)
 
 double ProbeGiStatus(const renderer::FrameRunner& runner, const char* key)
 {
-    const renderer::RenderFeature* feature = runner.FindFeature("probe_gi");
+    const renderer::RenderFeature* feature = runner.FindFeature("probegi");
     const json::Value status = feature ? feature->GetStatus() : json::Value();
     const json::Value* value = status.Find(key);
     return value ? value->AsNumber(-1.0) : -1.0;
@@ -488,8 +488,8 @@ TEST(World_PlantsOfTheCellsSwayHeadless)
         world->source = std::make_shared<RowSource>(1.0, 4, give);
         desc.world = std::move(world);
         WorldHarness h(std::move(desc));
-        EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
-        EXPECT(h.runner->SetParameter("pathtracer.hybrid", "1"));
+        EXPECT(h.runner->SetParameter("raytracing.accumulate", "0"));
+        EXPECT(h.runner->SetParameter("raytracing.hybrid", "1"));
         h.Settle();
         h.Frame();
         EXPECT(h.scene->Get().streamedPlantsSway == (give > 0.0f));
@@ -502,7 +502,7 @@ TEST(World_PlantsOfTheCellsSwayHeadless)
 // the TLAS anew, and the frames between that only moved the camera refit it.
 TEST(World_InstancesThatComeOrGoBuildTheTlasAnewHeadless)
 {
-    WorldHarness h(BoxWorld(1.0, 1.5f, 3.0f, 4), {"pathtracer"}, false, 8);
+    WorldHarness h(BoxWorld(1.0, 1.5f, 3.0f, 4), {"raytracing"}, false, 8);
     EXPECT(h.Settle());
     u32 updates = 0;
     u32 refits = 0;
@@ -598,7 +598,7 @@ TEST(World_RenderOriginFollowsTheCameraHeadless)
            std::abs(double(h.camera.position.z) - (-20000.7 + kept.z)) < 0.01);
 
     // A scene without a world keeps its origin.
-    Headless plain({"pathtracer"});
+    Headless plain({"raytracing"});
     renderer::Camera far = plain.camera;
     far.position.x += 5000.0f;
     EXPECT(!plain.scene->FollowCamera(far) && far.position.x == plain.camera.position.x + 5000.0f);
@@ -613,7 +613,7 @@ TEST(World_CellsTakePartitionsHeadless)
     desc.origin = {50000.3, 0.0, -20000.7};
     const u32 cells = desc.world->CellCapacity();
     EXPECT(cells > 0 && cells <= desc.world->InstanceCapacity());
-    WorldHarness h(std::move(desc), {"pathtracer"}, true);
+    WorldHarness h(std::move(desc), {"raytracing"}, true);
     EXPECT(h.scene->GetClusterStats().tlasPartitions >= cells);
     const auto has = [&](const char* pass) { return h.result.graphText.find(pass) != std::string::npos; };
     bool updated = false; // the first frame whose cells came in (they are made in the background)
@@ -654,9 +654,9 @@ TEST(World_RenderOriginKeepsTheHistoriesHeadless)
     {
         renderer::SceneDesc desc = BoxWorld(32.0, 48.0f, 96.0f, 4);
         desc.camera.position = {-500.0f, 1.0f, 0.0f}; // the origin at the world's zero, the grid point nearest
-        WorldHarness h(std::move(desc), {"pathtracer", "probe_gi"});
-        EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
-        EXPECT(h.runner->SetParameter("probe_gi.voxelSize", voxelSize));
+        WorldHarness h(std::move(desc), {"raytracing", "probegi"});
+        EXPECT(h.runner->SetParameter("raytracing.accumulate", "0"));
+        EXPECT(h.runner->SetParameter("probegi.voxelSize", voxelSize));
         h.Settle();
         // Just short of the reach, where every cascade is centred on the camera to a fifth of its voxels (a step's
         // own motion moves none of them).
@@ -689,9 +689,9 @@ TEST(World_VirtualShadowsFollowTheOriginAndTheCellsHeadless)
     desc.sky.physical = true; // a sun
     desc.sky.sunElevation = 50.0f;
     WorldHarness h(std::move(desc));
-    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
-    EXPECT(h.runner->SetParameter("pathtracer.raster", "1"));
-    EXPECT(h.runner->SetParameter("pathtracer.virtualShadows", "1"));
+    EXPECT(h.runner->SetParameter("raytracing.accumulate", "0"));
+    EXPECT(h.runner->SetParameter("raytracing.raster", "1"));
+    EXPECT(h.runner->SetParameter("raytracing.virtualShadows", "1"));
     auto has = [&](std::string_view pass)
     {
         const size_t at = h.result.graphText.find("] " + std::string(pass) + " (");
@@ -798,7 +798,7 @@ TEST(World_HlodsTakeTheirCellsPlaceHeadless)
 {
     for (const bool partitioned : {false, true})
     {
-        WorldHarness h(SphereWorld(0.05f, {}, 0.0f), {"pathtracer"}, partitioned);
+        WorldHarness h(SphereWorld(0.05f, {}, 0.0f), {"raytracing"}, partitioned);
         // Among the spheres of the level-1 cell (0, 0): the 15 other cells show their HLODs.
         h.camera.position = {32.0f, 0.5f, 31.0f};
         h.Settle();

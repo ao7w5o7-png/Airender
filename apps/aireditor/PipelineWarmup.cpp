@@ -2,8 +2,8 @@
 
 #include "air/core/Json.h"
 #include "air/core/Log.h"
-#if AIR_WARMUP_PATHTRACER
-#include "air/features/pathtracer/PathTracer.h"
+#if AIR_WARMUP_RAYTRACING
+#include "air/features/raytracing/Raytracer.h"
 #endif
 #include "air/renderer/RenderFeature.h"
 #include "air/renderer/ShaderLoader.h"
@@ -107,6 +107,13 @@ rhi::PipelineHandle Create(rhi::Device& device, const fs::path& root, rhi::RayTr
     return Resolve(device, root, desc.library) ? device.CreateRayTracingPipeline(desc) : rhi::PipelineHandle{};
 }
 
+// A shader's key by the name its feature has today: recipes recorded before a feature was renamed hold the former one.
+std::string CurrentShaderKey(std::string_view key)
+{
+    const size_t slash = std::min(key.find('/'), key.size());
+    return std::string(renderer::CurrentFeatureName(key.substr(0, slash))).append(key.substr(slash));
+}
+
 template <typename Desc> bool PrepareOne(rhi::Device& device, const fs::path& root, Desc desc)
 {
     const auto begin = std::chrono::steady_clock::now();
@@ -128,9 +135,10 @@ template <typename Desc> bool PrepareOne(rhi::Device& device, const fs::path& ro
 
 } // namespace
 
-bool PrewarmPipelines(rhi::Device& device, const fs::path& root, std::string_view batch, u32 part, u32 parts,
+bool PrewarmPipelines(rhi::Device& device, const fs::path& root, std::string_view givenBatch, u32 part, u32 parts,
                       const fs::path& recipes, bool requireRecipes)
 {
+    const std::string batch = CurrentShaderKey(givenBatch);
     if (!part || part > parts)
     {
         return false;
@@ -166,6 +174,25 @@ bool PrewarmPipelines(rhi::Device& device, const fs::path& root, std::string_vie
         }
         else
         {
+            const auto rename = [](std::initializer_list<rhi::ShaderBlob*> stages)
+            {
+                for (rhi::ShaderBlob* stage : stages)
+                {
+                    stage->assetKey = CurrentShaderKey(stage->assetKey);
+                }
+            };
+            for (auto& desc : recorded->compute)
+            {
+                rename({&desc.shader});
+            }
+            for (auto& desc : recorded->graphics)
+            {
+                rename({&desc.vertex, &desc.amplification, &desc.mesh, &desc.pixel});
+            }
+            for (auto& desc : recorded->rayTracing)
+            {
+                rename({&desc.library});
+            }
             // Filter out retired shaders before allocating GPU resources. A recipe for the same
             // key on another backend must not be interpreted as a D3D12 pipeline.
             const auto use = [&](std::string_view type, std::initializer_list<const rhi::ShaderBlob*> stages,
@@ -221,13 +248,13 @@ bool PrewarmPipelines(rhi::Device& device, const fs::path& root, std::string_vie
             {
                 const fs::path key(desc.library.assetKey);
                 const auto stem = key.stem().string();
-                if (batch == "game" && key.parent_path() == "pathtracer" && ReferenceLibrary(stem))
+                if (batch == "game" && key.parent_path() == "raytracing" && ReferenceLibrary(stem))
                 {
                     continue;
                 }
                 bool coversDefault = true;
-#if AIR_WARMUP_PATHTRACER
-                if (key.parent_path() == "pathtracer" && (GameLibrary(stem) || ReferenceLibrary(stem)))
+#if AIR_WARMUP_RAYTRACING
+                if (key.parent_path() == "raytracing" && (GameLibrary(stem) || ReferenceLibrary(stem)))
                 {
                     auto fallback = pt::TracePipelineDesc();
                     fallback.library.assetKey = desc.library.assetKey;
@@ -246,7 +273,11 @@ bool PrewarmPipelines(rhi::Device& device, const fs::path& root, std::string_vie
 
     // Add the unobserved compute kernels and known library layouts. A new graphics pass or a
     // library with its own exports is described by its actual first successful creation.
-    const bool haveGraphics = present("pathtracer/RasterInstance.vs.dxil");
+#if AIR_WARMUP_RAYTRACING
+    const bool haveGraphics = present("renderer/RasterInstance.vs.dxil");
+#else
+    const bool haveGraphics = false; // the rasterizer's shaders are there, but nothing draws with them
+#endif
     for (const auto& name : names)
     {
         if (collected || !name.ends_with(".dxil") || captured.contains(name))
@@ -277,8 +308,8 @@ bool PrewarmPipelines(rhi::Device& device, const fs::path& root, std::string_vie
         }
         if (library)
         {
-#if AIR_WARMUP_PATHTRACER
-            if (key.parent_path() == "pathtracer" && (GameLibrary(stem) || ReferenceLibrary(stem)))
+#if AIR_WARMUP_RAYTRACING
+            if (key.parent_path() == "raytracing" && (GameLibrary(stem) || ReferenceLibrary(stem)))
             {
                 auto desc = pt::TracePipelineDesc();
                 desc.library.assetKey = name;
@@ -327,8 +358,8 @@ bool PrewarmPipelines(rhi::Device& device, const fs::path& root, std::string_vie
     }
     if (part == 1 && haveGraphics && (combined || batch == "graphics"))
     {
-#if AIR_WARMUP_PATHTRACER
-        graphics = pt::PrewarmGraphicsPipelines(device, root / "pathtracer");
+#if AIR_WARMUP_RAYTRACING
+        graphics = pt::PrewarmGraphicsPipelines(device, root / "raytracing");
 #endif
         if (!graphics)
         {

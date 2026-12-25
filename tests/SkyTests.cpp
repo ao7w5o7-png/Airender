@@ -312,7 +312,7 @@ TEST(Sky_AerialTablesStayFiniteForLowSuns)
 }
 
 // The air's light splits into the sun's light scattered once and the light scattered more than once (the sky's, which
-// the renderers weigh by the sky's visibility, pathtracer.airShadows): the parts add up to the whole, neither is
+// the renderers weigh by the sky's visibility, raytracing.airShadows): the parts add up to the whole, neither is
 // negative, and the second is a part of the whole. Below the tables' first slice (104 m) the light and the extinction
 // grow in proportion to the distance: read between slices whose spacing follows the distance's square root they came
 // out 3.2 times too large at 10 m.

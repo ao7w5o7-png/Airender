@@ -98,7 +98,7 @@ TEST(ProfileReport_SplitsCommandsByPass)
 // cross-queue waits, barriers, and transient heap offsets.
 TEST(RenderGraph_DumpJsonDescribesTheSchedule)
 {
-    Headless h({"pathtracer", "example"});
+    Headless h({"raytracing", "example"});
     h.runner->RequestCapture();
     const renderer::FrameResult result = h.Frame();
     EXPECT(result.validationErrors.empty());
@@ -132,7 +132,7 @@ TEST(RenderGraph_DumpJsonDescribesTheSchedule)
 
 TEST(ProfileReport_BuildsThePageFromACapturedFrame)
 {
-    Headless h({"pathtracer", "example"});
+    Headless h({"raytracing", "example"});
     h.Frame();
     EXPECT(h.Frame().capture == nullptr); // only when requested
     h.runner->RequestCapture();
@@ -170,7 +170,7 @@ TEST(ProfileReport_BuildsThePageFromACapturedFrame)
     {
         for (const json::Value& r : heap.Find("resources")->AsArray())
         {
-            if (r.Find("name")->AsString() == "PathTracer.Accumulation")
+            if (r.Find("name")->AsString() == "Frame.Accumulation")
             {
                 accumulation =
                     r.Find("offset")->AsNumber() + r.Find("size")->AsNumber() <= heap.Find("size")->AsNumber();

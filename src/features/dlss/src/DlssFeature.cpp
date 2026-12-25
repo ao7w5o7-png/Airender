@@ -235,7 +235,7 @@ public:
         {
             if (!mWarnedMissingGuides)
             {
-                AIR_LOG(Warning, "DLSS", "no guide textures this frame (enable pathtracer.guides); passing through");
+                AIR_LOG(Warning, "DLSS", "no guide textures this frame (enable raytracing.guides); passing through");
                 mWarnedMissingGuides = true;
             }
             return;

@@ -71,7 +71,7 @@ namespace slots
 // RGBA16F, rgb. Alpha is normally 1. A resolved sea tags its surface with -1 minus foam coverage,
 // its refracted bed with 0.5 and the separate mirror layer with -3. Water shown as a mirror image and
 // the raster grass under its own light have -2.75: their light is in the colour alone, and a denoiser leaves it as it
-// is (pathtracer.waterMirror, pathtracer.grassRasterLight).
+// is (raytracing.waterMirror, raytracing.grassRasterLight).
 inline constexpr std::string_view kDiffuseAlbedo = "guide.diffuseAlbedo";
 inline constexpr std::string_view kSpecularAlbedo = "guide.specularAlbedo";   // RGBA16F, rgb
 inline constexpr std::string_view kNormalRoughness = "guide.normalRoughness"; // RGBA16F, world normal, a = roughness
@@ -115,7 +115,7 @@ inline constexpr std::string_view kEmission = "guide.emission";
 // them when it is absent, holds the aerial perspective's tables' light (SkyLookup.hlsli). A consumer that takes the
 // air out of sceneColor takes this.
 inline constexpr std::string_view kAirLight = "guide.airLight";
-// Consumed by a feature that adds the first surface's indirect light itself (probe_gi, docs/architecture.md
+// Consumed by a feature that adds the first surface's indirect light itself (probegi, docs/architecture.md
 // §8.21): the light of the sky and the light other surfaces reflect, but not what they emit. The producer
 // of sceneColor then leaves it out and sets this value to 1: sceneColor holds the emission and the direct
 // light of the emitters and the sun (next event estimation, and what the BSDF's sample reaches of them).
@@ -141,7 +141,7 @@ inline constexpr std::string_view kMirrorSea = "water.mirrorSea";
 inline constexpr std::string_view kRayReconstruction = "denoiser.rayReconstruction";
 inline constexpr std::string_view kIndirectIrradiance = "gi.irradiance";
 inline constexpr std::string_view kIndirectIrradianceScale = "gi.irradianceScale";
-// An auxiliary view (docs/architecture.md §8.21, probe_gi's depth source): consumed by a feature that wants to see
+// An auxiliary view (docs/architecture.md §8.21, probegi's depth source): consumed by a feature that wants to see
 // more of the scene than the camera does. The producer of the guides renders one view a frame like the frame, at a
 // low resolution, square and unjittered: in turn the faces of a cube around the camera (renderer::AuxViewCamera) and,
 // under a sun, a view from far towards the sun back at the camera (what the sun lights, nearly orthographic). It sets
@@ -179,7 +179,7 @@ inline constexpr std::string_view kHistoryReset = "history.reset";
 inline constexpr std::string_view kRealTime = "frame.realTime";
 // 1 when the output is already display-referred (debug views): no tone curve.
 inline constexpr std::string_view kOutputIsDisplay = "output.isDisplay";
-// 1 when sceneColor holds a feature's view of its own light instead of the frame (probe_gi's irradiance, its GI
+// 1 when sceneColor holds a feature's view of its own light instead of the frame (probegi's irradiance, its GI
 // alone: still radiance, unlike kOutputIsDisplay, and denoised as the frame would be): later features that add
 // light to the frame (ssr) add none, their own views aside.
 inline constexpr std::string_view kFrameIsView = "frame.isView";
@@ -392,9 +392,15 @@ protected:
     ParameterSet mParameters;
 };
 
+// The name a feature has today for one it once had, else `name` itself: command lines and saved settings keep working
+// when a feature is renamed (`pathtracer` became `raytracing`). FeatureRegistry and FrameRunner take either.
+std::string_view CurrentFeatureName(std::string_view name);
+// The same for a setting, <feature>.<parameter>: for who compares settings by name.
+std::string CurrentSettingName(std::string_view qualifiedName);
+
 struct FeatureInfo
 {
-    std::string name;        // identifier used on the command line, e.g. "pathtracer"
+    std::string name;        // identifier used on the command line, e.g. "raytracing"
     std::string description; // one line
     std::function<std::unique_ptr<RenderFeature>()> create;
 };

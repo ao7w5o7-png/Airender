@@ -249,7 +249,7 @@ def picture(name: str, seconds: float) -> bool:
         done = subprocess.run([*program("aircli"), "render", "--scripts", *SCRIPTS, *shaders(), "--backend", "d3d12",
                                "--play", file, "--play-from", str(max(0.0, seconds - frames / 60)),
                                "--frames", str(frames), "--width", "1280", "--height", "720",
-                               "--set", "pathtracer.spp=64", "--output", str(folder / "frame.ppm")],
+                               "--set", "raytracing.spp=64", "--output", str(folder / "frame.ppm")],
                               cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                               errors="replace")
         if done.returncode or not (folder / "frame.ppm").is_file():

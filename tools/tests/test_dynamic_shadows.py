@@ -36,7 +36,7 @@ class DynamicShadows(unittest.TestCase):
         self.assertEqual(stats["released"]["bias"], -0.25)
 
     def test_profile_counts_both_filters_once_per_gpu_frame(self):
-        scopes = [dict(name="PathTracer.Hybrid" + name, ms=ms) for name, ms in
+        scopes = [dict(name="Hybrid." + name, ms=ms) for name, ms in
                   (("SunRays", 1), ("ShadowTemporal", 2), ("ShadowFilter", 3), ("ShadowFilter", 4))]
         gpu = dict(available=True, frame=bench.STOP, scopes=scopes)
         data = {"frames": [{"gpu": gpu}, {"gpu": dict(gpu, frame=bench.STOP + 1)}], "gpuProfile": gpu}

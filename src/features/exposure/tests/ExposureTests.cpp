@@ -17,7 +17,7 @@ bool HasPass(const air::renderer::FrameResult& result, std::string_view pass)
 
 TEST(Exposure_RunsBeforeTonemap)
 {
-    Headless h({"pathtracer", "exposure", "tonemap"});
+    Headless h({"raytracing", "exposure", "tonemap"});
     // More frames than the readback ring holds: its slots are read back while new ones are written.
     for (int i = 0; i < 8; ++i)
     {
@@ -38,7 +38,7 @@ TEST(Exposure_RunsBeforeTonemap)
 
 TEST(Exposure_LeavesOutWhatIsSwitchedOff)
 {
-    Headless h({"pathtracer", "exposure", "tonemap"});
+    Headless h({"raytracing", "exposure", "tonemap"});
     EXPECT(h.runner->SetParameter("exposure.local", "0"));
     auto result = h.Frame();
     EXPECT(result.validationErrors.empty());
@@ -62,7 +62,7 @@ TEST(Exposure_LeavesOutWhatIsSwitchedOff)
 // (0), the frame keeps its passes, and the parameter keeps its range.
 TEST(Exposure_HighlightProtectionKeepsThePasses)
 {
-    Headless h({"pathtracer", "exposure", "tonemap"});
+    Headless h({"raytracing", "exposure", "tonemap"});
     air::json::Value parameters = h.runner->FindFeature("exposure")->Parameters().ToJson();
     EXPECT(parameters["highlightStops"]["value"].AsNumber() == 1.0);
     for (const char* stops : {"8", "0"})
@@ -79,20 +79,20 @@ TEST(Exposure_HighlightProtectionKeepsThePasses)
 
 TEST(Exposure_StandsAsideForDisplayViewsAndTheFurnace)
 {
-    Headless h({"pathtracer", "exposure", "tonemap"});
-    EXPECT(h.runner->SetParameter("pathtracer.debugView", "1")); // normals: display-referred
+    Headless h({"raytracing", "exposure", "tonemap"});
+    EXPECT(h.runner->SetParameter("raytracing.debugView", "1")); // normals: display-referred
     auto result = h.Frame();
     EXPECT(result.validationErrors.empty());
     EXPECT(!ContainsLine(result.commands, "BeginEvent 'Exposure."));
 
-    EXPECT(h.runner->SetParameter("pathtracer.debugView", "0"));
-    EXPECT(h.runner->SetParameter("pathtracer.furnace", "1")); // its 0.18 must show as rendered
+    EXPECT(h.runner->SetParameter("raytracing.debugView", "0"));
+    EXPECT(h.runner->SetParameter("raytracing.furnace", "1")); // its 0.18 must show as rendered
     result = h.Frame();
     EXPECT(result.validationErrors.empty());
     EXPECT(!ContainsLine(result.commands, "BeginEvent 'Exposure."));
     EXPECT(!h.runner->FindFeature("exposure")->GetStatus()["applied"].AsBool());
 
-    EXPECT(h.runner->SetParameter("pathtracer.furnace", "0"));
+    EXPECT(h.runner->SetParameter("raytracing.furnace", "0"));
     result = h.Frame();
     EXPECT(result.validationErrors.empty());
     EXPECT(HasPass(result, "Exposure.Apply"));
@@ -101,7 +101,7 @@ TEST(Exposure_StandsAsideForDisplayViewsAndTheFurnace)
 TEST(Exposure_ViewsAtAnyOutputSize)
 {
     // A height that is no multiple of the grid's rows, and a grid cell the image's edge cuts.
-    Headless h({"pathtracer", "exposure", "tonemap"}, 100, 37);
+    Headless h({"raytracing", "exposure", "tonemap"}, 100, 37);
     for (const char* view : {"1", "2", "0"})
     {
         EXPECT(h.runner->SetParameter("exposure.view", view));

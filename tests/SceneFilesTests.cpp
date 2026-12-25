@@ -1086,7 +1086,7 @@ TEST(SceneFiles_ThinGlassEditsPreserveTheAccelerationMask)
 
 TEST(SceneFiles_ThinGlassSlidingPaneMovesWithoutAHistoryReset)
 {
-    airtest::Headless h({"pathtracer"});
+    airtest::Headless h({"raytracing"});
     h.scene = std::make_unique<renderer::Scene>(*h.device, airtest::BuiltinScene("glass"));
     h.camera = h.scene->Desc().camera;
     EXPECT(h.Frame().validationErrors.empty());

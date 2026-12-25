@@ -96,10 +96,10 @@ return {
             scene.setSky({ sunAzimuth = math.huge })
         end, "(sky.sunAzimuth): expected a finite number")
         Test.fails(function()
-            scene.setParameter("pathtracer.exposure", -math.huge)
-        end, "pathtracer.exposure cannot be -inf")
+            scene.setParameter("raytracing.exposure", -math.huge)
+        end, "raytracing.exposure cannot be -inf")
         scene.write("score", "7 coins", 0.02, 0.02)
         scene.write("score", nil)
-        scene.setParameter("pathtracer.exposure", 1.5)
+        scene.setParameter("raytracing.exposure", 1.5)
     end,
 }

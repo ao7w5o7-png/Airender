@@ -269,7 +269,7 @@ void AddStageModules(script::Api& api)
             "Changes what is given of the daylight. The renderer makes the new sky in the background, in a "
             "tenth of a second or so: for the hours of a day, not for a lamp that flickers.")
         .Function<&SetParameter>("setParameter", "name, value",
-                                 "One of the renderer's parameters (\"pathtracer.exposure\"), as its command line and "
+                                 "One of the renderer's parameters (\"raytracing.exposure\"), as its command line and "
                                  "the editor name them.");
 
     api.Module("air.audio", "Sounds: WAV files of 16 bit below the assets' folder. A sound ends by the game's time, "

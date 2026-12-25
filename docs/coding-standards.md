@@ -76,11 +76,11 @@ core  ←  physics, audio, script  ←  gameplay  ←  stage     (stage: also on
 | `constexpr` constants | `k` + `PascalCase` | `kMinBlockSize` |
 | Enum values | `PascalCase`; texture formats keep DXGI spelling | `Access::UAVCompute`, `Format::RGBA16_FLOAT` |
 | Namespaces | lower case | `air::rdg` |
-| Feature names | `lower_snake_case` (also the directory and CLI name) | `pathtracer`, `soft_shadows` |
+| Feature names | `lower_snake_case` (also the directory and CLI name) | `raytracing`, `soft_shadows` |
 | Files | Named after the main type | `RenderGraph.h / RenderGraph.cpp` |
 
 Debug names (`debugName`, pass names) use the `Feature.Thing` form, e.g.
-`PathTracer.Accumulation`, so they are easy to find in command streams and in PIX / RenderDoc.
+`Frame.Accumulation`, so they are easy to find in command streams and in PIX / RenderDoc.
 
 ## 4. Ownership and lifetime
 

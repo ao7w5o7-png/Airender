@@ -583,9 +583,9 @@ TEST(Cluster_SceneMeshesAreClusteredWithTheirTexturesHeadless)
         renderer::Scene scene(*device, std::move(desc), {.geometryBytes = 16u << 20, .clasBytes = 16u << 20});
         renderer::FrameRunner runner(*device, tasks,
                                      {.width = 32, .height = 18, .captureCommands = true, .captureGraph = true});
-        EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
-        EXPECT(runner.SetParameter("pathtracer.accumulate", "0"));
-        EXPECT(runner.SetParameter("pathtracer.raster", "1"));
+        EXPECT(runner.AddFeature("raytracing", registry.Create("raytracing")));
+        EXPECT(runner.SetParameter("raytracing.accumulate", "0"));
+        EXPECT(runner.SetParameter("raytracing.raster", "1"));
         renderer::Camera camera = scene.Desc().camera;
         auto render = [&]
         {
@@ -615,7 +615,7 @@ TEST(Cluster_SceneMeshesAreClusteredWithTheirTexturesHeadless)
         EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'VirtualShadow.DrawCutout'"));
         EXPECT(DispatchMeshAfter(result.commands, "Raster.VisibilityClustersCutout") !=
                DispatchMeshAfter(result.commands, "Raster.VisibilityHalvesCutout"));
-        EXPECT(runner.SetParameter("pathtracer.virtualShadows", "0"));
+        EXPECT(runner.SetParameter("raytracing.virtualShadows", "0"));
         result = render();
         EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'ShadowCascades.Clusters'"));
         EXPECT(ContainsLine(result.commands, "SetPipeline pipeline 'ShadowCascades.ClustersCutout'"));
@@ -623,7 +623,7 @@ TEST(Cluster_SceneMeshesAreClusteredWithTheirTexturesHeadless)
         EXPECT(DispatchMeshAfter(result.commands, "ShadowCascades.ClustersCutout") !=
                DispatchMeshAfter(result.commands, "ShadowCascades.Clusters"));
         // Traced, the cutout's CLAS are non-opaque.
-        EXPECT(runner.SetParameter("pathtracer.raster", "0"));
+        EXPECT(runner.SetParameter("raytracing.raster", "0"));
         render();
     }
     device->WaitIdle();

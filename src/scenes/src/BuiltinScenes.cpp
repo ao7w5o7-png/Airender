@@ -61,7 +61,7 @@ SceneDesc MakeCornellBox()
 }
 
 // Two rows of spheres, roughness 0 .. 1: dielectric (front) and metal (back), in a uniform
-// 1000 nit environment. Set pathtracer.furnace=true to make every material white: an
+// 1000 nit environment. Set raytracing.furnace=true to make every material white: an
 // energy-conserving BSDF then renders every sphere exactly as bright as the background.
 SceneDesc MakeFurnaceScene()
 {

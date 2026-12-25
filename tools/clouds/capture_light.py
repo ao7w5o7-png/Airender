@@ -36,7 +36,7 @@ def sample_path(index):
 
 def prepare(segments=False, camera=False):
     target = (OUT / "rays" if camera else OUT / "segments" if segments else OUT) / "shaders"
-    for stage in ("pathtracer", "renderer"):
+    for stage in ("raytracing", "renderer"):
         (target / stage).mkdir(parents=True, exist_ok=True)
         for shader in (SHADERS / stage).glob("*.dxil"):
             shutil.copy2(shader, target / stage / shader.name)
@@ -45,7 +45,7 @@ def prepare(segments=False, camera=False):
     manifest = json.loads((SHADERS / "manifest.json").read_text())
     entry = next(e for e in manifest["shaders"] if e["format"] == "dxil"
                  and Path(e["source"]).name == "CloudReconstruct.hlsl")
-    output = target / "pathtracer" / Path(entry["output"]).name
+    output = target / entry["name"] / Path(entry["output"]).name
     source = "SampleCamera.hlsl" if camera else "SampleSegment.hlsl" if segments else "SampleLight.hlsl"
     subprocess.run([entry["compiler"], *entry["args"], str(HERE / source),
                     "-Fo", str(output)], check=True)
@@ -60,14 +60,14 @@ def export(index, shaders, segments=False, camera=None):
     if camera:
         width, height = 3072, 1536
     args = ["build/apps/aircli/Release/aircli.exe", "render", "--backend", "d3d12",
-            "--shaders", str(shaders), "--features", "pathtracer", "--scene", "cumulus",
-            "--set", "pathtracer.spp=1", "--set", "pathtracer.cloudMarch=2",
-            "--set", "pathtracer.accumulate=0", "--set", "pathtracer.cloudWindStep=0",
+            "--shaders", str(shaders), "--features", "raytracing", "--scene", "cumulus",
+            "--set", "raytracing.spp=1", "--set", "raytracing.cloudMarch=2",
+            "--set", "raytracing.accumulate=0", "--set", "raytracing.cloudWindStep=0",
             "--camera", camera or "0,2000,0,0,3000,-100,15", "--clouds", clouds, "--cirrus", "0",
             "--sun", sun, "--no-validation", "--frames", "1", "--width", str(width),
             "--height", str(height), "--output", str(image)]
     if segments or camera:
-        args += ["--set", f"pathtracer.cloudTime={17 + index * 9}"]
+        args += ["--set", f"raytracing.cloudTime={17 + index * 9}"]
     if index >= len(CUMULUS):
         args.append("--clouds-maritime")
     with (folder / f"capture-{index}.log").open("w") as log:

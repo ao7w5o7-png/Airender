@@ -50,7 +50,7 @@ TEST_CASES(Scene_BuiltinScenesValidateAndRender, scenes::BuiltinSceneNames())
         EXPECT(renderer::Validate(desc).empty());
         renderer::Scene scene(*device, std::move(desc));
         renderer::FrameRunner runner(*device, tasks, {.width = 32, .height = 18});
-        EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
+        EXPECT(runner.AddFeature("raytracing", registry.Create("raytracing")));
         const renderer::FrameResult result = runner.RenderFrame(scene.Get(), scene.Desc().camera);
         EXPECT(result.validationErrors.empty());
         // Every scene but the furnace has light: emitters, or the physical sky's sun.
@@ -295,10 +295,10 @@ TEST(Scene_AsyncRebuildsSwapInWhatFinishedAndEndLikeSynchronousOnes)
 // its scripts change it): it is not taken for that one.
 TEST(Scene_IsNotTakenForTheLastInItsPlace)
 {
-    Headless h({"pathtracer", "probe_gi", "tonemap"});
-    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
-    EXPECT(h.runner->SetParameter("pathtracer.raster", "1"));
-    EXPECT(h.runner->SetParameter("pathtracer.rasterMeshlets", "0")); // a mesh's indices are in its draw
+    Headless h({"raytracing", "probegi", "tonemap"});
+    EXPECT(h.runner->SetParameter("raytracing.accumulate", "0"));
+    EXPECT(h.runner->SetParameter("raytracing.raster", "1"));
+    EXPECT(h.runner->SetParameter("raytracing.rasterMeshlets", "0")); // a mesh's indices are in its draw
     std::optional<renderer::Scene> scene;
     for (const renderer::Mesh& mesh :
          {renderer::MakeBox("Box", {0.5f, 0.5f, 0.5f}), renderer::MakeSphere("Ball", 0.5f, 16)})
@@ -320,9 +320,9 @@ TEST(Scene_IsNotTakenForTheLastInItsPlace)
 
 TEST(Scene_IsNotTakenForTheLastByWhatWasSeen)
 {
-    Headless h({"pathtracer", "probe_gi", "tonemap"});
-    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
-    EXPECT(h.runner->SetParameter("probe_gi.source", "1"));
+    Headless h({"raytracing", "probegi", "tonemap"});
+    EXPECT(h.runner->SetParameter("raytracing.accumulate", "0"));
+    EXPECT(h.runner->SetParameter("probegi.source", "1"));
     std::optional<renderer::Scene> scene;
     for (int i = 0; i < 2; ++i)
     {

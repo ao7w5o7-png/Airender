@@ -2,7 +2,7 @@
 
 // What grows on a scene's ground beside its instances (docs/architecture.md §8.31): grass wherever a material lets it
 // grow (Material::grass: on a terrain where its grass layer lies), and plants of several kinds that stand in it. The
-// raster grass (pathtracer.grass) makes all of it around the camera each frame: no scene holds a blade, and rays see
+// raster grass (raytracing.grass) makes all of it around the camera each frame: no scene holds a blade, and rays see
 // the ground under it. The wind of the scene's dynamics moves it, what walks and rolls presses it down.
 
 #include "air/core/Types.h"

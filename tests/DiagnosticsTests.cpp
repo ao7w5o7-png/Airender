@@ -45,13 +45,13 @@ TEST(FrameRunner_ProfileReportsPassTimingsAndMemory)
         renderer::RegisterBuiltinFeatures(registry);
         renderer::Scene scene(*device, scenes::MakeCornellBox());
         renderer::FrameRunner runner(*device, tasks, {.width = 32, .height = 16, .profile = true});
-        EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
+        EXPECT(runner.AddFeature("raytracing", registry.Create("raytracing")));
 
         const renderer::FrameResult result = runner.RenderFrame(scene.Get(), scene.Desc().camera);
         EXPECT(result.validationErrors.empty());
         EXPECT(result.passCpu.size() == 2 && result.passCpu[0].name == "PathTracer.Trace");
         // The Null GPU "finishes" immediately: the scopes of this frame are already resolved.
-        EXPECT(result.gpu.scopes.size() == 2 && result.gpu.scopes[1].name == "PathTracer.Resolve");
+        EXPECT(result.gpu.scopes.size() == 2 && result.gpu.scopes[1].name == "Frame.Resolve");
         EXPECT(!result.memory.pools.empty() && result.memory.liveTextures > 0);
 
         const std::vector<rhi::ResourceInfo> resources = device->GetResourceList();

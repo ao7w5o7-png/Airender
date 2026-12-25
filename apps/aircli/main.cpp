@@ -92,9 +92,9 @@
 //                    [--top N]   the spots that flicker in the frames of `render --output IMAGE.ppm
 //                    --output-frames N` (IMAGE.<frame>.ppm and IMAGE.ppm, at least 32; JSON): per pixel what
 //                    changes from frame to frame, over frames 8 apart and slowly, of 255
-//   aircli triangle-sizes IMAGE.pfm   how many pixels the visible triangles of a pathtracer.debugView=20 image
+//   aircli triangle-sizes IMAGE.pfm   how many pixels the visible triangles of a raytracing.debugView=20 image
 //                    cover (JSON; 18: clusters), written without tone mapping at the render size: render
-//                    --features pathtracer --set pathtracer.debugView=20 --output IMAGE.pfm
+//                    --features raytracing --set raytracing.debugView=20 --output IMAGE.pfm
 //   aircli ocean-check [--backend d3d12] [--shaders DIR] [--frames N] [--shelter]   the sea's GPU fields and vertices
 //   against
 //                    its CPU twin (JSON; exit 1 when they disagree)
@@ -113,7 +113,7 @@
 #include "air/core/Memory.h"
 #include "air/core/Profiler.h"
 #include "air/core/TaskSystem.h"
-#include "air/features/pathtracer/ReferenceRenderer.h"
+#include "air/features/raytracing/ReferenceRenderer.h"
 #include "air/gameplay/Tool.h"
 #include "air/renderer/ClusterGeometry.h"
 #include "air/renderer/Diagnostics.h"
@@ -210,7 +210,7 @@ int Usage()
         "                [--anim-step SECONDS[,FRAMES]]             (advance after frame 0, then hold)\n"
         "                [--anim-rebuild all|refit]                 (force a skinned BLAS policy)\n"
         "                [--figures N]                              (1..50 in skinned or skinned_sample)\n"
-        "                [--features pathtracer,motion_vectors]     (guide in pixels, use .pfm)\n"
+        "                [--features raytracing,motion_vectors]     (guide in pixels, use .pfm)\n"
         "                [--cluster-meshes [--cluster-cache FILE]]   (the scene's meshes as clustered meshes)\n"
         "                [--wind SPEED[,HEADING[,GUSTINESS[,TURBULENCE]]]]   (m/s at 2 m; degrees from +x to +z)\n"
         "                [--leaves X,Y,Z,RADIUS,COUNT[,SEED]]...   (dry leaves dropped onto the scene) [--walker]\n"
@@ -243,9 +243,9 @@ int Usage()
         "                [--clouds-exact] [--clouds-maritime | --clouds-stratocumulus]\n"
         "                [--cloud-events N]\n"
         "                [--subsurface-model 1|2]   (random walk, Burley's profile)\n"
-        "                [--regularize SHARE]   (path regularization, as pathtracer.regularizeShare)\n"
+        "                [--regularize SHARE]   (path regularization, as raytracing.regularizeShare)\n"
         "                [--water-shadows 0|1]   (lights seen from under water: 1 in straight lines, 0 blocked)\n"
-        "                [--air-shadows 0|1]   (the air's light only where the air is lit, as pathtracer.airShadows)\n"
+        "                [--air-shadows 0|1]   (the air's light only where the air is lit, as raytracing.airShadows)\n"
         "                [--cirrus COVERAGE[,ALTITUDE[,DEPTH]]]\n"
         "                [--camera EX,EY,EZ,TX,TY,TZ[,FOV]] [--ev EV100]\n"
         "                [--volume ...] [--volume-grid NAME] [--volume-at ...] [--volume-events N]\n"
@@ -1302,32 +1302,32 @@ int CommandReference(Args& args)
         }
         else if (arg == "--cloud-events")
         {
-            settings.cloudEvents = u32(std::stoul(std::string(args.Next()))); // as pathtracer.cloudEvents
+            settings.cloudEvents = u32(std::stoul(std::string(args.Next()))); // as raytracing.cloudEvents
         }
         else if (arg == "--volume-events")
         {
-            settings.volumeEvents = u32(std::stoul(std::string(args.Next()))); // as pathtracer.volumeEvents
+            settings.volumeEvents = u32(std::stoul(std::string(args.Next()))); // as raytracing.volumeEvents
         }
         else if (arg == "--subsurface-model")
         {
-            settings.subsurfaceModel = u32(std::stoul(std::string(args.Next()))); // as pathtracer.subsurfaceModel
+            settings.subsurfaceModel = u32(std::stoul(std::string(args.Next()))); // as raytracing.subsurfaceModel
             args.error |= settings.subsurfaceModel < 1 || settings.subsurfaceModel > 2;
         }
         else if (arg == "--regularize")
         {
-            settings.regularization = std::stof(std::string(args.Next())); // as pathtracer.regularizeShare
+            settings.regularization = std::stof(std::string(args.Next())); // as raytracing.regularizeShare
         }
         else if (arg == "--light-tree-bounces")
         {
-            settings.lightTreeBounces = u32(std::stoul(std::string(args.Next()))); // as pathtracer.lightTreeBounces
+            settings.lightTreeBounces = u32(std::stoul(std::string(args.Next()))); // as raytracing.lightTreeBounces
         }
         else if (arg == "--water-shadows")
         {
-            settings.waterShadows = std::stoul(std::string(args.Next())) != 0; // as pathtracer.waterShadows
+            settings.waterShadows = std::stoul(std::string(args.Next())) != 0; // as raytracing.waterShadows
         }
         else if (arg == "--air-shadows")
         {
-            settings.airShadows = std::stoul(std::string(args.Next())) != 0; // as pathtracer.airShadows
+            settings.airShadows = std::stoul(std::string(args.Next())) != 0; // as raytracing.airShadows
         }
         else if (arg == "--volume-march")
         {
@@ -1343,15 +1343,15 @@ int CommandReference(Args& args)
         }
         else if (arg == "--volume-step")
         {
-            march.march.step = std::stof(std::string(args.Next())); // as pathtracer.volumeStep
+            march.march.step = std::stof(std::string(args.Next())); // as raytracing.volumeStep
         }
         else if (arg == "--volume-shadow-size")
         {
-            march.march.shadowSize = u32(std::stoul(std::string(args.Next()))); // as pathtracer.volumeShadowSize
+            march.march.shadowSize = u32(std::stoul(std::string(args.Next()))); // as raytracing.volumeShadowSize
         }
         else if (arg == "--volume-lights")
         {
-            march.march.lights = u32(std::stoul(std::string(args.Next()))); // as pathtracer.volumeLights
+            march.march.lights = u32(std::stoul(std::string(args.Next()))); // as raytracing.volumeLights
         }
         else if (sceneOptions.Parse(arg, args))
         {
@@ -1656,7 +1656,7 @@ int CommandFlicker(Args& args)
 // ---------------------------------------------------------------------------
 // triangle-sizes: the visible triangles of a triangles debug view
 // ---------------------------------------------------------------------------
-// The regions of one chromaticity of a pathtracer.debugView=20 image (ChromaticityRegions: a hash colour per
+// The regions of one chromaticity of a raytracing.debugView=20 image (ChromaticityRegions: a hash colour per
 // triangle times its shading) as the triangles a frame shows: how many, the pixels each covers on average, how
 // large the triangle the median covered pixel lies in is, and the share of the covered pixels in triangles of at
 // most 2, 8 and 32 pixels. Measures how dense a level of detail looks (docs/architecture.md §8.22).
@@ -2646,7 +2646,7 @@ int CommandRender(Args& args)
     rhi::CrashDumps crashDumps = rhi::CrashDumps::On;
     u32 frames = 4;
     renderer::FrameRunnerDesc desc;
-    std::vector<std::string> featureNames = {"pathtracer"};
+    std::vector<std::string> featureNames = {"raytracing"};
     std::vector<std::string> sets;
     std::string dumpGraph;
     std::string reportPath;
@@ -3279,13 +3279,13 @@ int CommandRender(Args& args)
 
         // Warm-up chooses residency, never the measured frames' seeds or accumulated samples.
         // The upload ring keeps advancing; only sampling and temporal histories restart.
-        if (auto* tracer = runner.FindFeature("pathtracer"))
+        if (auto* tracer = runner.FindFeature("raytracing"))
         {
             if (captureFrame)
             {
-                runner.SetParameter("pathtracer.captureFrame", std::to_string(*captureFrame));
+                runner.SetParameter("raytracing.captureFrame", std::to_string(*captureFrame));
             }
-            runner.SetParameter("pathtracer.captureReset", "1");
+            runner.SetParameter("raytracing.captureReset", "1");
             json::Value sampling = json::Value::MakeObject();
             sampling["firstFrameIndex"] = tracer->Parameters().ToJson()["captureFrame"]["value"];
             sampling["warmupFrames"] = streamed;
@@ -3557,8 +3557,8 @@ int CommandRender(Args& args)
                 f["steps"] = u64(s.steps);
                 frameJson["fluids"] = std::move(f);
             }
-            // The sun's virtual shadow pages (pathtracer.virtualShadows), read back a few frames late.
-            if (const renderer::RenderFeature* tracer = runner.FindFeature("pathtracer"))
+            // The sun's virtual shadow pages (raytracing.virtualShadows), read back a few frames late.
+            if (const renderer::RenderFeature* tracer = runner.FindFeature("raytracing"))
             {
                 const json::Value status = tracer->GetStatus();
                 if (const json::Value* pages = status.Find("virtualShadows"))

@@ -1,10 +1,10 @@
 // Offline training records for a short segment along a camera ray.
 // Six pixels per record, with duplicate rows for the global camera jitter.
 #include "air/renderer/shader/SceneShared.h"
-#include "PathTracerShared.h"
-#include "CloudMarchShared.h"
+#include "air/renderer/shader/RaytracerShared.h"
+#include "air/renderer/shader/CloudMarchShared.h"
 [[vk::push_constant]] ConstantBuffer<CloudMarchConstants> g : register(b0);
-#include "CloudMarch.hlsli"
+#include "atmosphere/CloudMarch.hlsli"
 
 float SegmentMass(float d, float nearFade)
 {

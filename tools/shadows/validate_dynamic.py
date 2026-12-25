@@ -63,7 +63,7 @@ def verify(data, kind, pose, options, scene="skinned_sample", joints=19):
 def render(args, directory, kind, pose=None):
     prefix = directory / (f"ref-{pose}" if pose is not None else kind)
     log, report = prefix.with_suffix(".log"), prefix.with_suffix(".json")
-    cmd = [args.cli, "render", "--features", "pathtracer", "--backend", "d3d12", "--shaders", args.shaders,
+    cmd = [args.cli, "render", "--features", "raytracing", "--backend", "d3d12", "--shaders", args.shaders,
            "--width", str(WIDTH), "--height", str(HEIGHT), "--frames", str(COUNT if pose is None else 128),
            "--profile", "--sun", args.sun, "--scene", args.scene, "--wind", "0", "--report", report]
     if args.camera:
@@ -75,12 +75,12 @@ def render(args, directory, kind, pose=None):
     options = settings(kind, args.rate, args.rays)
     if kind == "live":
         for flag in args.set:
-            name, sep, value = flag.removeprefix("pathtracer.").partition("=")
+            name, sep, value = flag.removeprefix("pathtracer.").removeprefix("raytracing.").partition("=")
             if not sep or name in options:
                 raise ValueError(f"malformed or conflicting option {flag}")
             options[name] = float(value)
     for key, value in options.items():
-        cmd += ["--set", f"pathtracer.{key}={value:g}"]
+        cmd += ["--set", f"raytracing.{key}={value:g}"]
     with tempfile.TemporaryDirectory(dir=directory) as tmp:
         output = Path(tmp) / "view.ppm"
         with log.open("wb") as stream:
@@ -148,7 +148,7 @@ def timings(data):
             continue
         row = []
         for name, count in (("SunRays", 1), ("ShadowTemporal", 1), ("ShadowFilter", 2)):
-            times = [s["ms"] for s in gpu["scopes"] if s["name"] == "PathTracer.Hybrid" + name]
+            times = [s["ms"] for s in gpu["scopes"] if s["name"] == "Hybrid." + name]
             if len(times) != count:
                 raise RuntimeError(f"unexpected GPU scope count for {name}")
             row.append(sum(times))
@@ -188,7 +188,7 @@ def main():
     parser.add_argument("--cli", type=Path, default=BUILD / "apps/aircli/Release/aircli.exe", help="aircli executable")
     parser.add_argument("--rate", type=int, choices=(1, 2), default=1)
     parser.add_argument("--rays", type=int, choices=range(1, 17), default=1)
-    parser.add_argument("--set", action="append", default=[], help="extra numeric pathtracer option KEY=VALUE")
+    parser.add_argument("--set", action="append", default=[], help="extra numeric raytracing option KEY=VALUE")
     parser.add_argument("--scene", default="skinned_sample", help="animated scene name or scene file")
     parser.add_argument("--camera", help="EX,EY,EZ,TX,TY,TZ[,FOV]; default scene camera")
     parser.add_argument("--sun", default=SUN, help="sun ELEVATION,AZIMUTH")

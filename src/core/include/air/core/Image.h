@@ -63,7 +63,7 @@ ImageCompareResult CompareImages(const Image& reference, const Image& test, cons
 
 // The pixel counts of the image's 4-connected regions of one chromaticity (rgb / max(rgb), each channel within
 // `tolerance`), black pixels left out. A debug view that gives every triangle a hash colour times its shading
-// (pathtracer.debugView 20; 18 per cluster) has a region per visible piece of a triangle.
+// (raytracing.debugView 20; 18 per cluster) has a region per visible piece of a triangle.
 std::vector<u32> ChromaticityRegions(const Image& image, float tolerance = 0.01f);
 
 // How a sequence of displayed frames flickers (`aircli flicker`), where means over the image say little: a few

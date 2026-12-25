@@ -7,7 +7,7 @@
   `woods_lods_full` (a tree's levels against the full tree, accumulated).
 - A camera that moves must show what a still one shows there. Render a flight, a turn or a cut (`--camera-motion`, may
   be given several times, one after another: a cut is a motion of one frame) with `--output-frames` as depth
-  (`--features pathtracer --set pathtracer.accumulate=0 --set pathtracer.debugView=5 --set pathtracer.debugScale=100000
+  (`--features raytracing --set raytracing.accumulate=0 --set raytracing.debugView=5 --set raytracing.debugScale=100000
   --output x.pfm`), then a still camera at a frame's place (the report's `finalCamera` for the last) for as many frames,
   so that the wind is at the same time. Pixels further away than the still camera's are plants that are missing, those
   nearer plants that should be gone; the levels' lag (2% of the distance) leaves about 1% of either. Look where the
@@ -24,12 +24,12 @@
   a still camera in the wind and calm (`--wind 0`) and a moving one (`--camera-motion 0,0,0.5,0,0,120`); the report's
   `forest` (requests, writes, live, posed), the `Forest.*` passes and the frame thread's work (each frame's `cpuMs` less
   `cpuWaitMs`), also at the maximized editor's 2576 x 1683 (`--render-scale 0.5`). Anything on the plant instances' path
-  in the shared hit shading: time `PathTracer.IndirectReflect` first (one more branch there cost it 0.3 ms).
+  in the shared hit shading: time `Indirect.Reflect` first (one more branch there cost it 0.3 ms).
 - The terrain's cover and the pack's materials (§8.30 "Cover"): judge `woods_vista` against the pack's albedo map and the
   viewer's screenshot, `woods` up close for the materials' scale. Its sky (aerosols, the pack's cumulus) and leaves (no
   specular, translucent) follow the configuration (§8.42 "Sky and leaves"; `--clouds 0` times it without the clouds'
   1 ms). The log's `scatter:` line counts the scattered things about the scene's camera; cliff boulders belong on steep
   ground only.
 - In a scene without emitters the first surface's BSDF ray is left out where the surface is rough
-  (`pathtracer.sunAlone`, §8.35): check a change there accumulated against `sunAlone=0` (`hybridIndirect=2`, 4096
+  (`raytracing.sunAlone`, §8.35): check a change there accumulated against `sunAlone=0` (`hybridIndirect=2`, 4096
   frames, 16 x 16 blocks).

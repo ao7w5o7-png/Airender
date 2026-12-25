@@ -169,7 +169,7 @@ SceneDesc MakeForestScene(const char* name, bool clustered)
         assets && library.groundMaterial != ~0u
             ? library.groundMaterial
             : AddMaterial(scene, {.name = "Meadow", .baseColor = {0.1f, 0.15f, 0.05f}, .roughness = 0.85f});
-    scene.materials[meadow].grass = 1.0f; // raster grass grows on it (pathtracer.grass)
+    scene.materials[meadow].grass = 1.0f; // raster grass grows on it (raytracing.grass)
     const float extent = assets ? library.groundExtent : 1.0f;
     AddInstance(scene, "ForestGround", AddMesh(scene, MakeGround(extent)), meadow);
     AddInstance(scene, "ForestFar", AddMesh(scene, MakeFarGround(extent)), meadow);
@@ -286,7 +286,7 @@ SceneDesc MakeTerrainForestScene(const char* name, float3 eye, float lift, float
     const std::shared_ptr<const Terrain> terrain = MakeProceduralTerrain({});
     const TerrainLook& look = terrain->Look();
     scene.terrain = terrain;
-    // Raster grass (pathtracer.grass) grows where the terrain's own grass shows (GrassMaps.hlsl).
+    // Raster grass (raytracing.grass) grows where the terrain's own grass shows (GrassMaps.hlsl).
     scene.terrainMaterial = AddMaterial(
         scene, {.name = "Ground", .baseColor = look.plainAlbedo, .roughness = look.plainRoughness, .grass = 1.0f});
     const float3 from = terrain->Drop(eye, lift);

@@ -1109,7 +1109,7 @@ TEST(Dynamics_PassesRecordOnTheNullDevice)
         renderer::FeatureRegistry registry;
         renderer::RegisterBuiltinFeatures(registry);
         renderer::FrameRunner runner(*device, tasks, {.width = 64, .height = 32, .captureCommands = true});
-        EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
+        EXPECT(runner.AddFeature("raytracing", registry.Create("raytracing")));
         const renderer::Camera camera = scene.Desc().camera;
         const u64 motion = scene.Get().motionVersion;
         EXPECT(scene.Throw(float3(0.0f, 1.0f, 2.0f), float3(0.0f, 1.0f, -3.0f), 0.11f));
@@ -1163,7 +1163,7 @@ TEST(Dynamics_MovingBodiesRefitTheTlasOnNull)
         renderer::FeatureRegistry registry;
         renderer::RegisterBuiltinFeatures(registry);
         renderer::FrameRunner runner(*device, tasks, {.width = 64, .height = 32, .captureCommands = true});
-        EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
+        EXPECT(runner.AddFeature("raytracing", registry.Create("raytracing")));
         EXPECT(scene.Throw(float3(0.0f, 1.0f, 2.0f), float3(0.0f, 1.0f, -3.0f), 0.11f));
         std::string builds;
         for (u32 frame = 0; frame < 8; ++frame)

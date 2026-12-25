@@ -30,8 +30,8 @@ std::string Snapshot(Headless& h, int frames)
 
 TEST(Golden_PathTracer)
 {
-    Headless h({"pathtracer"});
-    EXPECT(CheckGolden("pathtracer.txt", Snapshot(h, 2)));
+    Headless h({"raytracing"});
+    EXPECT(CheckGolden("raytracing.txt", Snapshot(h, 2)));
 }
 
 TEST(Golden_Example)
@@ -42,6 +42,6 @@ TEST(Golden_Example)
 
 TEST(Golden_PathTracerThenExample)
 {
-    Headless h({"pathtracer", "example"});
-    EXPECT(CheckGolden("pathtracer_example.txt", Snapshot(h, 1)));
+    Headless h({"raytracing", "example"});
+    EXPECT(CheckGolden("raytracing_example.txt", Snapshot(h, 1)));
 }

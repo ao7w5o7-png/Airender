@@ -36,6 +36,11 @@ Player::Player(const PlayerDesc& desc)
           }())
 {
     mDesc.scene.assets = mDesc.session.assets;
+    mDesc.kept.clear();
+    for (const std::string& name : desc.kept)
+    {
+        mDesc.kept.insert(renderer::CurrentSettingName(name));
+    }
 }
 
 Player::~Player()
@@ -265,16 +270,41 @@ void Player::Capture()
     mNext.time = mSession.GetTime();
 }
 
-void Player::SetParameters(renderer::FrameRunner& runner)
+// One parameter stays one by whichever of its names a game gives it, also where changed scripts give it by the other.
+void Player::NameParameters()
 {
-    const std::map<std::string, double>& wanted = mShown.picture.parameters;
-    const bool other = std::exchange(mRunner, &runner) != &runner;
-    for (const auto& [name, value] : wanted)
+    const std::map<std::string, double>& given = mShown.picture.parameters;
+    if (mGiven == given)
     {
-        if (mDesc.kept.contains(name))
+        return;
+    }
+    const std::map<std::string, double> before = std::exchange(mGiven, given);
+    mSettings.clear();
+    for (const auto& [name, value] : mGiven)
+    {
+        std::string current = renderer::CurrentSettingName(name);
+        if (current != name && mGiven.contains(current))
         {
+            if (!before.contains(name))
+            {
+                AIR_LOG(Warning, "Stage", "the game sets {} by its former name too, {}: that one does not count",
+                        current, name);
+            }
             continue;
         }
+        if (!mDesc.kept.contains(current))
+        {
+            mSettings.emplace(std::move(current), value);
+        }
+    }
+}
+
+void Player::SetParameters(renderer::FrameRunner& runner)
+{
+    NameParameters();
+    const bool other = std::exchange(mRunner, &runner) != &runner;
+    for (const auto& [name, value] : mSettings)
+    {
         const auto [known, added] = mParameters.try_emplace(name);
         Parameter& parameter = known->second;
         if (!added && !other && parameter.value == value)
@@ -307,7 +337,7 @@ void Player::SetParameters(renderer::FrameRunner& runner)
                   [&](const auto& set)
                   {
                       const auto& [name, parameter] = set;
-                      const bool gone = !wanted.contains(name);
+                      const bool gone = !mSettings.contains(name);
                       if (gone && parameter.before)
                       {
                           runner.SetParameter(name, *parameter.before);

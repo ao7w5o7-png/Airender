@@ -102,10 +102,11 @@ public:
     FrameRunner(const FrameRunner&) = delete;
     FrameRunner& operator=(const FrameRunner&) = delete;
 
-    // Initializes the feature and appends it to the frame. Returns false if it refused to initialize.
-    bool AddFeature(const std::string& name, std::unique_ptr<RenderFeature> feature);
+    // Initializes the feature and appends it to the frame, under the name it has today (CurrentFeatureName). Returns
+    // false if it refused to initialize.
+    bool AddFeature(const std::string& givenName, std::unique_ptr<RenderFeature> feature);
     RenderFeature* FindFeature(std::string_view name) const;
-    // "feature.parameter" = value, e.g. SetParameter("pathtracer.maxBounces", "4", &error).
+    // "feature.parameter" = value, e.g. SetParameter("raytracing.maxBounces", "4", &error).
     bool SetParameter(std::string_view qualifiedName, std::string_view value, std::string* error = nullptr);
     // As text that SetParameter takes; empty: there is none of this name.
     std::optional<std::string> GetParameter(std::string_view qualifiedName) const;

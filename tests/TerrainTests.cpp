@@ -707,7 +707,7 @@ TEST(Terrain_ScenePassesOnNull)
 {
     for (int variant = 0; variant < 3; ++variant)
     {
-        Headless h({"pathtracer"}, 320, 180);
+        Headless h({"raytracing"}, 320, 180);
         renderer::SceneDesc desc = *scenes::MakeBuiltinScene("terrain_patch");
         renderer::TerrainSettings settings;
         if (variant == 1)
@@ -772,7 +772,7 @@ TEST(Terrain_ScenePassesOnNull)
 // selects again and finds the same cut (nothing made, the same nodes per level), and a camera that moves on changes it.
 TEST(Terrain_StillCameraKeepsItsCut)
 {
-    Headless h({"pathtracer"}, 320, 180);
+    Headless h({"raytracing"}, 320, 180);
     h.scene = std::make_unique<renderer::Scene>(*h.device, *scenes::MakeBuiltinScene("terrain_patch"),
                                                 renderer::ClusterSettings{}, renderer::TerrainSettings{});
     h.camera = h.scene->Desc().camera;
@@ -814,7 +814,7 @@ TEST(Terrain_SlotsRestBeforeAnotherNodeTakesThem)
 {
     for (const u32 maxNodes : {32768u, 160u})
     {
-        Headless h({"pathtracer"}, 320, 180);
+        Headless h({"raytracing"}, 320, 180);
         renderer::TerrainSettings settings;
         settings.maxNodes = maxNodes;
         h.scene = std::make_unique<renderer::Scene>(*h.device, *scenes::MakeBuiltinScene("terrain_patch"),
@@ -883,7 +883,7 @@ renderer::SceneDesc TexturedPatch()
 // more, a moving one the tiles its windows enter.
 TEST(Terrain_VirtualTextureBakesOnNull)
 {
-    Headless h({"pathtracer"}, 320, 180);
+    Headless h({"raytracing"}, 320, 180);
     renderer::TerrainSettings settings;
     settings.vtResolution = 256;
     settings.vtLevels = 6;
@@ -973,7 +973,7 @@ TEST(Terrain_CoverBakesOnNull)
     desc.terrain =
         std::make_shared<const renderer::Terrain>(d, std::vector<u16>(plain.Heights().begin(), plain.Heights().end()),
                                                   std::move(layers), plain.Look(), std::move(cover));
-    Headless h({"pathtracer"}, 320, 180);
+    Headless h({"raytracing"}, 320, 180);
     renderer::TerrainSettings settings;
     settings.vtResolution = 256;
     settings.vtLevels = 6;
@@ -993,12 +993,12 @@ TEST(Terrain_CoverBakesOnNull)
 // Terrain_VirtualShadowsDrawTheTerrainOnNull.)
 TEST(Terrain_RasterDrawsTheCutOnNull)
 {
-    Headless h({"pathtracer", "tonemap"}, 320, 180);
+    Headless h({"raytracing", "tonemap"}, 320, 180);
     h.scene = std::make_unique<renderer::Scene>(*h.device, TexturedPatch());
     h.camera = h.scene->Desc().camera;
-    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
-    EXPECT(h.runner->SetParameter("pathtracer.raster", "1"));
-    EXPECT(h.runner->SetParameter("pathtracer.virtualShadows", "0"));
+    EXPECT(h.runner->SetParameter("raytracing.accumulate", "0"));
+    EXPECT(h.runner->SetParameter("raytracing.raster", "1"));
+    EXPECT(h.runner->SetParameter("raytracing.virtualShadows", "0"));
     for (int frame = 0; frame < 4; ++frame)
     {
         if (frame == 3)
@@ -1328,7 +1328,7 @@ void AddPlates(renderer::SceneDesc& desc)
 
 TEST(Terrain_SharesTheMemoryScaleWithClusteredMeshes)
 {
-    Headless h({"pathtracer"}, 320, 180);
+    Headless h({"raytracing"}, 320, 180);
     renderer::SceneDesc desc = *scenes::MakeBuiltinScene("terrain_patch");
     AddPlates(desc);
     renderer::TerrainSettings settings;
@@ -1363,7 +1363,7 @@ TEST(Terrain_CutCompletesUnderItsFrameBudget)
 {
     const auto run = [](u32 budget, bool& streaming)
     {
-        Headless h({"pathtracer"}, 320, 180);
+        Headless h({"raytracing"}, 320, 180);
         renderer::TerrainSettings settings;
         settings.newNodesPerFrame = budget;
         renderer::ClusterSettings lod;
@@ -1417,7 +1417,7 @@ TEST(Terrain_RenderOriginMovesOnlyItsInstanceOnNull)
     const char* builds[] = {"Terrain.BuildTlas", "Dynamics.BuildTlas", "Clusters.BuildTlas"};
     for (int variant = 0; variant < 3; ++variant)
     {
-        Headless h({"pathtracer"}, 320, 180);
+        Headless h({"raytracing"}, 320, 180);
         renderer::SceneDesc desc = TexturedPatch();
         if (variant == 1)
         {
@@ -1491,12 +1491,12 @@ TEST(Terrain_RenderOriginMovesOnlyItsInstanceOnNull)
 // a move of the render origin keeps the pages (shifted: nothing starts again, nothing is dirty).
 TEST(Terrain_VirtualShadowsDrawTheTerrainOnNull)
 {
-    Headless h({"pathtracer", "tonemap"}, 320, 180);
+    Headless h({"raytracing", "tonemap"}, 320, 180);
     h.scene = std::make_unique<renderer::Scene>(*h.device, TexturedPatch());
     h.camera = h.scene->Desc().camera;
-    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
-    EXPECT(h.runner->SetParameter("pathtracer.raster", "1"));
-    EXPECT(h.runner->SetParameter("pathtracer.virtualShadows", "1"));
+    EXPECT(h.runner->SetParameter("raytracing.accumulate", "0"));
+    EXPECT(h.runner->SetParameter("raytracing.raster", "1"));
+    EXPECT(h.runner->SetParameter("raytracing.virtualShadows", "1"));
     renderer::FrameResult r;
     bool moved = false;
     const auto frame = [&]
@@ -1886,7 +1886,7 @@ TEST(Terrain_DeformationPassesOnNull)
 {
     for (const bool on : {true, false})
     {
-        Headless h({"pathtracer"}, 320, 180);
+        Headless h({"raytracing"}, 320, 180);
         renderer::SceneDesc desc = TexturedPatch();
         desc.dynamics.walker = true;
         renderer::AddBalls(desc, 2);

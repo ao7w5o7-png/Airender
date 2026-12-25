@@ -50,6 +50,11 @@ add_executable(air_tests
     ${feature_tests}
 )
 target_include_directories(air_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+# A feature's tests find what its shaders include of each other as its sources do.
+foreach(test IN LISTS feature_tests)
+    get_filename_component(dir ${test} DIRECTORY)
+    set_source_files_properties(${test} PROPERTIES INCLUDE_DIRECTORIES "${dir}/../shaders;${dir}/../src")
+endforeach()
 target_compile_definitions(air_tests PRIVATE AIR_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
                                              AIR_BUILD_SHADER_DIR="${AIR_SHADER_OUTPUT_DIR}")
 target_link_libraries(air_tests PRIVATE air_builtin_features air_scenes air_stage)

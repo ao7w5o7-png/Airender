@@ -282,10 +282,10 @@ def show_image(context, ppm, name="Airender Render"):
 
 MODES = {
     # The path tracer's accumulated samples (aircli: 4 a frame).
-    "FINAL": ["--features", "pathtracer,tonemap"],
+    "FINAL": ["--features", "raytracing,tonemap"],
     # Real time, as the editor runs it: a sample a frame under DLSS Ray Reconstruction.
-    "REALTIME": ["--features", "pathtracer,dlss,tonemap", "--set", "pathtracer.accumulate=0", "--set",
-                 "pathtracer.spp=1"],
+    "REALTIME": ["--features", "raytracing,dlss,tonemap", "--set", "raytracing.accumulate=0", "--set",
+                 "raytracing.spp=1"],
 }
 
 
@@ -298,7 +298,7 @@ def render_command(scene, glb, image):
             "--width", str(r.resolution_x * r.resolution_percentage // 100),
             "--height", str(r.resolution_y * r.resolution_percentage // 100),
             "--frames", str(frames), "--output", str(image), "--report", str(Path(image).with_suffix(".json")),
-            *MODES[s.mode], "--set", f"pathtracer.regularize={2 if s.filter_caustics else 0}"]
+            *MODES[s.mode], "--set", f"raytracing.regularize={2 if s.filter_caustics else 0}"]
 
 
 class AIRENDER_OT_render(bpy.types.Operator):

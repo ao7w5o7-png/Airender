@@ -48,8 +48,8 @@ camera and time. Keep this folder as the common original for later renderer task
 alone do not certify a build: the recorded executable and shader payloads identify what actually ran.
 
 All captures use D3D12, 1920 x 1080, render scale 0.667, one sample per pixel, `accumulate=0`, profiling,
-simulation step zero and the `pathtracer,dlss,tonemap` chain. The diagnostic `fly-no-dlss` case uses
-`pathtracer,tonemap` with the same render scale. No image gets an exposure adjustment.
+simulation step zero and the `raytracing,dlss,tonemap` chain. The diagnostic `fly-no-dlss` case uses
+`raytracing,tonemap` with the same render scale. No image gets an exposure adjustment.
 
 Use `--no-validation` for the paired long captures and timing captures.
 Match this flag between revisions: both directory identity and offline comparison check it. Keep a
@@ -222,7 +222,7 @@ Per case, phase and distance group the JSON reports:
   in pixels; positive trails the scene. Median, mean and P90 are reported. Direction is obtained from
   adjacent static references using a quarter-resolution fit on a 224-pixel sky context, supporting
   up to 64 display pixels/frame independently of the six-pixel residual fit. For unfiltered
-  `pathtracer,tonemap` output, subtract the known displayed Halton displacement step before projecting
+  `raytracing,tonemap` output, subtract the known displayed Halton displacement step before projecting
   lag. The ray offset is the negative image displacement, scaled from render pixels to display pixels.
   For camera-only translation with a pinned orientation and no wind or turn, use the analytic
   camera-translation direction at the window centre. Depth affects its speed, not its direction;

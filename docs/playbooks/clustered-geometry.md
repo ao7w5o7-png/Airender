@@ -21,7 +21,7 @@
   report's `clusters` has residency, picks, overflows and `lodScale` (how much coarser than set the cut is
   to fit the pools; it must settle, `clusterStreaming.settled`, also at a maximized editor's 2576 x 1683:
   `--render-scale 0.5`, its DLSS Auto there). How dense a cut looks: `aircli triangle-sizes IMAGE.pfm` on a
-  `debugView=20` image rendered at the render size with `--features pathtracer` (visible triangles, the
+  `debugView=20` image rendered at the render size with `--features raytracing` (visible triangles, the
   median covered pixel's triangle in pixels). Popping or shimmer while the camera moves: `--camera-motion` and each
   frame's `frames[i].clusters` (groups requested and loading, loads, evictions, the scale: it must not
   step finer while the camera moves, and the cut must settle a few frames after it stops). A wrong image: `--cluster-validate` (checks every BLAS's clusters

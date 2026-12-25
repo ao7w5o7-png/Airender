@@ -1023,7 +1023,7 @@ TEST(Cluster_SceneStreamsAndBuildsItsTlasHeadless)
         EXPECT(scene.Get().framePasses != nullptr);
         renderer::FrameRunner runner(*device, tasks,
                                      {.width = 32, .height = 18, .captureCommands = true, .captureGraph = true});
-        EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
+        EXPECT(runner.AddFeature("raytracing", registry.Create("raytracing")));
         // The coarsest groups stream in (read on worker tasks, sized and built over the next frames) before
         // the coarse BLAS can be built.
         std::string graph;
@@ -1112,7 +1112,7 @@ TEST(Cluster_SceneScalesItsLevelOfDetailHeadless)
             renderer::Scene scene(*device, std::move(desc),
                                   {.lodPixels = pixels, .geometryBytes = 8u << 20, .clasBytes = 8u << 20});
             renderer::FrameRunner runner(*device, tasks, {.width = 32, .height = 18});
-            EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
+            EXPECT(runner.AddFeature("raytracing", registry.Create("raytracing")));
             scene.Update();
             EXPECT(runner.RenderFrame(scene.Get(), scene.Desc().camera).validationErrors.empty());
             angle = scene.GetClusterStats().cutAngle;
@@ -1139,7 +1139,7 @@ TEST(Cluster_MovingCameraRefitsTheTlasHeadless)
         renderer::Scene scene(*device, ClusteredCornellBox(),
                               {.geometryBytes = 8u << 20, .clasBytes = 8u << 20, .tlasRefits = 2});
         renderer::FrameRunner runner(*device, tasks, {.width = 32, .height = 18, .captureCommands = true});
-        EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
+        EXPECT(runner.AddFeature("raytracing", registry.Create("raytracing")));
         renderer::Camera camera = scene.Desc().camera;
         std::string builds;
         for (u32 frame = 0; frame < 32; ++frame)
@@ -1204,7 +1204,7 @@ TEST(Cluster_FileReadsStreamIntoThePoolHeadless)
             *device, ClusteredCornellBox(std::move(geometry)),
             {.geometryBytes = 8u << 20, .clasBytes = 8u << 20, .fileReads = renderer::ClusterSettings::FileReads::On});
         renderer::FrameRunner runner(*device, tasks, {.width = 32, .height = 18, .captureGraph = true});
-        EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
+        EXPECT(runner.AddFeature("raytracing", registry.Create("raytracing")));
         for (u32 frame = 0; frame < 64 && !(scene.GetClusterStats().coarseReady && frame >= 4); ++frame)
         {
             scene.Update();
@@ -1274,7 +1274,7 @@ TEST(Cluster_MovingCameraRequestsByItsMotionHeadless)
     renderer::Scene scene(*device, ClusteredCornellBox(),
                           {.motionLod = 0.25f, .geometryBytes = 8u << 20, .clasBytes = 8u << 20});
     renderer::FrameRunner runner(*device, tasks, {.width = 32, .height = 18});
-    EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
+    EXPECT(runner.AddFeature("raytracing", registry.Create("raytracing")));
     renderer::Camera camera = scene.Desc().camera;
     auto render = [&]
     {
@@ -1336,7 +1336,7 @@ TEST(Cluster_SharedLevelsAreBuiltOnceHeadless)
                                   {.geometryBytes = 8u << 20, .clasBytes = 8u << 20, .sharedLevels = levels});
             renderer::FrameRunner runner(*device, tasks,
                                          {.width = 32, .height = 18, .captureCommands = true, .captureGraph = true});
-            EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
+            EXPECT(runner.AddFeature("raytracing", registry.Create("raytracing")));
             const u32 sharedLevels = scene.GetClusterStats().sharedLevels;
             u32 builds = 0;
             for (u32 frame = 0; frame < 48; ++frame)
@@ -1436,7 +1436,7 @@ TEST(Cluster_PartitionedTlasChangesInPlaceHeadless)
                               {.geometryBytes = 8u << 20, .clasBytes = 8u << 20, .partitionedTlas = true});
         renderer::FrameRunner runner(*device, tasks,
                                      {.width = 32, .height = 18, .captureCommands = true, .captureGraph = true});
-        EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
+        EXPECT(runner.AddFeature("raytracing", registry.Create("raytracing")));
         renderer::Camera camera = scene.Desc().camera;
         renderer::FrameResult result;
         auto render = [&]
@@ -1503,7 +1503,7 @@ TEST(Cluster_KeptFrameChangesOnlyRegularInstancesHeadless)
                               {.geometryBytes = 8u << 20, .clasBytes = 8u << 20, .partitionedTlas = true});
         renderer::FrameRunner runner(*device, tasks,
                                      {.width = 32, .height = 18, .captureCommands = true, .captureGraph = true});
-        EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
+        EXPECT(runner.AddFeature("raytracing", registry.Create("raytracing")));
         renderer::Camera camera = scene.Desc().camera;
         renderer::FrameResult result;
         auto render = [&]
@@ -1752,10 +1752,10 @@ TEST(Cluster_RasterDrawsTheCutInTwoPassesHeadless)
         renderer::Camera camera = scene.Desc().camera;
         renderer::FrameRunner runner(*device, tasks,
                                      {.width = 32, .height = 18, .captureCommands = true, .captureGraph = true});
-        EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
-        EXPECT(runner.SetParameter("pathtracer.accumulate", "0"));
-        EXPECT(runner.SetParameter("pathtracer.raster", "1"));
-        EXPECT(runner.SetParameter("pathtracer.virtualShadows", "0")); // the cascades (VirtualShadowTests.cpp: pages)
+        EXPECT(runner.AddFeature("raytracing", registry.Create("raytracing")));
+        EXPECT(runner.SetParameter("raytracing.accumulate", "0"));
+        EXPECT(runner.SetParameter("raytracing.raster", "1"));
+        EXPECT(runner.SetParameter("raytracing.virtualShadows", "0")); // the cascades (VirtualShadowTests.cpp: pages)
         auto render = [&]
         {
             scene.Update();
@@ -1802,7 +1802,7 @@ TEST(Cluster_RasterDrawsTheCutInTwoPassesHeadless)
         EXPECT(ContainsLine(result.commands, "DispatchIndirect buf 'Raster.Args'"));
 
         // Without occlusion culling one pass draws the camera's clusters.
-        EXPECT(runner.SetParameter("pathtracer.rasterOcclusion", "0"));
+        EXPECT(runner.SetParameter("raytracing.rasterOcclusion", "0"));
         result = render();
         EXPECT(result.graphText.find("] Raster.Visibility (") != std::string::npos);
         EXPECT(result.graphText.find("] Raster.Hzb (") == std::string::npos);

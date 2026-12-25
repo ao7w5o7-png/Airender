@@ -1,9 +1,9 @@
 // Screen-space reflections (docs/architecture.md §8.24): the first surface's specular indirect light where a GI that
 // adds the indirect light at the first surface leaves its specular lobe to another feature. It consumes
-// slots::kExternalSpecular: probe_gi then adds the diffuse lobe alone and publishes its irradiance
+// slots::kExternalSpecular: probegi then adds the diffuse lobe alone and publishes its irradiance
 // (slots::kIndirectIrradiance), which stands in for the light where the rays find nothing on screen. Run it after the
-// GI and before the denoiser or the temporal filter: --features pathtracer,probe_gi,ssr,taa,tonemap (ssr.view=1 shows
-// the specular light alone, as probe_gi.view=3 did; pathtracer.debugView=17 is its reference).
+// GI and before the denoiser or the temporal filter: --features raytracing,probegi,ssr,taa,tonemap (ssr.view=1 shows
+// the specular light alone, as probegi.view=3 did; raytracing.debugView=17 is its reference).
 //
 // Per 2 x 2 pixels a ray drawn from one pixel's GGX lobe (in turn) marches the depth buffer (SsrTrace); every pixel
 // reuses the 3 x 3 rays around by its own lobe's density (SsrResolve), keeps a history that follows its surface,
@@ -316,7 +316,7 @@ public:
                 ctx.cmd.Dispatch((width + 7) / 8, (height + 7) / 8, 1);
             });
 
-        // Where another feature's view of its light replaced the frame (probe_gi's irradiance) nothing is added to
+        // Where another feature's view of its light replaced the frame (probegi's irradiance) nothing is added to
         // it, unless a view of this feature's own is asked for; its history goes on.
         if (mView == gpu::kSsrViewLit && bb.GetValue(slots::kFrameIsView) != 0.0)
         {
@@ -407,7 +407,7 @@ namespace air::features
 
 void Register_ssr(renderer::FeatureRegistry& registry)
 {
-    registry.Register({"ssr", "Screen-space reflections: the specular indirect light a GI leaves out (probe_gi)",
+    registry.Register({"ssr", "Screen-space reflections: the specular indirect light a GI leaves out (probegi)",
                        [] { return std::make_unique<ssr::SsrFeature>(); }});
 }
 

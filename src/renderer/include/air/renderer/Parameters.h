@@ -3,7 +3,7 @@
 // Named, typed, documented parameters a feature exposes to the outside world (CLI, reports, AI
 // agents, future UI). A feature binds its own fields; callers set them by name from text:
 //   params.Add("maxBounces", &mMaxBounces, "Path length limit", 1, 64);
-//   runner.SetParameter("pathtracer.maxBounces", "4");
+//   runner.SetParameter("raytracing.maxBounces", "4");
 // Group() names the group the parameters added after it belong to (what a UI folds together; reports list
 // it). The first parameters, before any Group(), are the feature's main ones.
 //

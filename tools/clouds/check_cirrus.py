@@ -22,12 +22,12 @@ def flight(out, shaders, cirrus):
     # 1200 m path. Freeze both layers and exposure to isolate direct light.
     image = out / ("cirrus.ppm" if cirrus else "clear.ppm")
     args = ["build/apps/aircli/Release/aircli.exe", "render", "--backend", "d3d12",
-            "--shaders", str(shaders), "--features", "pathtracer,tonemap", "--scene", "cumulus",
+            "--shaders", str(shaders), "--features", "raytracing,tonemap", "--scene", "cumulus",
             "--camera", "-41854.696,1930.7034,-36336.491,-38014.547,1209.757,-34795.874,60",
             "--camera-motion", "0,0,25,0,0,48,16", "--sun", "6.3,-22.7", "--ev", "14.5",
             "--clouds", "0.54,1289,3327,12,0,0.76,1,0.025", "--cirrus", "0.3,9000,1" if cirrus else "0",
-            "--set", "pathtracer.accumulate=0", "--set", "pathtracer.cloudMarch=2",
-            "--set", "pathtracer.cloudTime=674.763", "--set", "pathtracer.cloudWindStep=0",
+            "--set", "raytracing.accumulate=0", "--set", "raytracing.cloudMarch=2",
+            "--set", "raytracing.cloudTime=674.763", "--set", "raytracing.cloudWindStep=0",
             "--width", "480", "--height", "270", "--frames", "65", "--output-frames", "49",
             "--no-validation", "--output", str(image)]
     with image.with_suffix(".log").open("w") as log:
@@ -45,13 +45,13 @@ def check_order(out, shaders):
         for coverage in ("0.79", "0.00001"):
             image = out / f"{view}-{coverage}.ppm"
             args = ["build/apps/aircli/Release/aircli.exe", "render", "--backend", "d3d12",
-                    "--shaders", str(shaders), "--features", "pathtracer,tonemap", "--scene", "cumulus",
+                    "--shaders", str(shaders), "--features", "raytracing,tonemap", "--scene", "cumulus",
                     "--width", "480", "--height", "270", "--frames", "29", "--ev", "14.5",
                     "--camera", camera, "--camera-motion", "8,0,0,0,0,20,8", "--sun", "38,150",
                     "--clouds", coverage + ",1200,3200,12,-29,0.77,0.65,0.05", "--cirrus", "1,7120,40",
-                    "--set", "pathtracer.spp=1", "--set", "pathtracer.accumulate=0",
-                    "--set", "pathtracer.hybrid=1", "--set", "pathtracer.cloudTime=1100",
-                    "--set", "pathtracer.cloudWindStep=0", "--fog", "off", "--no-validation",
+                    "--set", "raytracing.spp=1", "--set", "raytracing.accumulate=0",
+                    "--set", "raytracing.hybrid=1", "--set", "raytracing.cloudTime=1100",
+                    "--set", "raytracing.cloudWindStep=0", "--fog", "off", "--no-validation",
                     "--output", str(image)]
             with image.with_suffix(".log").open("w") as log:
                 subprocess.run(args, stdout=log, stderr=subprocess.STDOUT, check=True)

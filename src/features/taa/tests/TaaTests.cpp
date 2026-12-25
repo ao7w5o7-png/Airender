@@ -12,8 +12,8 @@ using namespace airtest;
 // its fast history (TAA.Fast), whose neighbourhood the result's history is clipped to.
 TEST(Taa_FiltersRealTimeFramesOnly)
 {
-    Headless h({"pathtracer", "taa", "tonemap"});
-    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
+    Headless h({"raytracing", "taa", "tonemap"});
+    EXPECT(h.runner->SetParameter("raytracing.accumulate", "0"));
     for (int frame = 0; frame < 3; ++frame)
     {
         const auto result = h.Frame();
@@ -34,15 +34,14 @@ TEST(Taa_FiltersRealTimeFramesOnly)
                    std::string::npos);
         // Fast tests the old depth and stores its decision with this frame's depth. The second pass reads it.
         const std::string current = "TAA.Depth[" + std::to_string(frame % 2) + "]";
-        EXPECT(result.graphText.find("read  PathTracer.ViewDepth as SRVCompute", result.graphText.find("TAA.Fast (")) <
-               taa);
+        EXPECT(result.graphText.find("read  Frame.ViewDepth as SRVCompute", result.graphText.find("TAA.Fast (")) < taa);
         EXPECT((result.graphText.find("read  TAA.Depth[" + slot + "] as SRVCompute") < taa) == (frame > 0));
         EXPECT(result.graphText.find("write " + current + " as UAVCompute") < taa);
         EXPECT(result.graphText.find("read  " + current + " as SRVCompute", taa) != std::string::npos);
     }
     EXPECT(h.runner->DescribeFeatures().Dump(0).find("\"filtered\":true") != std::string::npos);
     EXPECT(h.runner->DescribeFeatures().Dump(0).find("\"motionDepth\":true") != std::string::npos);
-    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "1"));
+    EXPECT(h.runner->SetParameter("raytracing.accumulate", "1"));
     const auto accumulated = h.Frame();
     EXPECT(accumulated.validationErrors.empty());
     EXPECT(CountLines(accumulated.commands, "BeginEvent 'TAA'") == 0);
@@ -65,7 +64,7 @@ TEST(Taa_LooksForThinGeometryOnlyWhereTheSceneHasSome)
 {
     for (const bool grass : {false, true})
     {
-        Headless h({"pathtracer", "taa", "tonemap"});
+        Headless h({"raytracing", "taa", "tonemap"});
         renderer::SceneDesc desc = scenes::MakeCornellBox();
         for (renderer::Material& m : desc.materials)
         {
@@ -74,8 +73,8 @@ TEST(Taa_LooksForThinGeometryOnlyWhereTheSceneHasSome)
         h.device->WaitIdle();
         h.scene = std::make_unique<renderer::Scene>(*h.device, std::move(desc));
         h.camera = h.scene->Desc().camera;
-        EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
-        EXPECT(h.runner->SetParameter("pathtracer.hybrid", "1"));
+        EXPECT(h.runner->SetParameter("raytracing.accumulate", "0"));
+        EXPECT(h.runner->SetParameter("raytracing.hybrid", "1"));
         EXPECT(h.Frame().validationErrors.empty());
         const std::string status = h.runner->DescribeFeatures().Dump(0);
         EXPECT((status.find("\"thinGeometry\":true") != std::string::npos) == grass);
@@ -87,8 +86,8 @@ TEST(Taa_LooksForThinGeometryOnlyWhereTheSceneHasSome)
 // behind smoke).
 TEST(Taa_KnowsWhenTheCameraMoves)
 {
-    Headless h({"pathtracer", "taa", "tonemap"});
-    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
+    Headless h({"raytracing", "taa", "tonemap"});
+    EXPECT(h.runner->SetParameter("raytracing.accumulate", "0"));
     auto moved = [&] { return h.runner->DescribeFeatures().Dump(0).find("\"cameraMoved\":true") != std::string::npos; };
     EXPECT(h.Frame().validationErrors.empty());
     EXPECT(!moved()); // no history yet
@@ -103,8 +102,8 @@ TEST(Taa_KnowsWhenTheCameraMoves)
 
 TEST(Taa_DepthHistoryRestartsAfterColourOnlyFrames)
 {
-    Headless h({"pathtracer", "taa", "tonemap"});
-    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
+    Headless h({"raytracing", "taa", "tonemap"});
+    EXPECT(h.runner->SetParameter("raytracing.accumulate", "0"));
     EXPECT(h.Frame().validationErrors.empty());
     EXPECT(h.runner->SetParameter("taa.depthReject", "false"));
     const auto fallback = h.Frame();

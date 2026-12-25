@@ -60,22 +60,22 @@ std::optional<Image> Capture(rhi::Device& device, TaskSystem& tasks, const std::
         device, tasks, {.width = 320, .height = 180, .shaderRoot = shaders, .captureGraph = true, .profile = true});
     renderer::FeatureRegistry registry;
     renderer::RegisterBuiltinFeatures(registry);
-    if (!runner.AddFeature("pathtracer", registry.Create("pathtracer")))
+    if (!runner.AddFeature("raytracing", registry.Create("raytracing")))
         return {};
     if (view == 0 && !runner.AddFeature("mirrorSea", registry.Create("mirrorSea")))
         return {};
-    for (const auto& [key, value] : {std::pair{"pathtracer.accumulate", "0"},
-                                     {"pathtracer.raster", "0"},
-                                     {"pathtracer.hybrid", "0"},
-                                     {"pathtracer.textureFilter", "0"},
-                                     {"pathtracer.ser", "0"},
-                                     {"pathtracer.waterBranchPass", "0"},
-                                     {"pathtracer.debugScale", "1000"}})
+    for (const auto& [key, value] : {std::pair{"raytracing.accumulate", "0"},
+                                     {"raytracing.raster", "0"},
+                                     {"raytracing.hybrid", "0"},
+                                     {"raytracing.textureFilter", "0"},
+                                     {"raytracing.ser", "0"},
+                                     {"raytracing.waterBranchPass", "0"},
+                                     {"raytracing.debugScale", "1000"}})
     {
         if (!runner.SetParameter(key, value))
             return {};
     }
-    if (!runner.SetParameter("pathtracer.debugView", std::to_string(view)))
+    if (!runner.SetParameter("raytracing.debugView", std::to_string(view)))
         return {};
     auto frames = json::Value::MakeArray();
     for (int frame = 0; frame < 8; ++frame)
@@ -85,7 +85,7 @@ std::optional<Image> Capture(rhi::Device& device, TaskSystem& tasks, const std::
         if (!result.validationErrors.empty())
             return {};
         frames.Push(result.ToJson());
-        const bool composite = result.graphText.find("PathTracer.CoastComposite") != std::string::npos;
+        const bool composite = result.graphText.find("Coast.Composite") != std::string::npos;
         if (composite != (view == 0 && enabled))
             return {};
         if (frame == 7)

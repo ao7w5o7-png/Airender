@@ -1,4 +1,4 @@
-#include "../src/features/pathtracer/shaders/CoastStrandMask.hlsli"
+#include "../src/features/raytracing/shaders/water/CoastStrandMask.hlsli"
 #include "CoastFixture.h"
 #include "TestFramework.h"
 

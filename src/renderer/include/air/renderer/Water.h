@@ -45,7 +45,7 @@ float3 WaterBodyColor(const WaterMedium& medium);
 // below the surface goes from the floor's to the deep body's over twice the depth, R + (A - R) exp(-2 K depth) with the
 // diffuse attenuation K = 1.2 (a + b_b) (Maritorena et al. 1994; Gordon 1989), and t R / (1 - r R) of it leaves, t =
 // 0.54 and r = 0.46 (what the surface sends back down meets the floor again). Where the kernels without water see a
-// shallow body (pathtracer.water=0, the paths of the pixels the water kernels leave to them) it is their colour of its
+// shallow body (raytracing.water=0, the paths of the pixels the water kernels leave to them) it is their colour of its
 // surface.
 float3 WaterBodyColor(const WaterMedium& medium, float depth, float3 floor);
 

@@ -22,34 +22,34 @@
   `raster=1`, `spp=1`, `--profile`, 100 frames to warm the clocks): its first surfaces are the leaves' triangles at a
   pixel's error. A part's `ClusterMeshPart::errorWeight` draws it coarser (the bark's 0.5); judge a coarser canopy by
   its distant canopies' local contrast against full detail (fewer, larger cards sparkle), not by the mean alone.
-- Raster grass (docs/architecture.md §8.31): `--set pathtracer.raster=1` (or `hybrid=1`, which rasterizes too) on
+- Raster grass (docs/architecture.md §8.31): `--set raytracing.raster=1` (or `hybrid=1`, which rasterizes too) on
   materials with `Material::grass` (glTF extra `grass`). What grows is the scene's `groundCover`
   (`renderer/GroundCover.h`): the sward, and the plants in it by their form, density and patches. `grassland` (by name
   and in the lists) is the open plain to judge it on, `terrain_forest` and `forest` keep the sward they had. The
-  `pathtracer.grass*` parameters override the scene's density, height and width, `grassPlants=0` leaves the plants out,
+  `raytracing.grass*` parameters override the scene's density, height and width, `grassPlants=0` leaves the plants out,
   `grass=0` everything. Blades and plants are mesh-shaded into the visibility buffer, never in the TLAS;
   `Grass.Surfaces` makes what a pixel shows of them again from its ids and writes it into a record, all that
   other passes read. So a change of the grass compiles its own six shaders only, as long as it leaves `GrassShared.h`,
   `GrassRecord.hlsli`, `GrassLeaves.hlsli` and `GrassSurface.hlsli` alone (those are in every kernel: ten minutes).
   - Its light in the hybrid frame needs no rays (`Grass.Light`, `Grass.Indirect`; architecture.md §8.31).
-    `--set pathtracer.grassRasterLight=0` lights it by the frame's rays, also with `rasterShadows=1`: the reference
+    `--set raytracing.grassRasterLight=0` lights it by the frame's rays, also with `rasterShadows=1`: the reference
     for its brightness (compare the linear means of some 16 frames by bands of the image, in the open and under trees;
     `kGrassThrownBack` is what the sward gives back). Noise: a still camera, `--wind 0`,
-    `pathtracer,nrd,taa,exposure,tonemap`, the deviation of each
+    `raytracing,nrd,taa,exposure,tonemap`, the deviation of each
     pixel over 16 frames. What flickers there is TAA's or the contact march's, not the light's.
   - Far and near must agree: render one view with `grassRadius` 250 and 20 and compare the ground's means by distance;
     a ring where the blades end is a mismatch of `GrassCanopy` with what the blades show.
   - Wind: `--wind SPEED,HEADING,GUSTINESS`. What presses the grass: `--walker-path`, `--balls N --throw ...`, and a
     figure that walks: `--model FILE.glb,X,Y,Z,HEIGHT,YAW --anim-step 0.0167 --figure-path X,Z,SPEED,FRAME` (at the
     speed its planted feet move back, else they slide).
-  - Trails: `pathtracer,nrd,taa` shows them, DLSS hides them. A moving camera's last frame against the camera at rest
+  - Trails: `raytracing,nrd,taa` shows them, DLSS hides them. A moving camera's last frame against the camera at rest
     there (`--camera-motion`, the report's `finalCamera`), and what passes before the grass (a ball thrown twice, a
     figure's heels) against the same view without it: its outline must leave no rings, its old shadow no spot.
   - Judge close-ups against photographs of meadows, the middle distance for its seed heads and patches, and the wide
     view for a seam where the blades end. Time it still and moving (`--camera-motion`).
 - Swaying plants (docs/architecture.md §8.31): a cluster instance with a `sway` (`renderer::PlantSway`: its foot, its
   height and `PlantGive` of that height) bends in the scene's wind where the camera's raster draws it. All instances of
-  one plant need the same foot in the world, to the bit, or it comes apart. `pathtracer.plantSway=0` holds them still,
+  one plant need the same foot in the world, to the bit, or it comes apart. `raytracing.plantSway=0` holds them still,
   to compare; `PlantMotion.hlsli` is the motion alone (`Grass_PlantsMoveWithinTheirReach` checks its bound: a cluster
   that flickers at the frame's edge would be one that left it). Judge it moving, at `--sim-step 0.0167`, on `landscape`.
 - `landscape` (docs/architecture.md §8.1) has all of it in one place, and its authors' own rendering

@@ -1,6 +1,6 @@
 # Rasterized first surface
 
-- Rasterized first surface (`--set pathtracer.raster=1`, docs/architecture.md §8.23; D3D12): a visibility
+- Rasterized first surface (`--set raytracing.raster=1`, docs/architecture.md §8.23; D3D12): a visibility
   buffer (mesh shaders for clusters, two-pass occlusion culling) replaces the camera rays, and the sun
   lights it through virtual shadow maps (pages cached across frames, §8.32: `debugView=21` shows their levels and
   pages, the report's `virtualShadows` their counts) or, with `virtualShadows=0`, cascaded shadow maps (cached

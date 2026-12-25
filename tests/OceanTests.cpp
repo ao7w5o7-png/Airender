@@ -1776,7 +1776,7 @@ TEST(Ocean_WavesKeepSleepingLeavesButNotEmptyBallSlotsStepping)
     // is the only reason to step again once those readbacks have arrived.
     for (bool leaves : {false, true})
     {
-        Headless h({"pathtracer"}, 64, 32);
+        Headless h({"raytracing"}, 64, 32);
         renderer::SceneDesc desc = SmallSea();
         desc.dynamics.wind.speed = 0.f;
         if (leaves)
@@ -1818,7 +1818,7 @@ TEST(Ocean_ScenePassesOnNull)
     const char* builders[] = {"Ocean.BuildTlas", "Dynamics.BuildTlas", "Ocean.BuildTlas", "Clusters.BuildTlas"};
     for (int variant = 0; variant < 4; ++variant)
     {
-        Headless h({"pathtracer"}, 320, 180);
+        Headless h({"raytracing"}, 320, 180);
         renderer::SceneDesc desc = variant >= 2 ? SeaOverThePatch() : SmallSea();
         if (variant == 1)
         {
@@ -1885,14 +1885,14 @@ TEST(Ocean_ScenePassesOnNull)
 // shadow map: its shadows are traced, as the dynamics' movers' are).
 TEST(Ocean_RasterDrawsTheCutOnNull)
 {
-    Headless h({"pathtracer", "tonemap"}, 320, 180);
+    Headless h({"raytracing", "tonemap"}, 320, 180);
     h.scene = std::make_unique<renderer::Scene>(*h.device, SmallSea());
     h.camera = h.scene->Desc().camera;
-    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
-    EXPECT(h.runner->SetParameter("pathtracer.raster", "1"));
+    EXPECT(h.runner->SetParameter("raytracing.accumulate", "0"));
+    EXPECT(h.runner->SetParameter("raytracing.raster", "1"));
     for (const char* shadows : {"0", "1"})
     {
-        EXPECT(h.runner->SetParameter("pathtracer.virtualShadows", shadows));
+        EXPECT(h.runner->SetParameter("raytracing.virtualShadows", shadows));
         for (int frame = 0; frame < 3; ++frame)
         {
             const renderer::FrameResult r = h.Frame();
@@ -1914,32 +1914,32 @@ TEST(Ocean_RasterDrawsTheCutOnNull)
 // reflection paths in their pass. Above the sea and under it.
 TEST(Ocean_SeaIsWaterOnNull)
 {
-    Headless h({"pathtracer", "tonemap"}, 320, 180);
+    Headless h({"raytracing", "tonemap"}, 320, 180);
     renderer::SceneDesc desc = SmallSea();
     const renderer::Material& sea = desc.materials[desc.sea.material];
     EXPECT(sea.water && sea.waterIor > 1.0f && sea.foam == 0.0f);
     renderer::Camera under = desc.camera;
     under.position.y = desc.sea.level - 4.0f;
     h.scene = std::make_unique<renderer::Scene>(*h.device, std::move(desc));
-    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
-    EXPECT(h.runner->SetParameter("pathtracer.spp", "1"));
-    EXPECT(h.runner->SetParameter("pathtracer.raster", "1"));
-    EXPECT(h.runner->SetParameter("pathtracer.hybridDirect", "1"));
+    EXPECT(h.runner->SetParameter("raytracing.accumulate", "0"));
+    EXPECT(h.runner->SetParameter("raytracing.spp", "1"));
+    EXPECT(h.runner->SetParameter("raytracing.raster", "1"));
+    EXPECT(h.runner->SetParameter("raytracing.hybridDirect", "1"));
     for (const char* indirect : {"1", "0"})
     {
-        EXPECT(h.runner->SetParameter("pathtracer.hybridIndirect", indirect));
+        EXPECT(h.runner->SetParameter("raytracing.hybridIndirect", indirect));
         const bool modeB = indirect[0] == '1';
         for (const renderer::Camera& camera : {h.scene->Desc().camera, under})
         {
             h.camera = camera;
             const renderer::FrameResult r = h.Frame();
             EXPECT(r.validationErrors.empty());
-            EXPECT(CountLines(r.commands, "BeginEvent 'PathTracer.WaterCamera'") == 1);
+            EXPECT(CountLines(r.commands, "BeginEvent 'Water.Camera'") == 1);
             EXPECT(ContainsLine(r.commands, "WaterDefer'"));
             EXPECT(CountLines(r.commands, "BeginEvent 'PathTracer.WaterBranch'") == 1);
             EXPECT(!ContainsLine(r.commands, "SetPipeline pipeline 'PathTracer.Trace'"));
             EXPECT(ContainsLine(r.commands, "SetPipeline pipeline 'PathTracer.TraceWaterDefer'") == modeB);
-            EXPECT(h.runner->FindFeature("pathtracer")->GetStatus()["hybrid"]["ownFrame"].AsBool() == modeB);
+            EXPECT(h.runner->FindFeature("raytracing")->GetStatus()["hybrid"]["ownFrame"].AsBool() == modeB);
         }
     }
 }
@@ -1951,7 +1951,7 @@ TEST(Ocean_MovingSeaRefitsItsTlasOnNull)
 {
     for (const u32 refits : {0u, 2u})
     {
-        Headless h({"pathtracer"}, 320, 180);
+        Headless h({"raytracing"}, 320, 180);
         h.scene =
             std::make_unique<renderer::Scene>(*h.device, SmallSea(), renderer::ClusterSettings{.tlasRefits = refits});
         h.camera = h.scene->Desc().camera;
@@ -1976,7 +1976,7 @@ TEST(Ocean_RenderOriginMovesOnlyItsInstanceOnNull)
     const char* builds[] = {"Ocean.BuildTlas", "Dynamics.BuildTlas"};
     for (int variant = 0; variant < 2; ++variant)
     {
-        Headless h({"pathtracer"}, 320, 180);
+        Headless h({"raytracing"}, 320, 180);
         renderer::SceneDesc desc = SmallSea();
         desc.origin = {3000.0, 0.0, -2500.0};
         if (variant == 1)
@@ -2120,7 +2120,7 @@ TEST(Ocean_WakeTravelsAndDecays)
 
 TEST(Ocean_WakeTracksContactsAndSleepsOnNull)
 {
-    Headless h({"pathtracer"}, 320, 180);
+    Headless h({"raytracing"}, 320, 180);
     auto desc = SmallSea();
     desc.firstMoverWake = true;
     desc.firstMover = u32(desc.instances.size());
@@ -2188,7 +2188,7 @@ TEST(Ocean_WorldOffsetKeepsTheWavesOnNull)
     renderer::OceanStats stats[2];
     for (int placed = 0; placed < 2; ++placed)
     {
-        Headless h({"pathtracer"}, 320, 180);
+        Headless h({"raytracing"}, 320, 180);
         renderer::SceneDesc desc = SmallSea();
         desc.origin = placed == 1 ? renderer::WorldPosition{50000.0, 0.0, -30000.0} : renderer::WorldPosition{};
         h.scene = std::make_unique<renderer::Scene>(*h.device, std::move(desc));
@@ -2321,20 +2321,20 @@ TEST(Ocean_CoastParametersValidateAndRemainOptionalOnNull)
     EXPECT(!renderer::Validate(desc).empty());
     for (bool enabled : {false, true})
     {
-        Headless h({"pathtracer", "mirrorSea", "tonemap"}, 320, 180);
+        Headless h({"raytracing", "mirrorSea", "tonemap"}, 320, 180);
         desc = SmallSea();
         if (enabled)
             desc.coast = CoastFixture();
         h.scene = std::make_unique<renderer::Scene>(*h.device, desc);
         h.camera = desc.camera;
         h.scene->SetCoast({.time = 3.f, .air = {.5f, .2f, .7f, .1f}});
-        EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
-        EXPECT(h.runner->SetParameter("pathtracer.raster", "1"));
+        EXPECT(h.runner->SetParameter("raytracing.accumulate", "0"));
+        EXPECT(h.runner->SetParameter("raytracing.raster", "1"));
         for (int frame = 0; frame < 2; ++frame)
         {
             const auto r = h.Frame();
             EXPECT(r.validationErrors.empty());
-            EXPECT(SeaHasPass(r.graphText, "PathTracer.CoastComposite") == enabled);
+            EXPECT(SeaHasPass(r.graphText, "Coast.Composite") == enabled);
         }
     }
     for (const char* name : {"ocean", "coast"})
@@ -2357,17 +2357,17 @@ TEST(Ocean_CoastParametersHarmonicExtremaOnNull)
         model.radiusSin3 = model.radiusCos5 = model.radiusSin8 = model.radiusCos12 = 0.f;
         EXPECT(renderer::Validate(desc).empty());
         desc.camera.position = {model.shoreX + radius + model.radiusCos2, 3.f, model.shoreZ};
-        Headless h({"pathtracer", "mirrorSea", "tonemap"}, 320, 180);
+        Headless h({"raytracing", "mirrorSea", "tonemap"}, 320, 180);
         h.scene = std::make_unique<renderer::Scene>(*h.device, desc);
         h.camera = desc.camera;
         h.scene->SetCoast({.time = 3.f, .air = {.5f, .2f, .7f, .1f}});
-        EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
-        EXPECT(h.runner->SetParameter("pathtracer.raster", "1"));
+        EXPECT(h.runner->SetParameter("raytracing.accumulate", "0"));
+        EXPECT(h.runner->SetParameter("raytracing.raster", "1"));
         for (int frame = 0; frame < 2; ++frame)
         {
             const auto result = h.Frame();
             EXPECT(result.validationErrors.empty());
-            EXPECT(SeaHasPass(result.graphText, "PathTracer.CoastComposite"));
+            EXPECT(SeaHasPass(result.graphText, "Coast.Composite"));
         }
     }
 }

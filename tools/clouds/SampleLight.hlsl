@@ -1,12 +1,12 @@
 // Offline training records. Compile this as CloudReconstruct in an isolated
 // shader directory. Each group of six opaque sky pixels carries one record.
 #include "air/renderer/shader/SceneShared.h"
-#include "PathTracerShared.h"
-#include "CloudMarchShared.h"
+#include "air/renderer/shader/RaytracerShared.h"
+#include "air/renderer/shader/CloudMarchShared.h"
 
 [[vk::push_constant]] ConstantBuffer<CloudMarchConstants> g : register(b0);
 
-#include "CloudMarch.hlsli"
+#include "atmosphere/CloudMarch.hlsli"
 
 [numthreads(8, 8, 1)]
 void Main(uint3 id : SV_DispatchThreadID)

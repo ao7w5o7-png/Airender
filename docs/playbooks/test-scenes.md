@@ -5,15 +5,15 @@
   (`prop_world`, `terrain_vista`, `forest`, `terrain_forest`, `grassland`, `ocean`, `coast`, `cumulus_golden`) and the
   file scenes):
   pick the one that stresses the change, e.g. `veach_mis` for MIS / light sampling, `many_lights` for light
-  selection (light tree: `--set pathtracer.lightTreeBounces=N`, docs/architecture.md §8.6),
+  selection (light tree: `--set raytracing.lightTreeBounces=N`, docs/architecture.md §8.6),
   `sunset` for the physical sky (`--sun ELEVATION,AZIMUTH` gives any scene that sky, §8.9),
   `cumulus` for volumetric clouds (`--clouds COVERAGE[,BOTTOM,TOP[,WIND[,HEADING[,TOWERING]]]]` adds them to
   any scene, TOWERING the share of the largest that grow into congestus, 0.3 by default, 0 in `cumulus`;
   `--cirrus COVERAGE[,ALTITUDE[,DEPTH]]` the high cirrus over them, §8.10; the editor gives every scene under the
-  physical sky clouds, `aireditor --no-clouds` none; render real time, `--set pathtracer.accumulate=0`, to see them as
+  physical sky clouds, `aireditor --no-clouds` none; render real time, `--set raytracing.accumulate=0`, to see them as
   the editor does: an accumulated frame through dlss turned them into grain; in real time
-  they are ray marched into maps, `--set pathtracer.cloudMarch=0|1|2`, and drift with the wind,
-  `pathtracer.cloudTime` / `cloudWindStep`, §8.19),
+  they are ray marched into maps, `--set raytracing.cloudMarch=0|1|2`, and drift with the wind,
+  `raytracing.cloudTime` / `cloudWindStep`, §8.19),
   `smoke` for volumes (`--volume FILE.vdb|plume[,EXTINCTION,ALBEDO,G] --volume-at X,Y,Z,SIZE` puts
   an OpenVDB grid in any scene, repeated for several; `aircli vdb FILE` lists a file's grids; §8.12),
   `braziers` for several volumes and lights close to them (§8.13), `textured` for material textures

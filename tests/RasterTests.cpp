@@ -1,4 +1,4 @@
-// The path tracer's rasterized first surface (pathtracer.raster, docs/architecture.md §8.23) on the Null
+// The path tracer's rasterized first surface (raytracing.raster, docs/architecture.md §8.23) on the Null
 // backend: its passes, their validation and the sun's shadow maps' cache. The clustered meshes' two passes
 // are tested with the clusters (ClusterTests.cpp).
 
@@ -36,15 +36,15 @@ bool HasPass(const std::string& graph, std::string_view name)
 
 TEST(Raster_MeshesDrawWithTheSunsShadowMapsHeadless)
 {
-    Headless h({"pathtracer", "tonemap"});
+    Headless h({"raytracing", "tonemap"});
     h.device->WaitIdle();
     h.scene = std::make_unique<renderer::Scene>(*h.device, BuiltinScene("sunset"));
     h.camera = h.scene->Desc().camera;
-    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
-    EXPECT(h.runner->SetParameter("pathtracer.raster", "1"));
-    EXPECT(h.runner->SetParameter("pathtracer.virtualShadows", "0")); // the cascades (VirtualShadowTests.cpp: pages)
+    EXPECT(h.runner->SetParameter("raytracing.accumulate", "0"));
+    EXPECT(h.runner->SetParameter("raytracing.raster", "1"));
+    EXPECT(h.runner->SetParameter("raytracing.virtualShadows", "0")); // the cascades (VirtualShadowTests.cpp: pages)
     // By vertex pulling, culled on the CPU (Raster_MeshInstancesDrawAsMeshletsHeadless: with mesh shaders).
-    EXPECT(h.runner->SetParameter("pathtracer.rasterMeshlets", "0"));
+    EXPECT(h.runner->SetParameter("raytracing.rasterMeshlets", "0"));
 
     renderer::FrameResult frame = h.Frame();
     EXPECT(frame.validationErrors.empty());
@@ -68,14 +68,14 @@ TEST(Raster_MeshesDrawWithTheSunsShadowMapsHeadless)
 
     // Whether the edges are traced is part of the maps' data (their cascades' scale): switching it is a
     // change the cache sees.
-    EXPECT(h.runner->SetParameter("pathtracer.shadowEdges", "0"));
+    EXPECT(h.runner->SetParameter("raytracing.shadowEdges", "0"));
     frame = h.Frame();
     EXPECT(frame.validationErrors.empty());
     EXPECT(HasPass(frame.graphText, "ShadowCascades.Render"));
-    EXPECT(h.runner->SetParameter("pathtracer.shadowEdges", "1"));
+    EXPECT(h.runner->SetParameter("raytracing.shadowEdges", "1"));
 
     // Traced sun shadows: no maps.
-    EXPECT(h.runner->SetParameter("pathtracer.rasterShadows", "0"));
+    EXPECT(h.runner->SetParameter("raytracing.rasterShadows", "0"));
     h.camera.position.x -= 0.5f;
     frame = h.Frame();
     EXPECT(frame.validationErrors.empty());
@@ -83,15 +83,15 @@ TEST(Raster_MeshesDrawWithTheSunsShadowMapsHeadless)
     EXPECT(!HasPass(frame.graphText, "ShadowCascades.Render"));
 
     // Accumulating renders the same passes (the frame's jitter moves the visibility's pixels).
-    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "1"));
-    EXPECT(h.runner->SetParameter("pathtracer.rasterShadows", "1"));
+    EXPECT(h.runner->SetParameter("raytracing.accumulate", "1"));
+    EXPECT(h.runner->SetParameter("raytracing.rasterShadows", "1"));
     frame = h.Frame();
     EXPECT(frame.validationErrors.empty());
     EXPECT(HasPass(frame.graphText, "Raster.Visibility"));
     EXPECT(HasPass(frame.graphText, "ShadowCascades.Render"));
 
     // Off: the first surface is traced again.
-    EXPECT(h.runner->SetParameter("pathtracer.raster", "0"));
+    EXPECT(h.runner->SetParameter("raytracing.raster", "0"));
     frame = h.Frame();
     EXPECT(frame.validationErrors.empty());
     EXPECT(!HasPass(frame.graphText, "Raster.Visibility"));
@@ -103,7 +103,7 @@ TEST(Raster_MeshesDrawWithTheSunsShadowMapsHeadless)
 // still draw the instances culled on the CPU.
 TEST(Raster_MeshInstancesDrawAsMeshletsHeadless)
 {
-    Headless h({"pathtracer", "tonemap"});
+    Headless h({"raytracing", "tonemap"});
     h.device->WaitIdle();
     renderer::SceneDesc desc = BuiltinScene("textured");
     for (renderer::Material& m : desc.materials)
@@ -117,9 +117,9 @@ TEST(Raster_MeshInstancesDrawAsMeshletsHeadless)
     renderer::AddBalls(desc, 2);
     h.scene = std::make_unique<renderer::Scene>(*h.device, std::move(desc));
     h.camera = h.scene->Desc().camera;
-    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
-    EXPECT(h.runner->SetParameter("pathtracer.raster", "1"));
-    EXPECT(h.runner->SetParameter("pathtracer.virtualShadows", "0"));
+    EXPECT(h.runner->SetParameter("raytracing.accumulate", "0"));
+    EXPECT(h.runner->SetParameter("raytracing.raster", "1"));
+    EXPECT(h.runner->SetParameter("raytracing.virtualShadows", "0"));
 
     renderer::FrameResult frame = h.Frame();
     EXPECT(frame.validationErrors.empty());
@@ -137,17 +137,17 @@ TEST(Raster_MeshInstancesDrawAsMeshletsHeadless)
     EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'ShadowCascades.Instances'"));
     frame = h.Frame(); // the early pass culls by the last frame's pyramid
     EXPECT(frame.validationErrors.empty());
-    EXPECT(h.runner->SetParameter("pathtracer.virtualShadows", "1"));
+    EXPECT(h.runner->SetParameter("raytracing.virtualShadows", "1"));
     frame = h.Frame();
     EXPECT(frame.validationErrors.empty());
-    EXPECT(h.runner->SetParameter("pathtracer.rasterOcclusion", "0")); // one pass, the frustum only
+    EXPECT(h.runner->SetParameter("raytracing.rasterOcclusion", "0")); // one pass, the frustum only
     frame = h.Frame();
     EXPECT(frame.validationErrors.empty());
     EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'Raster.VisibilityMeshlets'"));
     EXPECT(!HasPass(frame.graphText, "Raster.VisibilityLate"));
 
     // Off: by vertex pulling again.
-    EXPECT(h.runner->SetParameter("pathtracer.rasterMeshlets", "0"));
+    EXPECT(h.runner->SetParameter("raytracing.rasterMeshlets", "0"));
     frame = h.Frame();
     EXPECT(frame.validationErrors.empty());
     EXPECT(ContainsLine(frame.commands, "SetPipeline pipeline 'Raster.VisibilityInstances'"));

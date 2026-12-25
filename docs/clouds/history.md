@@ -7,7 +7,7 @@ with the tests), `MarchClouds` in `CloudMarch.hlsli` and `CloudMarchKernel.hlsli
 light comes from), `CloudPreviousPixel` and `CloudGuideDepth` in `Integrator.hlsli` (what the denoiser
 gets), `CloudMarcher::BeginFrame` (the wind's step). The tests: `PathTracer_CloudHistory*`,
 `PathTracer_CloudMotion*`, `PathTracer_CloudConflict*`, `PathTracer_CloudDepthSpread*` and
-`PathTracer_CloudDriftRefresh*` in `src/features/pathtracer/tests/PathTracerTests.cpp`.
+`PathTracer_CloudDriftRefresh*` in `src/features/raytracing/tests/PathTracerTests.cpp`.
 
 ## What a frame keeps
 
@@ -64,7 +64,7 @@ So a cloud contour is retained twice, and the measurements showed history lost a
    which keeps that trail at 0.15 pixels however fast the drift, where e combines the parts' drift under
    translation (parallax x `CloudDepthSpread`) and the wind's slip: the wind carries the detail that
    erodes the fringes half as fast again as the base density and lifts it at a quarter of the base's
-   speed (`detailOffset`, `PathTracer.cpp`), and the history follows the base, so a kept fringe lies
+   speed (`detailOffset`, `RaytracerFrameData.cpp`), and the history follows the base, so a kept fringe lies
    where the detail was (`CloudDetailSlip`, projected to the screen). Below a twentieth of a pixel of
    slip a frame the slip counts for nothing: a still camera's march between its rays is an
    interpolation, and without that floor the scene's own 1x wind (a few hundredths of a pixel)
@@ -101,7 +101,7 @@ specks, so they came from the layer, and letting the conflict decide at any para
 
 ## Layout
 
-`FrameData` (`PathTracerShared.h`) gains `cloudWindX`, `cloudWindZ`, `cloudDepthGuide` and a padding
+`FrameData` (`RaytracerShared.h`) gains `cloudWindX`, `cloudWindZ`, `cloudDepthGuide` and a padding
 word after `cloudDepth` (16 bytes; the `static_assert` holds the size).
 `Clouds.MarchedDepth` (transient, at the march's resolution) is RG32 instead of R32.
 
@@ -111,13 +111,13 @@ The measurement is TOOL-17's `check_motion.py` (fifteen cases; 96 x 96 windows i
 registered against converged stationary references of the same instant: shake is the frame-to-frame
 change of the residual offset, lag its signed component along the motion, sharpness the ratio of edge
 energy). Its cases: `cumulus` with `--clouds 0.35,1500,6500,12,0,0.3`, cloud seed 5, display
-1920 x 1080 at render scale 0.667, `pathtracer.spp=1`, `pathtracer.accumulate=0`, `--sim-step 0`,
+1920 x 1080 at render scale 0.667, `raytracing.spp=1`, `raytracing.accumulate=0`, `--sim-step 0`,
 `--capture-frame 256`, camera motion from frame 80 for 60 frames; scored
 frames 120 to 123, and 136 to 148 for `stop` (frame 140 is the last that moves: read 136-140 and
 141-148 apart, the scorer's `byPhase.moving` and `byPhase.afterStop`). `fly`: 8 m forward per
 frame at 2 km; `strafe`: 8 m sideways; `travel` and `drive`: a ground camera at 1.7 m moving 30 m and
 0.5 m per frame; `wind`, `wind30`, `wind100`: a still ground camera with the clouds' time stepping 1x,
-30x and 100x (`pathtracer.cloudWindStep` 1/60, 0.5 and 5/3 seconds of wind per frame); `yaw`: a turn
+30x and 100x (`raytracing.cloudWindStep` 1/60, 0.5 and 5/3 seconds of wind per frame); `yaw`: a turn
 (`--camera-motion 0,0,0,2,0,60,80`); `hold`: nothing
 moves; `combined`: `fly` at 30x wind; `fly-no-dlss`: `fly` without the denoiser. Motion captures run
 with `--no-validation`; one default-validation render checks the device separately.

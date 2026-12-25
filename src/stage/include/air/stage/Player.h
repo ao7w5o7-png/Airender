@@ -137,6 +137,7 @@ private:
     void Next(double seconds, const View& view);
     void Run(double seconds, bool paused, u32 steps);
     void Capture();
+    void NameParameters();
     void SetParameters(renderer::FrameRunner& runner);
     void TakeSteps();
     void FollowReload();
@@ -173,7 +174,9 @@ private:
     std::vector<script::Error> mErrors;
     bool mUsesMouse = false;
     const renderer::FrameRunner* mRunner = nullptr;
-    std::map<std::string, Parameter> mParameters; // which mRunner has
+    std::map<std::string, double> mGiven;         // the renderer's parameters as the game names them
+    std::map<std::string, double> mSettings;      // and by the names they have today, without those the host keeps
+    std::map<std::string, Parameter> mParameters; // which mRunner has, by the same names
 };
 
 } // namespace air::stage

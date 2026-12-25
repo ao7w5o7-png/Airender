@@ -10,7 +10,7 @@ unambiguous answer (every step prints `ok` / `FAIL`, the exit code is non-zero o
     python3 tools/air.py test [filter]      # build and run the C++ tests, side by side (substring filter)
     python3 tools/air.py test --suite physics|script|engine|tools|... [filter]  # one suite; tools: the Python tests
     python3 tools/air.py shaders [filter]   # compile every HLSL shader with the build's dxc commands
-    python3 tools/air.py run -- render --features pathtracer --frames 2 --report out/report.json
+    python3 tools/air.py run -- render --features raytracing --frames 2 --report out/report.json
     python3 tools/air.py lighting tools/lighting/examples/materials.json --plan
     python3 tools/air.py golden-update      # rewrite tests/golden/* after an intended change
     python3 tools/air.py new-feature bloom  # scaffold src/features/bloom from the example feature

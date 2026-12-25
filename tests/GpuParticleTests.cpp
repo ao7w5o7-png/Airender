@@ -88,7 +88,7 @@ TEST(GpuParticles_CapacityAndBounds)
 
 TEST(GpuParticles_IndirectAndIdle)
 {
-    airtest::Headless h({"pathtracer"}, 93, 71);
+    airtest::Headless h({"raytracing"}, 93, 71);
     bool active = false;
     auto particles = renderer::MakeGpuParticles(
         [&](const renderer::FrameContext&, renderer::ParticleBatch& batch)

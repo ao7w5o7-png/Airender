@@ -25,8 +25,8 @@ import sys
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
-CHAIN = "pathtracer,nrd,taa,exposure,tonemap"
-SETTINGS = ("pathtracer.accumulate=0", "pathtracer.spp=1", "pathtracer.hybrid=1", "exposure.autoExposure=0",
+CHAIN = "raytracing,nrd,taa,exposure,tonemap"
+SETTINGS = ("raytracing.accumulate=0", "raytracing.spp=1", "raytracing.hybrid=1", "exposure.autoExposure=0",
             "exposure.local=0")
 SIZE = (1920, 1080)
 STILL = 8     # frames before the move: the histories fill

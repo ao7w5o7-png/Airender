@@ -2,7 +2,7 @@
 #
 # Each directory under src/features/ with a CMakeLists.txt is a feature. It calls:
 #
-#   air_add_feature(NAME pathtracer SOURCES src/PathTracer.cpp ... TESTS tests/PathTracerTests.cpp
+#   air_add_feature(NAME raytracing SOURCES src/frame/Raytracer.cpp ... TESTS tests/PathTracerTests.cpp
 #                   [LIBRARIES <extra third-party targets>] [SHADER_INCLUDE_DIRS <dirs for its HLSL>])
 #
 # which creates the library air_feature_<NAME> (linked against air_renderer only), adds the
@@ -23,6 +23,7 @@ function(air_add_feature)
     target_include_directories(${target}
         PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/shaders  # *Shared.h headers shared with HLSL
+                ${CMAKE_CURRENT_SOURCE_DIR}/src
     )
     target_link_libraries(${target} PUBLIC air_renderer ${ARG_LIBRARIES})
     air_target_defaults(${target})

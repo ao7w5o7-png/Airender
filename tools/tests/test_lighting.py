@@ -30,7 +30,7 @@ class LightingTests(unittest.TestCase):
         args = b["jobs"][0]["args"]
         self.assertNotIn("--sun", args)
         self.assertNotIn("--model", args)
-        self.assertIn("pathtracer.fog=0", args)
+        self.assertIn("raytracing.fog=0", args)
         self.assertIn("exposure.local=0", args)
         alt = self.root / "other.json"
         h.write(alt, dict(a["binding"], look=str(h.HERE / "looks/material-study.json")))
@@ -43,7 +43,7 @@ class LightingTests(unittest.TestCase):
         for main, ref in zip(jobs[::2], jobs[1::2]):
             a = main["args"].copy()
             a[a.index("--fog") + 1] = "off"
-            a[a.index("pathtracer.fog=2")] = "pathtracer.fog=0"
+            a[a.index("raytracing.fog=2")] = "raytracing.fog=0"
             self.assertEqual(a, ref["args"])
             self.assertTrue(ref["control"])
 

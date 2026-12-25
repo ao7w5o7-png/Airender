@@ -68,7 +68,7 @@ learn()
 
 local NUMBERS = { 0, -0, 1, -1, 2, 3, 1e-6, 1e-30, 1e-45, 1e4, 1e6, 1e9, 1e20, 3e38, -3e38, 1e300, 2 ^ 31, 2 ^ 32, 2 ^ 53 }
 local STRANGE = { math.huge, -math.huge, 0 / 0 }
-local NAMES = { "ball", "crate", "move", "jump", "tone.wav", "score", "pathtracer.exposure", "", "no such thing" }
+local NAMES = { "ball", "crate", "move", "jump", "tone.wav", "score", "raytracing.exposure", "", "no such thing" }
 local PATHS = { "../tone.wav", "C:/tone.wav", "\0", "a\nb", string.rep("long", 1000), '{"a": [1, 2]}', "[[[[" }
 
 local things = {} -- what the engine has given, by its type: it stays here when it is gone

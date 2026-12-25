@@ -10,6 +10,6 @@
   leaf's state: how many are lost and where); the report's `dynamics` (awake, airborne, moved). Zorah's leaves
   (some 30000) replace its modelled patches and strewn leaves where they lay. In calm air (`--wind 0`) the counts
   must fall to zero, and a moving camera's frames show no trails. Leaves that move restart an accumulated image every
-  frame (the pathtracer status' `accumulatedSamples` stays 1, and Zorah's wind keeps some moving): render references
+  frame (the raytracing status' `accumulatedSamples` stays 1, and Zorah's wind keeps some moving): render references
   of such scenes with `--wind 0`. Clustered geometry under the leaves stays fine wherever the camera looks
   (`--detail-error METRES`, 0: off): leaves falling through to the valley are a coarse cut.

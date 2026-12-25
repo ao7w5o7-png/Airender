@@ -90,7 +90,7 @@ struct Material
     // surface whose diffuse base takes the light the reflection would have taken (leaves whose waxy sheen a look leaves
     // out). Metals keep theirs whole.
     float specular = 1.0f;
-    // Raster grass (pathtracer.grass, docs/architecture.md §8.31) grows on it at this share of its density; 0: none.
+    // Raster grass (raytracing.grass, docs/architecture.md §8.31) grows on it at this share of its density; 0: none.
     float grass = 0.0f;
     // Ripples (docs/architecture.md §8.37, shader/Ripples.hlsli): the small waves the scene's wind raises on still
     // water, the root mean square of their slopes (0: none; a pond's in a breeze some 0.03 - 0.06). They bend the
@@ -163,7 +163,7 @@ struct Instance
 // How a plant made of clustered meshes gives way to the wind of the scene's dynamics and, a low one, to what walks
 // through it (docs/architecture.md §8.31): it bends about its foot, a tree's branches and leaves move on it. All meshes
 // of one plant share these values, and so stay together. The camera sees it move where the first surface is rasterized
-// (pathtracer.raster); rays and shadows keep it at rest.
+// (raytracing.raster); rays and shadows keep it at rest.
 struct PlantSway
 {
     float foot[3] = {0, 0, 0}; // where it stands, from its instance's origin along the world's axes (metres)

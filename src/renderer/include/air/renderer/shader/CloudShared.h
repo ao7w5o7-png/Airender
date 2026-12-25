@@ -50,7 +50,7 @@ struct CloudData
     float wDraine;
     uint majorants;  // bindless StructuredBuffer<float> (GPU only)
     float sharpness; // the eroded density times this, clamped to 1: crisp outlines, even interiors
-    // The real-time clouds' maps (GPU only; pathtracer's CloudMaps.hlsli): the optical depth along the
+    // The real-time clouds' maps (GPU only; raytracing's CloudMaps.hlsli): the optical depth along the
     // sun from the base up (Texture2D<float> over the tile, wrapping), and what the clouds add to and
     // leave of the sky seen from the camera (Texture2D<float4>, the upper hemisphere).
     uint shadowMap;

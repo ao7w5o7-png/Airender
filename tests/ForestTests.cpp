@@ -1063,7 +1063,7 @@ TEST(Forest_PlantCardSceneLinksTheirMicromaps)
     }
     EXPECT(wrongBits == 0 && wrongRecords == 0);
 
-    Headless h({"pathtracer", "tonemap"});
+    Headless h({"raytracing", "tonemap"});
     h.device->WaitIdle();
     h.scene = std::make_unique<renderer::Scene>(*h.device, PlantCardScene());
     h.camera = h.scene->Desc().camera;
@@ -2329,7 +2329,7 @@ TEST(Forest_SceneDrawsItsPlants)
     EXPECT(baked.indices.size() == 1 && baked.indices[0].size() == cards.plantCards[0]->Triangles() + 1);
 
     // Kept on the GPU (the Null device has a partitioned TLAS): its passes every frame, the camera still or moving.
-    Headless h({"pathtracer", "tonemap"});
+    Headless h({"raytracing", "tonemap"});
     h.device->WaitIdle();
     h.scene = std::make_unique<renderer::Scene>(*h.device, std::move(desc));
     h.camera = h.scene->Desc().camera;
@@ -2407,7 +2407,7 @@ TEST(Forest_LayersFollowTheCamera)
         wrong.forest = broken;
         EXPECT(!renderer::Validate(wrong).empty());
     }
-    Headless h({"pathtracer", "tonemap"});
+    Headless h({"raytracing", "tonemap"});
     h.device->WaitIdle();
     h.scene = std::make_unique<renderer::Scene>(*h.device, std::move(desc));
     h.camera = h.scene->Desc().camera;
@@ -2445,7 +2445,7 @@ TEST(Forest_WithoutPartitionedTlasDrawsTheCamerasLevels)
     EXPECT(!scene->GetForestStats());
     auto runner = std::make_unique<renderer::FrameRunner>(
         *device, tasks, renderer::FrameRunnerDesc{.width = 64, .height = 32, .captureGraph = true});
-    EXPECT(runner->AddFeature("pathtracer", registry.Create("pathtracer")));
+    EXPECT(runner->AddFeature("raytracing", registry.Create("raytracing")));
     for (int frame = 0; frame < 2; ++frame)
     {
         scene->Update();
@@ -2488,7 +2488,7 @@ TEST(Forest_OnTerrainRunsTheTerrainsPasses)
     }
     desc.forest = forest;
     EXPECT(renderer::Validate(desc).empty());
-    Headless h({"pathtracer"});
+    Headless h({"raytracing"});
     h.device->WaitIdle();
     h.scene = std::make_unique<renderer::Scene>(*h.device, std::move(desc));
     h.camera = h.scene->Desc().camera;
@@ -2813,7 +2813,7 @@ TEST(Forest_WindKeepsThePassesRunning)
     forest->parts[3].bone = 2;
     desc.forest = forest;
     desc.dynamics.wind = {.speed = 6.0f, .heading = 90.0f};
-    Headless h({"pathtracer", "tonemap"});
+    Headless h({"raytracing", "tonemap"});
     h.device->WaitIdle();
     h.scene = std::make_unique<renderer::Scene>(*h.device, std::move(desc));
     h.scene->SetTimeStep(1.0f / 60.0f);

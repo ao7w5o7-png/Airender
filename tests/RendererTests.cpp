@@ -57,7 +57,7 @@ TEST(FeatureRegistry_BuiltinFeaturesAreRegistered)
 {
     renderer::FeatureRegistry registry;
     renderer::RegisterBuiltinFeatures(registry);
-    EXPECT(registry.Find("pathtracer") != nullptr);
+    EXPECT(registry.Find("raytracing") != nullptr);
     EXPECT(registry.Find("example") != nullptr);
     EXPECT(registry.Create("does-not-exist") == nullptr);
     for (const auto& info : registry.List())
@@ -74,9 +74,25 @@ TEST(FrameRunner_NoFeaturesStillValid)
     EXPECT(result.graphStats.passCount == 0);
 }
 
+// Command lines, saved settings and scripts from before a feature was renamed.
+TEST(FrameRunner_TakesTheNameAFeatureOnceHad)
+{
+    Headless h({"pathtracer", "tonemap"});
+    renderer::RenderFeature* feature = h.runner->FindFeature("raytracing");
+    EXPECT(feature != nullptr);
+    EXPECT(h.runner->FindFeature("pathtracer") == feature);
+    std::string error;
+    EXPECT(h.runner->SetParameter("pathtracer.spp", "3", &error));
+    EXPECT(h.runner->GetParameter("raytracing.spp") == "3");
+    EXPECT(h.runner->SetParameter("raytracing.spp", "2", &error));
+    EXPECT(h.runner->GetParameter("pathtracer.spp") == "2");
+    EXPECT(!h.runner->SetParameter("pathtracers.spp", "1", &error));
+    EXPECT(h.Frame().validationErrors.empty());
+}
+
 TEST(FrameRunner_MultipleFramesKeepStateConsistent)
 {
-    Headless h({"pathtracer", "example"});
+    Headless h({"raytracing", "example"});
     for (int i = 0; i < 5; ++i)
     {
         auto result = h.Frame();
@@ -89,7 +105,7 @@ TEST(FrameRunner_MultipleFramesKeepStateConsistent)
 // and no resource, and the reused resources' states stay consistent (no validation errors).
 TEST(FrameRunner_PoolsTransientsAcrossFrames)
 {
-    Headless h({"pathtracer", "example"});
+    Headless h({"raytracing", "example"});
     for (int i = 0; i < 4; ++i)
     {
         const auto result = h.Frame();
@@ -113,7 +129,7 @@ TEST(FrameRunner_ReleasesAllMemoryOnShutdown)
         renderer::RegisterBuiltinFeatures(registry);
         renderer::Scene scene(*device, scenes::MakeCornellBox());
         renderer::FrameRunner runner(*device, tasks, {.width = 32, .height = 32});
-        runner.AddFeature("pathtracer", registry.Create("pathtracer"));
+        runner.AddFeature("raytracing", registry.Create("raytracing"));
         runner.AddFeature("example", registry.Create("example"));
         runner.RenderFrame(scene.Get(), scene.Desc().camera);
         runner.RenderFrame(scene.Get(), scene.Desc().camera);
@@ -142,7 +158,7 @@ TEST(FrameRunner_RenderScaleUpscalesBeforePostFeatures)
         EXPECT(runner.GetRenderWidth() == 32 && runner.GetRenderHeight() == 18);
         // Added out of order on purpose: stages decide the order, not the call order.
         EXPECT(runner.AddFeature("tonemap", registry.Create("tonemap")));
-        EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
+        EXPECT(runner.AddFeature("raytracing", registry.Create("raytracing")));
         const renderer::FrameResult result = runner.RenderFrame(scene.Get(), scene.Desc().camera);
         EXPECT(result.validationErrors.empty());
         const size_t trace = result.graphText.find("PathTracer.Trace");
@@ -165,7 +181,7 @@ TEST(FrameRunner_NativeResolutionHasNoUpscale)
     renderer::RegisterBuiltinFeatures(registry);
     renderer::Scene scene(*device, scenes::MakeCornellBox());
     renderer::FrameRunner runner(*device, tasks, {.width = 32, .height = 32, .captureGraph = true});
-    EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
+    EXPECT(runner.AddFeature("raytracing", registry.Create("raytracing")));
     const renderer::FrameResult result = runner.RenderFrame(scene.Get(), scene.Desc().camera);
     EXPECT(result.validationErrors.empty());
     EXPECT(result.graphText.find("FrameRunner.Upscale") == std::string::npos);
@@ -213,18 +229,18 @@ TEST(FrameRunner_GuidesOnlyForConsumers)
     renderer::Scene scene(*device, scenes::MakeCornellBox());
     {
         renderer::FrameRunner runner(*device, tasks, {.width = 32, .height = 18, .captureGraph = true});
-        EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
+        EXPECT(runner.AddFeature("raytracing", registry.Create("raytracing")));
         const renderer::FrameResult result = runner.RenderFrame(scene.Get(), scene.Desc().camera);
-        EXPECT(result.graphText.find("PathTracer.DiffuseAlbedo") == std::string::npos);
+        EXPECT(result.graphText.find("Frame.DiffuseAlbedo") == std::string::npos);
     }
     {
         renderer::FrameRunner runner(*device, tasks, {.width = 32, .height = 18, .captureGraph = true});
-        EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
+        EXPECT(runner.AddFeature("raytracing", registry.Create("raytracing")));
         auto consumer = std::make_unique<GuideConsumer>();
         GuideConsumer* view = consumer.get();
         EXPECT(runner.AddFeature("consumer", std::move(consumer)));
         const renderer::FrameResult result = runner.RenderFrame(scene.Get(), scene.Desc().camera);
-        EXPECT(view->found && result.graphText.find("PathTracer.DiffuseAlbedo") != std::string::npos);
+        EXPECT(view->found && result.graphText.find("Frame.DiffuseAlbedo") != std::string::npos);
         EXPECT(result.validationErrors.empty());
     }
     device->WaitIdle();
@@ -241,24 +257,24 @@ TEST(FrameRunner_SpecularHitDistanceOnlyForConsumers)
     renderer::Scene scene(*device, scenes::MakeCornellBox());
     {
         renderer::FrameRunner runner(*device, tasks, {.width = 32, .height = 18, .captureGraph = true});
-        EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
+        EXPECT(runner.AddFeature("raytracing", registry.Create("raytracing")));
         auto consumer = std::make_unique<GuideConsumer>();
         EXPECT(runner.AddFeature("consumer", std::move(consumer)));
         const renderer::FrameResult result = runner.RenderFrame(scene.Get(), scene.Desc().camera);
-        EXPECT(result.graphText.find("PathTracer.SpecularHitDistance") == std::string::npos);
+        EXPECT(result.graphText.find("Frame.SpecularHitDistance") == std::string::npos);
     }
     for (const bool hybrid : {false, true})
     {
         renderer::FrameRunner runner(*device, tasks, {.width = 32, .height = 18, .captureGraph = true});
-        EXPECT(runner.AddFeature("pathtracer", registry.Create("pathtracer")));
-        EXPECT(runner.SetParameter("pathtracer.accumulate", "0"));
-        EXPECT(runner.SetParameter("pathtracer.hybrid", hybrid ? "1" : "0"));
+        EXPECT(runner.AddFeature("raytracing", registry.Create("raytracing")));
+        EXPECT(runner.SetParameter("raytracing.accumulate", "0"));
+        EXPECT(runner.SetParameter("raytracing.hybrid", hybrid ? "1" : "0"));
         auto consumer = std::make_unique<HitDistanceConsumer>();
         HitDistanceConsumer* view = consumer.get();
         EXPECT(runner.AddFeature("consumer", std::move(consumer)));
         const renderer::FrameResult result = runner.RenderFrame(scene.Get(), scene.Desc().camera);
         EXPECT(view->found);
-        EXPECT(result.graphText.find("PathTracer.SpecularHitDistance") != std::string::npos);
+        EXPECT(result.graphText.find("Frame.SpecularHitDistance") != std::string::npos);
         EXPECT(result.validationErrors.empty());
     }
     device->WaitIdle();

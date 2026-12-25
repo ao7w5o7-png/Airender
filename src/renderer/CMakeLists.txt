@@ -9,12 +9,14 @@ add_library(air_renderer
     src/ClusterLeafCards.cpp
     src/ClusterScene.cpp
     src/ClusterSceneStreaming.cpp
+    src/CloudMarcher.cpp
     src/Clouds.cpp
     src/Diagnostics.cpp
     src/Dynamics.cpp
     src/DynamicScene.cpp
     src/FeatureRegistry.cpp
     src/Fog.cpp
+    src/FroxelFog.cpp
     src/ForestLayout.cpp
     src/ForestNear.cpp
     src/ForestPack.cpp
@@ -25,6 +27,8 @@ add_library(air_renderer
     src/FluidScene.cpp
     src/FrameRunner.cpp
     src/GpuParticles.cpp
+    src/Grass.cpp
+    src/GrassPlants.cpp
     src/LightTree.cpp
     src/Ocean.cpp
     src/OceanCheck.cpp
@@ -35,7 +39,9 @@ add_library(air_renderer
     src/PlantCards.cpp
     src/PlantLod.cpp
     src/PlantModel.cpp
+    src/PrimaryRaster.cpp
     src/ProfileReport.cpp
+    src/RasterMeshlets.cpp
     src/QuadtreeCut.cpp
     src/Transfer.cpp
     src/UploadQueue.cpp
@@ -56,7 +62,11 @@ add_library(air_renderer
     src/MaterialTextures.cpp
     src/Vdb.cpp
     src/Volume.cpp
+    src/VolumeMarcher.cpp
+    src/VolumeShadowLayout.cpp
     src/VolumeBricks.cpp
+    src/VirtualShadowMaps.cpp
+    src/VirtualShadowModel.cpp
     src/Water.cpp
     src/Wind.cpp
     src/World.cpp

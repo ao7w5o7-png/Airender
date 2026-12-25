@@ -90,7 +90,7 @@ Vec3 PlaceOf(const renderer::Instance& instance)
 struct Playing
 {
     explicit Playing(stage::PlayerDesc desc, std::shared_ptr<const script::Source> scripts)
-        : h({"pathtracer"}), player(Fill(desc, std::move(scripts)))
+        : h({"raytracing"}), player(Fill(desc, std::move(scripts)))
     {
     }
     explicit Playing(const std::string& main, stage::PlayerDesc desc = {})
@@ -237,7 +237,7 @@ TEST(Stage_ThingsAreMovers)
         EXPECT(instance.hidden);
     }
 
-    airtest::Headless h({"pathtracer"});
+    airtest::Headless h({"raytracing"});
     h.scene = std::make_unique<renderer::Scene>(*h.device, std::move(desc));
     const std::vector<renderer::Instance>& instances = h.scene->Desc().instances;
     Picture picture;
@@ -276,7 +276,7 @@ TEST(Stage_ShowsTheCameraAndTheSky)
     setup.sky = {.sunElevation = 20.0f, .clouds = 0.5f};
     std::string error;
     std::optional<stage::StageScene> made = MakeStage(setup, {}, error);
-    airtest::Headless h({"pathtracer"});
+    airtest::Headless h({"raytracing"});
     h.scene = std::make_unique<renderer::Scene>(*h.device, made->TakeDesc());
     const SceneDesc& desc = h.scene->Desc();
     EXPECT(desc.sky.physical && desc.sky.sunElevation == 20.0f && desc.clouds.enabled && desc.clouds.coverage == 0.5f);
@@ -342,7 +342,7 @@ TEST(Stage_ExposesForTheSkyThereIs)
     };
     std::string error;
     std::optional<stage::StageScene> made = MakeStage({.level = "room"}, {.makeLevel = level}, error);
-    airtest::Headless h({"pathtracer"});
+    airtest::Headless h({"raytracing"});
     h.scene = std::make_unique<renderer::Scene>(*h.device, made->TakeDesc());
     h.camera = h.scene->Desc().camera;
     Picture picture;
@@ -731,24 +731,24 @@ TEST(Stage_SetsParametersOnce)
         return {
             scene = {
                 parameters = {
-                    ["pathtracer.spp"] = 2, ["pathtracer.shine"] = 1, ["pathtracer.maxBounces"] = 3, ["glow.size"] = 1,
+                    ["raytracing.spp"] = 2, ["raytracing.shine"] = 1, ["raytracing.maxBounces"] = 3, ["glow.size"] = 1,
                 },
             },
             start = function() return { steps = 0 } end,
             step = function(state)
                 state.steps += 1
                 if state.steps == 2 then
-                    air.scene.setParameter("pathtracer.spp", 3)
+                    air.scene.setParameter("raytracing.spp", 3)
                     air.scene.write("hint", "Press D", 0.5, 0.25, 0.1)
                 end
             end,
         }
     )",
-                 {.kept = {"pathtracer.maxBounces"}});
+                 {.kept = {"pathtracer.maxBounces"}}); // by the name the feature once had
     EXPECT(game.Start());
     const auto read = [&](std::string_view name)
     {
-        for (const auto& entry : game.h.runner->FindFeature("pathtracer")->Parameters().Entries())
+        for (const auto& entry : game.h.runner->FindFeature("raytracing")->Parameters().Entries())
         {
             if (entry.name == name)
             {
@@ -763,8 +763,8 @@ TEST(Stage_SetsParametersOnce)
     game.Frame();
     EXPECT(spp() == 2 && read("maxBounces") == bounces && bounces != 3); // the host has kept that to itself
     // A parameter that a feature does not have is a mistake. That a feature is not there is none.
-    EXPECT(game.player.GetErrors().size() == 1 && Holds(game.Errors(), "pathtracer.shine"));
-    EXPECT(game.h.runner->SetParameter("pathtracer.spp", "5")); // somebody else's: the game says nothing new
+    EXPECT(game.player.GetErrors().size() == 1 && Holds(game.Errors(), "raytracing.shine"));
+    EXPECT(game.h.runner->SetParameter("raytracing.spp", "5")); // somebody else's: the game says nothing new
     game.Frame();
     EXPECT(spp() == 5 && game.player.GetLabels().empty());
     game.Frame();
@@ -776,19 +776,65 @@ TEST(Stage_SetsParametersOnce)
     EXPECT(game.player.GetErrors().empty());
     // Another runner gets them too. A game that starts anew has said nothing of the 3 yet, and one that is left leaves
     // the renderer as it was.
-    game.h.runner->SetParameter("pathtracer.spp", "7");
+    game.h.runner->SetParameter("raytracing.spp", "7");
     renderer::FrameRunner other(*game.h.device, game.h.tasks, {.width = 64, .height = 32});
     renderer::FeatureRegistry registry;
     renderer::RegisterBuiltinFeatures(registry);
-    EXPECT(other.AddFeature("pathtracer", registry.Create("pathtracer")));
+    EXPECT(other.AddFeature("raytracing", registry.Create("raytracing")));
     game.player.Update(0.0, gameplay::Actions{}, {*game.h.scene, game.h.camera, other});
-    EXPECT(other.GetParameter("pathtracer.spp") == "3");
+    EXPECT(other.GetParameter("raytracing.spp") == "3");
     EXPECT(game.player.Start());
     game.Frame();
     EXPECT(spp() == 2);
     game.player.Leave(*game.h.runner);
     EXPECT(spp() == initial && !game.player.IsRunning() && game.player.GetLabels().empty());
     EXPECT(!game.player.Wait().GetServices().HasWorld()); // nothing of it is kept in memory
+}
+
+// A feature that was renamed: a game may give its parameters by either name, and change from one to the other while it
+// runs.
+TEST(Stage_KnowsAParameterByItsFormerName)
+{
+    const TestFolder folder("stage_former_name");
+    const auto write = [&](const char* parameters, const char* step)
+    {
+        folder.Write("main.luau", std::format(R"(
+            return {{
+                scene = {{ parameters = {{ {} }} }},
+                start = function() return {{}} end,
+                step = function(state) {} end,
+            }}
+        )",
+                                              parameters, step));
+    };
+    write(R"(["pathtracer.spp"] = 2, ["pathtracer.maxBounces"] = 3)", "");
+    stage::PlayerDesc desc;
+    desc.session.watch = true;
+    desc.session.assets = folder.path;
+    desc.kept = {"raytracing.maxBounces"};
+    Playing game(desc, script::OpenFolder(folder.path));
+    const auto get = [&](const char* name) { return game.h.runner->GetParameter(name).value_or("none"); };
+    const std::string initial = get("raytracing.spp");
+    const std::string bounces = get("raytracing.maxBounces");
+    EXPECT(initial != "2" && initial != "6" && bounces != "3");
+    EXPECT(game.Start());
+    game.Frame();
+    EXPECT(get("raytracing.spp") == "2" && get("raytracing.maxBounces") == bounces);
+    // The scripts take today's name.
+    write(R"(["raytracing.spp"] = 2)", "");
+    EXPECT(game.AwaitReload() && game.player.GetReload()->ok && !game.player.NeedsLoad());
+    game.Frame();
+    game.Frame();
+    EXPECT(get("raytracing.spp") == "2");
+    // By both: today's counts.
+    write(R"(["pathtracer.spp"] = 2)", R"(air.scene.setParameter("raytracing.spp", 6))");
+    EXPECT(game.AwaitReload() && game.player.GetReload()->ok);
+    game.Frame();
+    game.Frame();
+    game.Frame();
+    EXPECT(get("raytracing.spp") == "6" && game.Errors().empty());
+    game.player.Leave(*game.h.runner);
+    EXPECT(get("raytracing.spp") == initial);
 }
 
 // What was wrong with scripts that are gone is not said of the new ones, also where it went wrong in the very step
@@ -802,7 +848,7 @@ TEST(Stage_ForgetsTheErrorsOfScriptsThatAreGone)
                "step = function(state) " +
                step + " end, values = function(state) return state end" + more + "}";
     };
-    const std::string wrong = "['pathtracer.shine'] = 1";
+    const std::string wrong = "['raytracing.shine'] = 1";
     for (const bool beside : {true, false})
     {
         const auto source = std::make_shared<script::MemorySource>(
@@ -827,7 +873,7 @@ TEST(Stage_ForgetsTheErrorsOfScriptsThatAreGone)
         EXPECT(!beside || playing.player.GetErrors().empty()); // what is told again is told in the next picture
         playing.Frame();
         playing.Frame();
-        EXPECT(playing.player.GetErrors().size() == 1 && Holds(playing.Errors(), "pathtracer.shine"));
+        EXPECT(playing.player.GetErrors().size() == 1 && Holds(playing.Errors(), "raytracing.shine"));
         playing.player.ClearErrors();
         playing.Frame();
         EXPECT(playing.Errors().empty());
@@ -955,11 +1001,11 @@ TEST(Stage_RendersAPlayAsItIs)
     const std::optional<json::Value> json = json::Parse(std::string{std::istreambuf_iterator<char>(file), {}});
     EXPECT(json.has_value());
     const json::Value expected = gameplay::RunPlay(*json, {.scripts = script::OpenFolder(scripts)});
-    airtest::Headless h({"pathtracer"});
+    airtest::Headless h({"raytracing"});
     for (const double frame : {1.0 / 60.0, 1.0 / 20.0, 1.0 / 144.0})
     {
         std::string error;
-        const std::vector<std::string> sets = {"pathtracer.spp=1"};
+        const std::vector<std::string> sets = {"raytracing.spp=1"};
         const auto game = cli::RenderedGame::Open({.scripts = scripts, .play = play, .from = 5.0}, sets, error);
         EXPECT(game != nullptr && error.empty());
         std::optional<SceneDesc> scene = game->Load();
@@ -1010,7 +1056,7 @@ TEST(Stage_RendersWithTheCommandsCamera)
         std::string error;
         const auto game = cli::RenderedGame::Open({.scripts = scripts.path.string(), .camera = given}, {}, error);
         EXPECT(game != nullptr);
-        airtest::Headless h({"pathtracer"});
+        airtest::Headless h({"raytracing"});
         h.scene = std::make_unique<renderer::Scene>(*h.device, *game->Load());
         h.camera = h.scene->Desc().camera;
         h.camera.position = {-4.0f, 1.0f, 5.0f};
@@ -1065,7 +1111,7 @@ TEST(Stage_TenThousandThings)
     setup.models["box"] = {.shape = gameplay::Shape::Box, .count = 10000};
     std::string error;
     std::optional<stage::StageScene> made = MakeStage(setup, {}, error);
-    airtest::Headless h({"pathtracer"}, 64, 32, false);
+    airtest::Headless h({"raytracing"}, 64, 32, false);
     h.scene = std::make_unique<renderer::Scene>(*h.device, made->TakeDesc());
     Picture picture;
     picture.things.resize(10000);

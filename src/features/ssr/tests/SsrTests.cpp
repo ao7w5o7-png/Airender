@@ -33,12 +33,12 @@ public:
 
 } // namespace
 
-// Behind probe_gi the reflections take over its specular lobe: no reflection rays of its own, the rays marched over
-// the depth buffer instead, with probe_gi's irradiance as the fallback; and the history from the second frame on.
+// Behind probegi the reflections take over its specular lobe: no reflection rays of its own, the rays marched over
+// the depth buffer instead, with probegi's irradiance as the fallback; and the history from the second frame on.
 TEST(Ssr_TakesTheSpecularLightFromProbeGi)
 {
-    Headless h({"pathtracer", "probe_gi", "ssr"});
-    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
+    Headless h({"raytracing", "probegi", "ssr"});
+    EXPECT(h.runner->SetParameter("raytracing.accumulate", "0"));
     auto first = h.Frame();
     EXPECT(first.validationErrors.empty());
     EXPECT(!ContainsLine(first.commands, "BeginEvent 'ProbeGi.Reflections.Trace'"));
@@ -59,7 +59,7 @@ TEST(Ssr_TakesTheSpecularLightFromProbeGi)
         EXPECT(h.runner->SetParameter("ssr.view", view));
         EXPECT(h.Frame().validationErrors.empty());
     }
-    // Switched off, probe_gi takes its specular lobe back.
+    // Switched off, probegi takes its specular lobe back.
     EXPECT(h.runner->SetParameter("ssr.enabled", "0"));
     auto off = h.Frame();
     EXPECT(off.validationErrors.empty());
@@ -67,13 +67,13 @@ TEST(Ssr_TakesTheSpecularLightFromProbeGi)
     EXPECT(!ContainsLine(off.commands, "BeginEvent 'Ssr.Trace'"));
 }
 
-// Where probe_gi shows a view of its light (the irradiance) the reflections add nothing over it, but keep their
+// Where probegi shows a view of its light (the irradiance) the reflections add nothing over it, but keep their
 // history; a view of their own still shows.
 TEST(Ssr_AddsNothingOverAViewOfTheGi)
 {
-    Headless h({"pathtracer", "probe_gi", "ssr"});
-    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
-    EXPECT(h.runner->SetParameter("probe_gi.view", "2"));
+    Headless h({"raytracing", "probegi", "ssr"});
+    EXPECT(h.runner->SetParameter("raytracing.accumulate", "0"));
+    EXPECT(h.runner->SetParameter("probegi.view", "2"));
     auto first = h.Frame();
     EXPECT(first.validationErrors.empty());
     EXPECT(ContainsLine(first.commands, "BeginEvent 'Ssr.Temporal'"));
@@ -83,7 +83,7 @@ TEST(Ssr_AddsNothingOverAViewOfTheGi)
     EXPECT(own.validationErrors.empty());
     EXPECT(ContainsLine(own.commands, "BeginEvent 'Ssr.Composite'"));
     EXPECT(h.runner->SetParameter("ssr.view", "0"));
-    EXPECT(h.runner->SetParameter("probe_gi.view", "0"));
+    EXPECT(h.runner->SetParameter("probegi.view", "0"));
     auto lit = h.Frame();
     EXPECT(lit.validationErrors.empty());
     EXPECT(ContainsLine(lit.commands, "BeginEvent 'Ssr.Composite'"));
@@ -92,22 +92,22 @@ TEST(Ssr_AddsNothingOverAViewOfTheGi)
 // Without a GI that leaves its specular light out, the frame has it already: nothing to add.
 TEST(Ssr_StandsAsideWithoutAnExternalGi)
 {
-    Headless h({"pathtracer", "ssr"});
-    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
+    Headless h({"raytracing", "ssr"});
+    EXPECT(h.runner->SetParameter("raytracing.accumulate", "0"));
     auto result = h.Frame();
     EXPECT(result.validationErrors.empty());
     EXPECT(!ContainsLine(result.commands, "BeginEvent 'Ssr.Trace'"));
     EXPECT(!StatusFlag(*h.runner, "active"));
 }
 
-// Under a denoiser of the surfaces' signals the specular light joins the specular signal (probe_gi's composite then
+// Under a denoiser of the surfaces' signals the specular light joins the specular signal (probegi's composite then
 // adds only the diffuse one).
 TEST(Ssr_AddsToTheDenoisersSpecularSignal)
 {
-    Headless h({"pathtracer", "probe_gi", "ssr"});
-    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
+    Headless h({"raytracing", "probegi", "ssr"});
+    EXPECT(h.runner->SetParameter("raytracing.accumulate", "0"));
     EXPECT(h.runner->AddFeature("denoiser", std::make_unique<SignalReader>()));
     auto result = h.Frame();
     EXPECT(result.validationErrors.empty());
-    EXPECT(result.graphText.find("write PathTracer.SpecularSignal") != std::string::npos);
+    EXPECT(result.graphText.find("write Frame.SpecularSignal") != std::string::npos);
 }

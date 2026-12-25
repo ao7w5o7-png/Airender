@@ -2,7 +2,7 @@
 // docs/architecture.md §8.24.
 //
 // The first surface's specular indirect light, where a GI that adds the indirect light at the first surface
-// (probe_gi) leaves its specular lobe to it (renderer::slots::kExternalSpecular): per 2 x 2 pixels a ray drawn
+// (probegi) leaves its specular lobe to it (renderer::slots::kExternalSpecular): per 2 x 2 pixels a ray drawn
 // from one pixel's GGX lobe (in turn) marches the depth buffer; where it meets a surface it takes the light the
 // frame shows there (this frame's: the direct light and the diffuse GI, before any specular indirect light),
 // else the GI's diffuse irradiance / pi at the pixel (renderer::slots::kIndirectIrradiance). Every pixel then

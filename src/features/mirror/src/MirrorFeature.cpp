@@ -1,6 +1,6 @@
 // Mirror feature: the reflections of mirror materials (renderer::Material::mirror) drawn after the denoiser and the
 // upscaler, at the output resolution, from the denoised frame itself (MirrorShared.h, docs/architecture.md §8.26).
-// Put it after the denoiser / upscaler and before the tone curve: pathtracer,dlss,mirror,tonemap.
+// Put it after the denoiser / upscaler and before the tone curve: raytracing,dlss,mirror,tonemap.
 
 #include "air/renderer/RenderFeature.h"
 #include "air/renderer/ShaderLoader.h"

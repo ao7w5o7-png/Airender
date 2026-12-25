@@ -546,7 +546,7 @@ void D3D12CommandList::BeginEvent(std::string_view name)
     std::memcpy(text, name.data(), length);
     text[length] = '\0';
 #if AIR_WITH_PIX
-    // PIX's own event format (also a CPU timing event), one colour per feature: the name up to its first '.'.
+    // PIX's own event format (also a CPU timing event), one colour per technique: the name up to its first '.'.
     const std::string_view feature = name.substr(0, name.find('.'));
     const BYTE colour = BYTE(std::hash<std::string_view>{}(feature));
     PIXBeginEvent(mList, PIX_COLOR_INDEX(colour), "%s", text);

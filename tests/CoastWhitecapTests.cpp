@@ -49,7 +49,7 @@ float2 CoastTurn(float2 p)
 }
 } // namespace air::hlsl
 
-#include "../src/features/pathtracer/shaders/CoastWhitecaps.hlsli"
+#include "../src/features/raytracing/shaders/water/CoastWhitecaps.hlsli"
 
 TEST(Ocean_CoastParametersMoveWhitecapsWithTheHeightField)
 {

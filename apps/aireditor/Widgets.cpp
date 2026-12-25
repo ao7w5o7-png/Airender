@@ -95,7 +95,7 @@ bool EditParameter(const renderer::ParameterSet::Entry& entry);
 
 std::string_view RenderCategory(std::string_view feature, std::string_view group, std::string_view name)
 {
-    if (feature == "pathtracer")
+    if (feature == "raytracing")
     {
         if (group.empty() || group == "Sampling")
             return "Path Tracing";
@@ -124,7 +124,7 @@ std::string_view RenderCategory(std::string_view feature, std::string_view group
         return "Tone Mapping";
     if (feature == "exposure")
         return "Exposure";
-    if (feature == "probe_gi")
+    if (feature == "probegi")
         return "Probe GI";
     return feature;
 }
@@ -184,7 +184,7 @@ bool EditParameters(std::string_view feature, renderer::ParameterSet& parameters
         std::string_view subgroup;
         for (const Entry* entry : section.entries)
         {
-            if (feature != "pathtracer" && entry->group != subgroup)
+            if (feature != "raytracing" && entry->group != subgroup)
             {
                 subgroup = entry->group;
                 ImGui::TextDisabled("%s", entry->group.c_str());

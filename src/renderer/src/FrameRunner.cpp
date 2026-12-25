@@ -146,8 +146,9 @@ FrameRunner::~FrameRunner()
     }
 }
 
-bool FrameRunner::AddFeature(const std::string& name, std::unique_ptr<RenderFeature> feature)
+bool FrameRunner::AddFeature(const std::string& givenName, std::unique_ptr<RenderFeature> feature)
 {
+    const std::string name{CurrentFeatureName(givenName)};
     AIR_CHECK(feature, "AddFeature('{}') with a null feature", name);
     AIR_CHECK(!FindFeature(name), "feature '{}' added twice", name);
     FeatureInitContext context{mDevice,      mTasks,       mDesc.shaderRoot / name, mDesc.width, mDesc.height,
@@ -182,9 +183,10 @@ void FrameRunner::PublishCrashContext()
 
 RenderFeature* FrameRunner::FindFeature(std::string_view name) const
 {
+    const std::string_view current = CurrentFeatureName(name);
     for (const Entry& e : mFeatures)
     {
-        if (e.name == name)
+        if (e.name == current)
         {
             return e.feature.get();
         }

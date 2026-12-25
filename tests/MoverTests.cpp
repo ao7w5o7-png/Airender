@@ -128,7 +128,7 @@ TEST(Mover_RejectsInvalidRangesPosesAndMaterials)
 // and one last pose upload clears the previous frame's velocity when motion stops.
 TEST(Mover_BatchesRefitsAndSettlesOnNull)
 {
-    airtest::Headless h({"pathtracer"});
+    airtest::Headless h({"raytracing"});
     h.scene = std::make_unique<renderer::Scene>(*h.device, Movers());
     const renderer::GpuScene& gpu = h.scene->Get();
     const u64 version = gpu.version;
@@ -171,7 +171,7 @@ TEST(Mover_BatchesRefitsAndSettlesOnNull)
 // Thousands of movers may wait: a frame writes those that changed, and once more those whose motion ended.
 TEST(Mover_FramesWriteOnlyWhatChanged)
 {
-    airtest::Headless h({"pathtracer"});
+    airtest::Headless h({"raytracing"});
     renderer::SceneDesc desc = Movers();
     desc.instances.resize(3000);
     desc.moverCount = 2998;
@@ -216,7 +216,7 @@ TEST(Mover_FramesWriteOnlyWhatChanged)
 // built of, and boxes that stretch from one place to the other.
 TEST(Mover_ComesGoesAndJumpsWithoutMotion)
 {
-    airtest::Headless h({"pathtracer"});
+    airtest::Headless h({"raytracing"});
     renderer::SceneDesc desc = Movers();
     desc.instances[2].hidden = true;
     desc.instances[2].transform[1][3] = 500.0f;
@@ -264,7 +264,7 @@ TEST(Mover_ComesGoesAndJumpsWithoutMotion)
 // and not after what falls out of the world. The scene's own stays as it is.
 TEST(Mover_TheirBoxGoesWhereTheyCome)
 {
-    airtest::Headless h({"pathtracer"});
+    airtest::Headless h({"raytracing"});
     renderer::SceneDesc desc = Movers();
     desc.instances[1].hidden = desc.instances[2].hidden = true;
     desc.instances[2].transform[1][3] = 500.0f;
@@ -314,7 +314,7 @@ TEST(Mover_TheirBoxGoesWhereTheyCome)
 // start. Far from the world's zero, where the description's floats are coarse, it is as exact as what the GPU has.
 TEST(Mover_TheirBoxStaysWhenTheOriginMoves)
 {
-    airtest::Headless h({"pathtracer"});
+    airtest::Headless h({"raytracing"});
     renderer::SceneDesc desc = Movers();
     renderer::OceanDesc sea; // its scenes move the origin
     sea.cascades.resolution = 32;
@@ -342,7 +342,7 @@ TEST(Mover_TheirBoxStaysWhenTheOriginMoves)
 // With clustered meshes their scene builds the TLAS, and refits it as well where movers only moved.
 TEST(Mover_ComesGoesAndJumpsAmongClusters)
 {
-    airtest::Headless h({"pathtracer"});
+    airtest::Headless h({"raytracing"});
     renderer::SceneDesc desc = Movers();
     desc.clusterGeometry = Triangle();
     desc.clusterInstances.push_back({.name = "Triangle"});
@@ -381,7 +381,7 @@ TEST(Mover_ComesGoesAndJumpsAmongClusters)
 // figure's first instance, and the frames write nothing else.
 TEST(Mover_FiguresGoWhole)
 {
-    airtest::Headless h({"pathtracer"});
+    airtest::Headless h({"raytracing"});
     renderer::SceneDesc desc = Movers();
     desc.skeletons.push_back({.jointNames = {"Hips"}, .parents = {renderer::kNoJoint}, .rest = {{}}});
     desc.skins.push_back({0, {0}, {renderer::IdentityMatrix()}});
@@ -451,7 +451,7 @@ TEST(Mover_OceanAndOriginOnNull)
 {
     for (const bool clustered : {false, true})
     {
-        airtest::Headless h({"pathtracer"});
+        airtest::Headless h({"raytracing"});
         renderer::SceneDesc desc = Movers();
         renderer::OceanDesc sea;
         sea.cascades.resolution = 32;

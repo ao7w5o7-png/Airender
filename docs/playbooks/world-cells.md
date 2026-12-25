@@ -14,7 +14,7 @@
   `frames[i].world.originMoved` marks a move: compare a camera moving past one with the same path under
   `--origin-reach 1e9`, frame by frame. The dynamics' bodies move with it on the GPU (`Dynamics.Shift`, no reset), the
   volumes with their tables: check `--wind` / `--leaves` / `--walker` / `--throw` / `--volume` the same way (in real
-  time, `--set pathtracer.accumulate=0`), and the `--leaf-dump`s of both runs (scene coordinates; turbulent leaves
+  time, `--set raytracing.accumulate=0`), and the `--leaf-dump`s of both runs (scene coordinates; turbulent leaves
   amplify the move's rounding within tens of frames, leaves at rest stay put). `--partitioned-tlas` gives every cell a
   TLAS partition of its own (on a par with the TLAS built anew at 16k instances, so off): compare first hits
   (`debugView=1`, `--stream-frames 0`, the same frame), not accumulated images, whose warm-up may end a frame apart.

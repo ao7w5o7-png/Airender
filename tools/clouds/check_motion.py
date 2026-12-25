@@ -83,7 +83,13 @@ CASES = {
 
 
 def read_json(path):
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+    value = json.loads(Path(path).read_text(encoding="utf-8"))
+    # Reports from before the feature `pathtracer` was renamed are compared with those since.
+    features = value.get("features") if isinstance(value, dict) else None
+    for feature in features if isinstance(features, list) else []:
+        if isinstance(feature, dict) and feature.get("name") == "pathtracer":
+            feature["name"] = "raytracing"
+    return value
 
 
 def write_json(path, value):
@@ -312,10 +318,10 @@ def sampling_displacement(report, identity):
     This is not a correction to residuals or to the measured displayed motion.
     """
     names = [f["name"] for f in report["features"]]
-    if names in (["pathtracer", "dlss", "tonemap"], ["pathtracer", "nrd", "taa", "tonemap"]):
+    if names in (["raytracing", "dlss", "tonemap"], ["raytracing", "nrd", "taa", "tonemap"]):
         return [0.0, 0.0]
     model = identity.get("samplingJitter")
-    if names != ["pathtracer", "tonemap"] or model is None:
+    if names != ["raytracing", "tonemap"] or model is None:
         return None
     if model.get("pattern") != "halton-2-3" or not isinstance(model.get("phases"), int) or model["phases"] < 1:
         raise ValueError("unsupported sampling jitter model")
@@ -425,7 +431,7 @@ def summarize(rows, expected):
                              percentile(sharpness, 10) >= 0.85)}
 
 
-def feature(report, name="pathtracer"):
+def feature(report, name="raytracing"):
     return next(item for item in report["features"] if item["name"] == name)
 
 
@@ -502,7 +508,7 @@ def validate_pair(moving, reference, common_reference=False):
     if [f["name"] for f in moving["features"]] != [f["name"] for f in reference["features"]]:
         raise ValueError("feature chain mismatch")
     for a, b in zip(moving["features"], reference["features"]):
-        if a["name"] != "pathtracer" and ({k: v["value"] for k, v in a["parameters"].items()} !=
+        if a["name"] != "raytracing" and ({k: v["value"] for k, v in a["parameters"].items()} !=
                                            {k: v["value"] for k, v in b["parameters"].items()}):
             raise ValueError("reference post-processing settings mismatch")
     return additions
@@ -538,7 +544,7 @@ def render_capture(options, folder, label, args):
     command = [str(options.aircli), "render", "--backend", "d3d12", "--shaders", str(options.shaders),
                "--width", "1920", "--height", "1080", "--render-scale", "0.667", "--sim-step", "0",
                "--profile", *(["--no-validation"] if options.no_validation else []),
-               "--set", "pathtracer.accumulate=0", "--set", "pathtracer.spp=1", *args,
+               "--set", "raytracing.accumulate=0", "--set", "raytracing.spp=1", *args,
                "--output", str(image), "--report", str(report_path)]
     invocation = {"command": command, "aircliSha256": digest(options.aircli),
                   "shaderIdentity": options.shader_identity}
@@ -570,8 +576,8 @@ def render_capture(options, folder, label, args):
 
 def case_arguments(name):
     scene, camera, motion, wind, override = CASES[name]
-    args = ["--scene", scene, "--features", "pathtracer,tonemap" if name.endswith("no-dlss")
-            else "pathtracer,dlss,tonemap"]
+    args = ["--scene", scene, "--features", "raytracing,tonemap" if name.endswith("no-dlss")
+            else "raytracing,dlss,tonemap"]
     if camera:
         args += ["--camera", camera]
     if override:
@@ -591,8 +597,8 @@ def reference_arguments(base, motion, index, cloud_time, stationary_frames):
     first = FIRST_SAMPLE + index + 1 - measured
     if first < 0:
         raise ValueError("reference history cannot precede sampling index zero; select a later scored frame")
-    args = [*base, "--set", "pathtracer.cloudWindStep=0", "--set",
-            f"pathtracer.cloudTime={cloud_time:.10g}", "--capture-frame", str(first),
+    args = [*base, "--set", "raytracing.cloudWindStep=0", "--set",
+            f"raytracing.cloudTime={cloud_time:.10g}", "--capture-frame", str(first),
             "--frames", str(measured)]
     if moves:
         args += ["--camera-motion", ",".join(motion.split(",")[:5] + [str(moves), "-1"])]
@@ -645,7 +651,7 @@ def capture(options):
             # Each prefix returns actual finalCamera and effective cloudTime for
             # its last frame. Do not infer per-frame telemetry from a final pose.
             for index in indices:
-                args = [*base, "--set", f"pathtracer.cloudWindStep={wind:.10g}",
+                args = [*base, "--set", f"raytracing.cloudWindStep={wind:.10g}",
                         "--capture-frame", str(FIRST_SAMPLE), "--frames", str(index + 1)]
                 if motion:
                     args += ["--camera-motion", motion]
@@ -679,7 +685,7 @@ def capture(options):
             # A continuous render cross-checks deterministic prefixes and supplies
             # the real-time sequence, including every frame around the stop.
             last = max(indices)
-            args = [*base, "--set", f"pathtracer.cloudWindStep={wind:.10g}",
+            args = [*base, "--set", f"raytracing.cloudWindStep={wind:.10g}",
                     "--capture-frame", str(FIRST_SAMPLE), "--frames", str(last + 1),
                     "--output-frames", str(last - min(indices) + 1)]
             if motion:

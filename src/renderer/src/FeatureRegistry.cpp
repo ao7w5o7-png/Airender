@@ -1,8 +1,22 @@
 #include "air/core/Assert.h"
 #include "air/renderer/RenderFeature.h"
 
+#include <algorithm>
+
 namespace air::renderer
 {
+
+std::string_view CurrentFeatureName(std::string_view name)
+{
+    return name == "pathtracer" ? "raytracing" : name;
+}
+
+std::string CurrentSettingName(std::string_view qualifiedName)
+{
+    const size_t dot = std::min(qualifiedName.find('.'), qualifiedName.size());
+    std::string name{CurrentFeatureName(qualifiedName.substr(0, dot))};
+    return name.append(qualifiedName.substr(dot));
+}
 
 void FeatureRegistry::Register(FeatureInfo info)
 {
@@ -13,9 +27,10 @@ void FeatureRegistry::Register(FeatureInfo info)
 
 const FeatureInfo* FeatureRegistry::Find(std::string_view name) const
 {
+    const std::string_view current = CurrentFeatureName(name);
     for (const FeatureInfo& info : mFeatures)
     {
-        if (info.name == name)
+        if (info.name == current)
         {
             return &info;
         }

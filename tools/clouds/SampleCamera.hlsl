@@ -4,10 +4,10 @@
 #define AIR_CLOUD_SEGMENT 1
 #define AIR_CLOUD_CAPTURE_RAYS 1
 #include "air/renderer/shader/SceneShared.h"
-#include "PathTracerShared.h"
-#include "CloudMarchShared.h"
+#include "air/renderer/shader/RaytracerShared.h"
+#include "air/renderer/shader/CloudMarchShared.h"
 [[vk::push_constant]] ConstantBuffer<CloudMarchConstants> g : register(b0);
-#include "CloudMarch.hlsli"
+#include "atmosphere/CloudMarch.hlsli"
 
 static const uint kIntervals = 32u;
 static uint2 strip;

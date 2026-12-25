@@ -123,6 +123,10 @@ float Radians(float degrees)
 EditorApp::EditorApp(rhi::Device& device, TaskSystem& tasks, EditorOptions options)
     : mDevice(device), mTasks(tasks), mOptions(std::move(options))
 {
+    for (std::string& name : mOptions.features)
+    {
+        name = renderer::CurrentFeatureName(name);
+    }
     mFocusWindow = mOptions.focusWindow;
     SetLogSink(
         [this](LogLevel level, std::string_view category, std::string_view message)
@@ -469,12 +473,12 @@ void EditorApp::CreateRunner(u32 width, u32 height)
     {
         // Real-time frames where a real-time denoiser runs (before the startup parameters, which may
         // say otherwise).
-        SetParameter("pathtracer.accumulate", "false");
-        SetParameter("pathtracer.spp", "1");
+        SetParameter("raytracing.accumulate", "false");
+        SetParameter("raytracing.spp", "1");
     }
-    // The hybrid frame (pathtracer.hybrid, docs/architecture.md §8.34, §8.35) where the device can run it, else the
+    // The hybrid frame (raytracing.hybrid, docs/architecture.md §8.34, §8.35) where the device can run it, else the
     // paths as before (GetHybridFallback() says why); the startup parameters may say otherwise.
-    renderer::RenderFeature* tracer = mRunner->FindFeature("pathtracer");
+    renderer::RenderFeature* tracer = mRunner->FindFeature("raytracing");
     if (first && tracer && tracer->GetStatus()["hybridSupport"].AsString() == "yes")
     {
         SetHybrid(true);
@@ -563,8 +567,8 @@ void EditorApp::SetDlssEnabled(bool enabled)
     {
         // RR denoises single jittered frames. Remember the accumulation settings to restore them:
         // without a denoiser those frames would shimmer.
-        mPreDlssAccumulate = mRunner ? GetParameter("pathtracer", "accumulate") : "false";
-        mPreDlssSpp = mRunner ? GetParameter("pathtracer", "spp") : "1";
+        mPreDlssAccumulate = mRunner ? GetParameter("raytracing", "accumulate") : "false";
+        mPreDlssSpp = mRunner ? GetParameter("raytracing", "spp") : "1";
         // RR replaces NRD and TAA (it denoises, anti-aliases and upscales the whole frame): they leave the
         // chain rather than stepping aside every frame, and come back where they were without it.
         mPreDlssDenoisers.clear();
@@ -579,7 +583,7 @@ void EditorApp::SetDlssEnabled(bool enabled)
                 mOptions.features.erase(it);
             }
         }
-        const auto pt = std::find(mOptions.features.begin(), mOptions.features.end(), "pathtracer");
+        const auto pt = std::find(mOptions.features.begin(), mOptions.features.end(), "raytracing");
         mOptions.features.insert(pt == mOptions.features.end() ? mOptions.features.begin() : pt + 1, "dlss");
     }
     else
@@ -596,15 +600,15 @@ void EditorApp::SetDlssEnabled(bool enabled)
                  mRunner ? mRunner->GetDesc().height : mOptions.height);
     if (enabled)
     {
-        SetParameter("pathtracer.accumulate", "false");
-        SetParameter("pathtracer.spp", "1");
+        SetParameter("raytracing.accumulate", "false");
+        SetParameter("raytracing.spp", "1");
     }
     else
     {
-        SetParameter("pathtracer.accumulate", mPreDlssAccumulate.empty() ? "true" : mPreDlssAccumulate);
+        SetParameter("raytracing.accumulate", mPreDlssAccumulate.empty() ? "true" : mPreDlssAccumulate);
         if (!mPreDlssSpp.empty())
         {
-            SetParameter("pathtracer.spp", mPreDlssSpp);
+            SetParameter("raytracing.spp", mPreDlssSpp);
         }
     }
 }
@@ -616,7 +620,7 @@ EditorApp::Denoiser EditorApp::GetDenoiser() const
         return Denoiser::Dlss;
     }
     const bool nrd = std::find(mActiveFeatures.begin(), mActiveFeatures.end(), "nrd") != mActiveFeatures.end();
-    return nrd && GetParameter("nrd", "enabled") == "true" && GetParameter("pathtracer", "accumulate") == "false"
+    return nrd && GetParameter("nrd", "enabled") == "true" && GetParameter("raytracing", "accumulate") == "false"
                ? Denoiser::Nrd
                : Denoiser::Accumulate;
 }
@@ -634,17 +638,17 @@ bool EditorApp::IsNrdAvailable() const
 
 bool EditorApp::IsHybrid() const
 {
-    return GetParameter("pathtracer", "hybrid") == "true";
+    return GetParameter("raytracing", "hybrid") == "true";
 }
 
 void EditorApp::SetHybrid(bool enabled)
 {
-    SetParameter("pathtracer.hybrid", enabled ? "true" : "false");
+    SetParameter("raytracing.hybrid", enabled ? "true" : "false");
 }
 
 std::string EditorApp::GetHybridFallback() const
 {
-    renderer::RenderFeature* feature = mRunner->FindFeature("pathtracer");
+    renderer::RenderFeature* feature = mRunner->FindFeature("raytracing");
     if (!feature)
     {
         return {};
@@ -675,15 +679,15 @@ void EditorApp::SetDenoiser(Denoiser denoiser)
     if (denoiser == Denoiser::Nrd)
     {
         SetParameter("nrd.enabled", "true");
-        SetParameter("pathtracer.accumulate", "false");
-        SetParameter("pathtracer.spp", "1");
+        SetParameter("raytracing.accumulate", "false");
+        SetParameter("raytracing.spp", "1");
     }
     else
     {
-        SetParameter("pathtracer.accumulate", "true");
-        if (GetParameter("pathtracer", "spp") == "1")
+        SetParameter("raytracing.accumulate", "true");
+        if (GetParameter("raytracing", "spp") == "1")
         {
-            SetParameter("pathtracer.spp", "4"); // the path tracer's default for progressive frames
+            SetParameter("raytracing.spp", "4"); // the path tracer's default for progressive frames
         }
     }
     if (mRenderScale != 1.0f) // the render scale applies under NRD only
@@ -709,7 +713,7 @@ void EditorApp::RenderFrame(const std::function<void(renderer::FrameContext&)>& 
     // The clouds' clock follows the frames' wall time (times the time-lapse), not a fixed 60 a second.
     if (mScene->Desc().clouds.enabled && wallMs > 0.0)
     {
-        mRunner->SetParameter("pathtracer.cloudWindStep",
+        mRunner->SetParameter("raytracing.cloudWindStep",
                               std::format("{}", std::min(wallMs * 0.001, 0.1) * double(mCloudTimeLapse)));
     }
     // A report requested while a capture still waits for its GPU timings uses that capture.
@@ -744,7 +748,7 @@ void EditorApp::RenderFrame(const std::function<void(renderer::FrameContext&)>& 
     u32 samples = 0;
     const bool traced = std::any_of(mLastResult.passCpu.begin(), mLastResult.passCpu.end(),
                                     [](const auto& pass) { return pass.name == "PathTracer.Trace"; });
-    if (renderer::RenderFeature* pt = mRunner->FindFeature("pathtracer"); traced && pt)
+    if (renderer::RenderFeature* pt = mRunner->FindFeature("raytracing"); traced && pt)
     {
         for (const auto& entry : pt->Parameters().Entries())
         {
@@ -1373,7 +1377,7 @@ std::string EditorApp::DescribePicture() const
     {
         text = std::format("scene {}x{} -> {}", mRunner->GetRenderWidth(), mRunner->GetRenderHeight(), text);
     }
-    if (renderer::RenderFeature* pt = mRunner->FindFeature("pathtracer"))
+    if (renderer::RenderFeature* pt = mRunner->FindFeature("raytracing"))
     {
         text += "  " + pt->GetStatus().Dump(0);
     }
@@ -1552,7 +1556,7 @@ void EditorApp::BuildScenePanel()
                               "output's under DLSS): larger draws and keeps fewer triangles");
         changed |= ImGui::SliderFloat("Shadow LOD error", &shadowPixels, 0.25f, 16.0f, "%.2f px",
                                       ImGuiSliderFlags_Logarithmic);
-        ImGui::SetItemTooltip("The sun's shadow maps' casters (pathtracer.raster), in pixels of the output height;\n"
+        ImGui::SetItemTooltip("The sun's shadow maps' casters (raytracing.raster), in pixels of the output height;\n"
                               "never finer than the view's level of detail");
         if (changed)
         {
@@ -1885,7 +1889,7 @@ void EditorApp::BuildScenePanel()
                                     ImGuiSliderFlags_Logarithmic);
         changed |= ImGui::Checkbox("Clear coat", &m.coat);
         ImGui::SetItemTooltip("A clear coat over the material: a rough dielectric over a layer that absorbs.\n"
-                              "pathtracer.coatModel chooses how the light it lets in and out is evaluated:\n"
+                              "raytracing.coatModel chooses how the light it lets in and out is evaluated:\n"
                               "1 a random walk (the reference, noisy), 2 an analytic approximation (the default).");
         if (m.coat)
         {
@@ -1913,7 +1917,7 @@ void EditorApp::BuildScenePanel()
             }
             ImGui::SetItemTooltip("Subsurface scattering: how far light spreads beneath the surface per channel\n"
                                   "(0: none). The base colour stays what the material reflects in all.\n"
-                                  "pathtracer.subsurfaceModel: 1 a random walk inside the mesh (exact, the\n"
+                                  "raytracing.subsurfaceModel: 1 a random walk inside the mesh (exact, the\n"
                                   "default), 2 Burley's profile.");
             if (m.subsurfaceRadius != renderer::float3(0.0f))
             {
@@ -1950,7 +1954,7 @@ void EditorApp::BuildFogSection()
     changed |= ImGui::Checkbox("Height fog", &fog.layer.enabled);
     ImGui::SetItemTooltip("Fog that thins with height over the whole scene (docs/architecture.md, section 8.38): the\n"
                           "sun's shafts through it where things shadow it (god rays), the lamps' light in it.\n"
-                          "Accumulating, the paths track it; in real time froxels light it (pathtracer.fog).");
+                          "Accumulating, the paths track it; in real time froxels light it (raytracing.fog).");
     if (fog.layer.enabled)
     {
         renderer::FogLayer& l = fog.layer;
@@ -2247,11 +2251,11 @@ void EditorApp::BuildRenderPanel()
                                   "Reconstruction denoises and upscales. DLAA renders at full size: best quality,\n"
                                   "highest cost. Quality traces 44%% of the pixels with nearly the same image.");
         }
-        // ReSTIR on and off, for comparison (pathtracer.restirDi / restirGi: 1 in real time, 0 off).
-        bool restirDi = GetParameter("pathtracer", "restirDi") != "0";
+        // ReSTIR on and off, for comparison (raytracing.restirDi / restirGi: 1 in real time, 0 off).
+        bool restirDi = GetParameter("raytracing", "restirDi") != "0";
         if (ImGui::Checkbox("ReSTIR DI", &restirDi))
         {
-            SetParameter("pathtracer.restirDi", restirDi ? "1" : "0");
+            SetParameter("raytracing.restirDi", restirDi ? "1" : "0");
         }
         ImGui::SetItemTooltip("Direct light from emissive triangles resampled across pixels and frames; off:\n"
                               "one light sample per pixel. (The sun is sampled directly either way.)");
@@ -2259,10 +2263,10 @@ void EditorApp::BuildRenderPanel()
         // The hybrid frame's GI is ray traced in its place.
         bool hybrid = IsHybrid();
         ImGui::BeginDisabled(hybrid);
-        bool restirGi = GetParameter("pathtracer", "restirGi") != "0";
+        bool restirGi = GetParameter("raytracing", "restirGi") != "0";
         if (ImGui::Checkbox("ReSTIR GI", &restirGi))
         {
-            SetParameter("pathtracer.restirGi", restirGi ? "1" : "0");
+            SetParameter("raytracing.restirGi", restirGi ? "1" : "0");
         }
         ImGui::EndDisabled();
         ImGui::SetItemTooltip(hybrid ? "Indirect light resampled across pixels and frames. Stands aside while Hybrid\n"
@@ -2274,7 +2278,7 @@ void EditorApp::BuildRenderPanel()
         }
         ImGui::SetItemTooltip("Real time: the first surface rasterized, its direct light computed over it with the\n"
                               "sun's shadows from rays across its disc denoised as visibility, its GI ray traced, its\n"
-                              "reflections screen-space and traced (pathtracer.hybrid). Accumulating it stands aside\n"
+                              "reflections screen-space and traced (raytracing.hybrid). Accumulating it stands aside\n"
                               "for the path tracer, the reference. Off: the paths light every surface.");
         if (const std::string fallback = GetHybridFallback(); !fallback.empty())
         {
@@ -2283,10 +2287,10 @@ void EditorApp::BuildRenderPanel()
         }
         if (denoiser == Denoiser::Nrd)
         {
-            bool denoiseDirect = GetParameter("pathtracer", "denoiseDirect") == "true";
+            bool denoiseDirect = GetParameter("raytracing", "denoiseDirect") == "true";
             if (ImGui::Checkbox("Denoise direct light", &denoiseDirect))
             {
-                SetParameter("pathtracer.denoiseDirect", denoiseDirect ? "true" : "false");
+                SetParameter("raytracing.denoiseDirect", denoiseDirect ? "true" : "false");
             }
             ImGui::SetItemTooltip("The first surface's direct light (the sun, emissive triangles) goes to NRD with\n"
                                   "the indirect light: smooth shadows. Off: it passes NRD, TAA alone smooths it.");
@@ -2306,16 +2310,16 @@ void EditorApp::BuildRenderPanel()
                 // The view shows NRD's signals: the direct light leaves them meanwhile.
                 if (giOnly)
                 {
-                    mDenoiseDirectBeforeGiView = GetParameter("pathtracer", "denoiseDirect");
-                    SetParameter("pathtracer.denoiseDirect", "false");
+                    mDenoiseDirectBeforeGiView = GetParameter("raytracing", "denoiseDirect");
+                    SetParameter("raytracing.denoiseDirect", "false");
                 }
                 else if (!mDenoiseDirectBeforeGiView.empty())
                 {
-                    SetParameter("pathtracer.denoiseDirect", mDenoiseDirectBeforeGiView);
+                    SetParameter("raytracing.denoiseDirect", mDenoiseDirectBeforeGiView);
                 }
             }
             ImGui::SetItemTooltip("Shows the global illumination alone: the light the surfaces reflect after one\n"
-                                  "bounce or more, as NRD denoised it (pathtracer.debugView 9 shows it before).");
+                                  "bounce or more, as NRD denoised it (raytracing.debugView 9 shows it before).");
         }
     }
     ImGui::SeparatorText("Render Settings");
@@ -2362,15 +2366,15 @@ void EditorApp::BuildRenderPanel()
 bool EditorApp::IsEditedElsewhere(std::string_view feature, std::string_view parameter)
 {
     // The Render panel's denoiser controls and the Debug panel's views and checks.
-    static constexpr std::pair<std::string_view, std::string_view> kElsewhere[] = {{"pathtracer", "accumulate"},
-                                                                                   {"pathtracer", "restirDi"},
-                                                                                   {"pathtracer", "restirGi"},
-                                                                                   {"pathtracer", "denoiseDirect"},
-                                                                                   {"pathtracer", "debugView"},
-                                                                                   {"pathtracer", "debugScale"},
-                                                                                   {"pathtracer", "furnace"},
-                                                                                   {"pathtracer", "nee"},
-                                                                                   {"pathtracer", "hybrid"},
+    static constexpr std::pair<std::string_view, std::string_view> kElsewhere[] = {{"raytracing", "accumulate"},
+                                                                                   {"raytracing", "restirDi"},
+                                                                                   {"raytracing", "restirGi"},
+                                                                                   {"raytracing", "denoiseDirect"},
+                                                                                   {"raytracing", "debugView"},
+                                                                                   {"raytracing", "debugScale"},
+                                                                                   {"raytracing", "furnace"},
+                                                                                   {"raytracing", "nee"},
+                                                                                   {"raytracing", "hybrid"},
                                                                                    {"nrd", "enabled"},
                                                                                    {"nrd", "view"}};
     return std::find(std::begin(kElsewhere), std::end(kElsewhere), std::pair(feature, parameter)) !=
@@ -2417,10 +2421,10 @@ void EditorApp::BuildDebugPanel()
         ImGui::End();
         return;
     }
-    renderer::RenderFeature* pt = mRunner->FindFeature("pathtracer");
+    renderer::RenderFeature* pt = mRunner->FindFeature("raytracing");
     if (pt)
     {
-        // pathtracer.debugView values, in two lists: what any renderer could show of the surfaces and volumes,
+        // raytracing.debugView values, in two lists: what any renderer could show of the surfaces and volumes,
         // and what only the path tracer has (its light by path, its acceleration structure, its GI's
         // references).
         struct ViewEntry
@@ -2445,12 +2449,12 @@ void EditorApp::BuildDebugPanel()
             {"Bounces", 7, "Path length / max bounces (heatmap)."},
             {"Direct light", 8, "Paths of at most one bounce: emission and direct light."},
             {"Indirect light", 9, "The rest: the global illumination (noisy; Denoiser > GI only shows it denoised)."},
-            {"External GI", 15, "The light an external GI (probe_gi) adds: its reference."},
+            {"External GI", 15, "The light an external GI (probegi) adds: its reference."},
             {"GI irradiance", 16,
-             "That light's diffuse irradiance / pi, as if the surfaces were white (probe_gi view 2's reference).\n"
+             "That light's diffuse irradiance / pi, as if the surfaces were white (probegi view 2's reference).\n"
              "Denoised by NRD in real time; accumulated, the converged reference."},
             {"GI specular", 17,
-             "That light's specular part before the specular albedo (probe_gi view 3's reference).\n"
+             "That light's specular part before the specular albedo (probegi view 3's reference).\n"
              "Denoised by NRD in real time; accumulated, the converged reference."},
             {"Clusters", 18, "Each cluster of the clustered meshes in a colour of its own (other meshes grey)."},
             {"Cluster LOD level", 19,

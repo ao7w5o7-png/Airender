@@ -131,7 +131,7 @@
       "--camera",
       "{camera}",
       "--features",
-      "pathtracer,exposure,tonemap",
+      "raytracing,exposure,tonemap",
       "--frames",
       "64",
       "--width",

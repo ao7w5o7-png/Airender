@@ -16,7 +16,7 @@ debuggability and AI friendliness**.
  apps/aircli            command line driver: render / features / compare / script, JSON reports
  tools/air.py           developer harness: check / test / run / golden-update / new-feature / layers
       │
- features/<name>        rendering feature plugins: pathtracer (GPU path tracing), example (template) ...
+ features/<name>        rendering feature plugins: raytracing (the frame), example (template) ...
       │                 independent of each other, discovered by CMake, registered by name
  scenes                 the scenes the engine is shown and tested with, for the tools and the tests (beside the features)
       │
@@ -45,7 +45,7 @@ renderer; nothing of the engine includes it, so a game that brings its own scene
 | Render graph | `src/rdg` | `RenderGraph`, barriers, transient allocator |
 | Feature framework | `src/renderer` | `RenderFeature` plugins, `FrameRunner` |
 | Built-in scenes | `src/scenes` | The scenes of the tools and tests, by name (`air/scenes/Scenes.h`): test scenes, showcases, scenes of downloaded models |
-| Path tracer | `src/features/pathtracer` | Progressive hardware ray traced path tracer |
+| Ray tracing | `src/features/raytracing` | The hybrid frame: raster direct light, ray-traced GI and reflections; the path tracer that is its reference (§8) |
 | Physics | `src/physics` | Rigid-body world, queries, characters, and the dynamics of vehicles, hulls and wings |
 | Audio | `src/audio` | Mixer, WAV files, XAudio2 output |
 | Scripts | `src/script` | The Luau machine, the binding of C++ functions, modules with hot reload, jobs, the library `@air`; `check/`: the type checker (§11) |
@@ -424,10 +424,10 @@ process's video memory before and after these changes and the transient pool's (
 
 | Scene, features | Before | Now |
 |---|---|---|
-| cornell_box, pathtracer | 888 MiB | 186 MiB |
-| sponza, pathtracer nrd taa (real time) | 2479 MiB | 1382 MiB |
-| door, pathtracer probe_gi taa | 1642 MiB | 1188 MiB |
-| braziers, pathtracer dlss | 1508 MiB | 815 MiB |
+| cornell_box, raytracing | 888 MiB | 186 MiB |
+| sponza, raytracing nrd taa (real time) | 2479 MiB | 1382 MiB |
+| door, raytracing probegi taa | 1642 MiB | 1188 MiB |
+| braziers, raytracing dlss | 1508 MiB | 815 MiB |
 
 ### 4.3 Transient memory in the render graph (aliasing and reuse)
 
@@ -709,10 +709,10 @@ allocations per frame:
 
 | Scene, features | Before | Now |
 |---|---|---|
-| cornell_box, pathtracer | 153 | 4 |
-| sponza, pathtracer nrd taa (real time) | 800 | 43 |
-| door, pathtracer probe_gi taa | 2093 | 49 |
-| braziers, pathtracer dlss | 533 | 22 |
+| cornell_box, raytracing | 153 | 4 |
+| sponza, raytracing nrd taa (real time) | 800 | 43 |
+| door, raytracing probegi taa | 2093 | 49 |
+| braziers, raytracing dlss | 533 | 22 |
 
 What remains is one command list object and one task per recorded chunk of passes, the features'
 `ConsumedSlots()` lists and a few allocations in features' `AddPasses` (`--alloc-sites` lists them).
@@ -881,7 +881,7 @@ void Register_my_feature(renderer::FeatureRegistry& r) { r.Register({"my_feature
 | `GpuScene` | Scene data features read (TLAS, instances, materials); features never own scene resources |
 
 Features run in the order they were added and write the same output texture, so a later feature
-can post-process an earlier one (e.g. `--features pathtracer,example`).
+can post-process an earlier one (e.g. `--features raytracing,example`).
 
 New feature: `python3 tools/air.py new-feature <name>` generates a complete skeleton (including
 tests) from `src/features/example`; it builds and runs immediately.
@@ -947,12 +947,50 @@ unseen: 30 spots where there were 325).
 
 ---
 
-## 8. GPU Path Tracer (Physically Based, Energy Conserving)
+## 8. Ray Tracing: the Hybrid Frame and the Path Tracer (Physically Based, Energy Conserving)
 
-Files: `src/features/pathtracer/` (shaders in `shaders/`, tests in `tests/`). Registered as the
-`pathtracer` feature with parameters `spp`, `maxBounces`, `targetSamples`, `accumulate`, `guides`,
+Files: `src/features/raytracing/` (shaders in `shaders/`, tests in `tests/`). Registered as the
+`raytracing` feature with parameters `spp`, `maxBounces`, `targetSamples`, `accumulate`, `guides`,
 `nee`, `lightTreeBounces`, `cloudEvents` (§8.10), `volumeEvents` (§8.12), `volumeMarch` and the other
 `volume*` (§8.13), `restir*` (§8.7), `furnace`, `debugView`, `ser` and `debugScale`.
+
+The feature draws the frame. In real time that is the hybrid frame: direct light and the sun's shadows from the
+rasterized first surface, GI and reflections by rays. The path tracer is one part of it, its reference, and also what
+shades water's pixels, what the debug views show and what runs where the hybrid cannot. Its parts are folders under
+`src/` and `shaders/`; an include names the folder, except within it:
+
+| Folder | What | Section |
+|---|---|---|
+| `frame` | what puts the frame together (below), the feature with its settings, `Frame.Resolve` | §8 |
+| `lighting` | the hybrid frame's direct light, ReSTIR | §8.7, §8.34 |
+| `indirect` | traced GI and reflections, the world radiance cache (the grass asks it too), mirrors, the glass layer | §8.35 |
+| `water` | the sea, still and running water, the coast | §8.36, §8.37 |
+| `paths` (shaders) | the path tracer's kernels | §8.1 - §8.6 |
+| `reference` (C++) | the path tracer on the CPU, which the GPU's is tested against | §8.3 |
+
+The feature was called `pathtracer`; command lines and settings that say so still work
+(`renderer::CurrentFeatureName`), while reports say `raytracing`. A pass is named after its technique (`Hybrid.*`,
+`Indirect.*`, `ReSTIRDI.*`, `Water.*`, `Fog.*`); `PathTracer.*` are the paths' kernels alone.
+
+What several of them use is the renderer's: the rasterized first surface (`PrimaryRaster.h`, §8.23), the raster grass
+(`Grass.h`, §8.31), the shading code (`air/renderer/shader/`: the integrator with what it knows of water, glass, grass
+and volumes, the BSDF, the camera, sampling, the access to the scene and its cutouts, the frame's data in
+`RaytracerShared.h`, the lookups of the sun's maps), the virtual shadow maps (`VirtualShadowMaps.h`, §8.32), the
+real-time clouds (`CloudMarcher.h`, §8.19), the fog's froxels (`FroxelFog.h`, §8.38) and the volumes' ray march
+(`VolumeMarcher.h`, §8.13).
+
+`Raytracer::AddPasses` puts a frame together from functions that hand a `Raytracer::Frame` on (`RaytracerFrame.h`).
+Their order is in `Raytracer.cpp`; what they do is in four files:
+
+- `RaytracerPlan.cpp`, the plan: `FramePlan` holds what more than one pass must agree on, decided once from the
+  settings, the scene and what the device can: which passes light the first surface, which medium is tracked or
+  marched, how water is shown. A new pass adds its decision here instead of asking the settings in several places.
+- `RaytracerFrameData.cpp`, the frame's data: `gpu::FrameData`, what all its shaders are told: camera, sky, clouds,
+  fog, jitter, flags, ripples.
+- `HybridPasses.cpp`: the rasterized first surface with its grass and the sun's maps, the hybrid's direct light, the
+  traced GI and reflections, the panes. The raster runs before the frame's data is uploaded, which its passes add to.
+- `RaytracerPasses.cpp`: the targets, the kernel, water's passes, ReSTIR, the volumes' march, the fog,
+  `Frame.Resolve`.
 
 ### 8.1 Units and scene
 
@@ -1010,7 +1048,7 @@ Files: `src/features/pathtracer/` (shaders in `shaders/`, tests in `tests/`). Re
 
 ### 8.2 Integrator
 
-The integrator is written once in `shaders/Integrator.hlsli` and `shaders/Bsdf.hlsli` and compiled
+The integrator is written once in `air/renderer/shader/Integrator.hlsli` and `Bsdf.hlsli` and compiled
 both as HLSL and as C++ through `air/renderer/shader/HlslCompat.h` (see coding standards §8). The
 GPU path tracer and the CPU reference renderer therefore run the same code; only the hooks
 (`TraceClosest`, `TraceVisible`, `LoadInstance`, `LoadMaterial`, `LoadLight`, `BsdfLutLoad`, ...)
@@ -1049,7 +1087,7 @@ differ.
   number's hash, a random permutation's cycles, some of them short: a seed of `ocean`'s white furnace came back after 21
   numbers, the walk it drew in the sea repeated every 7 events, and the coloured medium's weights grew until they
   overflowed (one non-finite pixel in 512 frames; `Sampling_RandomNumbersFollowOneCycle`).
-- **Path regularization** (`pathtracer.regularize`, `regularizeShare`; `Regularize`; Kaplanyan and
+- **Path regularization** (`raytracing.regularize`, `regularizeShare`; `Regularize`; Kaplanyan and
   Dachsbacher 2013): a vertex after the first is at least `regularizeShare` (0.25) times as rough as the
   roughest vertex before it (a diffuse bounce counts as roughness 1). Light that only a narrow glossy lobe
   leads to after a rough bounce, a caustic, reaches a unidirectional path as a rare spike: on `harbor` the
@@ -1072,7 +1110,7 @@ differ.
   per-frame data comes from rings in the GPU upload heap (`DeviceLocalHost`) where available.
 - **Kernel variants** of `PathTracerKernel.hlsli`: `PathTracer.hlsl` (SM 6.6), `PathTracerSer.hlsl`
   (SM 6.9, DXR 1.2 shader execution reordering: bounce rays trace into hit objects, threads regroup
-  by hit instance, the hit is read from the object without a closest-hit call; `pathtracer.ser=1` on
+  by hit instance, the hit is read from the object without a closest-hit call; `raytracing.ser=1` on
   GPUs that reorder, `DeviceCaps::shaderExecutionReordering`) and `PathTracerGi.hlsl`
   (`AIR_PT_RESTIR_GI`: records ReSTIR GI's candidates, §8.8; compiled apart because that state
   halves the plain kernel's speed). `PathTracerVolume.hlsl` (`AIR_PT_VOLUME`) tracks the
@@ -1129,16 +1167,16 @@ differ.
 
 ### 8.4 Debug views
 
-`pathtracer.debugView` selects what `Resolve` writes: 0 lit, 1 normals, 2 base color,
+`raytracing.debugView` selects what `Resolve` writes: 0 lit, 1 normals, 2 base color,
 3 roughness, 4 metallic, 5 first-hit distance, 6 intersection count heatmap (Turbo colormap),
 7 path length heatmap, 8 direct light only, 9 indirect light only (the global illumination, before
 denoising; `nrd.view=1` shows it denoised, §8.14), for the real-time volumes (§8.13) 11 their march's steps, 12 its
-adaptive sampling rate and 13 the volumes per ray (10 and 14 are unused), and 15 the light `probe_gi` must add to a frame whose GI it renders (the
+adaptive sampling rate and 13 the volumes per ray (10 and 14 are unused), and 15 the light `probegi` must add to a frame whose GI it renders (the
 radiance less the first surface's direct light and emission, plus the sky the first bounce sees: its
 reference, §8.21). 16 and 17 split that light by the first surface's lobes as if they were white, without
 the air in front: 16 the diffuse lobe's light divided by the diffuse albedo (the irradiance / pi; 0
 without a diffuse lobe, e.g. on metals), 17 the specular lobes' divided by their albedo (the guides'
-split sum), `probe_gi.view=2` / `3`'s references. 18 - 20 show the clustered meshes (§8.22) at the first hit,
+split sum), `probegi.view=2` / `3`'s references. 18 - 20 show the clustered meshes (§8.22) at the first hit,
 lit by a fixed light: 18 each cluster in a colour of its own, 19 the level of detail each comes from (its
 group's depth in the DAG, `ClusterSlotData::counts`: blue the original triangles through cyan, green and yellow
 to red eight levels coarser), 20 each triangle in a colour of its own (any mesh: the density on screen); other
@@ -1168,7 +1206,7 @@ were added:
 
 | Stage | Resolution | Writes | Features |
 |---|---|---|---|
-| `Scene` | render (`FrameContext::renderWidth/Height`) | `FrameContext::sceneColor` | pathtracer, probe_gi, nrd |
+| `Scene` | render (`FrameContext::renderWidth/Height`) | `FrameContext::sceneColor` | raytracing, probegi, nrd |
 | `Upscale` | render -> output | `FrameContext::output`, sets `outputWritten` | dlss, taa |
 | `Post` | output (`FrameContext::width/height`) | `FrameContext::output` in place | exposure, tonemap, example |
 
@@ -1186,20 +1224,20 @@ a parameter switched off consumes none), and producers skip what nobody consumes
 
 | Slot | Producer | Contents |
 |---|---|---|
-| `kDiffuseAlbedo`, `kSpecularAlbedo` | pathtracer (`guides=1`) | First-hit directional albedos of the BSDF's diffuse and other lobes (`GuideAlbedos`) |
-| `kNormalRoughness` | pathtracer | World normal + roughness |
-| `kViewDepth` | pathtracer | Distance along the view axis in metres |
-| `kMotionVectors` | pathtracer | Previous minus current position, in pixels |
-| `kColorBeforeTransparency` | pathtracer (real-time volumes, §8.13) | The frame resolved without the volumes over it; consuming it marks a denoiser of the whole frame |
-| `kDiffuseSignal`, `kSpecularSignal` | pathtracer (real time, lit view) | The first surface's reflected indirect light per lobe, a = its reflected ray's length (§8.14) |
-| `kSpecularHitDistance` | pathtracer (real time, lit view; turns the signals on) | The first surface's specular ray's length (R16F, metres: the specular signal's a), by which a denoiser of the whole frame moves the reflections' history |
-| `kSurfaceTransmittance` | pathtracer (real-time volumes) | What the volumes leave of the surfaces' light (absent: 1) |
-| `kRealTime` | pathtracer | The frame holds its own jittered samples only (not accumulated) |
-| `kJitterX/Y`, `kHistoryReset` | pathtracer | Sub-pixel jitter; history is invalid this frame |
-| `kOutputIsDisplay` | pathtracer, exposure (`view=2`) | Output is a display-referred debug view: do not tonemap or denoise |
-| `kExternalGi` | (consumed by probe_gi) | Another feature renders the indirect light: the path tracer stops after the first surface's direct light and leaves the sky to it (§8.21) |
-| `kEmission` | pathtracer (when consumed) | The first surface's emission, which a GI's reflected-light history must not count |
-| `kExposure`, `kFurnace` | pathtracer | Radiance -> `sceneColor` factor; the white furnace is on |
+| `kDiffuseAlbedo`, `kSpecularAlbedo` | raytracing (`guides=1`) | First-hit directional albedos of the BSDF's diffuse and other lobes (`GuideAlbedos`) |
+| `kNormalRoughness` | raytracing | World normal + roughness |
+| `kViewDepth` | raytracing | Distance along the view axis in metres |
+| `kMotionVectors` | raytracing | Previous minus current position, in pixels |
+| `kColorBeforeTransparency` | raytracing (real-time volumes, §8.13) | The frame resolved without the volumes over it; consuming it marks a denoiser of the whole frame |
+| `kDiffuseSignal`, `kSpecularSignal` | raytracing (real time, lit view) | The first surface's reflected indirect light per lobe, a = its reflected ray's length (§8.14) |
+| `kSpecularHitDistance` | raytracing (real time, lit view; turns the signals on) | The first surface's specular ray's length (R16F, metres: the specular signal's a), by which a denoiser of the whole frame moves the reflections' history |
+| `kSurfaceTransmittance` | raytracing (real-time volumes) | What the volumes leave of the surfaces' light (absent: 1) |
+| `kRealTime` | raytracing | The frame holds its own jittered samples only (not accumulated) |
+| `kJitterX/Y`, `kHistoryReset` | raytracing | Sub-pixel jitter; history is invalid this frame |
+| `kOutputIsDisplay` | raytracing, exposure (`view=2`) | Output is a display-referred debug view: do not tonemap or denoise |
+| `kExternalGi` | (consumed by probegi) | Another feature renders the indirect light: the path tracer stops after the first surface's direct light and leaves the sky to it (§8.21) |
+| `kEmission` | raytracing (when consumed) | The first surface's emission, which a GI's reflected-light history must not count |
+| `kExposure`, `kFurnace` | raytracing | Radiance -> `sceneColor` factor; the white furnace is on |
 
 - **dlss** (Windows, D3D12, `AIR_WITH_DLSS`): NVIDIA DLSS Ray Reconstruction (NGX DLSS-D), the
   Upscale stage: denoises `sceneColor` with the guides above and writes the output. The NGX mode
@@ -1257,7 +1295,7 @@ chooses by power, distance and orientation as seen from the point instead.
   light is chosen: a valid sample of zero.
 - **MIS**: a BSDF-sampled ray that hits an emitter needs the probability the tree would have given
   that light at the previous vertex; `LightTreePmf` follows the light's trail from the root.
-- **Where**: `pathtracer.lightTreeBounces=N` uses the tree at the first N path vertices and the
+- **Where**: `raytracing.lightTreeBounces=N` uses the tree at the first N path vertices and the
   alias table beyond. `aircli reference --light-tree-bounces N` does the same on the CPU.
 
 Measured (RTX 5070, idle VRAM). Noise is relMSE at 16 spp, 640x360, against an 8192 spp
@@ -1285,11 +1323,11 @@ behind the horizon get nothing.
 ReSTIR DI estimates the direct light at each pixel's first surface with spatiotemporal reservoir
 resampling (Bitterli et al. 2020) instead of one NEE sample per path, in the generalized RIS
 formulation (Lin et al. 2022; the 2023 SIGGRAPH course "A Gentle Introduction to ReSTIR").
-`pathtracer.restirDi` (and `restirGi`, §8.8): 0 off, 1 (default) only when frames do not accumulate
+`raytracing.restirDi` (and `restirGi`, §8.8): 0 off, 1 (default) only when frames do not accumulate
 (`accumulate=0`, the real-time path under a denoiser), 2 always (to check it is unbiased by
-accumulating). Files: `shaders/ReSTIRDI.hlsli` (the DI math), `shaders/ReSTIRCommon.hlsli` (shared
+accumulating). Files: `shaders/lighting/ReSTIRDI.hlsli` (the DI math), `shaders/lighting/ReSTIRCommon.hlsli` (shared
 with GI: receivers, neighbours, push constants), `ReSTIRDIInitial/Temporal/Spatial.hlsl`,
-`shaders/ReSTIRShared.h`, `src/ReSTIR.h/.cpp` (buffers and passes of both).
+`shaders/lighting/ReSTIRShared.h`, `src/lighting/ReSTIR.h/.cpp` (buffers and passes of both).
 
 - **Split with the path tracer**: with `kFlagReSTIR`, `PathTracer.Trace` leaves out the direct light
   from emissive triangles at the first surface (no NEE there, and no emission found by its BSDF
@@ -1297,7 +1335,7 @@ with GI: receivers, neighbours, push constants), `ReSTIRDIInitial/Temporal/Spati
   distance, the shading normal and the material after its textures in float16). The passes rebuild
   the surface's geometry from it with the integrator's own `LoadSurface` and take its normal and
   material as stored, so they shade exactly what the path tracer did without reading textures again.
-  They add the result (times the samples per pixel) to the accumulation before `PathTracer.Resolve`. The
+  They add the result (times the samples per pixel) to the accumulation before `Frame.Resolve`. The
   environment is still reached only by BSDF sampling, and deeper vertices keep NEE.
 - **Samples**: a point on an emissive triangle (light index, barycentrics), the same point in every
   pixel's domain, so shifts are the identity with Jacobian 1. The target function p̂ is the luminance
@@ -1340,7 +1378,7 @@ with GI: receivers, neighbours, push constants), `ReSTIRDIInitial/Temporal/Spati
   frames (the disocclusion boost helps); stochastic pairwise MIS over screen-space cells (Hedstrom et
   al. 2026) is the known fix.
 
-Validation (`aircli render --set pathtracer.debugView=8` isolates the direct light):
+Validation (`aircli render --set raytracing.debugView=8` isolates the direct light):
 
 - Unbiased: accumulating ReSTIR frames (`accumulate=1`) converges to the NEE reference. Mean
   difference after 8192 frames: `many_lights` -0.013%, full image -0.010%; `cornell_box` -0.012%
@@ -1372,10 +1410,10 @@ Validation (`aircli render --set pathtracer.debugView=8` isolates the direct lig
 
 ### 8.8 ReSTIR GI
 
-`pathtracer.restirGi` (same modes as `restirDi`) resamples the indirect light at each pixel's first
+`raytracing.restirGi` (same modes as `restirDi`) resamples the indirect light at each pixel's first
 surface, all paths of two or more bounces, across pixels and frames (Ouyang et al. 2021), in the
 path-space form of ReSTIR PT (Lin et al. 2022) with the reconnection shift always at the second
-vertex x2. Files: `shaders/ReSTIRGI.hlsli`, `ReSTIRGITemporal/Spatial.hlsl`, the `GiPath` part of
+vertex x2. Files: `shaders/lighting/ReSTIRGI.hlsli`, `ReSTIRGITemporal/Spatial.hlsl`, the `GiPath` part of
 `TracePath` (Integrator.hlsli), `PathTracerGi.hlsl`.
 
 - **Initial samples from the path tracer**: with `kFlagReSTIRGI` the trace kernel (its GI variant)
@@ -1465,7 +1503,7 @@ vertex x2. Files: `shaders/ReSTIRGI.hlsli`, `ReSTIRGITemporal/Spatial.hlsl`, the
   | `ReSTIRGI.Temporal` | initial reservoirs, last frame's hits and history | generalized balance heuristic with the reprojected pixel, last frame's confidence capped at `restirGiHistory`; a similar surface only around that pixel: a fresh sample, no disocclusion | 1 + 1 |
   | `ReSTIRGI.Spatial` | temporal reservoirs | defensive pairwise MIS with `restirSpatial` neighbours (`restirDisocclusion` at disocclusions); shades every candidate by its resampling weight; history | k + k |
 
-Validation (`--set pathtracer.debugView=9` isolates the indirect light):
+Validation (`--set raytracing.debugView=9` isolates the indirect light):
 
 - Unbiased: accumulated ReSTIR GI (`restirGi=2`, 4096 frames, 640x360) matches 8192 spp NEE
   references within 0.06% on `cornell_box`, `many_lights`, `door` and `material_grid` (NEE alone:
@@ -1542,7 +1580,7 @@ and the editor's Scene panel edits it.
   includes the air already. Segments between surfaces of the scene are taken as clear. The GPU
   samples the tables with hardware filtering (linear clamp), the CPU reference emulates it
   (half-float texels, 8-bit weights).
-- **Where the air is lit** (`pathtracer.airShadows`, on; `aircli reference --air-shadows 0|1`): the
+- **Where the air is lit** (`raytracing.airShadows`, on; `aircli reference --air-shadows 0|1`): the
   tables take every point of the air as seeing the sun and the sky, so a sealed room glowed with the
   air's light, and eye adaptation brought it out (a fog in a hollow of sponza's wall, a haze in its
   arcades). The light splits into the sun's, scattered once (the whole less the multiple part), and
@@ -1559,7 +1597,7 @@ and the editor's Scene panel edits it.
   §8.19) keep the tables' light. A frame of the hybrid's own (§8.34) leaves the air out of its
   surfaces' pass and adds it with the sun's light, its rays traced in cells (below, §8.34). The
   passes that take the air out of the frame's light again (the reflections' screen hits, §8.35;
-  probe_gi's surfaces, §8.21) read what was added: `PathTracer.AirLight` (`slots::kAirLight`, exposed;
+  probegi's surfaces, §8.21) read what was added: `Frame.AirLight` (`slots::kAirLight`, exposed;
   a of 0, the water kernel's pixels in a frame of the hybrid's own: the tables' light).
 
 Validation:
@@ -1585,7 +1623,7 @@ Validation:
 - `Integrator_AirInASealedRoomIsDark` / `Integrator_OpenAirKeepsTheTablesLight`: under a physical sky
   a closed black room is black where the air is lit (its air glows without), and open air over a
   black ground keeps the tables' light bit for bit.
-- The air where it is lit, in the editor's chain (`pathtracer,dlss,exposure,tonemap`, the hybrid's own
+- The air where it is lit, in the editor's chain (`raytracing,dlss,exposure,tonemap`, the hybrid's own
   frame, 1920 x 1080 at render scale 0.667, 120 frames): the hollow in sponza's wall (`--camera
   -7.908,8.553,6.943,2.088,8.286,7.002,57.3`), where eye adaptation brought out a blue fog, is black
   (the CPU reference: 0 in every pixel, against the fog's 0.0006 without); in sponza's side aisle
@@ -1744,7 +1782,7 @@ same size all over the sky.) The furnace and scenes lit otherwise keep their ski
   gets the sky table's radiance; below the horizon that is the planet's sunlit ground: light that
   the scene's own geometry reflects back up into the clouds is not traced, and a walk ignores the
   surfaces (light it scatters around a mountain inside a cloud passes through the mountain). The sun's
-  NEE at a surface is dimmed by the clouds' transmittance, which casts their shadows. `pathtracer.cloudEvents`
+  NEE at a surface is dimmed by the clouds' transmittance, which casts their shadows. `raytracing.cloudEvents`
   (256) caps the scattering events of a walk; light beyond it is lost (raising it to 4096 changes
   `cumulus` by less than its noise).
 - **ReSTIR**: DI is unchanged (it resamples triangle lights only). In GI the sun's NEE at x2
@@ -1832,7 +1870,7 @@ the path traced surfaces by default instead of tracked (§8.13).
   transmittance through the volumes (the product of each one's ratio tracking estimate; and the
   clouds, for the sun), weighed by the power heuristic against phase sampling, which continues the
   path. NEE from surfaces is dimmed by the volumes' transmittance too, which casts their shadows. Scattering events are not
-  bounces: a path takes up to `pathtracer.volumeEvents` (256) of them on top of its `maxBounces`
+  bounces: a path takes up to `raytracing.volumeEvents` (256) of them on top of its `maxBounces`
   surfaces, and Russian roulette ends a walk only once its throughput has fallen below 0.25 (as the
   clouds' walks do), so walks through a bright medium are not cut short by chance. ReSTIR DI and GI
   stay off while the scene has a volume: they do not model media.
@@ -1884,7 +1922,7 @@ Validation:
 ### 8.13 Real-time volumes: ray marched, lit through moment shadow maps
 
 Tracking the volumes along every path (§8.12) is exact but costs a frame what the volumes' many
-scattering events cost. In real time (`pathtracer.volumeMarch=1`, the default, when not accumulating;
+scattering events cost. In real time (`raytracing.volumeMarch=1`, the default, when not accumulating;
 `2` also when accumulating, to measure it) the paths ignore the volumes and every pixel ray marches
 them over its path traced surface instead. The design follows Mueller's description of a production
 volume renderer (SIGGRAPH 2026): per-pixel marching of sparse 4-bit bricks; a moment shadow map
@@ -1893,9 +1931,9 @@ compute; segments of up to four overlapping volumes per ray; light from the volu
 (here probes) scaled by an occlusion grid; blue-noise jitter that accumulation or a temporal filter
 resolves; adaptive sampling groups that share lighting over 2 x 2 and 4 x 4 pixels; mip levels of the
 volumes; lights cast volume shadows by default, those that matter most to the volumes. Files:
-`src/features/pathtracer/src/VolumeMarcher.*`, `VolumeShadowLayout.*`, `shaders/VolumeMarch*`,
-`VolumeShadow*`, `VolumeProbes*`; `src/renderer/` `VolumeBricks.cpp`, `BlueNoise.cpp`,
-`shader/VolumeBricks*`, `shader/MomentShadow*`.
+in `src/renderer`, `VolumeMarcher.*`, `VolumeShadowLayout.*`, `VolumeBricks.cpp`, `BlueNoise.cpp`; the passes in
+`shaders/atmosphere/Volume*.hlsl`, and what they share with the CPU in `air/renderer/shader/`: `VolumeMarch*`,
+`VolumeShadow*`, `VolumeProbes.hlsli`, `VolumeBricks*`, `MomentShadow*`.
 
 **Data** (`renderer::Scene`, `GpuScene::volumeMarch`, `volumeLevels`, `lightGroups`):
 
@@ -1917,13 +1955,13 @@ volumes; lights cast volume shadows by default, those that matter most to the vo
 | Pass | Queue | What it does |
 |---|---|---|
 | `VolumeMarch.Shadows` | compute, async | the moment shadow maps, again only when the scene's version or the shadow settings change |
-| `PathTracer.Trace` | graphics | `PathTracerVolumeShadows.hlsl` (`AIR_PT_VOLUME_SHADOWS`): paths that light surfaces through the maps; writes the frame's samples and their first hit's distance (`PathTracer.FrameSamples`) |
+| `PathTracer.Trace` | graphics | `PathTracerVolumeShadows.hlsl` (`AIR_PT_VOLUME_SHADOWS`): paths that light surfaces through the maps; writes the frame's samples and their first hit's distance (`Frame.Samples`) |
 | `VolumeMarch.Probes` | compute, async, beside the trace | 512 probes per volume, 16 paths each |
 | `VolumeMarch.March` | graphics | every pixel's ray through the volumes in front of its hit, over its samples, into the accumulation; under a denoiser it also rewrites the guides where the volumes hide the surfaces |
-| `PathTracer.Resolve` | graphics | under a denoiser, also the frame without the volumes (`PathTracer.ColorBeforeVolumes`) |
+| `Frame.Resolve` | graphics | under a denoiser, also the frame without the volumes (`Frame.ColorBeforeVolumes`) |
 
 - **Moment shadow maps** (`MomentShadow.hlsli`, `VolumeShadowLayout.cpp`): up to
-  `pathtracer.volumeLights` (8) light groups, ranked by power over (distance to the volumes' box^2 +
+  `raytracing.volumeLights` (8) light groups, ranked by power over (distance to the volumes' box^2 +
   radius^2), and the sun get maps: orthographic over the box for the sun, octahedral around a point
   of the group, its depth through a square root (rays from a point cross the volumes in a short
   stretch of distances). A texel's ray is marched (`VolumeShadowMarch.hlsli`, `volumeShadowLevel` 1,
@@ -2036,7 +2074,7 @@ paths along it (16 by default). So the method can be measured against the path t
 the volumes without a GPU, and the GPU against the method. `pt::VolumeMarchProbe` exposes the maps
 and the light groups' light to tests.
 
-Validation (`src/features/pathtracer/tests/VolumeMarchTests.cpp`, `tests/MomentTests.cpp`,
+Validation (`src/features/raytracing/tests/VolumeMarchTests.cpp`, `tests/MomentTests.cpp`,
 `tests/VolumeBricksTests.cpp`):
 
 - An octant-sized triangle lights the march with exactly an eighth of its radiance (isotropic); a
@@ -2093,13 +2131,13 @@ occlusion grid restores, emission.
 
 ### 8.14 Real-time denoising: NRD and TAA
 
-In real time (`pathtracer.accumulate=0`, 1 spp) the path tracer's frame is noise. Two chains turn it
+In real time (`raytracing.accumulate=0`, 1 spp) the path tracer's frame is noise. Two chains turn it
 into an image:
 
 | Chain | Features | What it denoises |
 |---|---|---|
-| default (editor) | `pathtracer,nrd,taa,tonemap` | NRD the surfaces' reflected indirect light and the area lights' diffuse direct light, TAA the edges and the rest of the direct light; the volumes filter themselves (§8.13) |
-| DLSS | `pathtracer,dlss,tonemap` | Ray Reconstruction the whole frame (§8.5), also anti-aliasing and upscaling |
+| default (editor) | `raytracing,nrd,taa,tonemap` | NRD the surfaces' reflected indirect light and the area lights' diffuse direct light, TAA the edges and the rest of the direct light; the volumes filter themselves (§8.13) |
+| DLSS | `raytracing,dlss,tonemap` | Ray Reconstruction the whole frame (§8.5), also anti-aliasing and upscaling |
 
 The editor puts `exposure` (§8.27) between either chain and `tonemap`.
 
@@ -2112,12 +2150,12 @@ brought it. `TracePath` (with `kFlagSignals`) splits the light its first vertex 
 next event estimation by the diffuse part of the BSDF sample it continued with
 (`BsdfSample::diffuseWeight`), a medium's scattering as diffuse; its own emission, its direct light
 and a miss's sky are in neither, nor is the water that is shown as a mirror image, without noise
-(`pathtracer.waterMirror`, §8.37). ReSTIR GI splits its shading alike and adds it to the signals, and so
-does probe_gi (§8.21) with its irradiance and specular light, where it finds them on the blackboard.
+(`raytracing.waterMirror`, §8.37). ReSTIR GI splits its shading alike and adds it to the signals, and so
+does probegi (§8.21) with its irradiance and specular light, where it finds them on the blackboard.
 The direct light (next event estimation, ReSTIR DI) passed NRD at first: all of it filtered, the
 shadows spread into the lit surfaces around them (edge-stopping by normals and depth does not see a
 shadow's edge) and the frame lost 2% (`textured`) to 10% (`many_lights`) of its light. Left to TAA,
-though, the shadows of area lights stayed grainy in motion. With `pathtracer.denoiseDirect` (on by
+though, the shadows of area lights stayed grainy in motion. With `raytracing.denoiseDirect` (on by
 default, `kFlagDirectSignals`; the editor's "Denoise direct light") the diffuse lobe's part of the
 emissive triangles' direct light goes to the diffuse signal too, from the trace's NEE and from ReSTIR
 DI's shading (`LightPoint::diffuse`), and NRD smooths their shadows: the temporal noise of a pixel
@@ -2157,7 +2195,7 @@ tracer's (pixels, previous - current) scaled to UV, the jitter its own.
 Signals with fewer new samples a pixel are accumulated longer: the producer publishes their rate
 (`slots::kSignalSampleRate`, absent 1; the hybrid's GI at half the resolution, a ray per 2 x 2 pixels, 0.25)
 and the history is `historyFrames` / sqrt of it, at most twice as long (the status' `historyFrames`). On
-sponza through `pathtracer,nrd,taa,exposure,tonemap` (§8.35) RELAX left 4.6% of the pixels flickering at 30
+sponza through `raytracing,nrd,taa,exposure,tonemap` (§8.35) RELAX left 4.6% of the pixels flickering at 30
 frames and 2.9% at 60, against 2.8% with a ray a pixel at 30; a moving camera's frames stood as far from a
 still one's at the same place as with a ray a pixel (the anti-lag on: off, 2.7% flickered but a stop left
 more behind). REBLUR (2.9% at 30) lost more of the light: the mean of 32 frames 0.986 of the undenoised
@@ -2205,7 +2243,7 @@ frame, divides it by 1.5 and gives the frame at least that weight, up to 0.5 (`T
 smears 1.5 pixels. The frame's samples are gathered from farther around in the same measure
 (`ThinFalloff`), which hides the aliasing that a short history shows
 (`Taa_ThinGeometryThatSlidesLeavesNoTrail`). Under a turning camera the layers move as one and nothing
-changes. `grassland` without wind through `pathtracer,nrd,taa` (1920 x 1080 at render scale 0.67), a
+changes. `grassland` without wind through `raytracing,nrd,taa` (1920 x 1080 at render scale 0.67), a
 moving camera's last frame against the resting one's there, the lower half's correlation: 0.829 to 0.893
 strafing at 0.05 m a frame, 0.885 to 0.916 at 0.015, 0.868 to 0.908 walking on at 0.08, 0.935 as before
 turning by a degree. In the wind before a still camera the middle distance changes by 2.5 of 255 levels
@@ -2266,7 +2304,7 @@ filter that spreads shadows loses it where they meet the light. The mean of 32 r
 Validation: `Nrd_RefusesOnNullDevice`, `Taa_FiltersRealTimeFramesOnly`, `Taa_KnowsWhenTheCameraMoves`,
 `PathTracer_SignalsForDenoisersOfSurfaces` (the trace and ReSTIR write the signals, the march leaves
 the guides alone and filters its layer), `Editor_DenoiserChoice`; on the GPU the D3D12 debug layer
-reports no errors for `cornell_box` and `braziers` with `pathtracer,nrd,taa`.
+reports no errors for `cornell_box` and `braziers` with `raytracing,nrd,taa`.
 
 ### 8.15 Material textures
 
@@ -2286,7 +2324,7 @@ the mesh's texture coordinates times `Material::uvScale`.
   `StructuredBuffer<TextureSetData>`, `IntegratorParams::textureSets` from `FrameData::textureSets`)
   and `MaterialTextureSample` (bindless `Texture2D`, the static linear wrap sampler); on the CPU,
   `SampleTexture2DWrapRGBA8` emulates the hardware: 8 fractional bits, sRGB decoded before filtering.
-- **Filtered texturing** (`pathtracer.textureFilter`: on when not accumulating; `kFlagTextureFilter`): one
+- **Filtered texturing** (`raytracing.textureFilter`: on when not accumulating; `kFlagTextureFilter`): one
   sample a frame takes one texel of the footprint a pixel covers, so a normal map finer than the pixels
   hands every frame other normals and a glossy surface other reflections: distant water became a grain of
   reflected town that no denoiser could tell from noise. The camera's first surface instead reads its
@@ -2336,7 +2374,7 @@ A material may wear a clear coat (`Material::coat`, `coatRoughness`, `coatColor`
 dielectric interface (index 1.5, GGX) over a layer that absorbs (`coatColor` is what it lets through
 at normal incidence, one way) over the material itself. The light the interface reflects has a
 closed form; the light that enters, bounces between the base and the underside of the interface and
-leaves again (the inner part) has none. `pathtracer.coatModel` chooses how the inner part is evaluated
+leaves again (the inner part) has none. `raytracing.coatModel` chooses how the inner part is evaluated
 (`Bsdf.hlsli`):
 
 | Model | What it is |
@@ -2446,7 +2484,7 @@ FILE[,X,Y,Z[,HEIGHT[,YAW]]]` adds any model file to any scene, and the editor's 
   as most of the arcades' light arrives by bouncing, that darkened them by the factor per bounce. The
   scene keeps the textures alone (stone 25-36%), at EV100 11 for the shade that fills the view.
 - **Measured** (RTX 5070): loading takes 3.9 s (`picapica`), 1.8 s (`sponza`), 1.9 s (`helmets`), most
-  of it decoding textures; a real-time frame at 1920 x 1080 with `pathtracer,nrd,taa,tonemap`: `sponza`
+  of it decoding textures; a real-time frame at 1920 x 1080 with `raytracing,nrd,taa,tonemap`: `sponza`
   21 ms (`Trace` 8.2 ms), `picapica` 18 ms (5.3 ms). The D3D12 debug layer reports no errors for the
   three in real time. GPU accumulation against the CPU reference: `sponza` -0.08%, `picapica` -0.04%.
 - **Limits**: emissive textures, transmission and texture transforms' offsets and turns are not read (their
@@ -2457,15 +2495,15 @@ FILE[,X,Y,Z[,HEIGHT[,YAW]]]` adds any model file to any scene, and the editor's 
 
 ### 8.19 Real-time clouds
 
-In real time (`pathtracer.cloudMarch`, 0 off, 1 when not accumulating (the default), 2 always) the
+In real time (`raytracing.cloudMarch`, 0 off, 1 when not accumulating (the default), 2 always) the
 clouds of §8.10 are not walked through by every path: a `cumulus` frame at 1920 x 1080 under
-`pathtracer,nrd,taa,tonemap` took 93 ms (`Trace` 89 ms), and takes 8.0 ms with them marched (the
-clouds' passes 0.76 ms). `src/CloudMarcher.h` follows Schneider's real-time clouds (SIGGRAPH
+`raytracing,nrd,taa,tonemap` took 93 ms (`Trace` 89 ms), and takes 8.0 ms with them marched (the
+clouds' passes 0.76 ms). `CloudMarcher.h` (`src/renderer`) follows Schneider's real-time clouds (SIGGRAPH
 2015-2023): the density is ray marched rather than tracked, empty
 space is skipped whole (the majorant cells of `CloudLookup.hlsli`, which bound the density the way
 a signed distance field bounds voxels). The stationary view march runs at a quarter of the render width
 and height. All profiles sample every 2.5 pixels on both axes during camera motion by default.
-`pathtracer.cloudMotionStride` accepts fractional spacing from 2 to 4. A value
+`raytracing.cloudMotionStride` accepts fractional spacing from 2 to 4. A value
 of 3 restores the earlier moving resolution. A value of 4 keeps the quarter
 resolution throughout. A whole-cell scroll carries the depth jitter sequence
 with the projected grid to avoid reassigning the pattern to each ray. Its passes run before
@@ -2507,7 +2545,7 @@ reads with `kFlagCloudMaps` (`CloudMaps.hlsli`):
     sky visibility, reflected energy weighted by occupied fraction, and visibility below
     and to the side. It uses mean erosion and up to 72 steps spaced 72 to 205 m apart
     at unit scale. A distant bank can shadow a closer one even across a clear gap.
-  - **Learned in-scattering**. With `pathtracer.cloudNeuralLight=1` (default) and
+  - **Learned in-scattering**. With `raytracing.cloudNeuralLight=1` (default) and
     `cloudLightSamples=8`, the cumulus and maritime camera march predicts
     three incident-light weights for sun, upper sky and ground bounce at
     positive density. A sparse squared-ReLU network uses the base density
@@ -2525,7 +2563,7 @@ reads with `kFlagCloudMaps` (`CloudMaps.hlsli`):
     for this profile and budget. The general kernels can also evaluate the model.
     Outside a full-density local optical thickness of 3 to 6.5, at other light
     budgets or with the switch off, it uses the explicit queries below.
-  - **Experimental camera intervals**. Set `pathtracer.cloudNeuralSegments=1`
+  - **Experimental camera intervals**. Set `raytracing.cloudNeuralSegments=1`
     to try longer camera steps with the learned light model. The default is off.
     Two extra shader variants cover dense and brick-backed cumulus. They reuse
     each endpoint in the next interval. Nearby rays use a finer quadratic grid,
@@ -2567,7 +2605,7 @@ reads with `kFlagCloudMaps` (`CloudMaps.hlsli`):
     tests the ambient response, near and distant light, frontal illumination,
     the silver lining and the transition to the cache.
     Compare `out/cloud-training/CloudLocalLight.hlsli` with the file
-    under `src/features/pathtracer/shaders` before updating the shipped weights.
+    under `src/renderer/shaders/atmosphere` before updating the shipped weights.
     For a maritime capture, `aircli render` accepts `--clouds-maritime` and an
     optional scale and extinction after towering in `--clouds`.
   - The explicit path in `CloudMarch.hlsli` samples quadratic intervals over the first 250 m towards the sun
@@ -2752,8 +2790,8 @@ reads with `kFlagCloudMaps` (`CloudMaps.hlsli`):
   The clouds'
   passes at 1920 x 1080: 1.17 ms (sky map 0.42, march 0.52, reconstruction 0.23).
 - **Wind** (`CloudData::windX` / `Z`, from `Clouds::windSpeed` and `windHeading`, 12 m/s by
-  default): real-time frames advance the clouds' clock, `pathtracer.cloudTime` (seconds), by
-  `pathtracer.cloudWindStep` (1/60 s; 0 stills them); accumulation holds it, so the paths' walks and
+  default): real-time frames advance the clouds' clock, `raytracing.cloudTime` (seconds), by
+  `raytracing.cloudWindStep` (1/60 s; 0 stills them); accumulation holds it, so the paths' walks and
   an accumulated march see the clouds where it stopped (the CPU reference at time 0). The base density drifts with the wind; the detail half again as fast and rising at
   a quarter of its speed, so the fringes billow and change while the bodies hold their shape (Schneider's
   clouds animate their detail the same way). The offsets wrap to their periods (the tile holds 25 detail
@@ -2801,7 +2839,7 @@ the plain dielectric again, exactly. (`Subsurface.hlsli`, `SubsurfaceProfile.hls
   look it up per shading point). Its extinction is `1 / (radius s(A) (1 - g))`, Chiang et al. 2016's
   scale `s = 1.9 - A + 3.5 (A - 0.8)^2` with the anisotropy's similarity scaling: the light spreads
   about `radius` whatever g (without it g = 0.9 spread ten times as far, past any profile's reach).
-- **Two models** (`pathtracer.subsurfaceModel`, `aircli reference --subsurface-model`):
+- **Two models** (`raytracing.subsurfaceModel`, `aircli reference --subsurface-model`):
 
   | Model | What finds x_o |
   |---|---|
@@ -2852,12 +2890,12 @@ Validation (`tests/SubsurfaceTests.cpp`, scene `subsurface`):
 
 ### 8.21 Probe GI: indirect light without ray tracing
 
-`probe_gi` renders a real-time frame's indirect light, the sky's and what other surfaces reflect,
+`probegi` renders a real-time frame's indirect light, the sky's and what other surfaces reflect,
 without ray tracing hardware: its rays march a voxelized copy of the scene and the screen's depth. The
 path tracer still renders the first surface: its direct light (NEE / ReSTIR DI, the sun) and emission.
-When probe_gi consumes `slots::kExternalGi` the path tracer stops after that surface's BSDF sample and
-leaves the sky the first bounce sees to it (`kFlagExternalGi`; ReSTIR GI is off); `pathtracer.debugView=15` is the reference of what probe_gi must add (§8.4). Chains:
-`pathtracer,probe_gi,taa,tonemap`, or with `nrd` before `taa`. (`src/features/probe_gi`,
+When probegi consumes `slots::kExternalGi` the path tracer stops after that surface's BSDF sample and
+leaves the sky the first bounce sees to it (`kFlagExternalGi`; ReSTIR GI is off); `raytracing.debugView=15` is the reference of what probegi must add (§8.4). Chains:
+`raytracing,probegi,taa,tonemap`, or with `nrd` before `taa`. (`src/features/probegi`,
 `shaders/ProbeGiShared.h`.) Under nrd the GI joins the denoiser's signals (`GiComposite.hlsl` adds
 each lobe's light to `kDiffuseSignal` / `kSpecularSignal`, §8.14), so NRD filters it with the rest:
 added to the frame alone, behind the probes' and pixels' own histories, only TAA smoothed it, and a
@@ -2985,12 +3023,12 @@ does the ray-traced GI's: the frame's mean -0.9% (sponza, RELAX; REBLUR -1.6%), 
   - *Auxiliary views* (`auxView`, on; `slots::kAuxView`): the camera alone left sponza's GI at 19% of the
     reference (everything above and behind the camera fog; with `fog=0`, 342%: the sky through every unseen
     wall). So the path tracer also traces one low-resolution view a frame (`PathTracer.AuxView`,
-    `pathtracer.auxResolution` 128, 0.06 ms) through the same kernel, which probe_gi observes beside the
+    `raytracing.auxResolution` 128, 0.06 ms) through the same kernel, which probegi observes beside the
     frame: in turn the six faces of a cube around the camera (`renderer::AuxViewCamera`) and, under a sun, a
     view from 2 km towards it back at the camera, 2 x `auxSunExtent` (48 m) wide, nearly orthographic (what
     the sun lights: the air above a courtyard the camera stands beside, through which its sky comes), centred
     on the camera to a whole texel across it. Sponza (1280 x 720, 200 frames, the GI alone against
-    `pathtracer.debugView=15`): camera only 0.2, with the cube 0.77 (the courtyard's floor 0.34; measured
+    `raytracing.debugView=15`): camera only 0.2, with the cube 0.77 (the courtyard's floor 0.34; measured
     before the rules of *Remembering*), with the sun's view too **0.91** (triangles: 0.93); per ninth of the
     image 0.87 - 1.12 (triangles 0.85 - 0.99). Zorah's courtyard, rasterized (whose clustered meshes the
     triangles cannot voxelize: 2.9, the sky through every wall): **1.14**, too bright in its darkest corners.
@@ -3010,7 +3048,7 @@ does the ray-traced GI's: the frame's mean -0.9% (sponza, RELAX; REBLUR -1.6%), 
     still camera's samples piled up like a moving one's: 0.70), no tangent planes beside edges (the samples
     alone leave holes: still 1.51), letting the coarse views see past points (0.93, more flicker risk).
   - *Cost* (RTX 5070, sponza 1280 x 720 rasterized, with `ssr`; the median of each pass over 100 frames: other
-    programs on this machine stall passes now and then, and means jumped by 2x): probe_gi 3.3 ms before
+    programs on this machine stall passes now and then, and means jumped by 2x): probegi 3.3 ms before
     2026-11-13 (the probes' trace 1.4, observing 0.65, `VoxelLight` 0.39, the gather 0.23), **1.8 ms** with the
     probes on 32 x 32 tiles (`probeTile`, was 16: the trace 0.40, the GI's mean alike), a lighting budget of 2048
     voxels a frame (`lightingBudget`, was 8192: 0.26 ms, the GI 1% lower; four times that for 240 frames after a
@@ -3313,7 +3351,7 @@ does the ray-traced GI's: the frame's mean -0.9% (sponza, RELAX; REBLUR -1.6%), 
 - **The pixels' own occlusion and normals** (`GiOcclusion.hlsl`, `GiOcclusion.hlsli`, `GiComposite.hlsl`;
   `occlusion`, `normalDetail`, both on): the probes are a tile (32 pixels) apart, and the light the pixels take
   from them is smooth and, at half or a quarter of the size, kept for one normal per texel. Against the path
-  tracer's irradiance (`pathtracer.debugView=16`, in linear values) sponza's had a sixth of the local contrast in
+  tracer's irradiance (`raytracing.debugView=16`, in linear values) sponza's had a sixth of the local contrast in
   the view the frame was judged flat in (the slope of its high-pass, log luminance less its blur of 16 pixels, on
   the reference's: 0.16; 0.41 over four views): no folds in the curtains, no relief, no bricks, no contact.
   - *Occlusion*: per 2 x 2 pixels one slice a frame of the hemisphere of their top left pixel, over the depth
@@ -3406,7 +3444,7 @@ does the ray-traced GI's: the frame's mean -0.9% (sponza, RELAX; REBLUR -1.6%), 
   and rough pixels early: sunset's gather, half of it sky, 0.2 ms).
 - **Noise** (a static camera's last 24 of 400 frames, each pixel's trend removed, as the standard deviation
   of the irradiance view `view=2` over its mean; and of the displayed frame of
-  `pathtracer,probe_gi,nrd,taa,tonemap`, 1280 x 720, against `pathtracer,nrd,taa,tonemap`): door's
+  `raytracing,probegi,nrd,taa,tonemap`, 1280 x 720, against `raytracing,nrd,taa,tonemap`): door's
   irradiance 2.34% before the probes' history, 1.72% with it, its 16 x 16 blocks' flicker 1.52% -> 1.05%;
   its displayed frame 0.0007 -> 0.0003, as the ray-traced GI's 0.0003. Sponza (0.0017, ray-traced
   0.0014) and many_lights (0.0014, 0.0012) did not change: their remaining noise is the direct light's.
@@ -3419,7 +3457,7 @@ does the ray-traced GI's: the frame's mean -0.9% (sponza, RELAX; REBLUR -1.6%), 
   still converging, in larger blotches.
 - Light kept in half floats is stored as nits / 256: next to a small lamp it reaches millions, which a
   half float truncates on store.
-- **Views** (`probe_gi.view`): 1 the GI alone (against `pathtracer.debugView=15`), 2 irradiance, 3
+- **Views** (`probegi.view`): 1 the GI alone (against `raytracing.debugView=15`), 2 irradiance, 3
   specular light, 4 the voxels' albedo, 5 their light, 6 steps, 7 cascades, 8 probes, 9 the cache's
   irradiance, 10 what the pixels' surroundings leave of their light (the occlusion with the bounces' return, per
   colour). TAA's history starts over when the view changes and then filters views 1 - 3 as it does the
@@ -3442,7 +3480,7 @@ spp, 640 x 360, the mean of the last 100 of 400 frames of a static camera; befor
 | picapica | +0.0% (+6.2%) | -2.7% | 66% (60%) |
 | terrain | +4.9% (-2.8%) | +4.3% | 83% (83%) |
 
-By lobe (`probe_gi.view=2` / `3` against `pathtracer.debugView=16` / `17`, 1024 spp, 640 x 360; mean,
+By lobe (`probegi.view=2` / `3` against `raytracing.debugView=16` / `17`, 1024 spp, 640 x 360; mean,
 median 16 x 16 block, blocks within 10%; before in parentheses):
 
 | Scene | Diffuse irradiance | Specular light |
@@ -3451,7 +3489,7 @@ median 16 x 16 block, blocks within 10%; before in parentheses):
 | door | -21.5%, -22.0%, 4% (2%) | -21.9%, -16.4%, 12% (-21.8%, 26%) |
 | sponza | -2.3%, -4.8%, 52% (53%) | +1.5%, +1.7%, 51% (+7.0%, 31%) |
 
-White furnace (`pathtracer.furnace=1`, the lit frame against the path tracer's): cornell_box -0.9%
+White furnace (`raytracing.furnace=1`, the lit frame against the path tracer's): cornell_box -0.9%
 (every 16 x 16 block within -2.0%). A camera moving through sponza voxelizes the same voxels scrolling
 as rebuilding whole, its image within 1.4%. Over frames (sponza's GI view, no TAA): after 120 frames
 moving 3 cm a frame the GI is 2.5% darker than a static camera's at the end (median block -4.8%, no
@@ -3459,10 +3497,10 @@ trails: the new voxels still converge); a static camera's consecutive frames dif
 block.
 
 Cost at 1920 x 1080 (`--profile`, real time, 1 spp; RTX 5070): the ray-traced GI is the difference
-between `pathtracer,nrd,taa,tonemap` and the same with `maxBounces=1, restirGi=0`; probe_gi's is its
-passes in `pathtracer,probe_gi,taa,tonemap`:
+between `raytracing,nrd,taa,tonemap` and the same with `maxBounces=1, restirGi=0`; probegi's is its
+passes in `raytracing,probegi,taa,tonemap`:
 
-| Scene | Ray-traced GI | probe_gi | Frame with nrd: ray-traced GI / probe_gi |
+| Scene | Ray-traced GI | probegi | Frame with nrd: ray-traced GI / probegi |
 |---|---|---|---|
 | cornell_box | 5.7 ms | 1.4 ms | 10.8 / 6.5 ms |
 | door | 10.0 | 2.5 | 16.5 / 9.2 |
@@ -3473,7 +3511,7 @@ passes in `pathtracer,probe_gi,taa,tonemap`:
 | picapica | 11.6 | 3.4 | 21.5 / 12.5 |
 | terrain | 6.5 | 1.5 | 10.3 / 4.8 |
 
-(probe_gi's column as of 2026-10-29: the traced reflections are 0.1 - 1.1 ms of it, which `reflections=0`
+(probegi's column as of 2026-10-29: the traced reflections are 0.1 - 1.1 ms of it, which `reflections=0`
 saves, the adaptive probes up to 0.5 ms, `adaptiveProbes=0`; the other columns from before.) Most of it is
 the screen probes' trace (0.2 - 1.3 ms) and the gather (0.2 - 0.8 ms, its specular samples); sunset's
 rays graze a ground that runs through every cascade (with 96 steps per cascade, 4.0 ms instead of 2.7,
@@ -3809,7 +3847,7 @@ cluster's triangles in shaders).
   their work precedes this frame's builds on every queue, and the passes that trace this frame's TLAS
   before them (the dynamics', §8.28) read the pool, so the graph orders them first. Hashing inside the
   traversal slowed its steps by a third (few threads, each looping over a group's clusters); after it,
-  the hash takes 0.03 ms. Zorah at 1600 x 900 (`pathtracer,dlss,tonemap`, 1 spp; the camera moving
+  the hash takes 0.03 ms. Zorah at 1600 x 900 (`raytracing,dlss,tonemap`, 1 spp; the camera moving
   3 cm and 0.2 degrees a frame; `--profile`, the median of the last 150 of 240 frames): 6922 instances
   traversed, 565k clusters picked; a frame builds 163 instances' BLAS again (40 in the arena, 94k
   clusters) and keeps 7320, and the builds take 0.22 ms instead of 1.39 (the frame 17.7 ms instead of
@@ -3856,7 +3894,7 @@ cluster's triangles in shaders).
   made without `allowUpdate` (`NullDevice_TlasRefitsFollowABuildOfAsManyInstances`,
   `Cluster_MovingCameraRefitsTheTlasHeadless`, `Dynamics_MovingBodiesRefitTheTlasOnNull`,
   `World_InstancesThatComeOrGoBuildTheTlasAnewHeadless`); `frames[i].clusters.tlasRefit` marks a frame that refit.
-  Measured (RTX 5070, `pathtracer,dlss,exposure,tonemap` at 1920 x 1080, render scale 0.667, `raster=1`, `spp=1`,
+  Measured (RTX 5070, `raytracing,dlss,exposure,tonemap` at 1920 x 1080, render scale 0.667, `raster=1`, `spp=1`,
   the camera moving 5 cm and turning 0.08 degrees a frame, the mean of 120 frames after 100, two runs each): the TLAS
   took 0.25 - 0.29 -> 0.07 ms a frame in `terrain_forest` (a build anew 0.25 - 0.29, a refit 0.065), 0.18 - 0.19 ->
   0.04 in `prop_world` (frames whose cells came or went build anew) and 0.33 - 0.34 -> 0.06 in Zorah (its leaves move
@@ -3906,17 +3944,17 @@ cluster's triangles in shaders).
   chromaticity (`ChromaticityRegions`) are the visible triangles; it reports their count, `pixelsPerTriangle`,
   `medianPixelTriangle` (the triangle the median covered pixel lies in) and the share of covered pixels in triangles of
   at most 2, 8 and 32 pixels (`debugView=18`: clusters). Render the image at the render size without tone mapping or
-  upscaling (`--features pathtracer --width 1288 --height 842` for the maximized editor under DLSS Performance).
+  upscaling (`--features raytracing --width 1288 --height 842` for the maximized editor under DLSS Performance).
 - **Measured** (RTX 5070, 1920 x 1080, `zorah`): streaming settles in 90 frames (3.8 s), 70.3 million
   triangles in 640k clusters resident (CLAS 1.69 GB, geometry 1.38 GB: near the pools' limits), 1.23
   million clusters picked over 9981 traversed instances. The CLAS pool holds 24 bytes per triangle (the
-  prebuild bound says 45), a cluster BLAS 44 bytes per CLAS. Real time (`pathtracer,tonemap`,
+  prebuild bound says 45), a cluster BLAS 44 bytes per CLAS. Real time (`raytracing,tonemap`,
   `accumulate=0`, 1 spp: ReSTIR DI and GI, no denoiser; `--profile`, the mean of the last 30 of 60
   frames after streaming settled): 48.6 ms per frame, of it the trace 24.9 ms and ReSTIR GI 20.1 ms, the
   clusters' passes 3.6 ms (BLAS builds 2.8, the TLAS 0.27, the traversal 0.26). With the builder's
   estimated errors 11.5 million triangles were resident and a frame took 37.8 ms: the estimates had
   coarsened the meshes about six times too early. (Those 1080p figures predate the view's cone and
-  the memory-driven scale.) At 2576 x 1683 (the editor maximized; `pathtracer,dlss,tonemap`, rendering
+  the memory-driven scale.) At 2576 x 1683 (the editor maximized; `raytracing,dlss,tonemap`, rendering
   at 1717 x 1122) with both: the default view settles in 85 frames at scale 1.27 (68.2 million triangles,
   geometry 1.50 GB, CLAS 1.77 GB, 1.26 million clusters picked), the dome close-up in 90 at 1.08 (56.0
   million); a frame with the raster first surface and the camera moving takes 73 ms (the trace 32 ms).
@@ -3993,7 +4031,7 @@ cluster's triangles in shaders).
   the same for the same seed, and the atlas and material shared by the next pond; `SceneFiles_LilyPadsFromTemplates`
   lays templates (made in memory) where the procedural pads would lie, adopts their meshes, materials and textures
   once and keeps flowers on the water. The CPU reference (`aircli reference`)
-  and probe_gi's triangle voxels leave clustered instances out (its depth source sees them, §8.21);
+  and probegi's triangle voxels leave clustered instances out (its depth source sees them, §8.21);
   clustered meshes do not emit light. A prefix scan
   over the instances in one thread group gave offsets that changed from run to run (not understood):
   the ranges come from atomic adds instead.
@@ -4009,12 +4047,12 @@ cluster's triangles in shaders).
 
 ### 8.23 Rasterized first surface and the sun's shadow maps
 
-`pathtracer.raster` (off by default; real time and accumulating) takes the camera rays' first hits from a
+`raytracing.raster` (off by default; real time and accumulating) takes the camera rays' first hits from a
 visibility buffer rasterized each frame instead of tracing them, and lights those surfaces by the sun
 through cascaded shadow maps. Everything else (the sun's light itself, other lights, every later bounce,
 ReSTIR, the denoisers' guides) stays the path tracer's: a frame differs from a traced one only by its
-sun shadows at the first surface. Files: `src/features/pathtracer/src/PrimaryRaster.*`,
-`shaders/Raster*.hlsl`, `RasterShadows.hlsli`, `RasterShared.h`; the RHI's raster passes (§3.1). The sun's
+sun shadows at the first surface. Files, in `src/renderer`: `PrimaryRaster.*`, `RasterSettings.h`,
+`shaders/raster/Raster*.hlsl`, `RasterShared.h`, `RasterShadows.hlsli`; the RHI's raster passes (§3.1). The sun's
 maps are virtual shadow maps by default (§8.32); `virtualShadows=0` takes the cascades described here.
 
 | Pass | What it does |
@@ -4192,23 +4230,23 @@ maps are virtual shadow maps by default (§8.32); `virtualShadows=0` takes the c
   could give them back (not done).
 - **Validation**: `Raster_MeshesDrawWithTheSunsShadowMapsHeadless` and
   `Cluster_RasterDrawsTheCutInTwoPassesHeadless` (the passes, the cache, no validation errors on the
-  Null backend); on the GPU, `--set pathtracer.rasterShadows=0` against `pathtracer.raster=0` (the same
+  Null backend); on the GPU, `--set raytracing.rasterShadows=0` against `raytracing.raster=0` (the same
   light) and `rasterOcclusion=0` against `=1` (the same image, compare a debug view such as normals).
 
 ### 8.24 Screen-space reflections
 
 `src/features/ssr`: the first surface's specular indirect light from the depth buffer, where a GI that adds the
 indirect light at the first surface leaves its specular lobe to another feature: `--features
-pathtracer,probe_gi,ssr,taa,tonemap` (before `nrd` / `taa`). A diffuse-only GI with screen-space reflections for
-the specular light is the usual split of a renderer without ray tracing hardware; probe_gi's own specular light
+raytracing,probegi,ssr,taa,tonemap` (before `nrd` / `taa`). A diffuse-only GI with screen-space reflections for
+the specular light is the usual split of a renderer without ray tracing hardware; probegi's own specular light
 (the probes' GGX lobes and its traced reflections) flickered more than its diffuse light.
 
-- **Hand-over** (`slots::kExternalSpecular`): ssr consumes it; probe_gi then adds the diffuse lobe alone (its
+- **Hand-over** (`slots::kExternalSpecular`): ssr consumes it; probegi then adds the diffuse lobe alone (its
   reflection rays and the probes' specular lobes are skipped, `kGiExternalSpecular`), sets the value to 1 and
   publishes its irradiance (`slots::kIndirectIrradiance`, times `kIndirectIrradianceScale`: the pixels' as its
   composite made it, at their own normals and under their own occlusion, §8.21; the fallback then keeps the
   folds and contacts the diffuse light has). Without that
-  value ssr stands aside (the frame has its specular light already); `ssr.enabled=0` gives probe_gi its
+  value ssr stands aside (the frame has its specular light already); `ssr.enabled=0` gives probegi its
   specular lobe back.
 - **Rays** (`SsrTrace`): one per 2 x 2 pixels, from one of the four in turn, for surfaces smoother than
   `maxRoughness` (0.6, fading over `roughnessFade` 0.15): a direction from the pixel's GGX lobe (visible
@@ -4217,16 +4255,16 @@ the specular light is the usual split of a renderer without ray tracing hardware
   went behind a surface refined by bisection (the renderer's `ScreenMarch.hlsli`, which the hybrid's reflections
   march with too, §8.35). A hit within `thickness` (3% of the view depth) behind the
   surface there, on its front, takes the light the frame shows there without its emission: this frame's
-  direct light and diffuse GI (probe_gi has composed it; the specular light is not yet in). A ray that leaves
+  direct light and diffuse GI (probegi has composed it; the specular light is not yet in). A ray that leaves
   the image, goes behind something or meets a back takes the fallback, the GI's irradiance / pi at the pixel,
   as do hits within 5% of the image's height of its border, in part.
-- **Resolve, history, composite** (`SsrResolve`, `SsrTemporal`, `SsrComposite`): as probe_gi's traced
+- **Resolve, history, composite** (`SsrResolve`, `SsrTemporal`, `SsrComposite`): as probegi's traced
   reflections, every pixel takes the 3 x 3 rays around weighed by its own lobe's density towards each hit over
   the density it was drawn with (Stachowiak 2015) and by how well their surfaces fit; a history that follows the
   surface (motion vectors, last frame's view depth) blends in 20% a frame, clipped to the 3 x 3 neighbourhood's
   mean +- 1 (mirrors) to 3 (at `maxRoughness`) deviations. The light, the rays' fading into the fallback with
   roughness, times the specular albedo (the split sum's) is added to `sceneColor` and to `kSpecularSignal`.
-  `ssr.view=1` shows the light alone (`pathtracer.debugView=17` is its reference), `2` the rays: green hits,
+  `ssr.view=1` shows the light alone (`raytracing.debugView=17` is its reference), `2` the rays: green hits,
   red the fallback.
 - **Few rays, bright rays** (what flashed): the rays count as far as all 9 around a pixel fit it
   (`kFullSupport`; fewer: in proportion, the rest the fallback). Smooth pixels scattered among rough ones, gold
@@ -4243,26 +4281,26 @@ the specular light is the usual split of a renderer without ray tracing hardware
   0.35 / 0.28 / 0.19; `cornell_box`'s glossy block 0.37 -> 0.38). The thread's light is 0.49 of the reference's
   (0.63 before, flashing; the fallback alone 0.45). Lowering `maxRoughness` instead (0.3) lost the rays where
   they help: `material_grid`'s error from roughness 0.3 to 0.45 0.27 -> 0.42, `cornell_box`'s 0.37 -> 0.81.
-- **Under a view of the GI**: where probe_gi shows a view of its light instead of the frame (its irradiance, its GI
+- **Under a view of the GI**: where probegi shows a view of its light instead of the frame (its irradiance, its GI
   alone: `slots::kFrameIsView`), the composite adds nothing over it (it added its specular light, and its noise,
   to what read as the irradiance); the other passes run on, their history kept, and a view of ssr's own
-  (`ssr.view`) still replaces the frame. The irradiance view under ssr still differs from probe_gi's alone: there its
+  (`ssr.view`) still replaces the frame. The irradiance view under ssr still differs from probegi's alone: there its
   probes trace every second frame, alone every frame, for its own reflections.
-- **Measured** (sponza 1280 x 720, rasterized, the depth source, against probe_gi's specular light): the
-  specular light's mean 0.99 of the reference (probe_gi's 1.00), per ninth of the image 0.77 - 1.31 (0.91 -
+- **Measured** (sponza 1280 x 720, rasterized, the depth source, against probegi's specular light): the
+  specular light's mean 0.99 of the reference (probegi's 1.00), per ninth of the image 0.77 - 1.31 (0.91 -
   1.20: sponza is mostly rougher than 0.6, where the fallback's irradiance has no direction); its pixels
   flickering (more than 4 of 255 in 4 of 15 still frames) 0.09% against 0.42%; moving 1 cm a frame, single
   pixels off their neighbourhood against a still camera there 0.19% against 0.47%. The lit frame's flicker is
   the direct light's (1.14% either way). `material_grid`: 1.07 against 1.11; the smooth spheres' lower halves
   reflect the floor, their upper halves, facing what the image does not show, take the fallback. Cost 0.16 ms
-  (trace 0.035, resolve 0.085), probe_gi 0.27 ms less (RTX 5070).
+  (trace 0.035, resolve 0.085), probegi 0.27 ms less (RTX 5070).
 - **Limits**: only what the image shows is reflected (what is behind the camera or off screen: the fallback,
   which has no direction, so a mirror shows the average light around instead of its surroundings); no air
   between the surface and what it reflects; one ray per 4 pixels, so rough surfaces up to `maxRoughness` are
   noisy before the history.
 - **Validation**: `Ssr_TakesTheSpecularLightFromProbeGi`, `Ssr_StandsAsideWithoutAnExternalGi`,
   `Ssr_AddsToTheDenoisersSpecularSignal` (Null backend); on the GPU `ssr.view=1` against
-  `pathtracer.debugView=17` accumulated.
+  `raytracing.debugView=17` accumulated.
 
 ### 8.25 Blender
 
@@ -4311,7 +4349,7 @@ the two: no server and no protocol (an MCP server would let an agent drive an op
 
 ### 8.27 Exposure: eye adaptation and local exposure
 
-`src/features/exposure`, in the Post stage before `tonemap` (`--features pathtracer,dlss,exposure,tonemap`; the
+`src/features/exposure`, in the Post stage before `tonemap` (`--features raytracing,dlss,exposure,tonemap`; the
 editor's chain has it). The path tracer exposes its radiance with the camera's EV100 (`slots::kExposure`), one
 exposure for every view of a scene, and one view can hold more light than one exposure shows: Zorah's first view
 looks from a shaded arcade (315 nits) through an arch at sunlit stone (8000 nits) and snow (10000), 8 stops; at
@@ -4370,7 +4408,7 @@ again (dividing by `kExposure`) and exposes it anew, in place:
 - **Stands aside** in display-referred debug views (`kOutputIsDisplay`) and in the white furnace (its 0.18
   must show as rendered); with `autoExposure=0` and `local=0` it adds no pass, and with `autoExposure=0` alone
   the camera's exposure stays and only the local exposure applies.
-- **Measured** (1280 x 720, `pathtracer,dlss,exposure,tonemap`, still cameras; without the highlight
+- **Measured** (1280 x 720, `raytracing,dlss,exposure,tonemap`, still cameras; without the highlight
   protection in parentheses where it differs, the camera's EV100 in brackets): Zorah's first view 10.7 (10.0),
   its palace 13.7, courtyard 13.9 and north pond 13.6 (13.1) [12.5]; sponza 9.9 (9.7) [11], picapica 14.6 (14.5)
   [14], sunset 11.5 (11.3) [11.5], cornell_box 5.7 [8; the same accumulated, 5.7]. Zorah's arcade is now bright
@@ -4525,7 +4563,7 @@ Files: `renderer/Dynamics.h` (the description, scene building), `renderer/Wind.h
   the wind's speed, direction, gustiness and turbulence, feet under the camera, a ball thrown from the camera along
   its view (also B in the viewport), leaves dropped ahead of the camera (the scene loaded again with them) and
   cleared, and the counts. `aircli reference` leaves the dynamics out: it renders the description.
-- **Measured** (RTX 5070, Zorah, 1600 x 900, `pathtracer,dlss,tonemap`, `spp=1`, its wind; medians of the last 40
+- **Measured** (RTX 5070, Zorah, 1600 x 900, `raytracing,dlss,tonemap`, `spp=1`, its wind; medians of the last 40
   of 200 frames): its first view 17.73 ms a frame with the strewn leaves simulated (29916 leaves, 7148 of them
   stirring) against 17.49 with them as clustered meshes (8741 leaves, 1691 stirring): the trace 13.55 against 13.49
   ms, the TLAS 0.33 against 0.27, the leaves' step 0.35 against 0.22; a view of the strewn steps 18.57 against
@@ -4697,7 +4735,7 @@ the precision of one near its zero. Files: `renderer/World.h` (the description),
   `world.hlod` (`meshes`, the `instances` they merge, `baseTriangles` of the cuts merged and `triangles` over all their
   levels, `geometryBytes`, `built` or read, `seconds`) and every frame's `hlods`, `instancesHidden` (in an HLOD's
   place), `instancesDropped` (small), `instancesTraced` (the rest, the HLODs among them).
-- **Measured** (RTX 5070, `prop_world`, `pathtracer,tonemap` at 960 x 540, `spp=1`, the camera moving 1.5 m a frame
+- **Measured** (RTX 5070, `prop_world`, `raytracing,tonemap` at 960 x 540, `spp=1`, the camera moving 1.5 m a frame
   for 600 frames from the first): the streaming's CPU time a frame, mean / 99th percentile / most, 0.007 / 0.05 / 0.42
   ms at 2 km, 0.021 / 0.17 / 0.48 ms at 8 km, 0.027 / 0.22 / 0.52 ms at 32 km, 0.028 / 0.21 / 0.68 ms at 128 km
   (16 thousand instances loaded at most, 18.5 thousand taken in and 2.5 thousand dropped over the run); the frame's CPU
@@ -4709,22 +4747,22 @@ the precision of one near its zero. Files: `renderer/World.h` (the description),
   2 - 3.5 cm gaps; with the former 1e-4 of the coordinates the 176 m alone gave 25.7 dB); with the origin at the
   world's zero (`--origin-reach 0`) 22.3 dB, the contact shadows washed out. A camera moving 1 m a frame past the
   reach (600 m: the origin moves at frame 56) against the same path with the origin pinned (`--origin-reach 1e9`),
-  frame by frame: the same until the move, then 54 - 60 dB (`pathtracer,dlss,tonemap`, render scale 0.667), 62 - 68
-  dB (`pathtracer,nrd,taa,tonemap`; 85 dB between them before) and 62 - 66 dB (`pathtracer,probe_gi,ssr,taa,tonemap`;
+  frame by frame: the same until the move, then 54 - 60 dB (`raytracing,dlss,tonemap`, render scale 0.667), 62 - 68
+  dB (`raytracing,nrd,taa,tonemap`; 85 dB between them before) and 62 - 66 dB (`raytracing,probegi,ssr,taa,tonemap`;
   66 dB before); every frame's change from the last within 0.1 dB of the pinned run's, the move's frame too (a reset
   would dip there).
 - **Dynamics across a move, measured** (RTX 5070, `prop_world` at 1280 x 720, real time, `spp=1`): 600 leaves in a 9 m/s
   wind with the walker's feet among them, a thrown ball and a plume, the camera creeping 2 cm a frame across 512 m with
   a reach of 100 m (the origin moves from 0 to 1024 m at frame 101), against the same run with the origin pinned: the
-  move's frame 62.1 dB with no pixel off by more than 16/255 (`pathtracer,dlss,tonemap`, render scale 0.667; the same in
-  every pixel before), 67.3 dB with 9 (`pathtracer,nrd,taa,tonemap`; 71 dB before, its runs differ that much), the next
+  move's frame 62.1 dB with no pixel off by more than 16/255 (`raytracing,dlss,tonemap`, render scale 0.667; the same in
+  every pixel before), 67.3 dB with 9 (`raytracing,nrd,taa,tonemap`; 71 dB before, its runs differ that much), the next
   five frames 56.5 - 59.1 and 60.1 - 64.9 dB with at most 17 pixels that far off, and every frame's change from the last
   within 0.06 dB of the pinned run's: no jump and no trail. The runs drift apart slowly after it (50.4 and 51.4 dB by
   frame 139): aircli's moving camera adds its steps in floats, which round differently on either side of the move (1.1
   mm apart by then), and the walker's feet follow it. The leaves' states a frame after the move are the pinned run's to
   0.06 mm (0.4 mm at most); the turbulent wind and the feet then amplify that (38 frames later 1.6 cm median, 9.7 cm
   mean, none lost), where leaves at rest (no wind, no walker) stay within 0.03 mm. The ball keeps its path to 0.03 mm.
-- **Partitioned TLAS, measured** (RTX 5070, `prop_world`, `pathtracer,tonemap` at 1920 x 1080, `spp=1`, `--profile
+- **Partitioned TLAS, measured** (RTX 5070, `prop_world`, `raytracing,tonemap` at 1920 x 1080, `spp=1`, `--profile
   --no-validation`, the mean of 300 frames after 150, two runs each): the camera moving 1 m a frame (cells in and
   out, 16 thousand instances), the frame 7.39 / 7.40 ms against 7.30 / 7.30 with the TLAS built anew: tracing (the
   path tracer's trace and ReSTIR GI passes) 1.3 - 1.5% slower, the TLAS's work 0.19 ms either way (`Clusters.TlasOps`
@@ -4734,7 +4772,7 @@ the precision of one near its zero. Files: `renderer/World.h` (the description),
   instance again, 14.8 thousand) ran under the D3D12 debug layer without an error. At 16 thousand instances building
   the TLAS anew costs no more than changing it in place, so worlds keep the TLAS built anew by default, as Zorah does
   (§8.22); the partitions pay where the instances are many more (Zorah with 346k: 0.37 ms against 1.30).
-- **HLOD and small instances, measured** (RTX 5070, `prop_world` at 1920 x 1080, `pathtracer,tonemap`, real time,
+- **HLOD and small instances, measured** (RTX 5070, `prop_world` at 1920 x 1080, `raytracing,tonemap`, real time,
   `spp=1`, the mean of the frames after 30): a still far view (from -1500, 50, -1500 across the world) traces 6532
   instances without either, 3314 with the HLODs (13 in the place of 3231 instances), 6266 with the small ones out (266)
   and 3116 with both; the frame takes 7.72 / 7.93 / 7.74 / 7.94 ms. With the HLODs the trace and ReSTIR GI passes are 2%
@@ -5049,7 +5087,7 @@ passes), `TerrainScenes.cpp`, `shaders/TerrainVertices.hlsl`, `TerrainBake.hlsl`
   and the layers' textures, so that any change shows (check it, then take the new hash).
 - **Measured** (RTX 5070, 1280 x 720, Release; `vramBudgetBytes` 11.7 GB: nothing else held video memory): the terrain's
   passes while the camera moves, one path a pixel (`aircli render --backend d3d12 --scene terrain --features
-  pathtracer,tonemap --frames 240 --set pathtracer.accumulate=0 --set pathtracer.spp=1 --profile --camera-motion
+  raytracing,tonemap --frames 240 --set raytracing.accumulate=0 --set raytracing.spp=1 --profile --camera-motion
   0,0,0.1,0.15`, walking; `--scene terrain_vista --camera-motion 0,0,4,0.2`, flying 650 m up at 4 m a frame): 0.12 ms a
   frame walking (p95 0.19), 0.31 ms flying (p95 0.37): the bake 0.17 ms (17700 tiles a frame), the BLAS 0.13 ms in every
   frame the cut changed, the CLAS instantiation 0.017 ms, vertices 0.003 ms, pages 0.003 ms; making the ground (pages,
@@ -5158,13 +5196,13 @@ micromaps on their cut out clusters) and stream with a world's cells (§8.29) ov
   camera. Close view: the scene's camera; wide view: `--camera 60,25,90,-20,8,-40,50`. Its trees are clustered
   meshes (Clustered trees, below); `forest_mesh` is the same forest of plain mesh instances. Without the assets: the
   meadow alone (and a warning).
-- **Raster grass** (`pathtracer.grass`, on with `pathtracer.raster=1` where a material's `Material::grass` is above 0;
+- **Raster grass** (`raytracing.grass`, on with `raytracing.raster=1` where a material's `Material::grass` is above 0;
   `Grass.h`, `GrassFrameShared.h`): a sward of blades and the plants that stand in it, made around the camera every
   frame by mesh shaders into the visibility buffer after PrimaryRaster's passes. What grows is the scene's
   (`SceneDesc::groundCover`, `renderer/GroundCover.h`): blades per m^2, the mean blade's height and width, how far they
   gather in tussocks, open to the ground between their clumps (`gaps`) and bend over by themselves, how far height,
   colour and dryness wander over the meadow, the colours, how far the leaves' skins mirror the light (`gloss`), and up
-  to 16 kinds of plants; `pathtracer.grassDensity`, `grassHeight` and `grassWidth` above 0 override it, `grassPlants=0`
+  to 16 kinds of plants; `raytracing.grassDensity`, `grassHeight` and `grassWidth` above 0 override it, `grassPlants=0`
   leaves the plants out. Nothing of it is stored but maps that scroll with the camera and the plants' templates, and
   none of it is in the TLAS: rays see the ground under it.
 
@@ -5245,7 +5283,7 @@ micromaps on their cut out clusters) and stream with a world's cells (§8.29) ov
   than two thirds as wide as it is drawn is lit the more as the mean of evenly turned leaves the thinner it is (Ross
   1981), which glow against the sun and gleam at grazing angles. Near the camera the blades cast their shadows on each
   other by a march through the frame (§8.34).
-- **Light without rays** (`pathtracer.grassRasterLight`, on; the hybrid frame of §8.34; `GrassLight.hlsl`,
+- **Light without rays** (`raytracing.grassRasterLight`, on; the hybrid frame of §8.34; `GrassLight.hlsl`,
   `GrassIndirect.hlsl`): the pixels of the grass and of the ground under it send no rays, neither to the sun nor for the GI, and hand
   nothing to a denoiser. The trees', shrubs', rocks' and slopes' shadows on it come from the hybrid frame's virtual shadow
   maps (§8.34; read with texels twice as wide as elsewhere, `VsmReceiverDepth`: soft shadows on blades hide no more;
@@ -5258,7 +5296,7 @@ micromaps on their cut out clusters) and stream with a world's cells (§8.29) ov
   Where no map says yet (pages take a frame or more to render after a cut or under another sun) the sun's rays do, as
   for every other surface. Its indirect light
   is the ground's it stands on: a pixel in 16 asks for the world radiance cache's cell there (`Grass.Ask`,
-  `CacheAsk`), whose own rays gather the sky and what stands around (`PathTracer.Indirect.AskedTrace`: 2 a frame, 4
+  `CacheAsk`), whose own rays gather the sky and what stands around (`Indirect.AskedTrace`: 2 a frame, 4
   while it knows little, 16 where it knows nothing, along a sequence that fills the hemisphere evenly over the frames)
   and shade and train what they hit as the GI's do, and then every pixel looks its cell up. The cells learn before the
   lookup in the same frame, so that one new to the view, or all of them under a sun that moves, shows its own light and
@@ -5310,7 +5348,7 @@ micromaps on their cut out clusters) and stream with a world's cells (§8.29) ov
   What a hash decides takes the world's cells. The wind is placed by the scene's origin (the same offset as the
   dynamics').
 - **Plants of clustered meshes sway with it** (`ClusterInstance::sway`, `renderer::PlantSway`; `PlantMotion.hlsli`,
-  `PlantSway.hlsli`; `pathtracer.plantSway`): trees, shrubs and reeds that stand in the scene as meshes (§8.22) take
+  `PlantSway.hlsli`; `raytracing.plantSway`): trees, shrubs and reeds that stand in the scene as meshes (§8.22) take
   the same wind's map. A plant bends about its foot like a beam under an even load, swings there at a rate that falls
   with its height, and a tree's branches and leaves move on it; `renderer::PlantGive` says how far a plant of a height
   yields (6 cm for a metre of a meadow's plants and a m/s, trees far less). What walks through low ones lays them down
@@ -5337,7 +5375,7 @@ micromaps on their cut out clusters) and stream with a world's cells (§8.29) ov
   triangle (`FirstOpaqueHit` of the volume shadow maps, debug view 6) skip transparent micro-triangles too: cutouts
   shade the volume shadow maps in their shape, not as quads. Debug view 22 counts the alpha tests of the camera ray
   and its sun shadow ray: per pixel 0.91 on the forest, 0.04 with micromaps (wide view 1.11 and 0.05, sponza 0.078 and
-  0.016); the trace pass took 7.8 and 4.8 ms at 1280 x 720 (`pathtracer,dlss,tonemap`, `raster=1`, `spp=1`; with
+  0.016); the trace pass took 7.8 and 4.8 ms at 1280 x 720 (`raytracing,dlss,tonemap`, `raster=1`, `spp=1`; with
   traced camera rays 6.6 and 4.0 ms), sponza's 4.4 and 4.0 ms; the forest's acceleration structures 9 MiB more. The
   images agree but for ties: of the wide view's 921600 base colour pixels (4 frames) 34 changed, 30 of them at the
   same distance (the other BLAS takes the other triangle where a ray meets a shared edge or crossing leaves). Clustered
@@ -5376,7 +5414,7 @@ micromaps on their cut out clusters) and stream with a world's cells (§8.29) ov
   CLAS, so the alpha test runs on them as on meshes; the rasterized first surface and the virtual shadow maps cut
   them out in their pixel shaders by the texture coordinates and material the mesh shader passes them: reading the
   geometry pool in a pixel shader raced with DirectStorage's writes of groups streaming into it (validation errors),
-  so only compute and mesh shaders read it. At 1280 x 720 (`pathtracer,dlss,tonemap`, `spp=1`, RTX 5070; every part
+  so only compute and mesh shaders read it. At 1280 x 720 (`raytracing,dlss,tonemap`, `spp=1`, RTX 5070; every part
   at its measured errors) with `raster=1` the close view took 24.9 ms a frame instead of the meshes' 41.7 (the
   visibility pass 7.9 ms instead of 28.6, the trace pass 8.1 instead of 6.2), the wide view 26.2 instead of 51.0
   (visibility 10.0 instead of 39.0); with traced camera rays 16.6 instead of 12.0 (the trace 7.3 instead of 5.2: a
@@ -5411,7 +5449,7 @@ micromaps on their cut out clusters) and stream with a world's cells (§8.29) ov
   without validation errors, and its last frame, 40 frames after it stopped, matched a still camera's at its
   `finalCamera` (means 0.3% apart, 16 x 16 blocks 0.26 of 255 on average, none 12 apart); the grass's ground and
   trample maps keep their world texels across the moves (The render origin, above).
-- **Performance of the grass** (RTX 5070; the hybrid frame with DLSS Ray Reconstruction, `pathtracer,dlss,exposure,
+- **Performance of the grass** (RTX 5070; the hybrid frame with DLSS Ray Reconstruction, `raytracing,dlss,exposure,
   tonemap`, `hybrid=1`, `spp=1`; the last four fifths of 160 - 400 frames; ms on the GPU). Another program held a
   quarter of the card, whose slices fall into any pass: "frame" is the median and 95th percentile with them, "passes"
   the sum of the passes' medians, which leaves them out. Each row but the last column ran twice, the grass on and off
@@ -5433,7 +5471,7 @@ micromaps on their cut out clusters) and stream with a world's cells (§8.29) ov
   (`landscape` with `--cluster-memory 500,500`; with the pools its budget gave it, 933 MiB each, its trees are finer and
   the lake's passes take 21.) Of the grass in `grassland`, the blades take 0.46, the plants 0.30, the records 0.19, the
   ground's maps 0.15 at rest and 0.33 moving; the rest of what it adds is the light on it.
-- **Performance** (1920 x 1080 under DLSS Quality: 1280 x 720 rendered; `pathtracer,dlss,tonemap`, `raster=1`,
+- **Performance** (1920 x 1080 under DLSS Quality: 1280 x 720 rendered; `raytracing,dlss,tonemap`, `raster=1`,
   `spp=1`, `--profile`; RTX 5070; 100 frames to warm the clocks, then the mean and 95th percentile of 150 frames'
   GPU time, ms; a walk goes 0.1 m and turns 0.1 degree a frame, the flight goes 3 m; first surfaces: the visibility
   pass with the clusters' cull, the late pass and the depth pyramid; full detail: every part at its measured errors).
@@ -5519,17 +5557,17 @@ micromaps on their cut out clusters) and stream with a world's cells (§8.29) ov
 
 ### 8.32 Virtual shadow maps
 
-`pathtracer.virtualShadows` (on; with `pathtracer.raster`, §8.23) gives the rasterized first surface the
+`raytracing.virtualShadows` (on; with `raytracing.raster`, §8.23) gives the rasterized first surface the
 sun's shadows from virtual shadow maps instead of the cascades: a clipmap of 16 levels around the camera, each
 16384 x 16384 virtual texels in pages of 128 x 128, of which only the pages the visible surfaces read are
 rendered, into a pool of physical pages, and kept from frame to frame until what they show changes. The filter,
 the traced sharp edges and the bias for the clusters' coarser shadow cut are the cascades' (§8.23); what changes
-is where the depth comes from. Files: `src/features/pathtracer/src/VirtualShadowMaps.*` (the passes and the
-cache), `shaders/VirtualShadowCache.hlsli` (the page logic: marking, invalidation, eviction, allocation, the render
+is where the depth comes from. Files: in `src/renderer`, `VirtualShadowMaps.*` (the passes and the
+cache), `shaders/shadows/VirtualShadowCache.hlsli` (the page logic: marking, invalidation, eviction, allocation, the render
 list, culling and what the lookup may read; compiled as HLSL by the passes and as C++ by the model, as
-`DynamicsStep.hlsli` is, §8.28), `VirtualShadowModel.cpp` and `include/air/features/pathtracer/VirtualShadows.h`
+`DynamicsStep.hlsli` is, §8.28), `VirtualShadowModel.cpp` and `VirtualShadows.h`
 (the model: the passes' steps in their order over the same state words on the CPU, for tests; the report's
-counts), `shaders/VirtualShadow*.hlsl` (the passes, thin over that code), `VirtualShadowPages.hlsli` (page
+counts), `shaders/shadows/VirtualShadow*.hlsl` (the passes, thin over that code), `VirtualShadowPages.hlsli` (page
 arithmetic and where a lookup reads, shared with the CPU), `VirtualShadowSample.hlsli` (the lookup),
 `VirtualShadowShared.h`. The hybrid frame has a set of its own (§8.34; the raster grass among its receivers, whose
 pixels ask for coarser pages: `VirtualShadowMaps::Use`, `VirtualShadowReceivers.hlsli`), into which what moves by itself
@@ -5634,7 +5672,7 @@ have moved (`GpuScene::castersVersion`), which can be idle like any other.
   magenta. The status's `virtualShadows` (each frame in aircli's report): needed, cached, rendered, deferred,
   allocated, evicted, released, overflow, invalidated, changedClusters, pairs, pairOverflow, wide, budget,
   poolUsed, idle, memoryBytes.
-- **Measured** (RTX 5070, 1920 x 1080, `pathtracer,tonemap`, real time, 1 spp; the shadow passes' GPU time a frame,
+- **Measured** (RTX 5070, 1920 x 1080, `raytracing,tonemap`, real time, 1 spp; the shadow passes' GPU time a frame,
   milliseconds, the mean of the last 50 - 55 of 80 frames after streaming settled, the largest in brackets; walking
   `--camera-motion 0.02,0,0.05,0.15,0,60,20`, 1.6 m/s turning 4.5 degrees a second at 30 frames a second; flying
   `0,0.01,0.6,0.6,0,60,20`, 18 m/s turning 18 degrees a second):
@@ -5747,7 +5785,7 @@ Files: `rhi/RHIFileReads.h` (the reader and the codec), `src/rhi/src/d3d12/D3D12
   reader (`fileReads = On`, for tests) checks every request (an open file, ranges within the file and the buffer,
   no writes overlapping in flight, data that decompresses to its size), writes nothing and completes a frame later.
 - **Measured** on Zorah (RTX 5070; an NVMe drive without BypassIO, which a file system minifilter does not support,
-  so reads take the regular I/O stack; 1920 x 1080, `pathtracer,tonemap`, `accumulate=0`, `spp=1`, `--lod-error
+  so reads take the regular I/O stack; 1920 x 1080, `raytracing,tonemap`, `accumulate=0`, `spp=1`, `--lod-error
   1,4,4,0`; 200 frames from a cold start at the default view, then 60 frames moving 0.25 m and turning 3 degrees
   each, then 140 still: `aircli render --scene zorah --stream-frames 0 --frames 400 --camera-motion
   0,0,0.25,3,0,60,200`). Until streaming settled after the cold start: builder 4 (mapped, uncompressed) 1.07 s
@@ -5779,21 +5817,21 @@ Files: `rhi/RHIFileReads.h` (the reader and the codec), `src/rhi/src/d3d12/D3D12
 
 ### 8.34 Hybrid rendering: the rasterized frame's direct light
 
-`pathtracer.hybridDirect` (off; real time over the rasterized first surface, §8.23, D3D12 with ray queries) takes the
+`raytracing.hybridDirect` (off; real time over the rasterized first surface, §8.23, D3D12 with ray queries) takes the
 first surface's direct light from the path tracer's next event estimation and computes it over the rasterized
 surfaces instead, deferred: the sun analytic over its disc, without noise, times its visibility, which the virtual
 shadow maps (§8.32) know, or (`rasterShadows=0`) rays across the disc measure and filters denoise as visibility; the
 emissive triangles' light stays ReSTIR DI's (§8.7). The
 indirect light stays the paths' (ReSTIR GI) unless `hybridIndirect` (§8.35) takes it: the kernel
 then computes the first surface's emission and triangles' light alone, this the sun's over it, and §8.35's passes the
-indirect light, each part once. `pathtracer.hybrid` is the preset, the editor's default where the device can run it: in
+indirect light, each part once. `raytracing.hybrid` is the preset, the editor's default where the device can run it: in
 real time `raster`, `hybridDirect` and `hybridIndirect` on (§8.35's mode B, a frame of the hybrid's own), whatever they
 are set to (an OR in the frame's settings; accumulating, the path tracer stays the reference, its paths the indirect
 light too, and the status says so). The status's `hybridSupport` says whether the device can run it (ray queries, mesh
 shaders, which rasterize clustered meshes, terrain and the sea, and the passes' shaders); where it cannot, the editor
 starts with the paths and its Hybrid switch says why, as it says why a frame fell back. aircli and the parameters'
 defaults leave it off: tests, golden snapshots and the reference comparisons rely on them. Files:
-`src/features/pathtracer/src/HybridDirect.*` (the passes and their history), `shaders/HybridSurfaces.hlsli` (with
+`src/features/raytracing/src/lighting/HybridDirect.*` (the passes and their history), `shaders/lighting/HybridSurfaces.hlsli` (with
 `HybridSurfaces.hlsl` and its variants `HybridSurfacesLayered.hlsl`, coats and subsurface materials, and
 `HybridSurfacesVolume.hlsl`, real-time volumes' shadow maps), `HybridSunRays.hlsl`, `HybridShadowTemporal.hlsl`,
 `HybridShadowFilter.hlsl`, `HybridAirRays.hlsl`, `HybridAirTemporal.hlsl`, `HybridCompose.hlsl`, `HybridShared.h`, and
@@ -5801,15 +5839,15 @@ defaults leave it off: tests, golden snapshots and the reference comparisons rel
 
 | Pass | What it does |
 |---|---|
-| `PathTracer.HybridSurfaces` | a thread per pixel: the camera ray's hit from the visibility buffer (`RasterHit`, traced where it is empty) and its surface (`LoadSurface`, the kernel's); the sun's light were nothing in its way, where its rays start, the filters' guides (view depth, the geometric normal, motion along the instance's own motion); in a frame of its own also what the kernel's first vertex writes |
+| `Hybrid.Surfaces` | a thread per pixel: the camera ray's hit from the visibility buffer (`RasterHit`, traced where it is empty) and its surface (`LoadSurface`, the kernel's); the sun's light were nothing in its way, where its rays start, the filters' guides (view depth, the geometric normal, motion along the instance's own motion); in a frame of its own also what the kernel's first vertex writes |
 | `VirtualShadow.Light` | with `rasterShadows`: how much of the sun's disc each surface sees by the virtual shadow maps, soft over its penumbra (the grass's pixels: `Grass.Light`, §8.31); less than 0 where no page is ready |
-| `PathTracer.HybridSunRays` | where the maps do not know, or without them everywhere: `hybridSunRays` (1) rays per pixel across the sun's disc, accept-first-hit against the whole TLAS (cutouts, clustered cuts, the terrain, movers); under grass a march through the frame for the blades' contact shadows; the fraction that saw the sun and the blockers' mean distance |
-| `PathTracer.HybridShadowTemporal` | the visibility accumulated along the surfaces' motion (a pixel at rest: over its footprint), its rays weighed by their samples' sun light; a history this frame's rays around the pixel depart from is clamped to them |
-| `PathTracer.HybridShadowFilter` | two passes: a disc over the surface as wide as the penumbra, taps weighed by how far their visibility is from the pixel's |
-| `PathTracer.HybridAirRays` | in a frame of its own under `airShadows` (§8.9): one pixel of each cell of `hybridAirCell` x `hybridAirCell` (4) pixels a frame, in turn, draws a point along its camera ray and traces the air's two rays from there, to the sun's disc (through the clouds' shadow) and to the sky |
-| `PathTracer.HybridAirTemporal` | the cells' visibilities of the sun and the sky over frames (64 still, 8 moving), along the surfaces' motion, where a cell's surface lay at the same depth |
-| `PathTracer.HybridDirectLight` | the sun's light times the visibility into the frame's samples: after the trace; in a frame of its own after ReSTIR DI, also the air's light where it is lit (its parts times the cells' visibilities) and writing the first surface's direct light whole (`PathTracer.DirectLight`) |
-| `PathTracer.HybridCompose` | in a frame of its own, last: `HybridIndirect`'s parts into the samples and the denoisers' signals (none without them) |
+| `Hybrid.SunRays` | where the maps do not know, or without them everywhere: `hybridSunRays` (1) rays per pixel across the sun's disc, accept-first-hit against the whole TLAS (cutouts, clustered cuts, the terrain, movers); under grass a march through the frame for the blades' contact shadows; the fraction that saw the sun and the blockers' mean distance |
+| `Hybrid.ShadowTemporal` | the visibility accumulated along the surfaces' motion (a pixel at rest: over its footprint), its rays weighed by their samples' sun light; a history this frame's rays around the pixel depart from is clamped to them |
+| `Hybrid.ShadowFilter` | two passes: a disc over the surface as wide as the penumbra, taps weighed by how far their visibility is from the pixel's |
+| `Hybrid.AirRays` | in a frame of its own under `airShadows` (§8.9): one pixel of each cell of `hybridAirCell` x `hybridAirCell` (4) pixels a frame, in turn, draws a point along its camera ray and traces the air's two rays from there, to the sun's disc (through the clouds' shadow) and to the sky |
+| `Hybrid.AirTemporal` | the cells' visibilities of the sun and the sky over frames (64 still, 8 moving), along the surfaces' motion, where a cell's surface lay at the same depth |
+| `Hybrid.DirectLight` | the sun's light times the visibility into the frame's samples: after the trace; in a frame of its own after ReSTIR DI, also the air's light where it is lit (its parts times the cells' visibilities) and writing the first surface's direct light whole (`Hybrid.SurfaceLight`) |
+| `Hybrid.Compose` | in a frame of its own, last: `HybridIndirect`'s parts into the samples and the denoisers' signals (none without them) |
 
 - **The sun's light**: the kernel's BSDF (`EvaluateSurfaceBsdf`: every lobe, coats, flakes, a leaf's light from behind,
   the surface of a subsurface material) over the disc, times the sun's radiance and solid angle, the clouds' shadow
@@ -5925,20 +5963,20 @@ defaults leave it off: tests, golden snapshots and the reference comparisons rel
 - **Over the paths' frame** (`hybridDirect` alone): the kernel runs with `kFlagHybridDirect`: no next event estimation
   of the sun at the first vertex, and its BSDF sample that leaves towards the sun does not count the disc (the
   analytic term has all of it); light that went beneath a subsurface surface keeps the kernel's estimate where it
-  leaves (§8.20). `PathTracer.HybridDirectLight` adds its light to the trace's samples, before ReSTIR DI adds the
+  leaves (§8.20). `Hybrid.DirectLight` adds its light to the trace's samples, before ReSTIR DI adds the
   triangles' light, the volumes' march attenuates it like the rest (`slots::kColorBeforeTransparency` holds it) and
   the resolve.
 - **A frame of its own** (views 23 - 25; with `hybridIndirect` the lit view and views 26 - 28 too, §8.35's mode B): the
   kernel does not run (but for water pixels in mode B, §8.35). The surface pass writes what its first vertex does (the
   denoisers' guides, the emission guide, `PrimaryHit` for ReSTIR, the emission and the sky the camera sees through the
   air and the cloud layer in front; without ReSTIR DI a light sample with its shadow ray, weight 1). The frame's order:
-  the surface pass, ReSTIR DI (the triangles' light into the samples), then `PathTracer.HybridDirectLight`, which adds
-  the sun's and writes the first surface's direct light whole as a texture, `PathTracer.DirectLight` (RGBA16F at the
+  the surface pass, ReSTIR DI (the triangles' light into the samples), then `Hybrid.DirectLight`, which adds
+  the sun's and writes the first surface's direct light whole as a texture, `Hybrid.SurfaceLight` (RGBA16F at the
   render size: rgb the mean of the pixel's samples, emission, the sky where the camera ray left, the triangles' light
   and the sun's, through the air and the cloud layer in front, times the exposure, a the exposure, so that rgb / a is
   the light in nits as the frame's samples are read; in nits the sun's disc and its glints overflowed half floats), then
   the indirect light's passes, which read it (the reflections take their hits' light from it: direct light plus their
-  diffuse GI), and last `PathTracer.HybridCompose`, which adds `HybridIndirect`'s parts (render-size textures per lobe,
+  diffuse GI), and last `Hybrid.Compose`, which adds `HybridIndirect`'s parts (render-size textures per lobe,
   exposed as the direct light's texture is: the light the first surface reflects of the sky and of other surfaces, as
   `kDebugExternalGi` counts it) to the frame and, per lobe, to the signals (`kDiffuseSignal` / `kSpecularSignal`, §8.14;
   a pixel without a part, the sky or water, keeps its signal's ray length). Under real-time volumes (no ReSTIR there)
@@ -5950,15 +5988,15 @@ defaults leave it off: tests, golden snapshots and the reference comparisons rel
   along its camera ray, with the numbers of a low-discrepancy sequence over the cell's frames (R5: the point, the
   disc, the sky's direction; shifted per cell). The surface pass leaves the air out (`kHybridAirLater`; its share,
   what the cloud layer in front lets through, in `sunLight`'s w: 0 for the sky, -1 for the water kernel's pixels,
-  whose paths take their own); `PathTracer.HybridAirTemporal` keeps the cells' visibilities over frames along the
+  whose paths take their own); `Hybrid.AirTemporal` keeps the cells' visibilities over frames along the
   surfaces' motion (a cell stands for its centre's surface, or where the centre takes no air's light for the first of
   its pixels that does; a tap of last frame's counts where its cell's surface lay at the point's depth then, within
   10%, and where none did the nearest of the 3 x 3 cells around that held it does; a ray where its pixel saw the cell's
-  surface); `PathTracer.HybridDirectLight` adds the tables' sun and sky parts times the
+  surface); `Hybrid.DirectLight` adds the tables' sun and sky parts times the
   visibilities read bilinearly over the cells of the pixel's depth, into the samples and the direct light, and writes
-  what it added to `PathTracer.AirLight` for the reflections (§8.35) and probe_gi. The cells' visibility is smooth
+  what it added to `Frame.AirLight` for the reflections (§8.35) and probegi. The cells' visibility is smooth
   over the ray and changes slowly: shafts of sunlight through a canopy keep a cell's size. Cost (as below, a still
-  camera): terrain_forest's rays 0.15 ms, their history 0.01 and `PathTracer.HybridDirectLight` 0.01 more (with cells
+  camera): terrain_forest's rays 0.15 ms, their history 0.01 and `Hybrid.DirectLight` 0.01 more (with cells
   of 2: 0.32 and 0.04; the frame 13.2 ms against 13.0 without), sponza's 0.04, 0.01 and 0.005 (5.19 against 5.13).
   The kernel's camera rays trace the air's two rays per sample: in its real-time frame 0.14 ms more on sponza, 1.35 on
   terrain_forest (rays from the air through the canopies). Flicker (as below): sponza 0.21% of the pixels against 0.17%
@@ -6011,7 +6049,7 @@ defaults leave it off: tests, golden snapshots and the reference comparisons rel
   180 m/s, 0.94 on forest and 1.47 on terrain_forest (rays 0.61 with the grass's march), and 1.37 there with a still
   camera (rays 0.50; the visibility's history 0.27 against 0.22 moving: at rest it weighs its footprint's rays by their
   light). In a frame of its own (§8.35's mode B) the surface pass also writes what the kernel's first vertex does (0.12
-  ms more) and `PathTracer.HybridCompose` adds the indirect light's parts (0.04): terrain_forest 1.49 / 1.64 ms, its
+  ms more) and `Hybrid.Compose` adds the indirect light's parts (0.04): terrain_forest 1.49 / 1.64 ms, its
   whole frame 12.7 / 14.0 ms against 28.3 / 28.9 with the kernel's paths; sponza 0.66 ms moving, its frame 5.4 against
   12.9. The trace gets 0.3 - 1.9 ms cheaper (no sun ray at its first vertex) and the virtual shadow maps' passes (0.1 -
   1.1 ms) and memory (150 - 450 MiB) go: whole frames against `raster=1` alone, sponza 12.20 / 12.75 ms against 11.95 /
@@ -6021,7 +6059,7 @@ defaults leave it off: tests, golden snapshots and the reference comparisons rel
   over twice the mean, the CPU's frame 0.7 - 2.2 ms (zorah's 3.2 - 4.9, its streaming). At 2576 x 1683 and render scale
   0.5, moving: terrain_forest 41.39 against 42.88, prop_world 10.58 against 10.75, zorah 30.33 against 30.45, and 130 -
   460 MiB less video memory.
-- **Accuracy** (960 x 540, the mean of 256 real-time frames against 2048 accumulated ones, `--features pathtracer`):
+- **Accuracy** (960 x 540, the mean of 256 real-time frames against 2048 accumulated ones, `--features raytracing`):
   the sun at the first surface (view 8 over the paths' frame) on sponza -0.18% (the kernel's traced shadows -0.15%,
   the virtual shadow maps +0.56%: light through their edges), its 16 x 16 blocks within 3.6% at the 95th percentile
   (traced 3.7%, the maps 7.1%); prop_world -0.08%, sunset 0.00%, terrain_vista -0.01%, cumulus -2.95% (as the traced
@@ -6054,7 +6092,7 @@ defaults leave it off: tests, golden snapshots and the reference comparisons rel
   sun against the same rays: terrain_forest +8.3% (the meadow +20%: the grass's shadows, which it does not cast; the
   rest the maps' light through the canopies), sponza +0.42%.
 - **Flicker and trails** (`aircli flicker` over a still camera's 96 frames after 1304, through
-  `pathtracer,dlss,exposure,tonemap` at 1920 x 1080, render scale 0.667, spp 1; against the kernel's sun over the same
+  `raytracing,dlss,exposure,tonemap` at 1920 x 1080, render scale 0.667, spp 1; against the kernel's sun over the same
   raster, the virtual shadow maps): terrain_forest 40.5% of the pixels flicker against 41.5% (the change's mean 0.43 of
   255 against 0.45), sponza 0.40% against 0.40%, prop_world 0.26% against 0.13% (0.21 - 0.27% over runs; 0.079 / 0.056):
   the rays resolve the shadowed joints between the paving stones and between the roofs' tiles, a pixel wide and less,
@@ -6070,20 +6108,20 @@ defaults leave it off: tests, golden snapshots and the reference comparisons rel
   surface (`raster=0`, no D3D12 raster); volumes tracked by the paths (`volumeMarch=0`); a debug view of the paths';
   no sun to light anything (the furnace, `nee=0`, no sun: the triangles' light is the same either way). `ownFrame`
   says whether the kernel ran, `lightSample` whether the surface pass drew the triangles' light sample (a frame of its
-  own without ReSTIR DI, where §8.35's `PathTracer.Indirect.Light` does not), `historyResets` how often the visibility
+  own without ReSTIR DI, where §8.35's `Indirect.Light` does not), `historyResets` how often the visibility
   started again.
 - **Debug views**: 23 the visibility the frame takes (denoised), 24 what this frame found before denoising: its rays'
   (black where a pixel traced none: rate 2, or no sun on its side) or, with `rasterShadows`, the maps' shares; both
   are display views (unjittered; a .pfm holds them decoded from sRGB: encode it again), and with `rasterShadows=0` the
   mean of view 24 over frames is view 23's reference. 25 the first surface's
   direct light alone, in a frame of the hybrid's own (emission, the sky seen, the sun, the triangles), read back from
-  `PathTracer.DirectLight` as the indirect light's passes read it (rgb / a): its reference
+  `Hybrid.SurfaceLight` as the indirect light's passes read it (rgb / a): its reference
   is an accumulated view 0 minus an accumulated view 15 (the light reflected of the sky and other surfaces).
   `debugView=8` with `hybridDirect` alone shows the sun over the paths' frame against an accumulated view 8.
 
 ### 8.35 Ray-traced GI and reflections
 
-`pathtracer.hybridIndirect` (1: in real time, `accumulate=0`; 2: also when accumulating, to measure it): the first
+`raytracing.hybridIndirect` (1: in real time, `accumulate=0`; 2: also when accumulating, to measure it): the first
 surface's indirect light from compute passes instead of the kernel's paths. The kernel computes the first surface's
 emission and direct light alone, as under an external GI (§8.21, `kFlagExternalGi`: the BSDF's ray from the first
 surface ends at its hit, where it only adds the emitters' and the sun's light under MIS; where nothing emits it is
@@ -6096,10 +6134,10 @@ screen shows what they reflect. Under DLSS Ray Reconstruction no reservoir reuse
 the kernel's temporal and spatial passes alone took 3.5 + 5.8 ms, three times the GI's budget, and through Ray
 Reconstruction its correlated samples flickered where one independent sample per pixel did not (measured below).
 Without it (NRD, TAA alone, no denoiser) the GI's samples are resampled across frames and pixels by a pass of its own
-wherever every pixel traces, as with a still camera (Sample reuse below). The preset `pathtracer.hybrid` (§8.34) turns 1
+wherever every pixel traces, as with a still camera (Sample reuse below). The preset `raytracing.hybrid` (§8.34) turns 1
 on with the hybrid's direct light: mode B below, the editor's default (its ReSTIR GI switch greyed out while it is on).
 
-- **The sun alone** (`pathtracer.sunAlone`, on): under an external GI the first surface's BSDF ray
+- **The sun alone** (`raytracing.sunAlone`, on): under an external GI the first surface's BSDF ray
   looks only for the emitters and the sun's disc. In a scene where nothing emits (`GpuScene::emissiveMaterials`) it can
   find only the disc; from a surface whose lobes are broader than the disc (GGX at roughness 0.1 or more, no coat) and
   whose BSDF's pdf towards the disc's centre is under a twentieth of the disc's (1 / 6.8e-5 per steradian), the power
@@ -6113,14 +6151,14 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
   16 x 16 blocks differing by noise (median 0.06% at 1024 samples, 0.03% at 4096). In real time through DLSS it keeps
   the mean of 32 frames (ratio 1.0007 without the sun's disc, whose pixels vary by 1.7% from frame to frame there; blocks'
   median 0.05%) and the flicker of the displayed frames (`aircli flicker` after 1400 frames: 5.62% of the pixels against
-  5.64%). The report's `pathtracer` status says whether the last frame took it (`sunAlone`);
+  5.64%). The report's `raytracing` status says whether the last frame took it (`sunAlone`);
   `HybridIndirect_SunAloneWithoutEmitters` checks when.
 - **Mode A and mode B**: with the hybrid's direct light on (`hybridDirect`, §8.34) the lit view and the views 26 - 28
   are a frame of the hybrid's own (mode B): no kernel traces the first surface. The hybrid's surface pass writes the
   guides, the emission and the sky and `PrimaryHit`, ReSTIR DI adds the emissive triangles' light (without it,
-  `restirDi=0`, `PathTracer.Indirect.Light`, below), and `PathTracer.HybridDirectLight` the sun's, writing the first
-  surface's direct light whole as `PathTracer.DirectLight` (rgb / a its mean in nits); then these passes, and last
-  `PathTracer.HybridCompose`, which adds their parts to the frame and the signals. The split is the same in both modes:
+  `restirDi=0`, `Indirect.Light`, below), and `Hybrid.DirectLight` the sun's, writing the first
+  surface's direct light whole as `Hybrid.SurfaceLight` (rgb / a its mean in nits); then these passes, and last
+  `Hybrid.Compose`, which adds their parts to the frame and the signals. The split is the same in both modes:
   what comes straight from the emitters and the sun's disc at the first surface is the direct light's, everything else
   these passes' (but the emitters a reflection ray reaches without ReSTIR DI, below). Water pixels stay the water
   kernel's (§8.37): it runs for them alone (`kFlagWaterPixels`, without the plain kernel; its reflection paths in
@@ -6129,17 +6167,17 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
   whole light. Everywhere else mode A: the kernel traces the first surface (the hybrid's sun over it where the hybrid
   runs) and these passes add to its samples, where the hybrid falls back (accumulating, no rasterized first surface,
   volumes the paths track), in the paths' and the hybrid's debug views, and with the water kernel for every pixel
-  (`water=2`). The report's `hybrid.ownFrame` tells them apart. The preset (`pathtracer.hybrid`) turns both parts on:
+  (`water=2`). The report's `hybrid.ownFrame` tells them apart. The preset (`raytracing.hybrid`) turns both parts on:
   mode B wherever neither falls back.
-- **Passes** (mode A: after the trace and ReSTIR DI; mode B: after `PathTracer.HybridDirectLight`; before
-  `PathTracer.Resolve`):
-  - `PathTracer.Indirect.Light` (mode B's lit view without ReSTIR DI, before `PathTracer.HybridDirectLight`, in place of
+- **Passes** (mode A: after the trace and ReSTIR DI; mode B: after `Hybrid.DirectLight`; before
+  `Frame.Resolve`):
+  - `Indirect.Light` (mode B's lit view without ReSTIR DI, before `Hybrid.DirectLight`, in place of
     the hybrid's own light sample): one emissive triangle a pixel with a shadow ray, as the kernel's first vertex draws
     it, into the frame's samples (its diffuse part into the diffuse signal where the emitters' diffuse light goes to the
     denoisers). A light sample alone would leave mirrors without the emitters' reflections and glossy lobes with their
     fireflies, which ReSTIR DI's BSDF candidates and in mode A the kernel's BSDF sample carry: its specular part is
     weighed against the pixel's reflection ray by the power heuristic (0 for a mirror, 1 where no reflection ray goes,
-    `indirectMaxRoughness` and rougher), and `PathTracer.Indirect.Reflect` adds the emitters its ray reaches with the
+    `indirectMaxRoughness` and rougher), and `Indirect.Reflect` adds the emitters its ray reaches with the
     other weight, into the frame's samples and not the signals, unclamped, as the kernel's direct light. Those
     reflections are traced, never marched: the screen cannot tell the emitter a ray meets (the march's thickness let
     rays that pass a small bright emitter take its light: veach_mis' smooth plates drew streaks below each light, 1.35
@@ -6148,7 +6186,7 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
     the emitters out. So a small emitter next to a surface (many_lights' lights on its floor) is the light sample's
     alone there, which seldom draws it (the light tree clamps a node's distance to its size): the frames' mean converges
     slowly, from below.
-  - `PathTracer.Indirect.Gi`: a ray from the first surface of every pixel (`indirectRate` 1; 2: one of each two side
+  - `Indirect.Gi`: a ray from the first surface of every pixel (`indirectRate` 1; 2: one of each two side
     by side, which one by frame and a hash of the pair; 4: one of each 2 x 2 in turn; 0, the default: 1 while the
     camera stands still and 2 while it moves, Automatic rate below). A surface smoother than
     `indirectMaxRoughness` (0.4) draws it from its diffuse lobe (cosine weighted; its specular lobes are the
@@ -6156,7 +6194,7 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
     as `TracePath` splits it. From a thin leaf t / (1 + t) of the rays leave behind it, for the light it lets through
     (t: §8.31's translucency; not where `IndirectReuse` shares the rays' samples among pixels). Each lobe's light is
     divided by its albedo (as views 16 / 17 divide it) and exposed; a holds the ray's length.
-  - `PathTracer.Indirect.Continue` (`indirectDefer`, on; only with `indirectOneBounce=0`, One bounce below): the GI
+  - `Indirect.Continue` (`indirectDefer`, on; only with `indirectOneBounce=0`, One bounce below): the GI
     hits' continuations (the rays that train their cells and bring the light beyond a cell that does not know it yet),
     queued by the GI (an atomic per wave) and traced together by an indirect dispatch. Inline, the few lanes of a wave
     that continued (11% of terrain_forest's hits with a still camera, 33% moving) held up nearly every wave: deferred,
@@ -6170,7 +6208,7 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
     frame's (transient, aliased by the graph) and holds half the traced texels (`IndirectFrame::continueCapacity`: 28
     MiB at 1280 x 720, where an entry of 80 bytes for every texel took 70 MiB); a continuation beyond it is traced by
     its GI lane at once (a start, a camera that jumped: where every hit continues), so none is lost.
-  - `PathTracer.Indirect.Upsample` (rates 2 and 4): every pixel takes the mean of the traced texels of the 3 x 3
+  - `Indirect.Upsample` (rates 2 and 4): every pixel takes the mean of the traced texels of the 3 x 3
     blocks around it, each weighed by how well its surface fits the pixel's (how far it lies from the pixel's plane,
     how its normal leans), each lobe from the texels that estimated it (the diffuse one where their diffuse albedo is,
     the specular one where their ray drew from the whole BSDF: the others' zeros darkened the pixels around them); a
@@ -6188,33 +6226,33 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
     35.5% (rate 1: 37.3%), but the noise its rays left changed slowly and DLSS kept it as detail (the slow changes,
     `swing`, 1.76 against rate 1's 1.53), a stop left more behind (Measured, below), and with 32 rays a still camera's
     frames 120 and 1000 on sponza differed by over 16 in 5.3% of their pixels (16 rays: 1.8%, rate 1: 0.3%).
-  - `PathTracer.Indirect.Keep` (the automatic rate's first frame of a moving camera, traced at rate 1): the upsample's
+  - `Indirect.Keep` (the automatic rate's first frame of a moving camera, traced at rate 1): the upsample's
     shader keeps the rays rate 2 would have traced this frame, with their pixels' surfaces, at rate 2's traced size as
     the next frame's history.
-  - `PathTracer.Indirect.Reuse` (`indirectReuse`, without DLSS Ray Reconstruction, in frames at rate 1; in place of the
+  - `Indirect.Reuse` (`indirectReuse`, without DLSS Ray Reconstruction, in frames at rate 1; in place of the
     upsample and the interleaved history): every pixel's GI resampled from the GI's samples, the previous frame's
     reservoirs and a partner's in its block (Sample reuse below).
-  - `PathTracer.Indirect.Reflect`: every pixel smoother than `indirectMaxRoughness` draws a direction from its GGX
+  - `Indirect.Reflect`: every pixel smoother than `indirectMaxRoughness` draws a direction from its GGX
     lobe (visible normals; the mirror direction below 0.05). Below `indirectScreenRoughness` (0.4) it is marched over
     the frame's depth first (`ScreenMarch.hlsli`, the march ssr uses, §8.24: `indirectScreenSteps` 24 steps up to half
     the image's width): a hit on a surface's front takes the light the frame shows there (the surfaces' direct light,
     `TracedIndirect::Frame::surfaceLight`: in mode A the frame's samples after the kernel and ReSTIR DI, in mode B
-    `PathTracer.DirectLight`, either's mean less the emission guide and the air in front, which `PathTracer.AirLight`
+    `Hybrid.SurfaceLight`, either's mean less the emission guide and the air in front, which `Frame.AirLight`
     holds where the air is lit, §8.9; plus this frame's diffuse GI there); near the image's border it fades into a
     traced ray. Rays the
     screen has no answer for (off screen, behind something, a back face) are traced and shaded like the GI's hits.
     Rougher pixels take their specular light from the GI ray, which drew from the whole BSDF
     (`indirectRoughFromCache`: from the cache at the pixel instead). In mode B without ReSTIR DI it also adds the
-    emitters its ray reaches, weighed against the light sample (`PathTracer.Indirect.Light`).
-  - `PathTracer.Indirect.CacheUpdate`: folds the frame's samples into the cells they trained, and only those: the hits
+    emitters its ray reaches, weighed against the light sample (`Indirect.Light`).
+  - `Indirect.CacheUpdate`: folds the frame's samples into the cells they trained, and only those: the hits
     append the cells to a list whose length sets an indirect dispatch.
-  - `PathTracer.Indirect.Composite`: both lobes times their albedos and what the air and the real-time clouds' layer in
+  - `Indirect.Composite`: both lobes times their albedos and what the air and the real-time clouds' layer in
     front let through (as the kernel's camera rays, `AddCloudLayer`) into the frame's samples, their exposed light into
     `kDiffuseSignal` / `kSpecularSignal` (a: the rays' lengths), so DLSS Ray Reconstruction and NRD denoise them as the
     kernel's. In mode B's lit view it writes them as the hybrid's parts instead (`HybridIndirect`:
-    `PathTracer.Indirect.DiffusePart` / `SpecularPart`, RGBA16F, the exposed light and the ray's length; zero on the sky
-    and water), which `PathTracer.HybridCompose` adds to both.
-  - `PathTracer.Indirect.CacheClear`: when the cache starts afresh (a new scene, `GpuScene::version`; a new size).
+    `Indirect.DiffusePart` / `SpecularPart`, RGBA16F, the exposed light and the ray's length; zero on the sky
+    and water), which `Hybrid.Compose` adds to both.
+  - `Indirect.CacheClear`: when the cache starts afresh (a new scene, `GpuScene::version`; a new size).
 - **Queues**: every pass runs on the graphics queue. The GI needs the kernel's first surfaces and the reflections need
   the GI, so on the compute queue (`indirectAsync=1`, the GI, the upsample and the cache's update) nothing ran beside
   them, and the hand-overs between the queues left the GPU idle: frames 0.4 ms longer on sponza, 0.5 on forest, 0.7 on
@@ -6228,7 +6266,7 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
   (opacity micromaps where the scene has them, §8.31), the sun through a thin leaf from behind (§8.31's translucency),
   and the sky and the clouds where a ray leaves the scene (`EscapeRadiance`, the sun's disc left to the kernel's direct
   light). The hit's emission is left out: the first surface's direct light already holds it (but for the reflections'
-  share of it without ReSTIR DI in mode B, `PathTracer.Indirect.Light` above). `indirectTwoState` (off) has the GI's
+  share of it without ReSTIR DI in mode B, `Indirect.Light` above). `indirectTwoState` (off) has the GI's
   rays and continuations (1: and the hits' shadow rays; 2: not those) take the opacity micromaps' two states
   (`D3D12_RAY_FLAG_FORCE_OMM_2_STATE`): no alpha test where a micromap exists, its unknown micro-triangles as the bake
   rounded them. On terrain_forest that takes 0.7 - 0.8 ms off its GI with 1 and 0.5 ms with 2, and darkens it, a bias:
@@ -6280,7 +6318,7 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
 - **One bounce** (`indirectOneBounce`, on; with the cache at the hits, `indirectCache=1`, and the cells' own rays): the
   GI's and the reflections' rays end at their first hit. It takes its direct light and what its cell knows of the light
   beyond; where the cell knows nothing, the other level's or the next coarser one's (`CacheLookupCoarser`), else none
-  until the next frame. `PathTracer.Indirect.Continue` and its queue do not run. Every bounce after the first is the
+  until the next frame. `Indirect.Continue` and its queue do not run. Every bounce after the first is the
   cache's: the cells the hits trained this frame trace rays of their own (the next paragraph), a young one
   `indirectCacheRays`, one that knows its light one for every eight hits that trained it (`kRaysPerHit`, four at most:
   the light many hits read counts for more of the picture), and those rays end in the cache too, so that the bounces add
@@ -6294,7 +6332,7 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
   cache's passes and the reflections (1920 x 1080 at render scale 0.667, the 10th percentile of 200 frames, RTX 5070)
   take 0.82 ms (0.88) on sponza, 1.65 (1.80) on forest and 0.33 (0.34) on `pool`: the cells' own rays cost a part of
   what the continuations did.
-- **The cells' own rays** (`indirectCacheRays` 2, `indirectCacheYoung` 32; `PathTracer.Indirect.CacheTrace`,
+- **The cells' own rays** (`indirectCacheRays` 2, `indirectCacheYoung` 32; `Indirect.CacheTrace`,
   `IndirectCacheTrace.hlsl`): a cell's samples come from the hits that land in it and continue, as many as the pixels it
   covers, so a cell few pixels see (far, grazing) or one new where the camera turned learns its light over many frames,
   its noise showing through every hit that reads it. After the passes that train, a cell on the frame's list whose slow
@@ -6304,8 +6342,8 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
   Only the light beyond: the emitters the continuations reach are weighed against the hits' next event estimation by
   the hits' probability of continuing, so the direct light stays the hits'. A pass that wants the light at a point no
   hit needs to land at asks for its cell (`CacheAsk`, the raster grass's ground, §8.31): it goes on the list without a
-  sample and traces every frame it is asked for, before the GI's passes read the cache (`PathTracer.Indirect.AskedTrace`,
-  `PathTracer.Indirect.AskedUpdate`): 16 rays where it knows nothing, 4 while it is young, then 2 (`CacheOwnRays`). They
+  sample and traces every frame it is asked for, before the GI's passes read the cache (`Indirect.AskedTrace`,
+  `Indirect.AskedUpdate`): 16 rays where it knows nothing, 4 while it is young, then 2 (`CacheOwnRays`). They
   shade what they hit as the GI's rays do, train the cells there onto the list `CacheTrace` takes at the frame's end,
   and go on from a cell that knows nothing, under one bounce too. With one bounce the emitters they land on are in the
   cell's light beyond, weighed as those its other rays reach. The cell keeps that part of it apart
@@ -6317,7 +6355,7 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
   last frame of a 60 frames' move at 0.947 and 0.968 of a still camera's converged GI on sponza and terrain_forest (0.945
   and 0.964 without); flicker through NRD unchanged.
 - **Speed** (RTX 5070; 1920 x 1080 output at render scale 0.667, so 1280 x 720 rendered, through
-  `pathtracer,dlss,exposure,tonemap` with the rasterized first surface and one sample per pixel; 100 frames' warm-up,
+  `raytracing,dlss,exposure,tonemap` with the rasterized first surface and one sample per pixel; 100 frames' warm-up,
   then 120 timed; from runs where the desktop's processes left the GPU and its memory alone: beside them the same run
   took up to 50% longer; zorah paged beside 3 GB of theirs until §4.5). A frame of the path tracer (its ReSTIR
   GI on) against the hybrid at rate 1, still camera: sponza 12.6 against 7.6 ms, forest 23.4 against 17.6,
@@ -6355,7 +6393,7 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
   rate 2 but for terrain_forest's moving camera: terrain_forest 2.5 + 0.23 ms still and 2.7 + 0.36 moving, zorah 1.65
   + 0.20 and 1.66 + 0.24 (and the upsample's 0.1 - 0.2); at rate 1 on neither (terrain_forest 5.0 and 5.6 ms, zorah
   3.25 - 3.3). Rate 2 flickers more (Measured), and the history at rest that took its flicker below rate 1's left
-  slow noise behind (`PathTracer.Indirect.Upsample` above): rate 1 stays a still camera's rate, over the budget where
+  slow noise behind (`Indirect.Upsample` above): rate 1 stays a still camera's rate, over the budget where
   rays cross canopies. Hits that neither train nor continue, lit by their cell (its fast
   `total`, the direct light with what lies beyond) instead of their own next event estimation, took 0.65 ms off
   terrain_forest's GI and 0.35 off zorah's (2.87 still, 2.92 moving), its pixels' error a quarter as large
@@ -6395,7 +6433,7 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
   and a slow turn has frames without one; after a stop the hold made little difference, sponza's pixels off by over 16
   30 frames after it 1.40% with 1, 1.46% with 4 and 1.51% with 8, at rate 1 1.04%). While accumulating, rate 1. The
   first frame that moves stays at rate 1 and keeps the rays rate 2 would have traced, with their surfaces
-  (`PathTracer.Indirect.Keep`), so that the next frame's untraced pixels take their own rays from it, not their
+  (`Indirect.Keep`), so that the next frame's untraced pixels take their own rays from it, not their
   neighbours' mean: the GI view's (`debugView=26`) detail from pixel to pixel (the mean difference from the 3 x 3 mean,
   over the mean) in sponza's first frame at rate 2 is 1.31, as at rate 2 throughout; the neighbours' mean gives 0.33.
   The history's textures stay allocated at rest (35 MB at 1288 x 842), so that a start allocates nothing. A still
@@ -6423,18 +6461,18 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
   1.80%.
 - **Sample reuse** (`indirectReuse`: 0 off; 1, the default, in real time unless DLSS Ray Reconstruction denoises the
   frame; 2 always, also while accumulating, to measure it): ReSTIR GI (§8.8's, after Ouyang et al. 2021) on the GI's
-  samples, for the chains without Ray Reconstruction (`pathtracer,nrd,taa,...`, TAA alone, none; DLSS missing or
+  samples, for the chains without Ray Reconstruction (`raytracing,nrd,taa,...`, TAA alone, none; DLSS missing or
   switched off), whose denoisers keep less of a frame than DLSS does and left one independent sample per pixel noisy.
   `dlss` declares that it denoises the frame (`slots::kRayReconstruction`, consumed while it runs): under it the graph
   stays the one without reuse (the Null test compares them frame by frame) and so does its shaders' code (below), since
   its correlated samples flickered through Ray Reconstruction (above). The GI writes each traced pixel's sample instead
-  of its light (`PathTracer.Indirect.Samples`, `IndirectReservoir`, 32 bytes): the point x2 its ray found relative to
+  of its light (`Indirect.Samples`, `IndirectReservoir`, 32 bytes): the point x2 its ray found relative to
   the render origin, x2's normal, the light the hit shading found leaving x2 towards the pixel's surface in half floats
   (a deferred continuation adds its part through the hit's BSDF), and W, one over the ray's density per unit area at x2
   (a sky sample's x2 lies 100 km along its ray). The GI and its continuations write them from permutations of their
   shaders (`IndirectGiSamples.hlsl`, `IndirectContinueSamples.hlsl`), so that the shaders that run without reuse compile
   to the code they had (`dxc -dumpbin`; one field more in the hit's shading had changed the rounding of their light).
-  `PathTracer.Indirect.Reuse` (one thread a pixel, after the continuations) resamples them into every pixel's GI at the
+  `Indirect.Reuse` (one thread a pixel, after the continuations) resamples them into every pixel's GI at the
   render size, in place of the upsample and the interleaved history (in frames at rate 1: Rates below). Its target is
   the GI's integrand at the pixel's surface (the BSDF towards x2, the diffuse lobe below `indirectMaxRoughness` and the
   whole BSDF above, as the GI draws its rays, times x2's cosine over the squared distance times x2's light), its
@@ -6473,7 +6511,7 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
     partner's sample, 0 none: the tests it does not trace march the frame's depth from the surface towards x2 instead
     (`ScreenVisible`: 8 samples to 0.9 of the way, densest near the surface, hidden within the reflections' thickness
     behind the depth). The temporal tests compare a surface's points a frame apart, which see alike. Measured as below
-    (`--profile`): `PathTracer.Indirect.Reuse` took 0.89 / 0.80 / 0.71 ms on sponza and 2.78 / 1.45 / 0.82 ms on
+    (`--profile`): `Indirect.Reuse` took 0.89 / 0.80 / 0.71 ms on sponza and 2.78 / 1.45 / 0.82 ms on
     terrain_forest at 2 / 1 / 0; accumulated (1280 x 720, 2000 frames, `indirectReuse=2` against 0) sponza held 0.998 /
     0.999 / 0.996 of its image, its 16 x 16 blocks more than 5% off 0.3% / 0.6% / 4.2% (terrain_forest 1.000 / 1.001 /
     1.000, at most 0.1%); through NRD sponza's flickering pixels were 2.66% / 2.80% / 2.75%. The screen's tests alone
@@ -6504,7 +6542,7 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
   - Half the resolution (`indirectReuseHalf`, on): the GI traces one pixel of each 2 x 2 (rate 4, in turn), the reuse
     runs over the traced texels (a texel's surface the pixel traced there this frame; the previous frame's reservoirs
     found through the texel whose block held the pixel the surface was seen in; partners in blocks of 8 x 8 texels) and
-    keeps their final reservoirs at the traced size, and `PathTracer.Indirect.Resolve` (`IndirectResolve.hlsl`) shades
+    keeps their final reservoirs at the traced size, and `Indirect.Resolve` (`IndirectResolve.hlsl`) shades
     every pixel from 4 texels on a spiral around it (0.4 to 2.5 texels out, golden angles apart, turned at random per
     pixel and frame) whose surfaces are alike (planes within two of its footprints, normals and lobes as the reuse's;
     else the 3 x 3 around its own texel, else any of the 2 x 2 around it): each tap's sample evaluated at the pixel's
@@ -6561,12 +6599,12 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
     history reconstruction after the disocclusion widened (its 5 x 5 taps 14 pixels apart). The filter removed it, and
     took 0.07% of sponza's real-time light (0.01% of terrain_forest's).
   - Measured (1920 x 1080 at render scale 0.667, mode B, `spp=1`, a still camera): through
-    `pathtracer,nrd,taa,exposure,tonemap` (`aircli flicker` on the last 96 of 1400 frames) sponza's flickering pixels
+    `raytracing,nrd,taa,exposure,tonemap` (`aircli flicker` on the last 96 of 1400 frames) sponza's flickering pixels
     fell from 3.11% to 2.74% (spots 1078 to 817, the slow swing's mean 0.65 to 0.56), terrain_forest's spots from 2469
     to 2225 while its flickering pixels went from 47.7% to 49.1% (its canopies' and grass's, with or without reuse);
-    through `pathtracer,taa,exposure,tonemap`, where nothing else denoises the GI, the mean change from frame to frame
+    through `raytracing,taa,exposure,tonemap`, where nothing else denoises the GI, the mean change from frame to frame
     fell from 3.72 to 0.65 on sponza (frames 8 apart: 14.2 to 2.9) and from 1.28 to 1.07 on terrain_forest. The raw
-    frame (`--features pathtracer`, the last 32 of 400 frames): its noise (each frame against their mean, over the
+    frame (`--features raytracing`, the last 32 of 400 frames): its noise (each frame against their mean, over the
     reference's mean) fell from 1.71 to 0.55 on sponza and from 0.53 to 0.45 on terrain_forest, its error against the
     paths' accumulated reference from 1.90 to 0.91 and from 0.63 to 0.55, and the mean of the 32 stayed (sponza 1.002,
     terrain_forest 0.902, with and without: the hybrid's own shortfall there). On sponza `indirectReuseHistory` 4 and 16
@@ -6578,16 +6616,16 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
     sponza (1.20 against 1.10 without reuse), 1.43 against 1.27 on terrain_forest (1.36 against 1.21); through TAA 4.81
     against 4.53 on sponza (13.65 against 13.64, its noise), 2.04 against 1.94 on terrain_forest (2.06 against 1.97):
     paused while the camera moved, the reuse starts afresh and keeps nothing from before. Cost through the NRD chain
-    (`--profile`): `PathTracer.Indirect.Reuse` 0.88 ms on sponza and 2.83 ms on terrain_forest, 2.4 ms of that its
+    (`--profile`): `Indirect.Reuse` 0.88 ms on sponza and 2.83 ms on terrain_forest, 2.4 ms of that its
     visibility rays (0.50 ms without them; the spatial round 0.67 ms), where the kernel's ReSTIR GI took 3.5 + 5.8 ms;
     the GI's rays cost as without reuse. terrain_forest's whole frame: 15.5 ms at rest (p95 16.8 ms; 12.6 ms without
     reuse), 11.5 ms moving (the reuse paused, as without it), against 60 Hz's 16.7 ms; sponza's 5.5 ms at rest (4.6 ms).
-- **Views**: `pathtracer.debugView=26` the GI alone as diffuse irradiance / pi (`16` is its reference), `27` the
+- **Views**: `raytracing.debugView=26` the GI alone as diffuse irradiance / pi (`16` is its reference), `27` the
   specular light over the specular albedo (`17`'s), `28` where the specular light came from: green the screen, blue a
   traced hit, red the sky, yellow the GI's ray, magenta the cache. Accumulated over frames, so `hybridIndirect=2` with
   `accumulate=1` compares them with the references.
 - **Stands aside** (status `hybridIndirectReason`) where its light would be wrong or counted twice: volumes in the
-  scene (the passes know no media), `nee=0`, `guides=0`, probe_gi (its own GI), another debug view; without ray
+  scene (the passes know no media), `nee=0`, `guides=0`, probegi (its own GI), another debug view; without ray
   queries.
 - **Measured**: per lobe accumulated (`hybridIndirect=2`, `accumulate=1`, 640 x 360, 150 frames' warm-up, then 512 on
   cornell_box and 256 on sponza): the GI (`26` against `16`) 1.009 and 0.995 of the reference's mean, the specular light
@@ -6597,16 +6635,16 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
   light 6.0 and 7.3%), the real-time mean 1.003 and 1.001. Mode B (`hybridDirect=1`, the mean of 32 real-time frames
   against the same references, 128 on many_lights): cornell_box 1.000, sponza 0.995, veach_mis 1.004, many_lights 0.989
   (mode A without ReSTIR DI 0.987 and veach_mis 1.003), the white furnace on cornell_box 1.003 of the paths' light as in
-  mode A, and views 26 / 27 within 0.02% of mode A's (the screen's light read from `PathTracer.DirectLight`). Without
+  mode A, and views 26 / 27 within 0.02% of mode A's (the screen's light read from `Hybrid.SurfaceLight`). Without
   ReSTIR DI (`restirDi=0`): cornell_box 1.000, veach_mis 0.999, many_lights 0.979 over 128 frames and 0.981 over 512
-  (`PathTracer.Indirect.Light` above). The white furnace: cornell_box 0.1785 against the paths' 0.1784 once the cache
+  (`Indirect.Light` above). The white furnace: cornell_box 0.1785 against the paths' 0.1784 once the cache
   has settled (frames 256 - 384; 0.1748 over frames 128 - 256, 0.1681 over 64 - 192; with the slow mean alone 0.1605
   over frames 256 - 384), the open `furnace` scene 0.1799 for both. Flicker (`aircli flicker` on the last 96 of 1400
   frames, 1920 x 1080 at render scale 0.667, one sample per pixel, `--ignore-bottom 60`; share of the pixels
   flickering): sponza through dlss 11.6% with the path tracer, 0.22% with the hybrid at rate 1, 3.4% at rate 2 and 7.6%
   at rate 4 (one texel drawn per pixel instead of the mean: 3.7% and 85%; a running mean over frames: 1.6%, 81% and 35%
   at rates 1, 2 and 4; interleaved, 0.56% at rate 2, where the same runs gave 3.30% without and 0.18% at rate 1; mode B
-  as mode A, both with the hybrid's sun: 0.19% and 0.20%); through `pathtracer,nrd,taa,exposure,tonemap` 3.51% and
+  as mode A, both with the hybrid's sun: 0.19% and 0.20%); through `raytracing,nrd,taa,exposure,tonemap` 3.51% and
   3.53%; terrain_forest through dlss (its foliage flickers under both) 41.7% and 39.0% at rate 1, but 76% and 84% at
   rates 2 and 4 (51% at rate 2 interleaved; with the hybrid's sun 48.0% in mode B, 48.1% in mode A; with its history,
   §8.34, mode B 37.3% at rate 1, 51.8% at rate 2 interleaved and 35.5% with a history at rest): among leaves few
@@ -6638,7 +6676,7 @@ on with the hybrid's direct light: mode B below, the editor's default (its ReSTI
   dielectric (§8.20), at the first surface and at the hits alike; `coated` keeps its means (the GI 1.002, the specular
   light 1.009) but its coated objects' 8 x 8 blocks are 12% off, and `subsurface` loses light (the GI 0.74, the specular
   light 0.87, the lit frame 0.975 of the reference's). In mode B without ReSTIR DI the diffuse light of a small emitter
-  next to a surface is the light sample's alone (`PathTracer.Indirect.Light`): many_lights holds 0.98 of the paths'
+  next to a surface is the light sample's alone (`Indirect.Light`): many_lights holds 0.98 of the paths'
   light; the GI's ray could share it by MIS at rate 1, as the kernel's BSDF sample does.
 - **Validation**: `HybridIndirect_*` (Null backend: the passes, the rates, cache modes and queues, the views, the
   signals, where it stands aside, the furnace, the real-time clouds' maps, modes A and B and the water kernel's pixels
@@ -6730,8 +6768,8 @@ slots, CLAS, BLAS, draw list and TLAS shared with the terrain), `OceanScene.*` (
   `air_coastcheck build/shaders OUTPUT_DIRECTORY --check-origin`. It checks finite readbacks, repeatability,
   the composite pass's presence and translated normal/depth images. A second invocation can use frozen
   shaders for a surface reference; their coastal composite must match the current upload ABI.
-  For built-in surface comparisons, use `pathtracer.accumulate=0` to make display debug views unjittered,
-  and set `pathtracer.debugScale` large enough to resolve the depths. Accumulated one-sample normals use
+  For built-in surface comparisons, use `raytracing.accumulate=0` to make display debug views unjittered,
+  and set `raytracing.debugScale` large enough to resolve the depths. Accumulated one-sample normals use
   random camera jitter seeded by the frame index, which includes the variable number of streaming frames.
 - **Spectrum** (`OceanSpectrum`): fetch-limited JONSWAP (the peak frequency and Phillips' alpha from the wind and the
   fetch, gamma 3.3), times the directional spreading cos^2s((theta - heading) / 2) normalised over theta (Mitsuyasu's
@@ -6916,7 +6954,7 @@ slots, CLAS, BLAS, draw list and TLAS shared with the terrain), `OceanScene.*` (
   the bodies' surface on the GPU with the render origin 2.3 km from the anchor against `Ocean::HeightAt`.
 - **Shading** (`OceanMaterialSample`, `SceneAccess.hlsli`): at the hit's rest point, over the pixel's footprint in real
   time, the normal of the waves, the slopes the footprint averages away widening the lobe (a share of their variance,
-  `pathtracer.seaLobe` 0.42, adds to GGX's alpha^2: the far sea's glitter stays bright rather than aliasing; GGX's tails
+  `raytracing.seaLobe` 0.42, adds to GGX's alpha^2: the far sea's glitter stays bright rather than aliasing; GGX's tails
   see steeper facets at grazing views than the waves' Gaussian slopes do, and larger shares darken the far sea, below),
   and the foam: its coverage (`OceanFoamCoverage`: fresh foam covers all of a texel; fading, it breaks up into patches
   fixed to the water, two octaves of noise over cascades 1 and 2's texels, rather than turning grey; over a footprint
@@ -6961,7 +6999,7 @@ slots, CLAS, BLAS, draw list and TLAS shared with the terrain), `OceanScene.*` (
   reflections' paths in `PathTracer.WaterBranch`, and in mode B (§8.35) the water kernel alone for the pixels that see
   the sea. The foam is water's translucent layer: it reflects its albedo on the lit side and lets the rest through
   diffusely (`Water.hlsli`), and the straight shadow rays that cross the sea pass 1 - its coverage (`LoadWaterHit` reads
-  the sea's foam). Where the water kernels do not run (`pathtracer.water=0`, tracked volumes) and for the rays of the
+  the sea's foam). Where the water kernels do not run (`raytracing.water=0`, tracked volumes) and for the rays of the
   other passes (the hybrid's GI and reflections), the sea is water's stand-in (`WaterBodyColor` of its medium), its foam
   mixed in as a rough layer of that albedo.
 - **Performance** (RTX 5070; `coast`, 1920 x 1080 output at `--render-scale 0.667`, `raster=1`, `spp=1`, DLSS, mode B
@@ -6973,9 +7011,9 @@ slots, CLAS, BLAS, draw list and TLAS shared with the terrain), `OceanScene.*` (
   hybrid's sun rays, less the hybrid's reflections of the pixels the water kernel takes (0.11 ms). The water's paths
   cost by the pixels that see the sea close by: a sea over half the image adds 5.1 ms, the view from 250 m above
   the sea (below; all of its sea beyond 25 m) 2.3 ms, and under the sea, where every
-  pixel is the water kernel's, `coast` takes 20.6 ms (the paths 16.5; a known limit, §8.37). Real time's levers: `pathtracer.waterRoulette` 1 (§8.37; 0.32 ms less on `coast` than 4,
-  1.4 ms from 250 m up), the body's term beyond 25 m (`pathtracer.waterBody`, §8.37: 0.82 ms less on `coast`), the
-  sun at one event of a walk in water (`pathtracer.waterSunOnce`, §8.37: 4.3 ms less under the sea) and no split under
+  pixel is the water kernel's, `coast` takes 20.6 ms (the paths 16.5; a known limit, §8.37). Real time's levers: `raytracing.waterRoulette` 1 (§8.37; 0.32 ms less on `coast` than 4,
+  1.4 ms from 250 m up), the body's term beyond 25 m (`raytracing.waterBody`, §8.37: 0.82 ms less on `coast`), the
+  sun at one event of a walk in water (`raytracing.waterSunOnce`, §8.37: 4.3 ms less under the sea) and no split under
   it (2.6 ms; before them the sea added 2.45 ms to `coast`, 6.2 from 250 m up and under the sea took 27.3 - 28.5 ms).
   The simulation (0.12 ms: the spectrum, the FFTs, the mips) stays on the graphics queue: the same frame's vertices,
   CLAS and BLAS need it before anything is traced, so on the compute queue it would overlap only the frame's start. On
@@ -7027,16 +7065,16 @@ material hook in `LoadSurface` (and `LoadWaterHit` for the shadow rays that cros
   absorption). A scattering event is a vertex: next event estimation of the emitters and the sun, and the phase function
   sampled, weighed by MIS; counted like the volumes' events, not as bounces. Past the segments whose hits the guides
   describe, the flight is drawn first and the ray traced only that far (the same flights and hits, shorter rays). After
-  a scattering event Russian roulette keeps a path with probability min(1, `pathtracer.waterRoulette` times its
+  a scattering event Russian roulette keeps a path with probability min(1, `raytracing.waterRoulette` times its
   throughput's largest component): 4 accumulating, 1 in real time (deep water's long walks end sooner; the sea's frame
   on `coast` 0.32 ms shorter in mode B, 1.4 ms from 250 m above it, those frames under DLSS flickering within 6%
   as much), 4 again with the camera under water (1.5 ms more on `coast`), where every path walks the medium from its start (there 1
   left `still_sea`'s means of 31 frames 1.9 times the image's mean from 4's per pixel).
-- **The camera's water**: `PathTracer.WaterCamera`, one thread before the trace while the scene has water, traces a ray
+- **The camera's water**: `Water.Camera`, one thread before the trace while the scene has water, traces a ray
   up from the camera among the water surfaces alone: hit from behind, the camera is under water
   (`TraceConstants::waterCamera`). Floating leaves, pads and boats above it do not hide its water; a point in a cave
   under a sheet body's bed counts as in the water. The CPU reference asks the same function once per render.
-- **Lights seen from under water** (`pathtracer.waterShadows`, `aircli reference --water-shadows`): light from above
+- **Lights seen from under water** (`raytracing.waterShadows`, `aircli reference --water-shadows`): light from above
   reaches a point in the water only across the surface, where refraction bends it: no straight shadow ray reaches an
   emitter there, and paths that find it by sampling the BSDFs through a smooth surface are rare. 1 (default), straight
   lines: a shadow ray from inside water crosses water surfaces as if they were not there but for their Fresnel
@@ -7057,13 +7095,13 @@ material hook in `LoadSurface` (and `LoadWaterHit` for the shadow rays that cros
   from 256 to 32768 samples a pixel; `WaterRender_ClosedWaterTakesNoStraightLines`).
 - **Kernels**: `PathTracerWater.lib` and `PathTracerGiWater.lib` (ReSTIR GI's recording), used while the scene has water
   materials (`GpuScene::waterMaterials`), over the layered kernels (coats then approximated); not with tracked volumes,
-  which draw water as its still water, as `pathtracer.water=0` does for comparison: a smooth
+  which draw water as its still water, as `raytracing.water=0` does for comparison: a smooth
   surface over `baseColor`, what the water body sends back up (`WaterBodyColor`: a deep body's, or a shallow one's over
   its floor, Maritorena et al. 1994, as the pool's tiles through its steps' depths). Scenes without water run unchanged
   kernels: their DXIL differs only by `MaterialData`'s stride and the new root constant (sponza's trace pass 5.30 ms
   before, 5.29 after). The water kernels have no shader execution reordering variant: an accumulating scene with water
   loses it.
-- **Which pixels** (`pathtracer.water`, 1): the water kernels traced every pixel half as long again as the plain ones,
+- **Which pixels** (`raytracing.water`, 1): the water kernels traced every pixel half as long again as the plain ones,
   even with no water in view (the pool from its far end at 1280 x 720 on an RTX 5070: 3.80 ms against 2.49; their
   registers, and the reflection's path, a second inlined `TracePath`, 0.53 ms of it; both paths from one call in a
   loop, half the code, traced the pool's water pixels 4% faster but the sea 15% and `water=2` 11% slower). In real
@@ -7079,18 +7117,18 @@ material hook in `LoadSurface` (and `LoadWaterHit` for the shadow rays that cros
 - **Cost** (RTX 5070; 1280 x 720 rendered for 1920 x 1080 under DLSS Ray Reconstruction, one sample a pixel; the trace
   pass's mean over 300 frames after 100 of warm-up): the pool 5.79 ms (2.76 as still water), the still sea 4.29 (2.69);
   at 2576 x 1683 rendered at half size 7.56 and 4.78. A moving camera costs no more (no frame over twice the mean).
-  `PathTracer.WaterCamera` 0.004 ms. A pixel of water costs about 2.4 plain ones: its path crosses the surface and a
+  `Water.Camera` 0.004 ms. A pixel of water costs about 2.4 plain ones: its path crosses the surface and a
   second takes the reflection (`waterSplit`, 0.9 ms of the pool's).
-- **Reflection pass** (`pathtracer.waterBranchPass`, on): at one sample a pixel without a debug view the water kernel
+- **Reflection pass** (`raytracing.waterBranchPass`, on): at one sample a pixel without a debug view the water kernel
   does not trace the reflection's path after the path across. `PathTracerWaterDefer.lib` / `PathTracerGiWaterDefer.lib`
   append it (`WaterBranch`, 64 bytes: origin, direction, the density that chose it, the surface's point and whether its
   lights came from the light tree, the water it starts in, its weight times what the air and the clouds in front of the
   surface let through, and the pixel's random sequence where the trace left it) to `PathTracer.WaterBranches`
-  (`WaterShared.h`, a slot a pixel, its header reset by `PathTracer.WaterCamera`), and `PathTracer.WaterBranch`
+  (`WaterShared.h`, a slot a pixel, its header reset by `Water.Camera`), and `PathTracer.WaterBranch`
   (`PathTracerWaterBranch.cs`: the kernel as a compute shader, one thread a path, `DispatchIndirect` over the count the
   trace appended) traces them and adds their light to their pixels' samples before ReSTIR's passes. The buffer takes 59
-  MB at 1280 x 720, but only from `PathTracer.WaterCamera` to `PathTracer.WaterBranch`: it shares the transient heap
-  with later passes' resources (`pathtracer,dlss,tonemap` at 1920 x 1080, render scale 0.667: a 143 MB heap with it and
+  MB at 1280 x 720, but only from `Water.Camera` to `PathTracer.WaterBranch`: it shares the transient heap
+  with later passes' resources (`raytracing,dlss,tonemap` at 1920 x 1080, render scale 0.667: a 143 MB heap with it and
   without, the pool seen from above and from under water). The trace's kernel no longer inlines a second path (DXIL 784
   KB to 446 KB): the pool's trace 5.78 ms became 4.65 + 0.60, the still sea's 4.25 became 3.76 + 0.16 (GPU frame 9.71 to
   9.14 and 9.21, 7.95 to 7.61; two pairs each in alternating order), and it is the same estimator with the same random
@@ -7102,13 +7140,13 @@ material hook in `LoadSurface` (and `LoadWaterHit` for the shadow rays that cros
   accumulating unless `waterSplit=2`, split off none). Both weigh it alike (`WeighWaterBranch`): what the air and clouds
   in front let through, and `fireflyClamp` on the reflection's own path, apart from the path across (the kernel clamped
   the two together, 0.2 - 0.4% darker than the pass at `fireflyClamp=0.25`).
-- **Refraction pass** (`pathtracer.waterRefract`, on): under the hybrid's traced indirect light (`hybridIndirect`,
+- **Refraction pass** (`raytracing.waterRefract`, on): under the hybrid's traced indirect light (`hybridIndirect`,
   §8.35), at one sample a pixel without a debug view, the water kernel ends a camera's path at its first vertex in clear
   water: x2 behind the camera's water surface, or x1 when the camera is in water (a surface, or a point of the medium
   where the path scattered; its emission and the guides already taken). `PathTracerWaterDefer.lib` appends it
   (`WaterRefraction`, 64 bytes: the ray that reached it, the point or the hit, the water, the path's roughness, its
   weight times what the air and the clouds in front let through, a random sequence of its own) after the reflection
-  paths in `PathTracer.WaterBranches`, and `PathTracer.WaterRefract` (`WaterRefract.cs`, `DispatchIndirect` over their
+  paths in `PathTracer.WaterBranches`, and `Water.Refract` (`WaterRefract.cs`, `DispatchIndirect` over their
   count) shades them between the GI and the reflections, with the world radiance cache bound (`TracedIndirect`'s
   `IndirectCacheUser`; `WaterHitShading.hlsli`): the vertex's next event estimation as the kernel's (straight lines
   through the water and its surface), and the light beyond as `ShadeHit` takes it: x2's cell, which x2 trains, or a
@@ -7142,12 +7180,12 @@ material hook in `LoadSurface` (and `LoadWaterHit` for the shadow rays that cros
   times `kWaterRefractFreePath`, 25 m, under 1; a scene without clear water does not set the flag): in the sea the walks
   end in the water or across its surface, where the cache shortens nothing, and the pass only added its own cost (the
   still sea's frame 0.3 ms longer from above, 0.5 ms under it; with its surfaces alone, 1.5 ms under it). At 1920 x
-  1080, render scale 0.667, `pathtracer,dlss,tonemap` in mode A (two runs each in alternating order): the pool's GPU
-  frame 8.01 to 6.93 ms from above (Trace + WaterBranch + WaterRefract 4.55 to 3.43) and 17.05 to 11.51 under water
+  1080, render scale 0.667, `raytracing,dlss,tonemap` in mode A (two runs each in alternating order): the pool's GPU
+  frame 8.01 to 6.93 ms from above (Trace + WaterBranch + Water.Refract 4.55 to 3.43) and 17.05 to 11.51 under water
   (14.19 to 8.56, the pass 3.26); the still sea's, which keeps its paths, 6.30 to 6.35 and 13.29 to 13.39 (the kernel's
   larger code). The walks past the cells the cache has not learned left that as it was (7.21 against 7.40 ms from above,
   12.41 against 12.37 under water, in one call before mode B). In mode B (§8.35) the pool's frame takes 5.99 ms from
-  above and 12.86 under water (WaterRefract 0.58 and 4.19), the still sea's 5.45 and 13.99; after a start, while the
+  above and 12.86 under water (Water.Refract 0.58 and 4.19), the still sea's 5.45 and 13.99; after a start, while the
   cells learn, the pool's frames 4 - 7 take 8.2 ms from above and 13.1 under water (6.3 and 12.9 from frame 8 on). The
   water pixels' mean of 512 real-time frames at 320 x 180 against the reference, in mode B: the pool 1.0098 from above
   and 1.0079 under water (with the kernel's paths 0.9987 and 0.9998), and 0.998 and 1.003 at 1280 x 720 after 640
@@ -7157,13 +7195,13 @@ material hook in `LoadSurface` (and `LoadWaterHit` for the shadow rays that cros
   still camera there (single frames to 1.047). In the white furnace, where the light stays in the water, the pool's
   water is at 0.994 of the reference from above and 0.989 under water after 640 frames, 1.007 and 0.994 after 2000. In
   mode B (a frame of the hybrid's own, §8.35) the pass adds its light to the frame the hybrid composes and to
-  `PathTracer.DirectLight`, so that the reflections' screen hits on the water take it too. `waterRefract=0` keeps the
+  `Hybrid.SurfaceLight`, so that the reflections' screen hits on the water take it too. `waterRefract=0` keeps the
   paths whole for comparison; `WaterRender_RefractionThroughTheCache` holds the passes' order.
 - **ReSTIR**: DI and GI do not model the interface or the medium: pixels whose first surface is water, and every pixel
   while the camera is under water, are the kernel's own (their `PrimaryHit` is invalid: ReSTIR leaves them; the path
   does next event estimation at the first surface itself and records no GI candidate).
-- **Hybrid frame** (§8.34): those pixels stay the kernel's under `hybridDirect` too. `HybridSurfaces` gives them no sun
-  and traces them no shadow rays while the water kernels run (it reads `PathTracer.WaterCamera`: a water surface, and
+- **Hybrid frame** (§8.34): those pixels stay the kernel's under `hybridDirect` too. `Hybrid.Surfaces` gives them no sun
+  and traces them no shadow rays while the water kernels run (it reads `Water.Camera`: a water surface, and
   every pixel while the camera is in the water, whose shadow rays would all end at the surface); their paths, the
   reflection's included (`TraceWaterBranchPath` clears `kFlagHybridDirect`), count the sun whole, by next event
   estimation at the surface and by the BSDF's rays that reach the disc, which elsewhere the hybrid's light replaces.
@@ -7172,19 +7210,19 @@ material hook in `LoadSurface` (and `LoadWaterHit` for the shadow rays that cros
   paths' as without the hybrid (0.998 and 0.999 of the reference with `regularize` and `textureFilter` off, which trade
   bias for noise in real time), and the hybrid's passes take 0.08 - 0.1 ms less (1280 x 720).
   `WaterRender_HybridSunLeavesWaterPixelsToThePaths` holds the paths of water pixels to the same bits with and without
-  `kFlagHybridDirect` on the CPU. With the water kernels off (`pathtracer.water=0`) the plain kernels leave a water
-  surface's sun to the frame like any other's, and `HybridSurfaces` takes it (it had kept the sun off water surfaces
+  `kFlagHybridDirect` on the CPU. With the water kernels off (`raytracing.water=0`) the plain kernels leave a water
+  surface's sun to the frame like any other's, and `Hybrid.Surfaces` takes it (it had kept the sun off water surfaces
   whether the water kernels ran or not, and with them off those had none: the sunlit pool's water pixels came out at
   0.20 of the reference's mean, the sea's at 0.98; now 1.005 and 1.000).
 - **Real time**: one sample a pixel choosing the reflection or the transmission by Fresnel showed the sky's reflection
-  in 2 - 5% of frames, which no denoiser averages. `pathtracer.waterSplit` (1, when not accumulating): at the camera's
+  in 2 - 5% of frames, which no denoiser averages. `raytracing.waterSplit` (1, when not accumulating): at the camera's
   water surface seen from the air the path goes across and a second path, which the kernel runs after it (or
   `PathTracer.WaterBranch`, above), takes the reflection (`kFlagWaterSplit`, `TraceWaterBranch`). The reflection passes
   the denoiser as the direct light does; the surface behind takes the first vertex's part in the signals. Seen from
   below, the reflection is total outside Snell's window and the dim water's inside it: the path chooses as without the
   split, which took 2.6 ms off `coast`'s frame under the sea (mode B), its mean the same within 0.1% (32 frames, linear,
   against the accumulated reference: x1.0058 against x1.0064) and 295 pixels flickering under DLSS against 219.
-- **A mirror image without a random choice** (`pathtracer.waterMirror`: 2, the default, in real time where a denoiser
+- **A mirror image without a random choice** (`raytracing.waterMirror`: 2, the default, in real time where a denoiser
   takes the surfaces' light by lobe, NRD, and for bodies of water with the traced indirect light's cache; 1 in every
   real-time frame; 0 never): under NRD the water stayed grainy. Its
   reflection is no signal of NRD's (a history that follows the surface smears an image that moves with the ripples), and
@@ -7205,17 +7243,17 @@ material hook in `LoadSurface` (and `LoadWaterHit` for the shadow rays that cros
     rows as its paths through NRD, which lie above the accumulated sea already (1.3 to 1.6 with the facets' share).
   - Under it (`TraceWaterUnder`): the first thing along Snell's ray that is not water, dimmed by the water's absorption
     and backscattering (what scatters forwards goes on with the ray), and the light the water sends up, the body's term
-    (`WaterBodyReflectance`), under the light at the surface. In clear water `PathTracer.WaterRefract` lights the bed
+    (`WaterBodyReflectance`), under the light at the surface. In clear water `Water.Refract` lights the bed
     (above), in other waters the light at the surface does, in closed form. Clear water and the sea's are within 1% of
     the paths', murky water 16% too bright (`WaterRender_MirroredBodyHasNoNoise`). Past the far side of a closed body
     lies what the ray meets there, or the sky.
   - The light at the surface: the sun's centre in a straight line. The sky's, the surroundings' and the lamps' comes
     from the world radiance cache's cells on the surface, which a ray in a cosine direction and a random point on the
-    emissive triangles from one pixel in 16 train (`WaterSurfaceLight`, `PathTracer.WaterMirror`: the kernel leaves it
+    emissive triangles from one pixel in 16 train (`WaterSurfaceLight`, `Water.Mirror`: the kernel leaves it
     what the pixel shows of that light, `PackShares`). The lamps' light on the bed comes from the bed's cells as well
     (`kWaterSteadyCells`). The open sea takes the open sky's mean, and one random point on a lamp a pixel. That mean let
     a pool in a hall open at one side glow 3 to 6 times as bright as it is; by the cache's light it is within 12%.
-  - What the mirror ray meets (`PathTracer.WaterMirror`, beside `PathTracer.WaterRefract` with the world radiance cache
+  - What the mirror ray meets (`Water.Mirror`, beside `Water.Refract` with the world radiance cache
     bound; `SteadyShading.hlsli`): lit by the centre of the sun's disc and by the cache's cells around it, blended by
     their distance instead of picked at random. A quarter of the rays (whole SIMD waves of the shader) train the cells
     with the reflections' own estimate, which also shows where the cells around hold no more than a sample or two:
@@ -7237,13 +7275,13 @@ material hook in `LoadSurface` (and `LoadWaterHit` for the shadow rays that cros
   - The ripples' lobe (`MirrorLobe.hlsli`): one ray a pixel off that facet catches unrelated points of what rippled
     water mirrors, a grain that moves with the ripples. The slopes the pixel averages away turn its ray by one of 16
     fixed turns, the same in every frame, a pixel of each 4 x 4 one (in the plane of sight by those the eye sees; a ray
-    turned into the water is mirrored again), and `PathTracer.WaterMirror.Means` averages the image over the 4 x 4
+    turned into the water is mirrored again), and `Water.Mirror.Means` averages the image over the 4 x 4
     pixels around each, as far as the lobe smears the image there (what touches the water keeps its edge). Sixteen turns
     show an edge 16 times, in steps up to tens of pixels wide, and a small bright thing as squares:
-    `PathTracer.WaterMirror.Filter` takes 12 of those means over half the lobe's width around the pixel (`MirrorTap`;
+    `Water.Mirror.Filter` takes 12 of those means over half the lobe's width around the pixel (`MirrorTap`;
     across the sight over less, as the lobe is narrower there), which widens the lobe by 3%, before the share. Both
     weigh a neighbour by how likely this pixel's own lobe sends a ray where the neighbour's went (`MirrorReuse`,
-    `MirrorTapShare`; the lobes' directions in `PathTracer.WaterMirror.Lobes`): over level water all count alike, and a
+    `MirrorTapShare`; the lobes' directions in `Water.Mirror.Lobes`): over level water all count alike, and a
     wave that mirrors another way counts little. Without that weight the ripples the pixels resolve blurred: a lamp's
     streaks on a pool at night ran together into one white column. No history: nothing trails behind the water. A ray
     that leaves the scene brings the sky over the whole lobe (`OceanSky`), the sun's disc spread along the sight by
@@ -7252,12 +7290,12 @@ material hook in `LoadSurface` (and `LoadWaterHit` for the shadow rays that cros
     ray leaves keeps that sky, sharp as its wave, and takes from the pixels around it only the share of their rays that
     met a thing, and its light (`MirrorMean`): the whole mean blurred the open sea's near waves.
   - Plain water (`Material::ripples` on a base smoother than 0.05: Zorah's ponds) is no medium: in mode B the
-    reflections (§8.35) leave its mirror image to `PathTracer.Indirect.ReflectWater`, by the same shading and filter;
+    reflections (§8.35) leave its mirror image to `Indirect.ReflectWater`, by the same shading and filter;
     the light of its base stays the surfaces', the lamps' in the mirror image is that pass's (ReSTIR DI's samples light
     the base alone, `Receiver::plainWater`). Water that mirrors other water shows the open sky in it, under a roof too.
     The sea over a terrain keeps its own resolve (`ResolveSea`, §8.36), and without other water in the scene none of
     these passes runs.
-  - Measured (1920 x 1080 at render scale 0.667, mode B through `pathtracer,nrd,taa,exposure,tonemap`, the last 8 of 48
+  - Measured (1920 x 1080 at render scale 0.667, mode B through `raytracing,nrd,taa,exposure,tonemap`, the last 8 of 48
     frames of a still camera, levels of 255) against the paths through NRD (`waterMirror=0`): pixels more than 12 levels
     off the median of their 3 x 3 fell from 2879 to 242 on `pool`, from 5976 to 43 on `still_sea` and from 31665 to 7223
     on `ocean`, whose waves have edges of their own; the change from frame to frame in the sixth of the picture's height
@@ -7271,11 +7309,11 @@ material hook in `LoadSurface` (and `LoadWaterHit` for the shadow rays that cros
     (the paths' 6%).
   - Its time (as above, 300 frames, the 10th percentile of the whole frame on an RTX 5070, before and after): `ocean`
     8.41 to 6.45 ms, `pool` 5.71 to 5.35, `still_sea` 4.63 to 4.14, where it replaces the reflection paths; Zorah's pond
-    7.84 to 8.40, whose reflections were cheap (`PathTracer.Indirect.ReflectWater` 0.64, the other reflections 0.94 to
+    7.84 to 8.40, whose reflections were cheap (`Indirect.ReflectWater` 0.64, the other reflections 0.94 to
     0.61; 0.14 of it is the GI's resolve, §8.35). The filter's two steps take 0.14 to 0.32 ms, all but 0.02 of it on the
     water's pixels (all that a list of the tiles with water could save); `MirrorReuse`'s weights are half of it on the
     pond.
-- **The sun at one event** (`pathtracer.waterSunOnce`, real time; accumulating, every event takes it): a walk's
+- **The sun at one event** (`raytracing.waterSunOnce`, real time; accumulating, every event takes it): a walk's
   scattering events in water take the sun in straight lines (above) at one of them, not each its own. Each event draws
   its direction to the sun and weighs it by what it would take unshadowed (the luminance of its throughput times the
   phase function, times the refraction's factor); weighted reservoir sampling keeps one, and after the walk the kept
@@ -7286,7 +7324,7 @@ material hook in `LoadSurface` (and `LoadWaterHit` for the shadow rays that cros
   mean is x1.0064 where every event's own is x1.0071 (under `ocean`'s x0.9830 against x0.9826), the shafts' contrast
   (the image's structure between 2 and 24 pixels) and each frame's noise within 1.5% of theirs, and 219 pixels
   flicker under DLSS against 287.
-- **The body's term** (`pathtracer.waterBody`, 25 m in real time, off when accumulating: the reference stays
+- **The body's term** (`raytracing.waterBody`, 25 m in real time, off when accumulating: the reference stays
   unbiased): where the camera's ray meets water from the air farther away than that, the light the water sends back up
   is the body's term instead of the paths through it (`WaterBodyLight`: the deep water's irradiance reflectance, Gordon's
   `0.33 b_b / (a + b_b)`, over the bed seen through 2 x 1.2 times its depth, times the irradiance of the sun across the
@@ -7327,7 +7365,7 @@ material hook in `LoadSurface` (and `LoadWaterHit` for the shadow rays that cros
   12% short in green and 30% in blue, unbiased as it was, and a walk the generator's short cycle locked (§8.2)
   overflowed. Grey, it is 0.1748 above the open sea and 0.2994 under it in every channel, red's before, with no
   non-finite pixel. Straight-line shadow rays against blocked ones (`waterShadows=0`, unbiased): the means within 2%
-  (the pool's blue 1.7% brighter, the sea's within 0.5%). Real time: through `pathtracer,dlss,tonemap` after 1400
+  (the pool's blue 1.7% brighter, the sea's within 0.5%). Real time: through `raytracing,dlss,tonemap` after 1400
   frames, 96 frames of a still camera: the sea 1 flickering spot (7 pixels; as still water 5, 87 pixels), the pool 24
   (333 pixels, where the lane line shows through the ripples); a camera that moved for 60 frames, 40 frames after it
   stopped, against a still one there: 46.7 dB (the pool), 52.9 dB (the sea), no trails.
@@ -7358,7 +7396,7 @@ material hook in `LoadSurface` (and `LoadWaterHit` for the shadow rays that cros
   scale them between whole and a fifth (`kRippleCalmShare`) in the lulls (a quarter of the water at gustiness 0.5,
   half at 1); in calm air a fifth is left everywhere: a pool's water never lies quite still, its reflections bent into
   gentle wobbles rather than a perfect mirror. Their root mean square slope where the gusts strike whole is the
-  material's, times `pathtracer.ripples` (0 stills every one, to compare).
+  material's, times `raytracing.ripples` (0 stills every one, to compare).
   Whole cycles over 1024 m and 256 s, the noise's cells whole over 1024 m and its drift wrapped at 8 x 1024 m (where
   every octave's and the front's share of it is whole tiles): the render origin's moves and the clocks' wraps leave the
   water as it was. Over a hit's footprint (the camera's pixel for its first surface in real time, 1/32 of its distance
@@ -7413,7 +7451,7 @@ origin rewrites it). `aircli render`: `--fog DENSITY[,HEIGHT[,FALLOFF[,ALBEDO[,A
 it. Test scenes `forest_fog` (morning mist in the forest, the sun low behind an oak: shafts through the canopy)
 and `fog_fluid` (§8.39).
 
-`pathtracer.fog` chooses how the path tracer renders it: `1` (the default) tracks it while accumulating and lights it in
+`raytracing.fog` chooses how the path tracer renders it: `1` (the default) tracks it while accumulating and lights it in
 froxels in real time, `2` froxels always, `3` tracked always, `0` off. The status' `fog` says which ran (`mode`, or why
 not: `off: a debug view`, the white furnace, `guides=0`), the froxel grid and how many light groups lit it.
 
@@ -7432,9 +7470,9 @@ not: `off: a debug view`, the white furnace, `guides=0`), the froxel grid and ho
   `fogTile` x `fogTile` (8) pixels by `fogSlices` (128) slices along the view depth, slice `s` beginning at
   `near (ratio^(s / slices) - 1)` with `ratio = distance / near + 1` (`fogNear` 1 m, `fogDistance` 200 m: fine near the
   camera, a slice 0.4 m deep at 10 m and 4 m at 100 m). Three passes a frame:
-  - `PathTracer.FogTileDepth`: the farthest view depth of each tile's pixels (the guides' `kViewDepth`), so that
+  - `Fog.TileDepth`: the farthest view depth of each tile's pixels (the guides' `kViewDepth`), so that
     columns stop at their surfaces.
-  - `PathTracer.FogInject`, one thread per froxel in front of its tile's surfaces: the media's density at its centre
+  - `Fog.Inject`, one thread per froxel in front of its tile's surfaces: the media's density at its centre
     (all of them, with their noise and drift: no history), and their light, kept over frames in a history reprojected
     through the previous frame's camera (`fogHistory`, 16 frames; a froxel without one traces at once): each traced
     frame (one of `fogRate`, 4, frames per froxel, staggered by a hash, so that a frame traces a quarter of the grid)
@@ -7454,13 +7492,13 @@ not: `off: a debug view`, the white furnace, `guides=0`), the froxel grid and ho
     theirs (a share that grew with the density around lit the dense fog at the ground too brightly and the thin fog over
     it too dimly). It writes in-scattered light (in exposed
     units: the frame's exposure) and extinction per froxel.
-  - `PathTracer.FogIntegrate`, one thread per column: front to back, each slice's light and transmittance integrated
+  - `Fog.Integrate`, one thread per column: front to back, each slice's light and transmittance integrated
     over its depth in closed form (`L (1 - T) / extinction`, energy conserving at any slice depth), in place.
-  - `PathTracer.Resolve` composes the lit view, in front of each pixel's surface (`kDebugNone` alone): the colour times
+  - `Frame.Resolve` composes the lit view, in front of each pixel's surface (`kDebugNone` alone): the colour times
     the transmittance plus the light, trilinearly from the grid; the first slice from the camera (where the trilinear
     lookup would blend with nothing) and beyond the grid's distance (the layer's analytic optical depth, with the last
     occupied slice's light per unit of extinction, kept in the `far` texture) by hand. When a column is entirely
-    above the fog, `FogIntegrate` estimates the layer's light one optical depth into it and includes the air on
+    above the fog, `Fog.Integrate` estimates the layer's light one optical depth into it and includes the air on
     the way there. At the horizon it blends into the camera's sky. At a translucent cloud fringe, the
     real-time view samples the fog at both the cloud and the surface or sky behind it. For premultiplied
     cloud light `C`, cloud transmittance `t` and background `B`, the result is
@@ -7598,17 +7636,17 @@ that light would darken it even when read from the same side of the glass. Reuse
 pane edge without recomputing its tint. The hybrid single-emitter pass is used to filter direct
 samples. Optional ReSTIR DI does not recompute coloured transmission for reused lights.
 
-`PathTracer.GlassLayer` runs after `HybridCompose`, before fog and reconstruction. The same jittered ray
+`Glass.Layer` runs after `Hybrid.Compose`, before fog and reconstruction. The same jittered ray
 as the primary raster searches up to the opaque view depth. It multiplies the transmittances of up to
 four sheets, and adds one front reflection. A miss uses the environment. A hit estimates direct sunlight,
 emission and diffuse sky. It omits subsequent reflected paths, inter-sheet reflections, and rough spread.
 The pass reads and modifies only its own pixel. Albedos, lobe signals and the emission guide carry
 the transmission. Where reflection has greater optical weight, guides move to the front sheet, including
 its previous rigid or skinned position. This decision is independent of radiance noise.
-For diagnostics without display transforms use `pathtracer.glassView` 1 for T, 2 for the guide layer
+For diagnostics without display transforms use `raytracing.glassView` 1 for T, 2 for the guide layer
 (green behind, red front), or 3 for the original view depth in metres. Areas outside the pane are zero.
 
-The thin-glass tests in [IntegratorTests.cpp](../src/features/pathtracer/tests/IntegratorTests.cpp)
+The thin-glass tests in [IntegratorTests.cpp](../src/features/raytracing/tests/IntegratorTests.cpp)
 check energy conservation and transmission against the shared BSDF. The fixtures in
 [SceneFilesTests.cpp](../tests/SceneFilesTests.cpp) check geometry and moving panes, and
 `Hybrid_GlassOnlyOverTheLitFrameHeadless` checks the Null-backend pass chain. These checks
@@ -7886,7 +7924,7 @@ layer 250 m deep) the valley was a brown veil under the morning sun. The configu
 waxy sheen that flecked the shrubs white under the low sun is gone, its light in their diffuse base. `woods_vista`'s
 frame took 11.74 ms against 11.24 ms, `woods`' 14.97 ms calm, 16.49 ms in the wind and 14.74 ms moving against 14.18,
 15.63 and 13.89 ms: the clouds cost 1.0 - 1.1 ms (`Clouds.March` 0.50, `Clouds.Sky` 0.37, `Clouds.Reconstruct` 0.12;
-the GI's rays that leave for the sky 0.1 - 0.2 ms more), and the matte leaves saved `PathTracer.Indirect.Reflect` 0.5 -
+the GI's rays that leave for the sky 0.1 - 0.2 ms more), and the matte leaves saved `Indirect.Reflect` 0.5 -
 0.7 ms (0.87 ms to 0.32 ms in `woods`: it traces no reflection where a surface reflects nothing). `--clouds 0` times the
 valley without them.
 
@@ -7910,7 +7948,7 @@ at their place and the mean around it, sunk 3 cm and more with their footprint. 
 viewer's budget: where more lie within their reach of the scene's camera, the reach is scaled for all of the forest
 (`woods`: 182 000, scaled by 0.68 to some 84 000; reading and merging the models takes 8.3 s). The props cost
 the frame what the camera's and the GI's rays meeting them near the camera cost: `woods`' frame took 15.59 ms calm and
-16.93 ms in the wind against 14.97 ms and 16.49 ms (`PathTracer.Trace` +0.37 ms, `PathTracer.Indirect.Gi` +0.1 -
+16.93 ms in the wind against 14.97 ms and 16.49 ms (`PathTracer.Trace` +0.37 ms, `Indirect.Gi` +0.1 -
 0.2 ms), the same with 236 000 instances (a budget of 250 000), and 1.1 GB of video memory more (their BLAS 0.47 GB,
 their textures most of the rest); `woods_vista`'s camera stands above its 90 074 props: its frame took 11.55 ms
 against 11.74 ms.
@@ -7923,17 +7961,17 @@ reference aggregates (2.3 million in `woods`, its build changing only what moved
 they saved. With the plants of complete groups in aggregates (278 000) `woods`' frame took 14.57 ms against 14.29 ms
 (all groups: 15.09 ms) and `woods_vista`'s 11.96 ms against 11.22 ms (12.31 ms); they added 131 MiB of BLAS (518 MiB),
 and the TLAS's memory stayed (its tables are sized by capacity). Their code alone, with no aggregate in the scene, took
-`PathTracer.IndirectReflect` from 0.82 ms to 1.12 ms: any branch more on the plant instances' path in the shared hit
+`Indirect.Reflect` from 0.82 ms to 1.12 ms: any branch more on the plant instances' path in the shared hit
 shading cost the reflections' kernel its register allocation; measure a change there first.
 
-Performance (RTX 5070; `woods` and its 2.4 million instances in real time: `pathtracer,dlss,exposure,tonemap`, one
+Performance (RTX 5070; `woods` and its 2.4 million instances in real time: `raytracing,dlss,exposure,tonemap`, one
 sample a pixel, the indirect light traced, `--profile`; the median of 90 frames after 30, the 95th percentile in
 brackets). At 1920 x 1080 under DLSS Quality a still camera's frame takes 13.0 ms (13.9) in calm air and 14.5 ms
 (15.2) in a 6 m/s wind (`--wind 6`: the TLAS build 1.1 ms more, `Forest.Collect` 0.4 ms); moving 0.05, 0.5 and 3 m a
 frame 12.7 ms (13.5), 12.3 ms (13.7) and 14.8 ms (15.8), in the wind 13.6 ms (14.2), 12.6 ms (13.8) and 14.9 ms
 (16.1): the GI's rays at half the rate while the camera moves (§8.35) pay for the partitions built again, but at 3 m a
 frame. That the layers' plants stay with the camera, in partitions of their own, costs a still frame 0.4 ms
-(`PathTracer.Trace` 4.42 -> 4.58 ms, `PathTracer.Indirect.Gi` 3.34 -> 3.54 ms; `woods_bare` takes 5.93 ms with and
+(`PathTracer.Trace` 4.42 -> 4.58 ms, `Indirect.Gi` 3.34 -> 3.54 ms; `woods_bare` takes 5.93 ms with and
 without their code). At the maximized editor's 2576 x 1683 under render scale 0.5, in the wind: 16.9 ms (17.8) still,
 15.7 ms (16.8) and 14.6 ms (15.7) moving 0.05 and 0.5 m a frame, DLSS's 3.0 ms of it at the output size. The frame
 thread's work (a frame's `cpuMs` less its `cpuWaitMs`): 0.7 ms (0.8) still, 2.1 ms (2.8), 2.5 ms (3.3) and 3.5 ms
@@ -7946,7 +7984,7 @@ frame in calm air 14.8 -> 12.7 ms) and the terrain's kept and parallel cuts (§8
 
 Check a level against the full plant at its distance: `woods_lods` puts the pack's first large tree's levels each at
 its distance, beside the full tree at half the first one's, at 60 degrees on 1440 rows as the errors are measured;
-`woods_lods_full` has the full tree in the same places. Render both accumulated (`--features pathtracer`, linear
+`woods_lods_full` has the full tree in the same places. Render both accumulated (`--features raytracing`, linear
 PFMs) and compare each plant's mean (the cards must keep the light the leaves reflect and let through) and its
 differences; `Forest_*` tests check the curve, the bones, the arcs, the cards' coverage and records, the levels, the
 micromaps' links, the placement's rules and hash, the plants' transforms and a scene with a forest on the Null
@@ -8039,8 +8077,8 @@ Debug (debug views, furnace, NEE), Profiler (GPU pass timeline with one lane per
 frame/GPU/CPU/samples-per-second history; pause with P or Pause and step frame by frame; Export
 HTML writes the profile report of §9.2), Profiler (HTML) (that report, live, inside the editor),
 Memory (VRAM budget, process memory, allocator pools and heaps, a filterable resource table) and Log.
-Command line (default features `pathtracer,nrd,taa,exposure,tonemap`, real time where nrd runs):
-`aireditor [--scene NAME] [--features pathtracer,example,tonemap] [--no-vsync] [--dlss]
+Command line (default features `raytracing,nrd,taa,exposure,tonemap`, real time where nrd runs):
+`aireditor [--scene NAME] [--features raytracing,example,tonemap] [--no-vsync] [--dlss]
 [--dlss-mode auto|quality|...] [--focus WINDOW] [--lod-error PIXELS[,SHADOW[,OFFSCREEN[,MOTION]]]]
 [--camera EX,EY,EZ,TX,TY,TZ[,FOV]]` (`--lod-error` for clustered meshes, §8.22; `--camera` the view the scene
 opens with, as aircli's, e.g. a report's `finalCamera`); DLSS's mode is Auto unless set: by the viewport's height as
@@ -8072,7 +8110,7 @@ running process: PIX's Attach then lists the editor for GPU capture. File > Capt
 F11, writes the next frame's capture to `out/captures/<scene>-<N>.wpix` without PIX running
 (`rhi::Device::CaptureGpuFrames`, `PIXGpuCaptureNextFrames`: a frame ends at a present, so only the
 editor captures this way). Command lists' events are `PIXBeginEvent`s named after the render graph's
-passes, one colour per feature (the name up to its first '.'), and also mark CPU time in PIX's timing
+passes, one colour per technique (the name up to its first '.'), and also mark CPU time in PIX's timing
 captures. `pixtool attach` refuses such a process (it attaches only to
 processes it launched); `pixtool open-capture X.wpix save-event-list events.csv` reads a capture.
 Use a Release editor (no debug layer by default) for captures.
@@ -8142,7 +8180,7 @@ building the Release editor. The tool runs windowless processes, by default in e
 for all or compute. `--batch 3 --batches 8` runs one partition of the same inventory.
 Each successful process saves its new entries on device shutdown. Select `--batches 1` for
 a single process. The standalone editor also accepts `--prewarm-pipelines` with a preset or
-one compute/library key, e.g. `pathtracer/PathTracerWaterDefer.lib.dxil`. Use
+one compute/library key, e.g. `raytracing/PathTracerWaterDefer.lib.dxil`. Use
 `--warmup-batch 3 8` for one partition.
 
 - The all preset covers the configured compute shaders and graphics recipes,

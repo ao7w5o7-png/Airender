@@ -65,7 +65,7 @@ struct EditorOptions
     // NRD denoises real-time frames and TAA smooths their edges by default (where they run: D3D12);
     // "dlss" is inserted in their place when chosen. exposure adapts the exposure to the view and moves bright
     // and dark regions towards middle grey before the tone curve.
-    std::vector<std::string> features = {"pathtracer", "nrd", "taa", "exposure", "tonemap"};
+    std::vector<std::string> features = {"raytracing", "nrd", "taa", "exposure", "tonemap"};
     u32 width = 1280; // initial render resolution; follows the viewport afterwards
     u32 height = 720;
     bool vsync = true;        // off: present as fast as possible (uncapped frame rate, tearing when supported)
@@ -179,7 +179,7 @@ public:
     void SetWeather(WeatherPreset preset);
     void SetCloudLayer(CloudLayer layer);
     float CloudTimeScale() const { return mCloudTimeLapse; }
-    // Inserts or removes the dlss feature after pathtracer. Enabling switches the path tracer to
+    // Inserts or removes the dlss feature after raytracing. Enabling switches the path tracer to
     // jittered single frames (accumulate=false, spp=1); disabling restores what was set before.
     void SetDlssEnabled(bool enabled);
     bool IsDlssEnabled() const;
@@ -203,7 +203,7 @@ public:
     // Whether NRD can be chosen: it runs in the chain, or it ran there before DLSS took it out (it comes back with
     // SetDenoiser(Denoiser::Nrd)). The device decides: nrd declines where it cannot run (D3D12 only).
     bool IsNrdAvailable() const;
-    // The hybrid frame (pathtracer.hybrid, docs/architecture.md §8.34, §8.35): in real time the first surface
+    // The hybrid frame (raytracing.hybrid, docs/architecture.md §8.34, §8.35): in real time the first surface
     // rasterized, its direct light computed over it with the sun's shadows ray traced, its GI ray traced and its
     // reflections screen-space and traced; accumulating, the paths (the reference). On from the start where the device
     // can run it (the path tracer's status, hybridSupport). GetHybridFallback() says why the last frame did not use it
@@ -268,7 +268,7 @@ private:
     WeatherPreset mWeather = WeatherPreset::Scene;
     renderer::Sky mInitialSky;
     renderer::Clouds mInitialClouds;
-    std::string mDenoiseDirectBeforeGiView; // pathtracer.denoiseDirect while the GI view shows
+    std::string mDenoiseDirectBeforeGiView; // raytracing.denoiseDirect while the GI view shows
 
     rhi::Device& mDevice;
     TaskSystem& mTasks;

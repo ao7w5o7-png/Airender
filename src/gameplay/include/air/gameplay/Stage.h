@@ -66,7 +66,7 @@ struct StageSetup
     bool solidLevel = true; // bodies stand on it and bump into it
     std::map<std::string, ModelSetup> models;
     SkySetup sky;
-    std::map<std::string, double> parameters; // the renderer's, "pathtracer.exposure" = ...
+    std::map<std::string, double> parameters; // the renderer's, "raytracing.exposure" = ...
 
     bool operator==(const StageSetup&) const = default;
 };

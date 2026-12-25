@@ -512,13 +512,13 @@ TEST(Vegetation_TerrainForestStreamsHeadless)
     desc.world = std::move(world);
     EXPECT(renderer::ValidateWorld(*desc.world, desc).empty() && renderer::Validate(desc).empty());
 
-    Headless h({"pathtracer", "tonemap"});
+    Headless h({"raytracing", "tonemap"});
     h.device->WaitIdle();
     h.scene = std::make_unique<renderer::Scene>(
         *h.device, desc, renderer::ClusterSettings{.geometryBytes = 8u << 20, .clasBytes = 8u << 20});
     h.camera = h.scene->Desc().camera;
-    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
-    EXPECT(h.runner->SetParameter("pathtracer.raster", "1"));
+    EXPECT(h.runner->SetParameter("raytracing.accumulate", "0"));
+    EXPECT(h.runner->SetParameter("raytracing.raster", "1"));
     u32 moves = 0;
     const auto frame = [&]
     {
@@ -573,7 +573,7 @@ TEST(Vegetation_TerrainForestStreamsHeadless)
     EXPECT(h.scene->GetWorldStats().totalCellsMade > made);
 }
 
-// The raster grass (pathtracer.grass) on the Null backend: its maps, culling and blades follow the rasterized first
+// The raster grass (raytracing.grass) on the Null backend: its maps, culling and blades follow the rasterized first
 // surface on a scene whose ground grows grass, validate, and stay away from scenes and settings without it. A walker
 // keeps the dynamics stepping, so the trample map reads their colliders.
 TEST(Vegetation_RasterGrassHeadless)
@@ -586,12 +586,12 @@ TEST(Vegetation_RasterGrassHeadless)
     desc.camera.position = {0.0f, 1.7f, 0.0f};
     renderer::AddBalls(desc, 1);
     desc.dynamics.walker = true;
-    Headless h({"pathtracer", "tonemap"});
+    Headless h({"raytracing", "tonemap"});
     h.device->WaitIdle();
     h.scene = std::make_unique<renderer::Scene>(*h.device, desc);
     h.camera = h.scene->Desc().camera;
-    EXPECT(h.runner->SetParameter("pathtracer.accumulate", "0"));
-    EXPECT(h.runner->SetParameter("pathtracer.raster", "1"));
+    EXPECT(h.runner->SetParameter("raytracing.accumulate", "0"));
+    EXPECT(h.runner->SetParameter("raytracing.raster", "1"));
     const char* passes[] = {"Grass.Ground", "Grass.Wind",   "Grass.Trample", "Grass.Cull",
                             "Grass.Args",   "Grass.Blades", "Grass.Surfaces"};
     for (int i = 0; i < 2; ++i)
@@ -609,10 +609,10 @@ TEST(Vegetation_RasterGrassHeadless)
         EXPECT(frame.graphText.find("read  Grass.Args as SRVGraphics|IndirectArgs") != std::string::npos);
         h.camera.position.x += 3.0f; // the maps scroll
     }
-    EXPECT(h.runner->SetParameter("pathtracer.grass", "0"));
+    EXPECT(h.runner->SetParameter("raytracing.grass", "0"));
     renderer::FrameResult off = h.Frame();
     EXPECT(off.validationErrors.empty() && !HasPass(off.graphText, "Grass.Blades"));
-    EXPECT(h.runner->SetParameter("pathtracer.grass", "1"));
+    EXPECT(h.runner->SetParameter("raytracing.grass", "1"));
     // A ground that grows none.
     desc.materials[0].grass = 0.0f;
     h.scene = std::make_unique<renderer::Scene>(*h.device, desc);
@@ -622,8 +622,8 @@ TEST(Vegetation_RasterGrassHeadless)
     // virtual shadow maps.
     desc.materials[0].grass = 1.0f;
     h.scene = std::make_unique<renderer::Scene>(*h.device, desc);
-    EXPECT(h.runner->SetParameter("pathtracer.rasterOcclusion", "0"));
-    EXPECT(h.runner->SetParameter("pathtracer.virtualShadows", "0"));
+    EXPECT(h.runner->SetParameter("raytracing.rasterOcclusion", "0"));
+    EXPECT(h.runner->SetParameter("raytracing.virtualShadows", "0"));
     renderer::FrameResult alone = h.Frame();
     EXPECT(alone.validationErrors.empty() && HasPass(alone.graphText, "Grass.Surfaces"));
 }

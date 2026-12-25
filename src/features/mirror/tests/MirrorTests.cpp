@@ -21,7 +21,7 @@ void MirrorScene(Headless& h)
 
 TEST(Mirror_ReflectsAfterTheDenoiser)
 {
-    Headless h({"pathtracer", "mirror", "tonemap"});
+    Headless h({"raytracing", "mirror", "tonemap"});
     MirrorScene(h);
     EXPECT(h.scene->Get().mirrorMaterials);
     auto result = h.Frame();
@@ -34,7 +34,7 @@ TEST(Mirror_ReflectsAfterTheDenoiser)
 
 TEST(Mirror_StandsAsideWithoutMirrors)
 {
-    Headless h({"pathtracer", "mirror", "tonemap"});
+    Headless h({"raytracing", "mirror", "tonemap"});
     EXPECT(!h.scene->Get().mirrorMaterials); // the plain Cornell box
     auto result = h.Frame();
     EXPECT(result.validationErrors.empty());

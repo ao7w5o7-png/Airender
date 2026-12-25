@@ -12,14 +12,14 @@ def capture(out, fog):
     # No upscaler or auto exposure. Fog must get the depth of the bank even
     # when a denoiser has not requested a cloud depth guide.
     args = ["build/apps/aircli/Release/aircli.exe", "render", "--backend", "d3d12",
-            "--shaders", "build/shaders", "--features", "pathtracer,tonemap", "--scene", "cumulus",
+            "--shaders", "build/shaders", "--features", "raytracing,tonemap", "--scene", "cumulus",
             "--width", "944", "--height", "572", "--frames", "28", "--ev", "14.5",
             "--camera", "-32668.564,5728.231,-36819.957,-35808.4105,4578.5768,-40537.4372,60",
             "--sun", "38,150", "--clouds", "0.79,1200,3200,12,-29,0.77,0.65,0.05",
             "--cirrus", "0.21,7120,1", "--fog", "0.01,0,25,0.95,0.6,0.5" if fog else "off",
-            "--set", "pathtracer.spp=1", "--set", "pathtracer.accumulate=0",
-            "--set", "pathtracer.hybrid=1", "--set", "pathtracer.cloudTime=1100",
-            "--set", "pathtracer.cloudWindStep=0", "--no-validation", "--output", str(image)]
+            "--set", "raytracing.spp=1", "--set", "raytracing.accumulate=0",
+            "--set", "raytracing.hybrid=1", "--set", "raytracing.cloudTime=1100",
+            "--set", "raytracing.cloudWindStep=0", "--no-validation", "--output", str(image)]
     with image.with_suffix(".log").open("w") as log:
         subprocess.run(args, stdout=log, stderr=subprocess.STDOUT, check=True)
     return read_ppm(image)

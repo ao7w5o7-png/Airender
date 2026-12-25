@@ -358,7 +358,7 @@ TEST(OpacityMicromap_NullDeviceValidates)
 
 TEST(OpacityMicromap_SceneBuildsThemBeforeItsBlas)
 {
-    Headless h({"pathtracer", "tonemap"});
+    Headless h({"raytracing", "tonemap"});
     h.device->WaitIdle();
     h.scene = std::make_unique<renderer::Scene>(*h.device, CutoutScene());
     h.camera = h.scene->Desc().camera;
@@ -551,7 +551,7 @@ TEST(OpacityMicromap_ClustersShareTheirCardsMicromaps)
 // over them) allow them, without validation errors; a device without micromaps builds none and allows none.
 TEST(OpacityMicromap_ClusterSceneLinksThem)
 {
-    Headless h({"pathtracer", "tonemap"});
+    Headless h({"raytracing", "tonemap"});
     h.device->WaitIdle();
     h.scene = std::make_unique<renderer::Scene>(*h.device, ClusterCutoutScene());
     h.camera = h.scene->Desc().camera;
