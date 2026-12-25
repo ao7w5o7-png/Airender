@@ -152,6 +152,8 @@ struct NullPipeline
 
 class NullDevice;
 
+constexpr u64 kNoFrame = ~0ull; // of a command list that is not timed
+
 // A resource state a command relies on (e.g. a render pass target must be in RenderTarget, an indirect
 // dispatch's arguments in IndirectArgs): a texture, or the buffer when `buffer` is valid.
 struct StateRequirement
@@ -185,13 +187,7 @@ public:
     NullCommandList(NullDevice& device, QueueType queue) : mDevice(device), mQueue(queue) {}
 
     QueueType GetQueueType() const override { return mQueue; }
-    void Begin() override
-    {
-        AIR_CHECK(!mRecording, "Begin() on a command list that is already recording");
-        mCommands.clear();
-        mRecording = true;
-        mEventDepth = 0;
-    }
+    void Begin() override;
     void End() override
     {
         AIR_CHECK(mRecording, "End() without Begin()");
@@ -270,6 +266,7 @@ public:
     }
 
     std::vector<RecordedCommand>& Commands() { return mCommands; }
+    u64 TimedFrame() const { return mTimedFrame; }
 
 private:
     void Record(std::string text, std::vector<Barrier> barriers = {}, std::vector<StateRequirement> requirements = {})
@@ -281,6 +278,7 @@ private:
     NullDevice& mDevice;
     QueueType mQueue;
     bool mRecording = false;
+    u64 mTimedFrame = kNoFrame; // whose timings it belongs to
     u32 mEventDepth = 0;
     PipelineHandle mPipeline;
     TextureHandle mRenderPassTarget;
@@ -1047,6 +1045,7 @@ public:
         for (CommandList* list : lists)
         {
             AIR_CHECK(list->GetQueueType() == queue, "command list submitted to the wrong queue");
+            const bool timed = static_cast<NullCommandList*>(list)->TimedFrame() == mFrameIndex.load();
             u32 depth = 0;
             for (RecordedCommand& command : static_cast<NullCommandList*>(list)->Commands())
             {
@@ -1083,11 +1082,11 @@ public:
                         ValidateStateLocked(QueueName(queue), requirement.texture, requirement.access, command.text);
                     }
                 }
-                if (mProfiling && command.event == RecordedCommand::Event::Begin)
+                if (timed && command.event == RecordedCommand::Event::Begin)
                 {
                     mFrameScopes.push_back({command.eventName, queue, mScopeDepth++, 0.0, 0.0});
                 }
-                else if (mProfiling && command.event == RecordedCommand::Event::End && mScopeDepth > 0)
+                else if (timed && command.event == RecordedCommand::Event::End && mScopeDepth > 0)
                 {
                     --mScopeDepth;
                 }
@@ -1130,16 +1129,18 @@ public:
 
     void WaitIdle() override { FlushDeferredDeletes(~0ull); }
 
-    void BeginFrame() override {}
+    void BeginFrame() override { mInFrame = true; }
     void EndFrame() override
     {
+        mInFrame = false;
         {
             std::lock_guard lock(mSubmitMutex);
+            std::vector<GpuTimingScope> scopes = std::exchange(mFrameScopes, {});
             if (mProfiling)
             {
                 mLastTimings.frameIndex = mFrameIndex.load();
                 mLastTimings.frameMs = 0.0;
-                mLastTimings.scopes = std::exchange(mFrameScopes, {});
+                mLastTimings.scopes = std::move(scopes);
             }
             mScopeDepth = 0;
         }
@@ -1225,11 +1226,9 @@ public:
         return list;
     }
 
-    void SetGpuProfiling(bool enabled) override
-    {
-        std::lock_guard lock(mSubmitMutex);
-        mProfiling = enabled;
-    }
+    void SetGpuProfiling(bool enabled) override { mProfiling = enabled; }
+    // The frame whose timings the command lists begun now belong to.
+    u64 TimedFrame() const { return mProfiling && mInFrame ? mFrameIndex.load() : kNoFrame; }
     GpuFrameTimings GetGpuTimings() override
     {
         std::lock_guard lock(mSubmitMutex);
@@ -1605,7 +1604,8 @@ private:
     std::unordered_map<u64, u64> mHeapOfPlaced; // StateKey -> HeapKey
     bool mCapture = false;
     std::vector<std::string> mCaptured;
-    bool mProfiling = false;
+    std::atomic<bool> mProfiling{false};
+    std::atomic<bool> mInFrame{false}; // between BeginFrame() and EndFrame(): what is timed
     u32 mScopeDepth = 0;
     std::vector<GpuTimingScope> mFrameScopes;
     GpuFrameTimings mLastTimings;
@@ -1624,6 +1624,15 @@ private:
 };
 
 // --- NullCommandList out-of-line members (need NullDevice) -----------------------------------
+
+void NullCommandList::Begin()
+{
+    AIR_CHECK(!mRecording, "Begin() on a command list that is already recording");
+    mCommands.clear();
+    mRecording = true;
+    mEventDepth = 0;
+    mTimedFrame = mDevice.TimedFrame();
+}
 
 void NullCommandList::Barriers(std::span<const Barrier> barriers)
 {

@@ -290,7 +290,9 @@ Copy (§4.6).
 - GPU timestamps are per queue: each queue has its own query heap and readback buffer (queues
   running at the same time must not write one resource). `GetClockCalibration` maps every
   queue's ticks onto the CPU clock, so `GpuFrameTimings` puts all queues on one timeline and each
-  scope names its `queue`. `frameMs` spans the first to the last timestamp; `busyMs` is the time
+  scope names its `queue`. A frame's scopes are those of the command lists begun between its
+  `BeginFrame` and `EndFrame`: what is submitted between frames, as when a scene is loaded, counts to
+  none. `frameMs` spans the first to the last timestamp; `busyMs` is the time
   some queue was inside a scope (`ComputeBusyMs`). They differ by waits: a queue waiting for
   another, or, at vsync, a submission that writes a swapchain buffer waiting on the GPU for it
   (the editor's last batch, once async compute splits the frame). The editor shows busy time.
@@ -8376,10 +8378,12 @@ JSON, Markdown) and `DxDmpMcp.exe` serves the same as MCP tools.
   exception, `abort()` (`AIR_CHECK`, `std::terminate`), a pure virtual call or an invalid C runtime parameter
   writes a minidump to `out/crashes/<exe>-<date>-<time>-<pid>.dmp` (every thread's stack and the memory it
   points to, the executable's globals), names it in one stderr line and ends the process with its own exit
-  code, also while it exits: a thread made at start writes it while the crashed thread waits, or the crashed
-  thread itself where the loader lock or the loader's shutdown rules the writer out (Windows Error Reporting
-  writes nothing for processes started with its dialog off, as Git Bash starts them). Open it with WinDbg
-  (`cdbX64 -z FILE -c ".ecxr;kn"`) or Visual Studio: Release builds put a PDB next to every executable.
+  code, also while it exits (Windows Error Reporting writes nothing for processes started with its dialog off, as
+  Git Bash starts them). Another process writes it, because a thread that stands still for the dump may hold the
+  heap's or the loader's lock, for which a dump written inside would wait for ever: beside every aircli and editor
+  therefore stands a second, suspended process of the same name (2 to 3 MB, no CPU), which ends with it. Open the
+  dump with WinDbg (`cdbX64 -z FILE -c ".ecxr;kn"`) or Visual Studio: Release builds put a PDB next to every
+  executable.
 
 ---
 

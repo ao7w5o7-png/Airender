@@ -65,6 +65,40 @@ TEST(FrameRunner_ProfileReportsPassTimingsAndMemory)
     device->WaitIdle();
 }
 
+// A frame's time would reach back to the start of a scene's loading if the loading's command lists counted to it.
+TEST(GpuTimings_LeaveOutWhatIsSubmittedBetweenFrames)
+{
+    auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
+    device->SetGpuProfiling(true);
+    const auto record = [&](const char* name)
+    {
+        auto cmd = device->CreateCommandList(rhi::QueueType::Graphics);
+        cmd->Begin();
+        cmd->BeginEvent(name);
+        cmd->EndEvent();
+        cmd->End();
+        return cmd;
+    };
+    const auto submit = [&](const std::unique_ptr<rhi::CommandList>& cmd)
+    {
+        rhi::CommandList* const lists[] = {cmd.get()};
+        device->Submit(rhi::QueueType::Graphics, lists);
+    };
+    for (u64 frame = 0; frame < 2; ++frame)
+    {
+        submit(record("Load"));
+        const auto early = record("Begun before the frame");
+        device->BeginFrame();
+        submit(early);
+        submit(record("Pass"));
+        const auto late = record("Submitted after the frame");
+        device->EndFrame();
+        submit(late);
+        const rhi::GpuFrameTimings timings = device->GetGpuTimings();
+        EXPECT(timings.frameIndex == frame && timings.scopes.size() == 1 && timings.scopes[0].name == "Pass");
+    }
+}
+
 TEST(Diagnostics_FormatBytes)
 {
     EXPECT(renderer::FormatBytes(512) == "512 B");

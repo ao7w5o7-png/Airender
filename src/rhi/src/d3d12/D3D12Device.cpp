@@ -2082,10 +2082,12 @@ void D3D12Device::WaitIdle()
 void D3D12Device::BeginFrame()
 {
     RetireCompletedFrames(/*waitForOldest*/ true);
+    mInFrame.store(true, std::memory_order_relaxed);
 }
 
 void D3D12Device::EndFrame()
 {
+    mInFrame.store(false, std::memory_order_relaxed);
     FrameRecord record;
     record.frame = mFrameIndex.load();
     for (size_t i = 0; i < size_t(QueueType::Count); ++i)
@@ -2202,7 +2204,7 @@ void D3D12Device::SetGpuProfiling(bool enabled)
 
 TimestampFrame* D3D12Device::CurrentTimestampFrame()
 {
-    if (!mProfiling.load(std::memory_order_relaxed))
+    if (!mProfiling.load(std::memory_order_relaxed) || !mInFrame.load(std::memory_order_relaxed))
     {
         return nullptr;
     }

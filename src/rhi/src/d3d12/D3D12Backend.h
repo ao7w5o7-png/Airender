@@ -751,6 +751,7 @@ private:
     std::vector<DeferredDelete> mDeferred;
     std::deque<FrameRecord> mPendingFrames;
     std::atomic<u64> mFrameIndex{0};
+    std::atomic<bool> mInFrame{false}; // between BeginFrame() and EndFrame(): what is timed
 
     std::atomic<bool> mProfiling{false};
     std::vector<std::unique_ptr<TimestampFrame>> mTimestampFrames; // framesInFlight + 1

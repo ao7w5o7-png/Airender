@@ -11,16 +11,17 @@
 // threads' and the process's environment blocks, the memory map, the handles and the modules (also those unloaded):
 // a debugger shows every thread's stack and the crashing frame's locals, given the PDBs next to the executables.
 //
-// A thread made at installation writes the dumps while the crashing thread waits (it may have no stack left, and
-// the writer suspends it with the others). It is the one thread the engine makes outside the task system: it runs no
-// work and must not depend on the scheduler, which may be what crashed or be gone at exit. Where it cannot write
-// (the loader's shutdown, after ExitProcess ended every other thread; a crash in a DLL's notification, which holds
-// the loader lock the writer would wait for) the crashing thread writes the dump itself. The handlers' own code
-// neither allocates nor takes a lock; MiniDumpWriteDump does (the process heap, the loader lock, which it is only
-// given once it is free), and a crashed thread waits for the writer at most a minute. While a dump is written, the
-// threads below normal priority run at normal priority: it reads every thread's registers, which a thread of idle
-// priority (a driver's worker) gave only after a minute while every CPU was busy. The dump's comment names them, and
-// after a requested dump they get their priorities back.
+// Another process writes the dump: this executable once more, made at installation but suspended before its first
+// instruction, and let go by the crash. The threads of the crashed process stand still while they are read, and one may
+// hold any lock, the heap's or the loader's: a dump written in the process itself would wait for it for ever. The
+// crashed thread only makes system calls, which need no lock and little stack, and waits for the writer about a minute
+// and a half at most; when the writer is late or dies, the line says that there is no dump. The process that stands by
+// takes 2 to 3 MB and no time, shows in the task manager under the same name, and ends with this one, however that
+// ends. It never comes to main.
+//
+// While a dump is written, the process runs at high priority and its threads at normal priority at least: each has to
+// run for a moment to be stopped and read, and one of low priority got to it only after a minute while every CPU was
+// busy. The dump's comment names the priorities they had, and after a requested dump they have them again.
 
 #include <filesystem>
 #include <string_view>
@@ -28,7 +29,7 @@
 namespace air
 {
 
-// Call once, first thing in main: makes the writer thread and installs the handlers (the process's unhandled
+// Call once, first thing in main: makes the writer's process and installs the handlers (the process's unhandled
 // exception filter, SIGABRT, the C runtime's invalid parameter and pure call handlers). Later calls change nothing
 // and return what the first returned: false when the handler could not be installed, and on other platforms.
 bool InstallCrashHandler(const std::filesystem::path& directory);

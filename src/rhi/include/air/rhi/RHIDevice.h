@@ -443,7 +443,9 @@ public:
 
     // GPU profiling: when enabled, every BeginEvent/EndEvent pair also writes GPU timestamps.
     // GetGpuTimings() returns the latest frame whose GPU work has completed (a few frames behind
-    // the CPU). The Null backend reports the scopes with zero durations.
+    // the CPU). A frame's are those of the command lists begun between its BeginFrame() and EndFrame():
+    // what is submitted between frames, as when a scene is loaded, counts to none. The Null backend
+    // reports the scopes with zero durations.
     virtual void SetGpuProfiling(bool enabled) = 0;
     virtual GpuFrameTimings GetGpuTimings() = 0;
 

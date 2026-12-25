@@ -16,6 +16,14 @@
 //   dll-detach          DLL (air_crash_probe_dll) crashes in DLL_PROCESS_DETACH, after ExitProcess ended the threads
 //   thread-detach       DLL crashes in DLL_THREAD_DETACH, holding the loader lock while the other threads run
 //   idle-thread         a thread of idle priority crashes while another one waits, as a driver's workers do
+//   heap-lock           the main thread crashes inside the process's heap, holding its lock
+//   pipe-read           the main thread crashes while another one waits for a pipe, as for what a compiler prints
+//   loader-busy         threads start and DLL comes and goes all the time: dumps are asked for, then the main thread
+//                       crashes
+//   writer-ended        the main thread ends the process that stands by to write its dump, then crashes
+//   full-pipe           the main thread calls abort() while stderr is a full pipe that nobody reads
+//   two-threads         a second thread crashes in another way while the first one's dump is written
+//   none                no crash: prints the id of that process and ends
 
 #include "air/core/CrashHandler.h"
 #include "air/core/TaskSystem.h"
@@ -23,6 +31,7 @@
 #include <windows.h>
 // After windows.h.
 #include <crtdbg.h>
+#include <tlhelp32.h>
 
 #include <atomic>
 #include <cstdio>
@@ -41,6 +50,10 @@ namespace
 constexpr int kUsage = 64;
 constexpr int kNoHandler = 65;
 constexpr int kNoDll = 66;
+constexpr int kNoDump = 67; // one that was asked for
+constexpr int kNoWriter = 68;
+
+constexpr int kDumpsAskedFor = 8; // of loader-busy, before it crashes
 
 int* volatile gNull = nullptr; // read at run time: the compiler cannot see the crash coming
 std::atomic<bool> gExiting{false};
@@ -94,6 +107,52 @@ void CrashWhenExiting()
     }
     gCrashing = true;
     Crash();
+}
+
+// The process that stands by to write this one's dump: its only child. 0: none.
+DWORD FindWriter()
+{
+    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    PROCESSENTRY32W entry = {};
+    entry.dwSize = sizeof(entry);
+    DWORD writer = 0;
+    for (BOOL more = Process32FirstW(snapshot, &entry); more && writer == 0; more = Process32NextW(snapshot, &entry))
+    {
+        const bool child = entry.th32ParentProcessID == GetCurrentProcessId();
+        writer = child && _wcsicmp(entry.szExeFile, L"air_crash_probe.exe") == 0 ? entry.th32ProcessID : 0;
+    }
+    CloseHandle(snapshot);
+    return writer;
+}
+
+// Threads that start and a library that comes and goes, until the process ends: at any moment some thread is inside the
+// loader, with its locks.
+void KeepLoaderBusy(const char* library)
+{
+    for (int i = 0; i < 4; ++i)
+    {
+        std::thread(
+            [library]
+            {
+                for (;;)
+                {
+                    if (const HMODULE loaded = LoadLibraryA(library))
+                    {
+                        FreeLibrary(loaded);
+                    }
+                }
+            })
+            .detach();
+        std::thread(
+            []
+            {
+                for (;;)
+                {
+                    std::thread([] {}).join();
+                }
+            })
+            .detach();
+    }
 }
 
 bool CrashInDll(const char* path, DWORD reason)
@@ -198,6 +257,87 @@ int main(int argc, char** argv)
                 Crash();
             })
             .join();
+    }
+    else if (kind == "heap-lock")
+    {
+        HeapLock(GetProcessHeap());
+        Crash();
+    }
+    else if (kind == "pipe-read")
+    {
+        HANDLE read = nullptr;
+        HANDLE write = nullptr;
+        CreatePipe(&read, &write, nullptr, 0);
+        std::thread(
+            [read]
+            {
+                char byte = 0;
+                DWORD count = 0;
+                ReadFile(read, &byte, 1, &count, nullptr);
+            })
+            .detach();
+        Sleep(100); // it waits by then
+        Crash();
+    }
+    else if (kind == "loader-busy" && argc > 3)
+    {
+        KeepLoaderBusy(argv[3]);
+        for (int i = 0; i < kDumpsAskedFor; ++i)
+        {
+            if (air::WriteCrashDump("air_crash_probe").empty())
+            {
+                TerminateProcess(GetCurrentProcess(), kNoDump); // exit() would wait for the loader for long
+            }
+        }
+        Crash();
+    }
+    else if (kind == "writer-ended")
+    {
+        const HANDLE writer = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, FindWriter());
+        if (!writer)
+        {
+            return kNoWriter;
+        }
+        TerminateProcess(writer, 1);
+        WaitForSingleObject(writer, INFINITE);
+        Crash();
+    }
+    else if (kind == "full-pipe")
+    {
+        HANDLE read = nullptr;
+        HANDLE write = nullptr;
+        CreatePipe(&read, &write, nullptr, 1);
+        DWORD mode = PIPE_NOWAIT; // only to fill it
+        SetNamedPipeHandleState(write, &mode, nullptr, nullptr);
+        for (DWORD written = 1; written != 0;)
+        {
+            WriteFile(write, "", 1, &written, nullptr);
+        }
+        mode = PIPE_WAIT;
+        SetNamedPipeHandleState(write, &mode, nullptr, nullptr);
+        SetStdHandle(STD_ERROR_HANDLE, write);
+        std::abort();
+    }
+    else if (kind == "two-threads")
+    {
+        std::thread(
+            []
+            {
+                while (!gCrashing)
+                {
+                    Sleep(1);
+                }
+                Sleep(10); // the first is with its writer
+                std::FILE* volatile none = nullptr;
+                std::fclose(none);
+            })
+            .detach();
+        gCrashing = true;
+        Crash();
+    }
+    else if (kind == "none")
+    {
+        std::printf("%lu\n", FindWriter());
     }
     else
     {
