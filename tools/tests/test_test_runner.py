@@ -93,9 +93,9 @@ class Programs(unittest.TestCase):
                                         note=interrupt)
             self.assertLess(time.monotonic() - began, 30)
 
-    def instead_of_crashing(self, what: str, **limits: float) -> test_runner.Run:
-        """A run in which `c_crashes` does `what` and then passes."""
-        with mock.patch.multiple(test_runner, LOOK_EVERY=0.1, **limits):
+    def instead_of_crashing(self, what: str, idle: int = 8, **limits: float) -> test_runner.Run:
+        """A run in which `c_crashes` does `what` and then passes, on a machine with so many idle cores."""
+        with mock.patch.multiple(test_runner, LOOK_EVERY=0.1, idle_cores=lambda cores: idle, **limits):
             return self.run_program("s", '{"c_crashes": 0.05}', PROGRAM.replace("os._exit(77)", what))
 
     def test_a_test_that_hangs_is_stopped_and_named(self) -> None:
@@ -111,6 +111,9 @@ class Programs(unittest.TestCase):
         self.assertRegex(run.failed["c_crashes"][-1], r"^stopped after \d s: no processor time used for \d s$")
         run = self.instead_of_crashing("while time.process_time() < 3: pass", STILL_SECONDS=1.5)
         self.assertEqual(sorted(run.passed), ["a_passes", "c_crashes", "d_passes"], "slow is not still")
+        run = self.instead_of_crashing("time.sleep(4)", idle=1, STILL_SECONDS=1.5)
+        self.assertEqual(sorted(run.passed), ["a_passes", "c_crashes", "d_passes"],
+                         "2026-12-25: sound tests were stopped that got no processor while other programs took them all")
 
     def test_a_process_that_hangs_at_its_end_is_no_success(self) -> None:
         """Windows ends a stopped one with 1, as one ends itself in which a test failed."""

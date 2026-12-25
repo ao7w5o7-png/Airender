@@ -21,8 +21,10 @@ from pathlib import Path
 from statistics import median
 
 if __package__:
+    from .building import idle_cores
     from .crew.processes import Command
 else:
+    from building import idle_cores
     from crew.processes import Command
 
 LONG_SECONDS = 5.0  # a test known to take longer runs alone
@@ -31,8 +33,8 @@ BATCH_TESTS = 40
 PART_BYTES = 10_000  # of a Python file with tests: what is larger runs in several processes
 UNKNOWN_SECONDS = 0.5  # before a test's first run
 STOP_AFTER_SECONDS = 3600.0  # one test: one that hangs is named, not waited for
-# One that uses no processor time for so long hangs too, and most do it so. Not one that takes many times what it took
-# before: on a busy machine sound tests have taken a hundred times as long.
+# One that uses no processor time for so long while cores are idle hangs too, and most do it so. On a full machine sound
+# tests have got no processor for as long, and have taken a hundred times what they took before.
 STILL_SECONDS = 120.0
 LOOK_EVERY = 1.0
 SAY_EVERY = 60.0  # seconds between two words about a long run
@@ -127,14 +129,18 @@ def run_batch(program: list[str], names: list[str], run: Run, env: dict, cwd: Pa
     stopped, over = [], threading.Event()
 
     def watch() -> None:
-        moved, worked = time.monotonic(), None
+        still, worked, now = 0.0, None, time.monotonic()
         while not over.wait(LOOK_EVERY):
-            now, used = time.monotonic(), process.worked()
+            used, looked = process.worked(), now
             if used is None or worked is None or used > worked + 0.1:
-                moved, worked = now, used
-            if now - moved > STILL_SECONDS or now - begun > STOP_AFTER_SECONDS:
-                still = f": no processor time used for {now - moved:.0f} s" if now - moved > STILL_SECONDS else ""
-                stopped.append(f"stopped after {now - begun:.0f} s{still}")
+                still, worked, now = 0.0, used, time.monotonic()
+            else:
+                room = idle_cores(os.cpu_count() or 1) > 1
+                now = time.monotonic()
+                still += now - looked if room else 0.0
+            if still > STILL_SECONDS or now - begun > STOP_AFTER_SECONDS:
+                why = f": no processor time used for {still:.0f} s" if still > STILL_SECONDS else ""
+                stopped.append(f"stopped after {now - begun:.0f} s{why}")
                 process.stop()
                 return
 
