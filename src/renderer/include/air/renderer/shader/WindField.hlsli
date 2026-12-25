@@ -43,19 +43,23 @@ AIR_INLINE float3 WindEddies(WindData w, float3 p)
     return eddy;
 }
 
-// The air's velocity at p, `height` metres above the ground below it (m/s). Near the ground the eddies move up and
-// down half as fast as along it (as measured over open ground), and they cannot blow through it: their vertical part
-// fades within half a metre of it.
+// The air's velocity at p, `height` metres above the ground below it, in a gust of this factor (m/s). Near the ground
+// the eddies move up and down half as fast as along it (as measured over open ground), and they cannot blow through it:
+// their vertical part fades within half a metre of it.
+AIR_INLINE float3 WindInGust(WindData w, float3 p, float height, float gust)
+{
+    float3 eddy = WindEddies(w, p);
+    eddy.y *= 0.5f * saturate(height * 2.0f);
+    return (w.mean + eddy * (w.speed * w.turbulence)) * (gust * WindProfile(w, height));
+}
+
 AIR_INLINE float3 WindVelocity(WindData w, float3 p, float height)
 {
     if (w.speed <= 0.0f)
     {
         return float3(0.0f, 0.0f, 0.0f);
     }
-    float gust = WindGust(w, p);
-    float3 eddy = WindEddies(w, p);
-    eddy.y *= 0.5f * saturate(height * 2.0f);
-    return (w.mean + eddy * (w.speed * w.turbulence)) * (gust * WindProfile(w, height));
+    return WindInGust(w, p, height, WindGust(w, p));
 }
 
 #endif

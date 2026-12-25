@@ -126,11 +126,12 @@ std::optional<ImportedClusters> ImportClusteredModel(SceneDesc& scene, const std
 // Clustering a scene's mesh instances (docs/architecture.md §8.22): each (mesh, material) pair of the instances taken
 // becomes a clustered mesh of one part with the mesh's normals and, for a textured material, its texture coordinates
 // (models of any format ImportModel reads, with their textures, normal maps and cutouts). The instances move from
-// SceneDesc::instances to clusterInstances (the dynamics' and movers' indices follow), meshes no instance uses any more
-// are dropped, and scene.clusterGeometry is set: a scene without clustered meshes only.
+// SceneDesc::instances to clusterInstances (the indices of the balls, bodies and movers follow), meshes neither an
+// instance nor a particle uses any more are dropped, and scene.clusterGeometry is set: a scene without clustered meshes
+// only.
 struct ClusterMeshOptions
 {
-    // Which of SceneDesc::instances to cluster, never asked for the dynamics' (leaves, balls) and the movers, which
+    // Which of SceneDesc::instances to cluster, never asked for the balls, the particles' bodies and the movers, which
     // stay. Null: all but those of emissive or mirror materials, which clustered meshes do not have.
     std::function<bool(u32 instance)> pick;
     // A cache file of the clusters (LoadClusterCache; its fingerprint the meshes' contents). Empty: built in memory.
@@ -162,7 +163,15 @@ void FillUnderCutout(TextureImage& color, bool blended = false);
 MaterialTextures PackMaterialTextures(std::string name, const TextureImage* color, const TextureImage* normal,
                                       bool normalGreenUp, const TextureImage* roughness, u32 roughnessChannel,
                                       const TextureImage* metallic, u32 metallicChannel, u32 maxSize);
+// An image file (PNG, JPEG, TGA, ...), at any path the system can hold.
 std::optional<TextureImage> LoadTextureImage(const std::filesystem::path& file, std::string* error);
+
+// Names of files in text (files the engine reads, command lines, the editor's windows, messages) are UTF-8, whatever
+// the system's code page is. Neither of these throws, as std::filesystem's own conversions do. The path a name stands
+// for; none where the text is not UTF-8 and the system's paths need it to be.
+std::optional<std::filesystem::path> PathFromUtf8(std::string_view name);
+// A path as text, with '/' between its parts. What Windows lets stand in a name and UTF-8 cannot say becomes '?'.
+std::string PathToUtf8(const std::filesystem::path& path);
 
 // Places a model's instances (just imported) by a uniform scale and a turn about +y (degrees), then
 // moves them so that their footprint's centre is at `at` and their lowest point on it.

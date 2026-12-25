@@ -330,3 +330,75 @@ Changed:
   grown by `seaInstance`, `seaLevel` and `seaReach`. `Integrator.hlsli` and `WaterScene.hlsli` load a hit's triangle by
   the hook `LoadHitTriangle`, and `Integrator.hlsli` asks `WavesHideSun` for the sun on water; `SceneAccess.hlsli` defines
   both.
+
+## Fallen leaves are particles (2026-12-24)
+
+`Dynamics` holds the wind, the balls and the walker only. Its `firstLeaf`, `leafCount`, `dropped`, `reach` and
+`leafDensity` are `firstInstance`, `instanceCount`, `dropped`, `reach` and `bodyDensity` of the emitter named `leaves`
+in `SceneDesc::particles` (`ParticleLook::Mesh`, `ParticleBody::Plate`); `FindLeaves(desc)` finds it, null without
+leaves. `ScatterLeaves`, `PlaceLeaves` and `AddLeafKinds` are called as before and add to it. `Dynamics::Any()` no
+longer says whether a scene has leaves: `SceneDesc::HasBodies()` does.
+
+- `Scene::ReadLeaves()` is `Scene::ReadBodies(emitter)`, of any emitter with meshes; `gpu::LeafState` is
+  `gpu::BodyState` (`shader/BodyShared.h`), `gpu::kLeafPlace` is `gpu::kBodyPlace`, `gpu::kLeafShapeShift` is
+  `gpu::kBodyShapeShift`.
+- `DynamicsStats::leaves`, `awakeLeaves`, `airborneLeaves`, `movedLeaves` and `fastestLeaf` are the emitter's
+  `instanceCount` and `ParticleStats::awakeBodies`, `airborneBodies`, `movedBodies` and `fastestBody`, which count
+  every body with a mesh.
+- `shader/DynamicsStep.hlsli` holds the balls' and the feet's steps; the leaf's is in `shader/LeafStep.hlsli`, for which
+  the including code defines two more functions before it: `void BodyForces(float3 p, inout float3 air, inout float3
+  push)`, what force fields add at p, and `float4 BodyFlow(float3 p)`, the flow of a gas at p and how much of it is
+  there (without either: leave `air` and `push` alone, return zeros). `DynamicsTrace` has to set `t` where it finds
+  nothing too: to `tMax`, or to how far it could look.
+- `gpu::LeafShape` is in `shader/BodyShared.h`, no longer in `shader/DynamicsShared.h`.
+- Gone from `shader/DynamicsShared.h`: `DynamicsCounters` (what the bodies' step counts is `gpu::BodyCounters`, and
+  `ParticleStats` on the CPU); of `DynamicsFrame` the fields `leaves`, `shapes`, `counters`, `firstLeaf`, `leafCount`
+  and `leafDensity`; of `DynamicsShiftConstants` `leaves`, `firstLeaf` and `leafCount`. Both structs have other sizes:
+  rebuild headers and shaders together.
+- `Scene::SetParticles` takes emitters with meshes only where the scene was made with the same ones, for as many bodies
+  or more (`Scene::TakesParticles`): their instances are made with the scene. An emitter that may need more later is
+  given its `capacity` from the start.
+- `Scene::Desc()` of a scene with such emitters has the instances it appended for them (`SceneDesc::firstBody`,
+  `bodyCount`); a scene made from that description appends them anew in their place.
+
+## Particles belong to the scene (2026-12-24)
+
+| Gone | Instead |
+| --- | --- |
+| `GpuParticles.h`: `MakeGpuParticles(source)`, `ParticleBatch::Add` every frame | `SceneDesc::particles` (`Particles.h`): emitters the scene keeps, simulated on the GPU; `Scene::PlaceEmitter` moves one, `Scene::EmitParticles` asks for a burst somewhere (a splash, an impact), `Scene::SetParticles` changes them |
+| `shader/GpuParticleShared.h`: `gpu::ParticleEmitter`, a source over an interval | `renderer::ParticleEmitter`: `rate`, `perMetre`, `bursts`; drops that tear are the look `Spray` |
+| a feature registered in `Post` by the application | the feature `particles` of the chain: `raytracing,dlss,particles,exposure,tonemap` |
+
+Effects can also be files (`ParticleFiles.h`, `AddParticleFile`; `docs/playbooks/particles.md`). New slots:
+`slots::kParticleStates` and `kParticleCurves`; `kFogVolume` with `kFogSlices`, `kFogNear`, `kFogFar`, `kFogWidth`,
+`kFogHeight`; `kSunShadowAtlas` with `kSunShadowState`, `kSunShadowData`, `kSunShadowDataOffset` (the hybrid frame's sun
+shadow maps, for what has no surface: `shader/VirtualShadowBall.hlsli`); `kCloudShadowMap` and `kCloudSkyMap` with
+`kCloudData`, `kCloudDataOffset` (the real-time clouds': `shader/CloudMaps.hlsli`).
+
+## Fluids are the particles' gas volumes (2026-12-24)
+
+| Gone | Instead |
+| --- | --- |
+| `Fog::fluids`, `Fluid` | `SceneDesc::particles.gases`, `ParticleGas` (`Particles.h`): the same fields and a name |
+| `Fluid::sources`, `FluidSource` | emitters that name the gas (`ParticleEmitter::gas`, `gasDensity`, `gasHeat`, `gasPush`); `MakeGasSource(gas, index, position, radius, rate, heat, velocity)` makes one that does what a source did |
+| `Scene::GetFluidStats`, `FluidStats` | `Scene::GetParticleStats().gases` |
+| `FluidCells`, `FogMediaFluids(fog)` | `ParticleGasCells`, `FogMediaGases(fog, gases)` |
+| `MakeFogMedia(fog, x, y, z, fluids)` | `MakeFogMedia(fog, gases, x, y, z)`; no gases: `{}` |
+| `GpuScene::fluidVersion` | `GpuScene::gasVersion` |
+| `shader/FluidShared.h` | `shader/ParticleGasShared.h`, `shader/ParticleGasFeed.hlsli` |
+| the report's `fluids` (`aircli render`) | its `particles.gases` |
+
+`Fog::Any()` no longer knows of gases (`GpuScene::fog` lists every medium the fog shows). A gas is changed with
+`Scene::SetParticles`, not `SetFog`. `gpu::ParticleGasData` holds more: rebuild headers and shaders together.
+
+## What moves has one TLAS mask, panes that move their own (2026-12-25)
+
+| Gone | Instead |
+| --- | --- |
+| `gpu::kInstanceMaskLeaf`, `gpu::kInstanceMaskBall` | `gpu::kInstanceMaskLoose`, of all that moves: no ray told them apart |
+
+`gpu::kInstanceMaskPane` stays for rays that look for panes or leave them out, but has two bits now, and is in
+`shader/SceneShared.h` with the others (`shader/GlassShared.h` includes it): an instance wears `kInstanceMaskStillPane`
+or, one that moves, `kInstanceMaskLoosePane`. `kRayMaskStatic` has a bit more, the first of the two: a ray that looks for
+what stands still meets windows with it alone. With `kInstanceMaskPane` besides it would meet every splinter of glass in
+the air. 0x04 is one of those bits: rebuild shaders that name masks by their numbers.

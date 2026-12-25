@@ -1,6 +1,8 @@
 #include "TestHelpers.h"
 
 #include "air/features/raytracing/Raytracer.h"
+#include "air/renderer/Particles.h"
+#include "air/renderer/detail/SceneBuilders.h"
 #include "air/renderer/shader/HlslCompat.h"
 
 #include "air/renderer/shader/CloudMarchShared.h" // the moving layer's history (CloudReconstruct.hlsl)
@@ -401,6 +403,44 @@ TEST(PathTracer_VolumeTurnsReSTIROff)
     const auto without = h.Frame();
     EXPECT(without.validationErrors.empty());
     EXPECT(CountLines(without.commands, "BeginEvent 'ReSTIRDI.") == 3);
+}
+
+// Particles that shade the sun (docs/architecture.md §8.44) have a kernel of their own, for the lookup slows every
+// kernel it is compiled into: the paths, and the views they trace for the probe GI, run it while there are such shadows
+// and the first one before and after.
+TEST(PathTracer_ParticlesShadeInAKernelOfTheirOwn)
+{
+    air::renderer::SceneDesc desc = air::scenes::MakeCornellBox();
+    air::renderer::detail::SetSun(desc, 40.0f, 30.0f);
+    desc.particles.emitters.resize(1);
+    desc.particles.emitters[0].rate = 500.0f;
+    desc.particles.emitters[0].look = air::renderer::ParticleLook::Smoke;
+    // How many traces of the next frame run a kernel, which has to be all of them.
+    const auto traces = [](Headless& h, const std::string& kernel)
+    {
+        const air::renderer::FrameResult result = h.Frame();
+        EXPECT(result.validationErrors.empty());
+        const auto count = CountLines(result.commands, "SetPipeline pipeline 'PathTracer." + kernel + "'");
+        EXPECT(CountLines(result.commands, "SetPipeline pipeline 'PathTracer.Trace") == count);
+        return count;
+    };
+    Headless h({"raytracing", "tonemap"});
+    h.scene = std::make_unique<air::renderer::Scene>(*h.device, desc);
+    h.scene->SetTimeStep(1.0f / 60.0f);
+    EXPECT(traces(h, "Trace") == 1);
+    desc.particles.emitters[0].shadow = 1.0f;
+    h.scene->SetParticles(desc.particles);
+    EXPECT(traces(h, "TraceParticles") == 1);
+    desc.particles.emitters[0].shadow = 0.0f;
+    h.scene->SetParticles(desc.particles);
+    EXPECT(traces(h, "Trace") == 1);
+
+    desc.particles.emitters[0].shadow = 1.0f;
+    Headless probes({"raytracing", "probegi"});
+    probes.scene = std::make_unique<air::renderer::Scene>(*probes.device, desc);
+    EXPECT(probes.runner->SetParameter("raytracing.accumulate", "0"));
+    EXPECT(probes.runner->SetParameter("probegi.source", "1"));
+    EXPECT(traces(probes, "TraceParticles") == 2);
 }
 
 // Real-time volumes (raytracing.volumeMarch, docs/architecture.md §8.13): not accumulating, the volume

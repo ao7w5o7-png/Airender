@@ -45,6 +45,7 @@ Additions to a subsystem's iteration loop belong in its playbook, not in CLAUDE.
 - [Clear coats](docs/playbooks/clear-coats.md): Coat models and their comparison.
 - [Water](docs/playbooks/water.md): Water transport, split passes, cached refraction and ripples.
 - [Fog and fluids](docs/playbooks/fog.md): Froxel and tracked fog, fluid scenes, history and performance.
+- [Particles](docs/playbooks/particles.md): Effect files, placing them into scenes and the editor's panel.
 - [Probe GI](docs/playbooks/probe-gi.md): Voxel and probe lighting, presets, convergence, occlusion and screen-space reflections.
 - [Ray-traced GI and reflections](docs/playbooks/hybrid-indirect.md): Hybrid indirect lighting, reuse, radiance caches and queue performance.
 - [Exposure](docs/playbooks/exposure.md): Metering, adaptation, local exposure and halo checks.

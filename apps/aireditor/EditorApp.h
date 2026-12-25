@@ -11,6 +11,7 @@
 
 #include "DiagnosticsPanels.h"
 #include "HtmlView.h"
+#include "ParticlePanel.h"
 
 #include "air/core/Image.h"
 #include "air/core/TaskSystem.h"
@@ -63,9 +64,10 @@ struct EditorOptions
     std::filesystem::path shaderRoot = AIR_DEFAULT_SHADER_DIR;
     std::string scene = "cornell_box";
     // NRD denoises real-time frames and TAA smooths their edges by default (where they run: D3D12);
-    // "dlss" is inserted in their place when chosen. exposure adapts the exposure to the view and moves bright
-    // and dark regions towards middle grey before the tone curve.
-    std::vector<std::string> features = {"raytracing", "nrd", "taa", "exposure", "tonemap"};
+    // "dlss" is inserted in their place when chosen. particles draws the scene's sprites over the finished frame;
+    // exposure adapts the exposure to the view and moves bright and dark regions towards middle grey before the tone
+    // curve.
+    std::vector<std::string> features = {"raytracing", "nrd", "taa", "particles", "exposure", "tonemap"};
     u32 width = 1280; // initial render resolution; follows the viewport afterwards
     u32 height = 720;
     bool vsync = true;        // off: present as fast as possible (uncapped frame rate, tearing when supported)
@@ -125,6 +127,7 @@ public:
     bool GetVsync() const { return mOptions.vsync; }
     void SetVsync(bool vsync) { mOptions.vsync = vsync; }
     DiagnosticsPanels& Diagnostics() { return mDiagnostics; }
+    ParticlePanel& Particles() { return *mParticlePanel; }
     rhi::TextureHandle GetOutput() const { return mRunner ? mRunner->GetOutput() : rhi::TextureHandle{}; }
     renderer::FrameRunner* GetRunner() const { return mRunner.get(); }
     const renderer::Scene* GetScene() const { return mScene.get(); }
@@ -252,6 +255,8 @@ private:
     void BuildFogSection();
     // Loads the scene again (the dropped leaves changed), keeping the view.
     bool ReloadScene();
+    // The scene again from a description that differs from its own (particle effects brought meshes), keeping the view.
+    void RebuildScene(renderer::SceneDesc desc);
     // A world's render origin follows the camera (Scene::FollowCamera, docs/architecture.md §8.29): mCamera is relative
     // to it, the description's places (its camera, leaves, volumes, aircli's --camera) are not.
     renderer::float3 ToDescription(renderer::float3 p) const { return (mScene->RenderOrigin() + p).ToFloat(); }
@@ -289,6 +294,7 @@ private:
     renderer::FrameResult mLastResult;
     std::optional<std::chrono::steady_clock::time_point> mLastFrameTime;
     DiagnosticsPanels mDiagnostics;
+    std::unique_ptr<ParticlePanel> mParticlePanel;
 
     // Viewport and camera control.
     u32 mPendingWidth = 0;
@@ -365,6 +371,7 @@ private:
     bool mShowHtmlProfiler = true;
     bool mShowMemory = true;
     bool mShowLog = true;
+    bool mShowParticles = false;
     bool mShowImGuiDemo = false;
     bool mQuit = false;
     bool mDockLayoutBuilt = false;

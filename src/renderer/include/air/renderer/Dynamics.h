@@ -1,12 +1,14 @@
 #pragma once
 
-// What moves in a scene (docs/architecture.md §8.28): leaves the wind blows about and colliders push, balls thrown
-// among them and the feet of a walker under the camera. Leaves and balls are instances of the scene whose transforms
-// a simulation on the GPU moves every frame (renderer/shaders/DynamicsBodies.hlsl and DynamicsLeaves.hlsl over
-// shader/DynamicsStep.hlsli, which the tests step on the CPU); the TLAS is built again in every frame they may move,
-// and their InstanceData keep the frame before's transforms for motion vectors (gpu::kInstanceMoving).
+// What moves in a scene (docs/architecture.md §8.28): balls to throw and the feet of a walker under the camera, in the
+// scene's wind. Balls are instances of the scene whose transforms a simulation on the GPU moves every frame
+// (renderer/shaders/DynamicsBodies.hlsl over shader/DynamicsStep.hlsli, which the tests step on the CPU), as it moves
+// the particles that are bodies (Particles.h, shaders/ParticleBodies.hlsl), the fallen leaves among them; the TLAS is
+// built again in every frame they may move, and their InstanceData keep the frame before's transforms for motion
+// vectors (gpu::kInstanceMoving). Here besides: what lays leaves on a scene.
 
 #include "air/renderer/Wind.h"
+#include "air/renderer/shader/BodyShared.h"
 #include "air/renderer/shader/DynamicsShared.h"
 
 #include <span>
@@ -17,31 +19,22 @@ namespace air::renderer
 {
 
 struct Mesh;
+struct ParticleEmitter;
 struct SceneDesc;
 
 struct Dynamics
 {
     Wind wind;
-    // SceneDesc::instances [firstLeaf, firstLeaf + leafCount) are leaves: meshes lying flat in the x-z plane, their
-    // upper side towards +y, centred on their middle (their shape comes from their vertices, LeafShapeOf), at any
-    // place, rotation and uniform scale. They lie where they are until the air or a collider stirs them; a leaf in
-    // `dropped` falls onto the first surface below it in the first frame instead (ScatterLeaves).
-    u32 firstLeaf = 0;
-    u32 leafCount = 0;
-    std::vector<u32> dropped; // leaf indices (from firstLeaf), sorted
-    // Per dropped leaf (as in `dropped`): how far below it looks for ground, metres (none within: lost); none: 200.
-    std::vector<float> reach;
-    float leafDensity = 0.08f; // kg per square metre of leaf (dry fallen leaves 0.05 - 0.1)
     // SceneDesc::instances [firstBall, firstBall + ballCount) are balls to throw (Scene::Throw): spheres of radius 1 in
     // object space, out of sight until thrown, then bouncing and rolling through the scene (AddBalls).
     u32 firstBall = 0;
     u32 ballCount = 0;      // at most gpu::kMaxBalls
     float ballMass = 0.45f; // kg
-    // Feet that walk on the ground under the camera (when it is within 2.5 m of it), kick the leaves and press prints
-    // into a terrain's snow and soil.
+    // Feet that walk on the ground under the camera (when it is within 2.5 m of it), kick what lies there and press
+    // prints into a terrain's snow and soil.
     bool walker = false;
     bool operator==(const Dynamics&) const = default;
-    bool Any() const { return leafCount > 0 || ballCount > 0 || walker; }
+    bool Any() const { return ballCount > 0 || walker; }
 };
 
 // A leaf mesh's shape (gpu::LeafShape) from its vertices: half its extent along x and z, how far its rim rises above
@@ -51,27 +44,22 @@ gpu::LeafShape LeafShapeOf(const Mesh& mesh);
 
 // A leaf's state where `transform` (a rotation, a uniform scale and a translation) places it: asleep on the ground,
 // or to be dropped in the first frame onto ground within `reach` metres below; `shape` the index of its mesh's shape.
-gpu::LeafState MakeLeafState(const float transform[3][4], u32 shape, bool dropped, float reach = 200.0f);
+gpu::BodyState MakeLeafState(const float transform[3][4], u32 shape, bool dropped, float reach = 200.0f);
 
 // The detail grid of a clustered scene's bodies (gpu::ClusterTraversalConstants::detailGrid, ClusterShared.h's layout):
 // over the box of `points` grown by `margin` metres, level 0 cells `cellSize` wide (wider where it would take more than
 // 2^26 of them), set around every point. The cluster traversal keeps the geometry in its set cells fine whatever the
-// camera sees (DynamicScene: where the leaves lie).
+// camera sees (BodyScene: where the leaves lie).
 std::vector<u32> BuildDetailGrid(std::span<const hlsl::float3> points, float cellSize, hlsl::float3 margin);
-// Sets the cells around `p` in such a grid, its level 0 cell and the 26 next to it at every level (DynamicsLeaves.hlsl
+// Sets the cells around `p` in such a grid, its level 0 cell and the 26 next to it at every level (ParticleBodies.hlsl
 // does the same on the GPU). Returns how many bits it set that were clear: 0 outside the grid.
 u32 MarkDetailGrid(std::span<u32> grid, hlsl::float3 p);
 
-// What the simulation counted in the last frame it read back (a few frames late).
+// The balls and the clock (what the leaves do: ParticleStats).
 struct DynamicsStats
 {
     bool simulated = false; // the GPU steps them (it traces rays); else they lie where the description put them
-    u64 frame = 0;          // the frame the counts are from (0: none yet)
-    u32 leaves = 0;
-    u32 awakeLeaves = 0;
-    u32 airborneLeaves = 0;
-    u32 movedLeaves = 0;
-    float fastestLeaf = 0.0f; // m/s
+    u64 frame = 0;          // the frame the balls are from (0: none yet)
     float simulatedSeconds = 0.0f;
     // As that frame left them (radius 0: not thrown), their positions relative to the render origin now.
     std::vector<gpu::BallState> balls;
@@ -79,6 +67,13 @@ struct DynamicsStats
 
 // Scene building: these append to a description's meshes, materials and instances.
 //
+// Fallen leaves are bodies of one emitter of the scene's particles, named "leaves" (ParticleBody::Plate, its instances
+// placed here): meshes lying flat in the x-z plane, their upper side towards +y, centred on their middle (their shape
+// comes from their vertices, LeafShapeOf), at any place, rotation and uniform scale. They lie where they are until the
+// air or a collider stirs them; one dropped falls onto the first surface below it in the first frame.
+const ParticleEmitter* FindLeaves(const SceneDesc& desc); // none: null
+inline constexpr float kLeafDensity = 0.08f;              // kg per square metre of leaf (dry fallen leaves 0.05 - 0.1)
+
 // Leaf meshes and materials: from the templates built in Blender from photos (`python3 tools/air.py fetch-scenes
 // leaves`, LoadLeafTemplates) when they are there, else made here (MakeLeafKinds). Returns the kinds' mesh and
 // material indices, side by side.

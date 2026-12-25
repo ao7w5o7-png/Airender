@@ -1,8 +1,8 @@
 // Fog.Inject (FroxelFogShared.h, docs/architecture.md §8.38): a thread per froxel. Its media's density at its
-// centre (every frame: fluids and drifting noise move without a lag), and the light it scatters towards the camera:
+// centre (every frame: gases and drifting noise move without a lag), and the light it scatters towards the camera:
 //   the sun's   E_sun HG(g, cos) V_sun T_layer: its disc's irradiance, the phase function between the camera's ray and
 //               the sun, the visibility of a point of its disc from a point in the froxel (a ray through the scene and
-//               the clouds' shadow, and a short march through the fog's boxes and fluids: their own shadows), and the
+//               the clouds' shadow, and a short march through the fog's boxes and gases: their own shadows), and the
 //               layer's transmittance towards the sun in closed form (every frame);
 //   the sky's   V_sky (L_sky + L_ground) / 2: the sky's mean radiance over the upper hemisphere and the ground's over
 //               the lower (its albedo under the sun and the sky), isotropic, through the share of the upper hemisphere
@@ -58,7 +58,7 @@ float3 UniformUpper(float2 u)
     return float3(r * cos(phi), y, r * sin(phi));
 }
 
-// The fog's own shadow towards the sun: a short march through each box, ellipsoid and fluid the ray crosses (the layer
+// The fog's own shadow towards the sun: a short march through each box, ellipsoid and gas the ray crosses (the layer
 // is in closed form).
 float LocalSunTransmittance(FroxelFrame fr, float3 p, float3 wi, float u)
 {
@@ -176,6 +176,7 @@ void Main(uint3 id : SV_DispatchThreadID)
                 sunVisibility = (f.flags & kFlagCloudMaps) != 0u ? CloudShadowMapTransmittance(f.clouds, q, wi)
                                                                  : CloudTransmittance(f.clouds, q, wi, 1e30f, seed);
                 sunVisibility *= LocalSunTransmittance(fr, q, wi, Rand(seed));
+                sunVisibility *= ParticleSunTransmittance(f.particleShade, q, 0.0f); // (the gases': the march's)
             }
         }
         float3 skyDirection = UniformUpper(Rand2(seed));

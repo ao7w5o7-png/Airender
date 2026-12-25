@@ -11,6 +11,26 @@
 namespace air::pt
 {
 
+namespace
+{
+
+// The froxels and where they lie, for those that look the fog up.
+FroxelFog::Output MakeOutput(const gpu::FroxelFrame& f, u32 width, u32 height, rdg::TextureRef fog, rdg::TextureRef far,
+                             const rdg::UploadAllocator::Allocation& data)
+{
+    return {.fog = fog,
+            .far = far,
+            .data = data.srv,
+            .offset = u32(data.offset),
+            .slices = f.gridZ,
+            .nearDepth = f.nearDepth,
+            .farDepth = f.farDepth,
+            .width = float(width) / float(f.gridX * f.tile),
+            .height = float(height) / float(f.gridY * f.tile)};
+}
+
+} // namespace
+
 using rhi::Access;
 
 FroxelFog::FroxelFog(rhi::Device& device) : mDevice(device) {}
@@ -117,10 +137,9 @@ FroxelFog::Kept FroxelFog::AddKept(rdg::RenderGraph& graph, u32 width, u32 heigh
     const rdg::UploadAllocator::Allocation data = graph.AllocateUpload(sizeof(mKept.frame), 16);
     std::memcpy(data.cpu, &mKept.frame, sizeof(mKept.frame));
     Kept kept;
-    kept.output.fog = graph.ImportTexture(mKept.fog, Access::SRVCompute, Access::SRVCompute);
-    kept.output.far = graph.ImportTexture(mKept.far, Access::SRVCompute, Access::SRVCompute);
-    kept.output.data = data.srv;
-    kept.output.offset = u32(data.offset);
+    kept.output =
+        MakeOutput(mKept.frame, width, height, graph.ImportTexture(mKept.fog, Access::SRVCompute, Access::SRVCompute),
+                   graph.ImportTexture(mKept.far, Access::SRVCompute, Access::SRVCompute), data);
     kept.viewDepth = graph.ImportTexture(mKept.depth, Access::SRVCompute, Access::SRVCompute);
     return kept;
 }
@@ -342,7 +361,7 @@ FroxelFog::Output FroxelFog::AddPasses(rdg::RenderGraph& graph, const renderer::
             ctx.cmd.PushConstants(&c, sizeof(c));
             ctx.cmd.Dispatch((gridX + 7) / 8, (gridY + 7) / 8, 1);
         });
-    return {.fog = scatter, .far = far, .data = data.srv, .offset = u32(data.offset)};
+    return MakeOutput(fr, frame.width, frame.height, scatter, far, data);
 }
 
 } // namespace air::pt

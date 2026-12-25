@@ -723,11 +723,16 @@ public:
         const u32 fogMode = mSettings.fog.mode;
         const bool fogFroxels =
             !context.scene.fog.empty() && (fogMode == kFogFroxels || (fogMode == kFogAuto && !mSettings.accumulate));
-        live.guides =
-            mSettings.guides && (context.Consumes(slots::kDiffuseAlbedo) || context.Consumes(slots::kSpecularAlbedo) ||
-                                 context.Consumes(slots::kNormalRoughness) || context.Consumes(slots::kViewDepth) ||
-                                 context.Consumes(slots::kMotionVectors) || context.Consumes(slots::kEmission) ||
-                                 context.Consumes(slots::kSpecularHitDistance) || hybrid || fogFroxels);
+        // So does what draws the particles, in frames that have some; an accumulated image, which gives it until it is
+        // complete, in scenes that may.
+        const bool emitters = context.scene.desc && !context.scene.desc->particles.emitters.empty();
+        live.particles = context.Consumes(slots::kParticleStates) &&
+                         (context.scene.particles.runCount > 0 || (mSettings.accumulate && emitters));
+        live.guides = mSettings.guides &&
+                      (context.Consumes(slots::kDiffuseAlbedo) || context.Consumes(slots::kSpecularAlbedo) ||
+                       context.Consumes(slots::kNormalRoughness) || context.Consumes(slots::kViewDepth) ||
+                       context.Consumes(slots::kMotionVectors) || context.Consumes(slots::kEmission) ||
+                       context.Consumes(slots::kSpecularHitDistance) || hybrid || fogFroxels || live.particles);
         live.specularHitDistance = live.guides && context.Consumes(slots::kSpecularHitDistance);
         live.signals = live.guides && (context.Consumes(slots::kDiffuseSignal) || live.specularHitDistance);
         live.lobeDenoiser = live.guides && context.Consumes(slots::kDiffuseSignal) &&

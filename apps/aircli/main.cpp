@@ -35,7 +35,7 @@
 //                   [--fog DENSITY[,HEIGHT[,FALLOFF[,ALBEDO[,ANISOTROPY[,NOISE]]]]]|off]   (height fog)
 //                   [--fog-volume X,Y,Z,SX,SY,SZ[,DENSITY[,EDGE[,SHAPE[,YAW]]]]]...   (fog banks)
 //                   [--fluid X,Y,Z,SX,SY,SZ[,RESOLUTION[,INITIAL]]]... [--fluid-source X,Y,Z[,RADIUS[,RATE
-//                   [,HEAT[,VX,VY,VZ]]]]]...   (fog moved by a simulation; render only)
+//                   [,HEAT[,VX,VY,VZ]]]]]...   (a gas volume and what feeds it; render only)
 //                   [--model FILE[,X,Y,Z[,HEIGHT[,YAW]]]]...   (a glTF, FBX or OBJ model into the scene)
 //                   [--anim-clip NAME] [--anim-time SECONDS] [--anim-step SECONDS[,FRAMES]]
 //                   [--anim-rebuild all|refit]                 (force a skinned BLAS policy)
@@ -120,6 +120,7 @@
 #include "air/renderer/Forest.h"
 #include "air/renderer/FrameRunner.h"
 #include "air/renderer/Ocean.h"
+#include "air/renderer/ParticleFiles.h"
 #include "air/renderer/PlantCards.h"
 #include "air/renderer/PlantLod.h"
 #include "air/renderer/PlantModel.h"
@@ -154,6 +155,12 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+
+#include <shellapi.h> // CommandLineToArgvW
+#endif
 
 using namespace air;
 
@@ -203,7 +210,7 @@ int Usage()
         "                [--volume-grid NAME] [--volume-at X,Y,Z[,SIZE]]...   (smoke or clouds of voxels)\n"
         "                [--fog DENSITY[,HEIGHT[,FALLOFF[,ALBEDO[,ANISOTROPY[,NOISE]]]]]|off]   (height fog)\n"
         "                [--fog-volume X,Y,Z,SX,SY,SZ[,DENSITY[,EDGE[,SHAPE[,YAW]]]]]...   (fog banks)\n"
-        "                [--fluid X,Y,Z,SX,SY,SZ[,RESOLUTION[,INITIAL]]]...   (fog moved by a simulation)\n"
+        "                [--fluid X,Y,Z,SX,SY,SZ[,RESOLUTION[,INITIAL]]]...   (a gas volume)\n"
         "                [--fluid-source X,Y,Z[,RADIUS[,RATE[,HEAT[,VX,VY,VZ]]]]]...\n"
         "                [--model FILE[,X,Y,Z[,HEIGHT[,YAW]]]]...   (glTF, FBX, OBJ)\n"
         "                [--anim-clip NAME] [--anim-time SECONDS]   (initial glTF pose)\n"
@@ -214,6 +221,7 @@ int Usage()
         "                [--cluster-meshes [--cluster-cache FILE]]   (the scene's meshes as clustered meshes)\n"
         "                [--wind SPEED[,HEADING[,GUSTINESS[,TURBULENCE]]]]   (m/s at 2 m; degrees from +x to +z)\n"
         "                [--leaves X,Y,Z,RADIUS,COUNT[,SEED]]...   (dry leaves dropped onto the scene) [--walker]\n"
+        "                [--particles FILE[@X,Y,Z[,YAW[,SCALE]]]]...   (particle effects, JSON; render only)\n"
         "                [--balls N] [--throw X,Y,Z,VX,VY,VZ[,RADIUS[,FRAME]]]... [--sim-step SECONDS]\n"
         "                [--walker-path X0,Y0,Z0,X1,Y1,Z1[,SPEED[,FRAME]]]   (the walker's eyes; m/s, 1.4)\n"
         "                [--figure-path X,Z[,SPEED[,FRAME]]]   (the first figure walks there over the ground; m/s, 1)\n"
@@ -290,6 +298,7 @@ std::vector<std::string> Split(std::string_view text, char separator)
 struct Args
 {
     std::vector<std::string_view> items;
+    std::vector<std::string> utf8; // the same in UTF-8
     size_t index = 0;
     bool error = false;
 
@@ -304,6 +313,12 @@ struct Args
             return {};
         }
         return Take();
+    }
+    // The same in UTF-8, for names of files the system's code page may not have.
+    std::string_view NextUtf8()
+    {
+        const size_t at = index;
+        return Next().empty() ? std::string_view() : std::string_view(utf8[at]);
     }
 };
 
@@ -540,13 +555,13 @@ template <typename T> bool ParseNonNegative(std::string_view value, T& out)
 //   centred on the point, else the point moves the file's own placement; --volume-grid likewise;
 //   --fog DENSITY[,HEIGHT[,FALLOFF[,ALBEDO[,ANISOTROPY[,NOISE]]]]] gives it a height fog (Fog.h: extinction per metre
 //   at HEIGHT metres and below, 0; falling off by e every FALLOFF metres above, 25; its albedo 0.95, phase anisotropy
-//   0.6 and patchiness 0 - 1, 0.5), --fog off takes the scene's fog away; --fog-volume
-//   X,Y,Z,SX,SY,SZ[,DENSITY[,EDGE[,SHAPE
-//   [,YAW]]]] adds a fog bank centred on the point, SX x SY x SZ metres (DENSITY 0.1 per metre, fading in over EDGE
-//   metres, 2; SHAPE box or ellipsoid; YAW degrees about +y); --fluid X,Y,Z,SX,SY,SZ[,RESOLUTION[,INITIAL]] adds a box
-//   of fog a simulation moves (its bottom centred on the point; RESOLUTION cells along its longest side, 64; INITIAL
-//   density in its lowest third, 0.6), which the bodies (--walker, --throw) stir; --fluid-source X,Y,Z[,RADIUS[,RATE
-//   [,HEAT[,VX,VY,VZ]]]] gives the last one a source of smoke (metres, density and heat per second, m/s);
+//   0.6 and patchiness 0 - 1, 0.5), --fog off takes the scene's fog and its gas volumes away; --fog-volume
+//   X,Y,Z,SX,SY,SZ[,DENSITY[,EDGE[,SHAPE[,YAW]]]] adds a fog bank centred on the point, SX x SY x SZ metres (DENSITY
+//   0.1 per metre, fading in over EDGE metres, 2; SHAPE box or ellipsoid; YAW degrees about +y); --fluid
+//   X,Y,Z,SX,SY,SZ[,RESOLUTION[,INITIAL]] adds a gas volume (Particles.h; its bottom centred on the point; RESOLUTION
+//   cells along its longest side, 64; INITIAL density in its lowest third, 0.6), which the bodies (--walker, --throw)
+//   stir; --fluid-source X,Y,Z[,RADIUS[,RATE[,HEAT[,VX,VY,VZ]]]] gives the last one an emitter that feeds it
+//   (metres, density and heat per second, m/s);
 //   --model FILE[,X,Y,Z[,HEIGHT[,YAW]]] adds a model file (glTF, FBX, OBJ; SceneFiles.h) standing on the
 //   point (the origin), HEIGHT metres tall (its own size: 0), turned YAW degrees about +y; repeated for
 //   several; --cluster-meshes (render) makes the scene's mesh instances, the models' among them, clustered meshes
@@ -566,7 +581,9 @@ template <typename T> bool ParseNonNegative(std::string_view value, T& out)
 // water), --sea off takes the scene's sea away (to compare); --swell HEIGHT,PERIOD[,HEADING[,SPREAD]] adds a swell
 // (significant height in metres, peak period in seconds, where it travels to in degrees from +x towards +z, its
 // spreading exponent).
-// A world of cells (World.h, docs/architecture.md §8.29): --world-size KM makes prop_world KM x KM kilometres;
+// Particle effects (ParticleFiles.h, docs/playbooks/particles.md): --particles FILE[@X,Y,Z[,YAW[,SCALE]]], any number
+// of times, adds a file's effect at X,Y,Z (the scene's origin), turned by YAW degrees about +y and SCALE times the
+// size. A world of cells (World.h, docs/architecture.md §8.29): --world-size KM makes prop_world KM x KM kilometres;
 // --world-fixed makes the cells within reach of the camera fixed clustered instances (the world without streaming).
 // --world-hlod on makes it with its cells' HLODs (PropWorldOptions::hlod, off), --world-drop PIXELS sets the size under
 // which its instances leave the TLAS (WorldDesc::dropPixels; 0: never).
@@ -605,6 +622,7 @@ struct SceneOptions
     std::vector<std::vector<std::string>> fogVolumes;
     std::vector<std::vector<std::string>> fluids;
     std::vector<std::vector<std::vector<std::string>>> fluidSources; // per --fluid
+    std::vector<renderer::ParticleSpec> particles;
     u32 balls = 0;
     bool walker = false;
     std::optional<float> worldSize;
@@ -738,6 +756,19 @@ struct SceneOptions
         if (arg == "--wind")
         {
             wind = Split(args.Next(), ',');
+            return true;
+        }
+        if (arg == "--particles")
+        {
+            if (const std::optional<renderer::ParticleSpec> spec = renderer::ParseParticleSpec(args.NextUtf8()))
+            {
+                particles.push_back(*spec);
+            }
+            else
+            {
+                AIR_LOG(Error, "aircli", "--particles expects FILE[@X,Y,Z[,YAW[,SCALE]]] with a scale above 0");
+                args.error = true;
+            }
             return true;
         }
         if (arg == "--leaves")
@@ -1073,7 +1104,7 @@ struct SceneOptions
         }
     }
 
-    // --fog, --fog-volume, --fluid, --fluid-source (Fog.h).
+    // --fog, --fog-volume (Fog.h), --fluid, --fluid-source (Particles.h: a gas volume, emitters that feed it).
     void ApplyFog(renderer::SceneDesc& scene) const
     {
         const auto f = [](const std::vector<std::string>& v, size_t i, float otherwise)
@@ -1082,6 +1113,10 @@ struct SceneOptions
         if (!fog.empty() && fog[0] == "off")
         {
             fogDesc = {};
+            for (renderer::ParticleGas& gas : scene.particles.gases)
+            {
+                gas.enabled = false;
+            }
         }
         else if (!fog.empty())
         {
@@ -1119,11 +1154,14 @@ struct SceneOptions
                 AIR_LOG(Error, "aircli", "--fluid expects X,Y,Z,SX,SY,SZ[,RESOLUTION[,INITIAL]]");
                 continue;
             }
-            renderer::Fluid fluid;
-            fluid.position = {f(v, 0, 0.0f), f(v, 1, 0.0f), f(v, 2, 0.0f)};
-            fluid.size = {f(v, 3, 1.0f), f(v, 4, 1.0f), f(v, 5, 1.0f)};
-            fluid.resolution = v.size() > 6 ? u32(std::stoul(v[6])) : fluid.resolution;
-            fluid.initialDensity = f(v, 7, 0.6f);
+            renderer::ParticleGas gas;
+            gas.name = std::format("Fluid {}", i);
+            gas.position = {f(v, 0, 0.0f), f(v, 1, 0.0f), f(v, 2, 0.0f)};
+            gas.size = {f(v, 3, 1.0f), f(v, 4, 1.0f), f(v, 5, 1.0f)};
+            gas.resolution = v.size() > 6 ? u32(std::stoul(v[6])) : gas.resolution;
+            gas.initialDensity = f(v, 7, 0.6f);
+            const u32 index = u32(scene.particles.gases.size());
+            scene.particles.gases.push_back(gas);
             for (const std::vector<std::string>& src : fluidSources[i])
             {
                 if (src.size() < 3)
@@ -1131,16 +1169,27 @@ struct SceneOptions
                     AIR_LOG(Error, "aircli", "--fluid-source expects X,Y,Z[,RADIUS[,RATE[,HEAT[,VX,VY,VZ]]]]");
                     continue;
                 }
-                renderer::FluidSource source;
-                source.position = {f(src, 0, 0.0f), f(src, 1, 0.0f), f(src, 2, 0.0f)};
-                source.radius = f(src, 3, source.radius);
-                source.rate = f(src, 4, source.rate);
-                source.temperature = f(src, 5, source.temperature);
-                source.velocity = {f(src, 6, 0.0f), f(src, 7, 0.0f), f(src, 8, 0.0f)};
-                fluid.sources.push_back(source);
+                scene.particles.emitters.push_back(renderer::MakeGasSource(
+                    gas, index, {f(src, 0, 0.0f), f(src, 1, 0.0f), f(src, 2, 0.0f)}, f(src, 3, 0.5f), f(src, 4, 1.0f),
+                    f(src, 5, 1.0f), {f(src, 6, 0.0f), f(src, 7, 0.0f), f(src, 8, 0.0f)}));
             }
-            fogDesc.fluids.push_back(fluid);
         }
+    }
+
+    // --particles: false (logged) when a file's effect cannot be added.
+    bool AddParticles(renderer::SceneDesc& scene) const
+    {
+        for (const renderer::ParticleSpec& spec : particles)
+        {
+            std::string problem = spec.file + ": this is no file's name";
+            const std::optional<std::filesystem::path> file = renderer::PathFromUtf8(spec.file);
+            if (!file || !renderer::AddParticleFile(scene, *file, spec.pose, &problem))
+            {
+                AIR_LOG(Error, "aircli", "--particles: {}", problem);
+                return false;
+            }
+        }
+        return true;
     }
 
     bool HasBodies() const { return !leaves.empty() || balls > 0 || walker; }
@@ -1223,7 +1272,8 @@ struct SceneOptions
         d.walker = d.walker || walker;
         if (!leaves.empty())
         {
-            if (d.leafCount > 0 && u64(d.firstLeaf) + d.leafCount != scene.instances.size())
+            const renderer::ParticleEmitter* laid = renderer::FindLeaves(scene);
+            if (laid && u64(laid->firstInstance) + laid->instanceCount != scene.instances.size())
             {
                 AIR_LOG(Error, "aircli", "--leaves: the leaves of scene '{}' are not its last instances", scene.name);
                 return false;
@@ -1404,6 +1454,10 @@ int CommandReference(Args& args)
     {
         AIR_LOG(Warning, "aircli",
                 "reference: --leaves, --balls and --walker are left out (only the GPU simulates them)");
+    }
+    if (!sceneOptions.particles.empty())
+    {
+        AIR_LOG(Warning, "aircli", "reference: --particles are left out (only the GPU simulates them)");
     }
     const bool seaOff = !sceneOptions.sea.empty() && sceneOptions.sea[0] == "off";
     if (!seaOff && (scene->sea.enabled || !sceneOptions.sea.empty()))
@@ -1778,6 +1832,43 @@ json::Value TerrainJson(const renderer::TerrainStats& s, bool frame)
         t["deformationBytes"] = s.deformationBytes;
     }
     return t;
+}
+
+// The particles, as counted in the last frame read back (a few frames late): how many live, per emitter, what those
+// with meshes do, and the scene's gases.
+json::Value ParticlesJson(const renderer::ParticleStats& s)
+{
+    json::Value p = json::Value::MakeObject();
+    p["simulated"] = s.simulated;
+    p["capacity"] = u64(s.capacity);
+    p["births"] = u64(s.births);
+    p["stepped"] = u64(s.stepped);
+    json::Value alive = json::Value::MakeArray();
+    for (const u32 n : s.alive)
+    {
+        alive.Push(u64(n));
+    }
+    p["alive"] = std::move(alive);
+    if (s.bodiesFrame > 0)
+    {
+        p["bodiesFrame"] = s.bodiesFrame;
+        p["awakeBodies"] = u64(s.awakeBodies);
+        p["airborneBodies"] = u64(s.airborneBodies);
+        p["movedBodies"] = u64(s.movedBodies);
+        p["fastestBody"] = double(s.fastestBody);
+    }
+    json::Value gases = json::Value::MakeArray();
+    for (const renderer::ParticleGasStats& gas : s.gases)
+    {
+        json::Value g = json::Value::MakeObject();
+        g["cells"] = u64(gas.cells);
+        g["steps"] = u64(gas.steps);
+        g["smoke"] = double(gas.smoke);
+        g["heat"] = double(gas.heat);
+        gases.Push(std::move(g));
+    }
+    p["gases"] = std::move(gases);
+    return p;
 }
 
 // A forest's plants on the GPU (Scene::GetForestStats; docs/architecture.md §8.42).
@@ -3097,8 +3188,9 @@ int CommandRender(Args& args)
             return kExitUsage;
         }
         sceneOptions.Apply(*sceneDesc);
+        // Particles last: their meshes have no instances, which clustering would drop.
         if (!sceneOptions.ApplyDynamics(*sceneDesc) || !sceneOptions.ApplySea(*sceneDesc) ||
-            !sceneOptions.ClusterMeshes(*sceneDesc))
+            !sceneOptions.ClusterMeshes(*sceneDesc) || !sceneOptions.AddParticles(*sceneDesc))
         {
             return kExitUsage;
         }
@@ -3535,27 +3627,9 @@ int CommandRender(Args& args)
                 // The forest's plants on the GPU, read back a few frames late (`frame`: the frame they describe).
                 frameJson["forest"] = ForestJson(*forest);
             }
-            if (scene.Desc().dynamics.Any())
+            if (scene.Desc().particles.Any())
             {
-                // What the simulation counted, read back a few frames late (`frame`: the frame it counted in).
-                const renderer::DynamicsStats s = scene.GetDynamicsStats();
-                json::Value d = json::Value::MakeObject();
-                d["frame"] = s.frame;
-                d["awakeLeaves"] = u64(s.awakeLeaves);
-                d["airborneLeaves"] = u64(s.airborneLeaves);
-                d["movedLeaves"] = u64(s.movedLeaves);
-                d["fastestLeaf"] = double(s.fastestLeaf);
-                frameJson["dynamics"] = std::move(d);
-            }
-            if (!scene.Desc().fog.fluids.empty())
-            {
-                // The fog's fluids (Fog.h): how many stepped this frame, over how many cells.
-                const renderer::FluidStats s = scene.GetFluidStats();
-                json::Value f = json::Value::MakeObject();
-                f["fluids"] = u64(s.fluids);
-                f["cells"] = u64(s.cells);
-                f["steps"] = u64(s.steps);
-                frameJson["fluids"] = std::move(f);
+                frameJson["particles"] = ParticlesJson(scene.GetParticleStats());
             }
             // The sun's virtual shadow pages (raytracing.virtualShadows), read back a few frames late.
             if (const renderer::RenderFeature* tracer = runner.FindFeature("raytracing"))
@@ -3578,36 +3652,49 @@ int CommandRender(Args& args)
                 failed = true;
             }
         }
-        if (!scene.Desc().fog.fluids.empty())
+        // Positions in the scene's coordinates (the GPU's are relative to the render origin).
+        const renderer::WorldPosition renderOrigin = scene.RenderOrigin();
+        const renderer::ParticleStats particles = scene.GetParticleStats();
+        if (scene.Desc().particles.Any())
         {
-            const renderer::FluidStats s = scene.GetFluidStats();
-            json::Value f = json::Value::MakeObject();
-            f["simulated"] = s.simulated;
-            f["fluids"] = u64(s.fluids);
-            f["cells"] = u64(s.cells);
-            f["iterations"] = u64(s.iterations);
-            report["fluids"] = std::move(f);
+            report["particles"] = ParticlesJson(particles);
         }
-        if (scene.Desc().dynamics.Any())
+        if (const renderer::ParticleEmitter* laid = renderer::FindLeaves(scene.Desc()); laid && !leafDump.empty())
+        {
+            std::ofstream csv(leafDump);
+            csv << "leaf,x,y,z,vx,vy,vz,speed,still,asleep,contact,lost\n";
+            const std::vector<gpu::BodyState> leaves =
+                scene.ReadBodies(u32(laid - scene.Desc().particles.emitters.data()));
+            for (size_t i = 0; i < leaves.size(); ++i)
+            {
+                const gpu::BodyState& l = leaves[i];
+                const renderer::WorldPosition p = renderOrigin + l.position;
+                csv << std::format("{},{},{},{},{},{},{},{},{},{},{},{}\n", i, p.x, p.y, p.z, l.velocity.x,
+                                   l.velocity.y, l.velocity.z, hlsl::length(l.velocity), l.still,
+                                   (l.flags & gpu::kBodyAsleep) != 0, (l.flags & gpu::kBodyContact) != 0,
+                                   (l.flags & gpu::kBodyLost) != 0);
+            }
+            AIR_LOG(Info, "aircli", "wrote {} ({} leaves)", leafDump.string(), leaves.size());
+        }
+        // What the wind moves and what falls: balls and the walker, bodies with meshes (leaves), the other particles.
+        const bool steps = scene.Desc().dynamics.Any() || scene.Desc().HasBodies();
+        if (steps || scene.Desc().particles.Any() || scene.Desc().dynamics.wind.speed > 0.0f)
         {
             const renderer::DynamicsStats s = scene.GetDynamicsStats();
+            const bool simulated = (!steps || s.simulated) && (!scene.Desc().particles.Any() || particles.simulated);
             json::Value d = json::Value::MakeObject();
-            d["simulated"] = s.simulated;
+            d["simulated"] = simulated;
             d["frame"] = s.frame;
-            d["simulatedSeconds"] = double(s.simulatedSeconds);
-            d["leaves"] = u64(s.leaves);
-            d["awakeLeaves"] = u64(s.awakeLeaves);
-            d["airborneLeaves"] = u64(s.airborneLeaves);
-            d["movedLeaves"] = u64(s.movedLeaves);
-            d["fastestLeaf"] = double(s.fastestLeaf);
-            // Positions in the scene's coordinates (the GPU's are relative to the render origin).
-            const renderer::WorldPosition origin = scene.RenderOrigin();
+            // As the GPU counted them where it steps balls or bodies, else the time the frames were given.
+            d["simulatedSeconds"] = steps       ? double(s.simulatedSeconds)
+                                    : simulated ? double(streamed + frames) * double(simStep)
+                                                : 0.0;
             json::Value balls = json::Value::MakeArray();
             for (const gpu::BallState& b : s.balls)
             {
                 json::Value ball = json::Value::MakeObject();
                 ball["thrown"] = b.radius > 0.0f;
-                const renderer::WorldPosition p = origin + b.position;
+                const renderer::WorldPosition p = renderOrigin + b.position;
                 ball["position"] = std::format("{},{},{}", p.x, p.y, p.z);
                 ball["velocity"] = std::format("{},{},{}", b.velocity.x, b.velocity.y, b.velocity.z);
                 ball["asleep"] = (b.flags & gpu::kBodyAsleep) != 0u;
@@ -3619,25 +3706,11 @@ int CommandRender(Args& args)
             d["wind"] = std::format("{},{},{},{}", w.speed, w.heading, w.gustiness, w.turbulence);
             d["walker"] = scene.Desc().dynamics.walker;
             report["dynamics"] = std::move(d);
-            if (!leafDump.empty())
+            if (!simulated)
             {
-                std::ofstream csv(leafDump);
-                csv << "leaf,x,y,z,vx,vy,vz,speed,still,asleep,contact,lost\n";
-                const std::vector<gpu::LeafState> leaves = scene.ReadLeaves();
-                for (size_t i = 0; i < leaves.size(); ++i)
-                {
-                    const gpu::LeafState& l = leaves[i];
-                    const renderer::WorldPosition p = origin + l.position;
-                    csv << std::format("{},{},{},{},{},{},{},{},{},{},{},{}\n", i, p.x, p.y, p.z, l.velocity.x,
-                                       l.velocity.y, l.velocity.z, hlsl::length(l.velocity), l.still,
-                                       (l.flags & gpu::kBodyAsleep) != 0, (l.flags & gpu::kBodyContact) != 0,
-                                       (l.flags & gpu::kBodyLost) != 0);
-                }
-                AIR_LOG(Info, "aircli", "wrote {} ({} leaves)", leafDump.string(), leaves.size());
-            }
-            if (!s.simulated)
-            {
-                AIR_LOG(Warning, "aircli", "the dynamics are not simulated here (they need ray tracing, D3D12)");
+                AIR_LOG(Warning, "aircli",
+                        "the dynamics and particles are not all simulated here (balls and what has a mesh need ray "
+                        "tracing, D3D12)");
             }
         }
         if (scene.Get().clustered)
@@ -4024,6 +4097,38 @@ int CommandTasksBench(Args& args)
     return sink.load() > 0 ? kExitOk : kExitCheckFailed;
 }
 
+// The command line's arguments in UTF-8, the program's name left out. Windows hands main() them in the system's code
+// page.
+std::vector<std::string> Utf8Arguments(int argc, char** argv)
+{
+    std::vector<std::string> arguments;
+#ifdef _WIN32
+    int count = 0;
+    if (LPWSTR* wide = CommandLineToArgvW(GetCommandLineW(), &count))
+    {
+        for (int i = 1; i < count; ++i)
+        {
+            const int size = WideCharToMultiByte(CP_UTF8, 0, wide[i], -1, nullptr, 0, nullptr, nullptr);
+            std::string text(size_t(std::max(size, 1)), '\0');
+            WideCharToMultiByte(CP_UTF8, 0, wide[i], -1, text.data(), size, nullptr, nullptr);
+            text.pop_back(); // its zero
+            arguments.push_back(std::move(text));
+        }
+        LocalFree(static_cast<HLOCAL>(wide));
+    }
+    if (count == argc)
+    {
+        return arguments;
+    }
+    arguments.clear();
+#endif
+    for (int i = 1; i < argc; ++i)
+    {
+        arguments.emplace_back(argv[i]);
+    }
+    return arguments;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -4036,6 +4141,7 @@ int main(int argc, char** argv)
         args.items.emplace_back(argv[i]);
         gCommandLine += std::string(" ") + argv[i];
     }
+    args.utf8 = Utf8Arguments(argc, argv);
     if (args.Done())
     {
         return Usage();

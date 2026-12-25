@@ -1112,6 +1112,214 @@
         ]
       },
       {
+        "name": "particles",
+        "about": "an explosion before a wall in the hybrid real-time frame: thick smoke, sparks, grit, flying bricks; what the passes cost that draw them",
+        "when": [
+          "src/core/**",
+          "src/rhi/**",
+          "src/rdg/**",
+          "src/renderer/**",
+          "src/scenes/**",
+          "src/features/**",
+          "apps/aircli/**",
+          "cmake/**",
+          "CMakeLists.txt"
+        ],
+        "needs": [
+          "aircli"
+        ],
+        "gpu": true,
+        "repeat": 2,
+        "timeout": 900,
+        "run": [
+          "{aircli}",
+          "render",
+          "--backend",
+          "d3d12",
+          "--shaders",
+          "{shaders}",
+          "--scene",
+          "particles_blast",
+          "--features",
+          "raytracing,nrd,taa,particles,exposure,tonemap",
+          "--set",
+          "raytracing.accumulate=0",
+          "--set",
+          "raytracing.spp=1",
+          "--set",
+          "raytracing.hybrid=1",
+          "--frames",
+          "96",
+          "--profile",
+          "--report",
+          "{probe}/report.json",
+          "--output",
+          "{probe}/frame.pfm"
+        ],
+        "report": "{probe}/report.json",
+        "crashes": "out/crashes",
+        "sound": [
+          {
+            "path": "passed",
+            "is": true
+          },
+          {
+            "path": "errors",
+            "empty": true
+          },
+          {
+            "path": "frames.*.validationErrors",
+            "empty": true
+          },
+          {
+            "path": "memoryAfterShutdown.*.usedBytes",
+            "empty": true
+          }
+        ],
+        "measure": [
+          {
+            "name": "gpu frame",
+            "dimension": "performance",
+            "path": "frames.*.gpu.frameMs",
+            "last": 32,
+            "reduce": "median",
+            "unit": "ms",
+            "worse": "higher",
+            "warn": 0.04,
+            "noise": 0.15,
+            "fail": 0.3
+          },
+          {
+            "name": "Particles.Sort",
+            "dimension": "performance",
+            "path": "frames.*.gpu.scopes[name=Particles.Sort].ms",
+            "last": 32,
+            "reduce": "median",
+            "unit": "ms",
+            "worse": "higher",
+            "warn": 0.2,
+            "noise": 0.05
+          },
+          {
+            "name": "Particles.Soft",
+            "dimension": "performance",
+            "path": "frames.*.gpu.scopes[name=Particles.Soft].ms",
+            "last": 32,
+            "reduce": "median",
+            "unit": "ms",
+            "worse": "higher",
+            "warn": 0.15,
+            "noise": 0.08
+          },
+          {
+            "name": "Particles.Plain",
+            "dimension": "performance",
+            "path": "frames.*.gpu.scopes[name=Particles.Plain].ms",
+            "last": 32,
+            "reduce": "median",
+            "unit": "ms",
+            "worse": "higher",
+            "warn": 0.15,
+            "noise": 0.05
+          },
+          {
+            "name": "Particles.Bodies",
+            "dimension": "performance",
+            "path": "frames.*.gpu.scopes[name=Particles.Bodies].ms",
+            "last": 32,
+            "reduce": "median",
+            "unit": "ms",
+            "worse": "higher",
+            "warn": 0.2,
+            "noise": 0.05
+          },
+          {
+            "name": "cpu work",
+            "dimension": "performance",
+            "path": "frames.*.cpuMs",
+            "minus": "frames.*.cpuWaitMs",
+            "last": 32,
+            "reduce": "median",
+            "unit": "ms",
+            "worse": "higher",
+            "warn": 0.6,
+            "noise": 0.8
+          },
+          {
+            "name": "allocations a frame",
+            "dimension": "memory",
+            "path": "frames.*.cpuMemory.allocations",
+            "last": 32,
+            "reduce": "median",
+            "worse": "higher",
+            "warn": 0.1,
+            "noise": 4
+          },
+          {
+            "name": "video memory",
+            "dimension": "memory",
+            "path": "frames.*.videoMemory.usageBytes",
+            "reduce": "max",
+            "unit": "MiB",
+            "scale": 9.5367431640625e-07,
+            "worse": "higher",
+            "warn": 0.03,
+            "noise": 2
+          },
+          {
+            "name": "cpu memory",
+            "dimension": "memory",
+            "path": "frames.*.cpuMemory.liveBytes",
+            "reduce": "last",
+            "unit": "MiB",
+            "scale": 9.5367431640625e-07,
+            "worse": "higher",
+            "warn": 0.08,
+            "noise": 2
+          },
+          {
+            "name": "cpu memory growth",
+            "dimension": "memory",
+            "path": "frames.*.cpuMemory.liveBytes",
+            "last": 32,
+            "reduce": "growth",
+            "unit": "KiB",
+            "scale": 0.0009765625,
+            "worse": "higher",
+            "warn": 0.1,
+            "noise": 16
+          },
+          {
+            "name": "video memory growth",
+            "dimension": "memory",
+            "path": "frames.*.videoMemory.usageBytes",
+            "last": 32,
+            "reduce": "growth",
+            "unit": "MiB",
+            "scale": 9.5367431640625e-07,
+            "worse": "higher",
+            "warn": 0.1,
+            "noise": 1,
+            "max": 64
+          }
+        ],
+        "images": [
+          {
+            "name": "frame",
+            "file": "{probe}/frame.pfm",
+            "compare": [
+              "{aircli}",
+              "compare",
+              "{baseline}",
+              "{file}"
+            ],
+            "value": "rmse",
+            "warn": 0.0012,
+            "view": "display"
+          }
+        ]
+      },
+      {
         "name": "validation",
         "about": "eight hybrid real-time frames under the GPU's own validation, with full crash dumps: seconds once the driver has cached its checked shaders, minutes before, so for high-risk tasks and on demand",
         "risk": "high",

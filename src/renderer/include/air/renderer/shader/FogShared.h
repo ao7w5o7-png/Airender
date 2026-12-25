@@ -12,7 +12,7 @@ namespace air::gpu
 using namespace air::hlsl;
 #endif
 
-AIR_CONST uint kMaxFogMedia = 24; // the layer, local volumes and fluids of a scene
+AIR_CONST uint kMaxFogMedia = 24; // the layer, local volumes and gases of a scene
 // Where the fog's light is approximated (the froxels, docs/architecture.md §8.38): the sun's higher orders of
 // scattering as octaves (the single scattering and 3 more).
 AIR_CONST uint kFogOctaves = 4u;
@@ -20,7 +20,7 @@ AIR_CONST uint kFogOctaves = 4u;
 AIR_CONST uint kFogLayer = 0u;     // density * min(1, exp(-(y - center.y) / edge)) everywhere
 AIR_CONST uint kFogBox = 1u;       // inside a box, fading in over `edge` metres from its faces
 AIR_CONST uint kFogEllipsoid = 2u; // inside an ellipsoid, likewise
-AIR_CONST uint kFogGrid = 3u;      // a fluid's densities (0 - 1) over a box, times `density`
+AIR_CONST uint kFogGrid = 3u;      // a gas's densities (0 - 1) over a box, times `density`
 
 struct FogMedium
 {

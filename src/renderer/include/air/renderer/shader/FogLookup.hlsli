@@ -1,7 +1,7 @@
 // The fog's media (FogShared.h, docs/architecture.md §8.38): their density at a point, delta tracking (the first real
 // collision) and ratio tracking (transmittance) along a ray, and the layer's optical depth in closed form. Shared by
 // C++ and HLSL; the including code includes Sampling.hlsli (Rand) and defines, before including this file:
-//   float FogGridSample(FogMedium m, float3 uvw)   a fluid's density (0 - 1) at uvw over its box, trilinear
+//   float FogGridSample(FogMedium m, float3 uvw)   a gas's density (0 - 1) at uvw over its box, trilinear
 //
 // Majorants: a box's, an ellipsoid's and a grid's density never exceeds `majorant` within its box; the layer's falls
 // with height, so a ray crosses it in segments of half its falloff in height, each bounded by its density at the

@@ -1119,7 +1119,8 @@ differ.
   halves the plain kernel's speed). `PathTracerVolume.hlsl` (`AIR_PT_VOLUME`) tracks the
   scene's volume (§8.12) and runs instead of the plain kernel while there is one;
   `PathTracerVolumeShadows.hlsl` (`AIR_PT_VOLUME_SHADOWS`) lights surfaces through the real-time
-  volumes' moment shadow maps instead, when they are marched (§8.13).
+  volumes' moment shadow maps instead, when they are marched (§8.13). `PathTracerParticles.hlsl`
+  (`AIR_PT_PARTICLE_SHADE`) runs while particles shade the sun (§8.44).
 - **Guides** (albedos, normal/roughness, depth, motion) are written only when an active feature
   lists them in `RenderFeature::ConsumedSlots()` (dlss does): they cost about a tenth of the trace.
 
@@ -2139,10 +2140,10 @@ into an image:
 
 | Chain | Features | What it denoises |
 |---|---|---|
-| default (editor) | `raytracing,nrd,taa,tonemap` | NRD the surfaces' reflected indirect light and the area lights' diffuse direct light, TAA the edges and the rest of the direct light; the volumes filter themselves (§8.13) |
-| DLSS | `raytracing,dlss,tonemap` | Ray Reconstruction the whole frame (§8.5), also anti-aliasing and upscaling |
+| default (editor) | `raytracing,nrd,taa,particles,tonemap` | NRD the surfaces' reflected indirect light and the area lights' diffuse direct light, TAA the edges and the rest of the direct light; the volumes filter themselves (§8.13) |
+| DLSS | `raytracing,dlss,particles,tonemap` | Ray Reconstruction the whole frame (§8.5), also anti-aliasing and upscaling |
 
-The editor puts `exposure` (§8.27) between either chain and `tonemap`.
+`particles` (§8.44) draws over what either has finished. The editor puts `exposure` (§8.27) before `tonemap`.
 
 A feature that consumes `kColorBeforeTransparency` denoises the whole frame: nrd and taa then stand
 aside, and the path tracer describes the volumes in the guides (§8.13).
@@ -3892,7 +3893,9 @@ cluster's triangles in shaders).
   the same of them without a BLAS, so `renderer/TlasRefits.h` builds anew in every frame that may change them: the CPU
   wrote instances (a world's cells came or went, slots, hidden or dropped instances, §8.29), the render origin moved,
   the coarse or shared levels were built (instances whose BLAS was null get one), `--cluster-validate`; and after N
-  refits in a row, since a refit keeps the tree, whose boxes grow as its instances move apart. D3D12 checks a refit's
+  refits in a row, since a refit keeps the tree, whose boxes grow as its instances move apart. The bodies of particles
+  (§8.44) grow them far faster, so it is built anew after every eighth birth and, for a second after the last, while
+  they fly apart (`ParticleScene::Begin`, `Bodies_BirthsBuildTheTlasAnew`). D3D12 checks a refit's
   count against the last build anew, and the Null device reports a refit without one, of another count or of a TLAS
   made without `allowUpdate` (`NullDevice_TlasRefitsFollowABuildOfAsManyInstances`,
   `Cluster_MovingCameraRefitsTheTlasHeadless`, `Dynamics_MovingBodiesRefitTheTlasOnNull`,
@@ -4434,28 +4437,30 @@ again (dividing by `kExposure`) and exposes it anew, in place:
 ### 8.28 Dynamics: wind, fallen leaves and what pushes them
 
 Dry leaves that lie on a scene's ground, blown about by the wind and kicked aside by feet and thrown balls. They are
-instances of the scene (a mesh, a material, a transform): a simulation on the GPU moves their transforms every frame,
-tracing the scene for what holds them up, and the scene's TLAS is built again (refit, §8.22) in every frame they may
-have moved.
-Files: `renderer/Dynamics.h` (the description, scene building), `renderer/Wind.h`, `shader/DynamicsShared.h`,
-`shader/DynamicsStep.hlsli` (the steps, C++ and HLSL alike), `shader/WindField.hlsli`, `src/renderer/src/Dynamics.cpp`,
-`DynamicScene.*` (the frame's passes), `shaders/DynamicsBodies.hlsl`, `DynamicsLeaves.hlsl`;
+bodies of one emitter of the scene's particles (§8.44, `ParticleBody::Plate`), and as such instances of the scene (a
+mesh, a material, a transform): a simulation on the GPU moves their transforms every frame, tracing the scene for what
+holds them up, and the scene's TLAS is built again (refit, §8.22) in every frame they may have moved.
+Files: `renderer/Dynamics.h` (the wind, the balls, the walker, scene building), `renderer/Wind.h`,
+`shader/DynamicsShared.h`, `shader/DynamicsStep.hlsli` (the balls' and the feet's steps, C++ and HLSL alike),
+`shader/LeafStep.hlsli` (a leaf's), `shader/WindField.hlsli`, `src/renderer/src/Dynamics.cpp`, `DynamicScene.*` (the
+frame's passes), `shaders/DynamicsBodies.hlsl`, `ParticleBodies.hlsl` (the leaves' among all bodies);
 `tools/blender/leaves` (the leaves' templates).
 
-- **Description** (`SceneDesc::dynamics`, `ValidateDynamics`): the wind; instances `[firstLeaf, firstLeaf + leafCount)`
-  are leaves, the last instances of the scene but for the balls: meshes lying in the x-z plane round their middle,
-  upper side +y, placed by a rotation, a uniform scale and a translation. A leaf lies where it is until stirred; one in
-  `dropped` falls in the first frame onto the first surface below it within its `reach` (none within: lost, hidden).
-  `leafDensity` (0.08 kg per square metre of one side) gives each leaf's mass from its area. Instances
-  `[firstBall, firstBall + ballCount)` (at most 8) are balls to throw (`Scene::Throw`), out of sight until thrown;
-  `walker` puts two feet under the camera.
+- **Description** (`SceneDesc::dynamics`, `ValidateDynamics`): the wind; instances `[firstBall, firstBall +
+  ballCount)` (at most 8) are balls to throw (`Scene::Throw`), out of sight until thrown; `walker` puts two feet under
+  the camera. The leaves are the emitter named `leaves` of `SceneDesc::particles` (`FindLeaves`, `ValidateBodies`):
+  its instances `[firstInstance, firstInstance + instanceCount)`, the last of the scene but for the balls, are meshes
+  lying in the x-z plane round their middle, upper side +y, placed by a rotation, a uniform scale and a translation. A
+  leaf lies where it is until stirred; one in `dropped` falls in the first frame onto the first surface below it within
+  its `reach` (none within: lost, hidden). `bodyDensity` (`kLeafDensity`, 0.08 kg per square metre of one side) gives
+  each leaf's mass from its area.
 - **The wind** (`Wind`, `WindField.hlsli`): a mean speed at 2 m above the ground whose share falls logarithmically
   towards the ground (never below a floor among the leaves), gusts (travelling waves of the speed, `gustiness`,
   25 m long) and eddies (Fourier modes whose velocities are perpendicular to their wave vectors: the flow is free of
   divergence, `turbulence`, 4 m to 0.4 m). The modes' phases drift with the mean wind and churn as it goes; the CPU
   accumulates that motion in double precision (`WindClock`), so the patterns move with the air and a change of the
   wind never makes them jump. The same code runs on the CPU (the tests) and the GPU.
-- **A leaf** (`DynamicsStep.hlsli`): a thin rigid plate of its mesh's shape (`LeafShapeOf`: half its extents along x
+- **A leaf** (`LeafStep.hlsli`): a thin rigid plate of its mesh's shape (`LeafShapeOf`: half its extents along x
   and z, how far its rim rises above its middle, one side's area: a mesh of two layers counts once). In the air
   (quasi-steady): a normal force growing with the angle of attack at a centre of pressure that moves from a quarter
   chord upstream at grazing incidence to the middle face-on (a falling leaf turns broadside, flutters and glides
@@ -4480,11 +4485,12 @@ Files: `renderer/Dynamics.h` (the description, scene building), `renderer/Wind.h
   jumps more than 2 m starts a new walk), or along `--walker-path` whatever the camera does. A collider pushes the
   leaves it meets off and along, tumbling them, and the air it pushes aside (the flow round a moving sphere and its
   wake) stirs the leaves near it.
-- **A frame** (`DynamicScene::AddFramePasses`, before the features): `Dynamics.Bodies`, then `Dynamics.Leaves` (a
-  thread per leaf: dropped leaves put down, sleepers woken, the awake stepped, the moved ones' `InstanceData` and TLAS
-  instances written), then the TLAS from the instances as moved (`Dynamics.BuildTlas`, or the clustered scene's
-  `Clusters.BuildTlas`, which builds it every frame), and `Dynamics.Readback` (the counts and the balls, read
-  back the frames in flight plus one later: `DynamicsStats`). The steps trace the TLAS the frame before built, with
+- **A frame** (`DynamicScene::AddFramePasses`, before the features): `Dynamics.Bodies`, then `Particles.Bodies` (a
+  thread per body, §8.44: dropped leaves put down, sleepers woken, the awake stepped, the moved ones' `InstanceData`
+  and TLAS instances written), then the TLAS from the instances as moved (`Dynamics.BuildTlas`, or the clustered
+  scene's `Clusters.BuildTlas`, which builds it every frame), and `Dynamics.Readback` (the balls, read back the frames
+  in flight plus one later: `DynamicsStats`; the bodies' counts come back with the particles', `ParticleStats`). The
+  steps trace the TLAS the frame before built, with
   `kRayMaskStatic`: leaves and balls carry masks of their own, and foliage (`Material::IsFoliage`: cut-outs, and
   materials marked `foliage`, loose blades and cards) has its own too, which the leaves settle through. A frame
   simulates the time `Scene::SetTimeStep` gives (aircli `--sim-step`, 1/60 s; the editor's wall time between frames),
@@ -4561,8 +4567,9 @@ Files: `renderer/Dynamics.h` (the description, scene building), `renderer/Wind.h
   X,Y,Z,RADIUS,COUNT[,SEED]` (dropped onto what lies below a disc; repeated), `--walker`, `--walker-path
   X0,Y0,Z0,X1,Y1,Z1[,SPEED[,FRAME]]`, `--balls N` and `--throw X,Y,Z,VX,VY,VZ[,RADIUS[,FRAME]]`, `--sim-step SECONDS`,
   `--leaf-dump FILE.csv` (every leaf's position, velocity and state after the last frame: asleep, in contact, lost)
-  and `--detail-error METRES`. The report's `dynamics` (leaves, awake, airborne, moved, the fastest, simulated
-  seconds, the balls, the wind) and every frame's `frames[i].dynamics`. The editor's Scene panel, "Wind and leaves":
+  and `--detail-error METRES`. The report's `dynamics` (simulated seconds, the balls, the wind) and `particles` (how
+  many live, and of the bodies among them how many are awake, airborne, moved, the fastest), the latter also in every
+  frame's `frames[i].particles`. The editor's Scene panel, "Wind and leaves":
   the wind's speed, direction, gustiness and turbulence, feet under the camera, a ball thrown from the camera along
   its view (also B in the viewport), leaves dropped ahead of the camera (the scene loaded again with them) and
   cleared, and the counts. `aircli reference` leaves the dynamics out: it renders the description.
@@ -4660,10 +4667,12 @@ the precision of one near its zero. Files: `renderer/World.h` (the description),
   instances). Nothing resets: a move bumps `geometryVersion` only (an accumulated image restarts, as when cells
   stream in). Only a scene with a world moves its origin.
 - **Dynamics and volumes across a move**: the bodies the GPU moves (§8.28) move with the origin, with no reset. In the
-  frame after a move `Dynamics.Shift` moves every leaf's and ball's state, their `InstanceData` (the transform and the
-  one before: their motion vectors stay their own motion) and TLAS instances, the colliders, the walker and the
-  detail grid's corner by the step (the CPU writes the other regular instances only: `ClusterScene::MoveOrigin` takes
-  their ranges), whether or not the bodies step that frame; throws and the walker's eyes waiting on the CPU move with
+  frame after a move `Dynamics.Shift` moves every ball's state, its `InstanceData` (the transform and the one before:
+  the motion vectors stay its own motion) and TLAS instance, the colliders, the walker and the detail grid's corner by
+  the step (the CPU writes the other regular instances only: `ClusterScene::MoveOrigin` takes their ranges), whether or
+  not the bodies step that frame. The leaves and the other particles with meshes (§8.44) are moved by `Particles.Bodies`
+  as it steps them, and in a frame in which they take no step, as their ground is not there yet, by
+  `Dynamics.ShiftBodies`, which does nothing else; throws and the walker's eyes waiting on the CPU move with
   them (`DynamicScene::MoveOrigin`). That frame's steps trace the TLAS built before the move, from where the bodies
   were in its coordinates (`DynamicsFrame::traceShift`: hits' distances and normals do not depend on the origin), so
   a leaf lying on the ground stays on it. The volumes' tables are written again with their places
@@ -4812,7 +4821,8 @@ the precision of one near its zero. Files: `renderer/World.h` (the description),
   bounds, the cache read back the same and built again for other instances), `World_HlodsTakeTheirCellsPlaceHeadless`
   (HLODs in and out with the camera, in both TLAS kinds), `World_SmallInstancesLeaveTheTlasHeadless`,
   `World_RenderOriginMovesBodiesAndVolumesHeadless` (`Dynamics.Shift` in the frame after a move only, the volumes'
-  tables moved, the balls read back keeping their places); on the GPU, the streamed image against `--world-fixed`'s,
+  tables moved, the balls read back keeping their places), `World_RenderOriginMovesBodiesBeforeTheirGroundIsThere`
+  (a frame that moves the origin and steps no body); on the GPU, the streamed image against `--world-fixed`'s,
   the world 50 km out against at home, a moving camera's frames against the pinned origin's (with leaves, a ball and
   a plume too), the partitioned TLAS's first hits against the TLAS built anew, the HLODs' images against the
   instances', a flight's against a still camera's.
@@ -5587,6 +5597,7 @@ have moved (`GpuScene::castersVersion`), which can be idle like any other.
 | `VirtualShadow.Shift` | frames the render origin moved (§8.29): where the camera was when each page was rendered follows the GPU's positions |
 | `VirtualShadow.Moving` | with `movers` (the hybrid frame, §8.34), frames in which some may have moved: a thread per 64 triangles of what moves by itself, one per skinned part: the rendered pages under where they show it and under where it is, dirty |
 | `VirtualShadow.Mark` | a thread per pixel of the visibility depth: the pages its lookup reads, from its footprint's level to the blocker search's, set in a bit array (a wave sets a page once) |
+| `VirtualShadow.MarkParticles` | frames of the hybrid whose scene has particles to draw (`Use::particles`, §8.44): a thread per slot, 65,536 a frame at most: the pages of the one level a living, lit particle in the camera's view reads |
 | `VirtualShadow.Changes` | frames that compare the shadow cut: its new clusters, and the terrain cut's new slots (§8.30), make the rendered pages under them dirty (one wider than 4096 pages of a level walks the pool's pages for it) |
 | `VirtualShadow.Casting` | frames where streamed instances began or stopped casting (§8.29): the rendered pages under their boxes dirty in every level |
 | `VirtualShadow.Update` | a thread per table entry: pages scrolled out of their window released, needed ones stamped with the frame, missing or dirty ones requested; the pool's ages counted |
@@ -5650,7 +5661,8 @@ have moved (`GpuScene::castersVersion`), which can be idle like any other.
   later, as much as with the cascades (0.0005; 0.003), and changed from the frame before as much (rmse 0.050 both).
 - **Idle frames**: a frame whose camera, image size, casters (`geometryVersion`) and settings are those of a frame
   whose counters showed nothing rendered, deferred, dirtied or missing adds no passes (`virtualShadows.idle`); a
-  frame whose streamed instances began or stopped casting, or whose render origin moved, is never idle. Only
+  frame whose streamed instances began or stopped casting, or whose render origin moved, is never idle, and where
+  particles read the maps every fourth is not (they fly on under a camera that stands). Only
   the camera's jitter moves the depth meanwhile, by less than a pixel, which the marks' margin covers. The dynamics'
   movers (`motionVersion`, Zorah's leaves in the wind) keep frames idle where they cast nothing: they are no casters, so no page they could
   change is kept, and a receiver they uncover reads the pages its neighbours marked (the marks reach 19 texels,
@@ -6826,7 +6838,7 @@ slots, CLAS, BLAS, draw list and TLAS shared with the terrain), `OceanScene.*` (
   fields). The material stretches this film with the flow and shades the shorter-lived cloud of
   bubbles through its openings. The mesh and its motion vectors include up to 1/3 m of local lift.
   The caller supplies hull motion through `Scene::SetMoverTransform`; the wake pass does not drive buoyancy.
-  Airborne spray requires separate emitters submitted to [GPU particles](gpu-particles.md).
+  Airborne spray is an emitter of the scene's particles (§8.44).
   Pausing preserves the patch. A tow, change of emitter
   or step longer than 125 ms clears it. Once the trail drains the pass sleeps.
   Run `air_tests Ocean_Wake` for the shared wave step, decay, contact tracking and idle-pass checks,
@@ -6861,8 +6873,9 @@ slots, CLAS, BLAS, draw list and TLAS shared with the terrain), `OceanScene.*` (
   `kInstanceMaskWater`: water's rays find it as they find any water (the camera's water, the shadow rays that cross it),
   it is among `kInstanceMaskMovers`, and the grass maps trace it (no grass under the sea). A water surface carries no
   other bit (water's shadow rays leave it out by `0xFF & ~kInstanceMaskWater`), and the dynamics' static rays take
-  water, where bodies land as on a pond: theirs go on past the sea's instance (`DynamicsTrace`, at most 4 crossings),
-  and the bodies float on its own surface (`DynamicsFrame::sea`). Its TLAS instance goes with the regular ones', built
+  water, where bodies land as on a pond: theirs go on past the sea's instance (`DynamicsTrace`, at most 16 crossings),
+  and the bodies float on its own surface (`DynamicsFrame::sea`), which other particles meet by the fields as well
+  (§8.44, "The sea"). Its TLAS instance goes with the regular ones', built
   by whoever builds the TLAS (the clustered meshes, the dynamics, the terrain, else `Ocean.BuildTlas`), a refit of the
   last build's tree in the frames only its BLAS changed (§8.22, "TLAS refits"); `Ocean.Ready` writes the TLAS's token.
   The visibility buffer (§8.23) draws its cut with the terrain's mesh shaders (in halves, its cull over the entries its
@@ -7475,13 +7488,14 @@ material hook in `LoadSurface` (and `LoadWaterHit` for the shadow rays that cros
 `renderer::Fog` (`Fog.h`, `SceneDesc::fog`, `Scene::SetFog`) is participating media without a grid of their own: a
 **height fog** (`FogLayer`: extinction `density` per metre at `height` and below, falling by e every `falloff` metres
 above it), **local volumes** (`FogVolume`: boxes and ellipsoids, turned by `yaw`, their density fading in over `edge`
-metres from their surface) and the **fluids** of §8.39, each with its single-scattering `albedo` and Henyey-Greenstein
+metres from their surface); beside them it shows the particles' **gas volumes** (§8.39), each medium with its
+single-scattering `albedo` and Henyey-Greenstein
 `anisotropy`. Value noise (3 octaves, `FogLookup.hlsli`) varies every medium's density between `1 - noise` and
 `1 + noise` times, in patches of `noiseScale` metres that drift with the scene's wind (`Fog::drift` times its speed:
 the noise is looked up at `p + drift`, where the drift is the render origin less the wind's travel, accumulated by the
 path tracer in real time only, so an accumulated image stays still; it wraps at 65536 m). The scene writes the media as
 a table of `gpu::FogMedium` (96 bytes, `FogShared.h`, at most `kMaxFogMedia` 24: the layer first, the volumes, the
-fluids, which name their density's 3D texture), relative to the render origin (`GpuScene::fogTable`; a move of the
+gases, which name their density's 3D texture), relative to the render origin (`GpuScene::fogTable`; a move of the
 origin rewrites it). `aircli render`: `--fog DENSITY[,HEIGHT[,FALLOFF[,ALBEDO[,ANISOTROPY[,NOISE]]]]]` (`--fog off`),
 `--fog-volume X,Y,Z,SX,SY,SZ[,DENSITY[,EDGE[,box|ellipsoid[,YAW]]]]`, repeated; the editor's Fog section edits all of
 it. Test scenes `forest_fog` (morning mist in the forest, the sun low behind an oak: shafts through the canopy)
@@ -7552,15 +7566,15 @@ not: `off: a debug view`, the white furnace, `guides=0`), the froxel grid and ho
   share of it the layer lets through (`fogSunLayer`, `FogSunLayerTransmittance`): its optical depth towards the sun in
   closed form, less the part forward scattering keeps going (similarity, `sigma_t (1 - albedo g)`: what tracking finds
   as the light the paths scatter in the fog above the surface; with `exp(-sigma_t)` alone the ground under forest_fog's
-  low sun got a third of the reference's warm light); the volumes' and the fluids' shadows on the surfaces only show
-  tracked. The rays that leave the scene (but the camera's, which the froxels cover) cross the layer to the sky
-  (`FogEscape`): the sky comes through as its transmittance lets, the rest is the fog's own light, its single
-  scattering (the sun's where the ray has crossed half of the layer, the sky's mean) taken as constant along the ray;
-  the light scattered more than once comes with the sun's shadow rays (the similarity above: with the froxels' octaves
-  here too a fogged plane's ground got 1.4 times the light tracking gives it, without them 1.03, `sunset --sun 16,-160
-  --fog 0.035,0,14,0.97,0.7,0`, the camera 0.6 m over it); the sun's disc dims as its shadow rays do, so that their
-  weights agree. Without it the fog's surfaces were lit by the clear blue sky (the ground of forest_fog 46% too blue
-  against tracking).
+  low sun got a third of the reference's warm light); the local volumes' shadows on the surfaces only show tracked, the
+  gases' come with the particles' (§8.44). The rays that leave the scene (but the camera's, which the froxels cover)
+  cross the layer to the sky (`FogEscape`): the sky comes through as its transmittance lets, the rest is the fog's own
+  light, its single scattering (the sun's where the ray has crossed half of the layer, the sky's mean) taken as constant
+  along the ray; the light scattered more than once comes with the sun's shadow rays (the similarity above: with the
+  froxels' octaves here too a fogged plane's ground got 1.4 times the light tracking gives it, without them 1.03,
+  `sunset --sun 16,-160 --fog 0.035,0,14,0.97,0.7,0`, the camera 0.6 m over it); the sun's disc dims as its shadow rays
+  do, so that their weights agree. Without it the fog's surfaces were lit by the clear blue sky (the ground of
+  forest_fog 46% too blue against tracking).
 - **Against tracking** (an accumulated `fog=2` image against an accumulated `fog=3` one, the same camera): over an open
   plain (`sunset --sun 16,-160 --fog 0.035,0,14,0.97,0.7,0`, forest_fog's camera) the froxels' mean is 0.95 of
   tracking's, every eighth of the rows within -15% (at the horizon) and +18% (the nearest ground); the plain's ground
@@ -7573,34 +7587,68 @@ not: `off: a debug view`, the white furnace, `guides=0`), the froxel grid and ho
   surfaces' shadows are traced (the hybrid's sun visibility, the virtual shadow maps' traced edges, §8.34, §8.32), and
   grass, in no TLAS, marches the frame for its own (`hybridGrassShadows`).
 
-### 8.39 Fluids: fog that moves
+### 8.39 Gas volumes: smoke and fog that move
 
-A `renderer::Fluid` (`Fog::fluids`; `aircli render --fluid X,Y,Z,SX,SY,SZ[,RESOLUTION[,INITIAL]]` and
-`--fluid-source X,Y,Z[,RADIUS[,RATE[,HEAT[,VX,VY,VZ]]]]` for the last fluid) is a box of fog whose density a GPU
-simulation moves (`FluidScene`, `FluidStep.hlsl`): a collocated grid of `resolution` cells along its longest side
-(cubic cells), velocity, density and heat, stepped by stable fluids: semi-Lagrangian advection (trilinear), buoyancy
+A `renderer::ParticleGas` (`Particles::gases`, at most `kMaxParticleGases` 8) is a box of gas whose flow a GPU
+simulation moves (`ParticleGasScene`, `ParticleGasAdvect.hlsl`, `ParticleGasStep.hlsl`): a collocated grid of
+`resolution` cells along its longest side (cubic cells), velocity, density and heat, stepped by stable fluids:
+semi-Lagrangian advection (the flow trilinearly; density and heat with Catmull-Rom's curvature in seven taps, held
+within the eight cells around, for a linear lookup wears fine smoke away: 0.006 ms at 755 thousand cells), buoyancy
 (`buoyancy` per unit of heat, `weight` per unit of density downwards: cold fog sinks and pools), drag towards the
-scene's wind (`windDrag`), the sources' density, heat and push. With `bodies` enabled, the dynamics'
-colliders (§8.28) sweep out the part of the path belonging to each substep using their end velocities.
-Each foot drives a vertical capsule 0.85 m tall with a radius of at least 0.12 m. Moving bodies
-displace mist and entrain air, while resting bodies resist the flow. A positive `vorticity` enables
-curl and confinement. The pressure projection uses six red-black SOR sweeps with a warm start.
-Each dispatch updates one colour in place and reads the opposite colour. The divergence pass
-computes the wall-adjusted diagonal once. The last advection writes the fog density directly.
-The floor and the cells under
-the terrain (its heights, `Terrain::HeightAt`, sampled once per column) are walls; the sides and the top are open, the
-air coming in clean at the wind's velocity. `initialDensity` fills a layer over the ground at the start (a third of the
-box deep on average, at most 1.2 m, its top rolling over patches some 8 m across and its density varying over 3 m: a
-uniform layer showed nothing of how the wind and the bodies moved it),
-`dissipation` and `cooling` take density and heat away. A frame steps it by the scene's time step (`Scene::SetTimeStep`)
-in steps of at most 1/30 s, at most 4; its density (R16F) is a medium of the fog table (`kFogGrid`, sampled trilinearly
-through its 3D texture), tracked and lit in froxels like the others. A step bumps `GpuScene::fluidVersion`: accumulation
-restarts (a still fluid accumulates). The fluids' passes (`Fluid.*`) run before the frame's others; the report's
-`fluids` (per frame: steps, cells) says what ran. Changing a fluid's box starts it again; its other parameters apply
-from the next step. `fog_fluid`: a layer of ground fog in terrain_snow's valley at dawn, carried by a breeze, steam
-rising from a warm spring by the path (a source with heat: it rises, cools and bends over in the breeze), the camera
-looking across the path into the low sun; `--walker-path 94.34,29.83,2.06,101.38,29.83,5.86,1.4,10` walks through it.
-Use `--profile` to measure the sum of the `Fluid.*` scopes separately from fog lighting.
+scene's wind (`windDrag`), then what the particles brought. With `bodies` enabled, the dynamics' colliders (§8.28) sweep
+out the part of the path belonging to each substep using their end velocities. Each foot drives a vertical capsule 0.85
+m tall with a radius of at least 0.12 m. Moving bodies displace mist and entrain air, while resting bodies resist the
+flow. A positive `vorticity` enables curl and confinement. The pressure projection uses six red-black SOR sweeps with a
+warm start. Each dispatch updates one colour in place and reads the opposite colour. The divergence pass computes the
+wall-adjusted diagonal once. The last advection writes the fog density directly. The floor and the cells under the
+terrain (its heights, `Terrain::HeightAt`, sampled once per column) are walls; the sides and the top are open, the air
+coming in clean at the wind's velocity. `initialDensity` fills a layer over the ground at the start (a third of the box
+deep on average, at most 1.2 m, its top rolling over patches some 8 m across and its density varying over 3 m: a uniform
+layer showed nothing of how the wind and the bodies moved it), `dissipation` and `cooling` take density and heat away. A
+frame steps it by the particles' time step in steps of at most 1/30 s, at most four of them, longer ones where a frame
+stands for more; its density (R16F) is a medium of the fog table (`kFogGrid`, sampled trilinearly through its 3D
+texture), tracked and lit in froxels like the others, while there is something in it: a gas that is still empty costs
+the fog nothing. It shades surfaces, sprites and other gases from the sun as particles do (§8.44, "Shadows"): in
+`fog_fluid`, standing still and accumulated, the sunlit snow under the fog is 2% brighter than in the tracked picture,
+where it was 9% before, for 0.3 ms of a frame of 5.6. A step bumps `GpuScene::gasVersion`: accumulation restarts (a gas
+that stands still accumulates). Changing a gas's box starts it again; its other parameters apply from the next step.
+
+- **What feeds it are particles** (§8.44): every living one of an emitter that names the gas (`ParticleEmitter::gas`)
+  gives it `gasDensity` (extinction times volume, m2, evenly over its life; one that stays gives as much every `forever`
+  seconds), `gasHeat` and `gasPush` (per second, over a cubic metre: the push takes the flow towards the particle's own
+  velocity). These are amounts of the particle's, not of a cell's. `Gas.Feed` (`ParticleGasFeed.hlsli`, C++ and HLSL)
+  spreads them over the cells around the way the particle went in the step under the kernel `(1 - d^2)^2`, as wide as
+  the particle (between 1.5 and 16 cells), its weights made one in all over the open cells it reaches: twice through the
+  cells, once for the sum. A particle has a group of threads for it, which share the rows of its cells: with one thread
+  a particle, a source 5.5 cells wide took 0.51 ms, now 0.016 (RTX 5070). So the same arrives in large cells and small,
+  at any frame rate and beside a wall; what lies beyond the open sides is outside. The cells add up integers (1/65536 of
+  a density; six 32-bit words a cell, a transient buffer), in whatever order: each thread rounds down and hands the
+  remainder on to its next cell, starting from a random one, so that the amounts are right on average and faint smoke is
+  not rounded away. A slot whose particle ended keeps the age it reached until the next step, so that its last share
+  arrives too. A cell's density saturates at 1: what is fed beyond that is gone. Bodies with meshes feed nothing (let an
+  emitter be born at them). Density and heat are kept in 16-bit floats, rounded up or down by chance (`GasKept`): a
+  store alone rounds towards 0, which took 2.2% of a gas away in a second of 144 steps and 0.75% in one of 60. Now a
+  source's smoke after a second is within 0.4% of its formula at 20, 60 and 144 frames a second, in grids of 16, 64 and
+  160 cells a side.
+- **What it carries**: a particle of an emitter that names the gas takes the gas's velocity where it is for the air's
+  motion, in the wind's place (going over into the wind's within four cells of the box's sides), with its own eddies
+  on top; its drag says how closely it follows.
+- **A frame**: the dynamics, the particles' births and step in the flow the last step left, `Gas.Clear` and `Gas.Feed`,
+  the gas's step, then the fog reads the density. Emitters with a warm-up fill their gas in it.
+- **Sleep**: a gas nothing feeds and nothing is left in takes no step. Its last advection counts its density and heat,
+  its densest cell and its flow's largest difference from the wind; the counts come back with the particles' a few
+  frames later (`ParticleStats::gases`, `smoke` in m2). Once less than 1/255 of optical depth is left through its box it
+  is emptied (`Gas.Init`) and sleeps until something comes; one that carries particles stays awake while its flow is
+  not the wind's yet or bodies may stir it. What it carries flies in the open air meanwhile.
+
+`MakeGasSource` makes the emitter of a steady source: a sphere that adds density and heat at a rate and holds the gas at
+a velocity, 160 unseen particles a second (`ParticleLook::Gas`) of a tenth of a second each. `aircli render --fluid
+X,Y,Z,SX,SY,SZ[,RESOLUTION[,INITIAL]]` adds a gas and `--fluid-source X,Y,Z[,RADIUS[,RATE[,HEAT[,VX,VY,VZ]]]]` a source
+to the last one; the report's `particles.gases` (per frame: cells, steps, smoke, heat) says what ran. `fog_fluid`: a
+layer of ground fog in terrain_snow's valley at dawn, carried by a breeze, steam rising from a warm spring by the path
+(a source with heat: it rises, cools and bends over in the breeze), the camera looking across the path into the low sun;
+`--walker-path 94.34,29.83,2.06,101.38,29.83,5.86,1.4,10` walks through it. Use `--profile` to measure the sum of the
+`Gas.*` scopes separately from fog lighting.
 
 ### 8.40 Animated figures
 
@@ -8092,6 +8140,207 @@ from (`Material::flow`, `SceneDesc::flows`). Nothing of it runs per frame but th
   and balls, §8.28, see still water); its mesh is flat between the banks, so no wave laps a stone and none has a
   silhouette; no spray where it falls; and the bed is a mesh's heights, not a streamed terrain's (§8.30).
 
+### 8.44 Particles
+
+One system for everything small and many: sparks, rain, snow, dust, embers, spray, flames and smoke as sprites, debris
+and fallen leaves as meshes, and what feeds a gas volume (§8.39). A scene describes emitters, force fields and gases
+(`SceneDesc::particles`, `renderer/Particles.h`); the GPU gives birth to the particles, moves them, lets them meet the
+scene's surfaces, lights and shades them and draws them. The CPU's part of a frame does not grow with their number.
+Files: `renderer/Particles.h` (the description), `renderer/ParticleFiles.h` (effects as JSON files),
+`src/renderer/src/ParticleSchedule.*` (the CPU's part), `ParticleScene.*` (the frame's passes), `Bodies.*` (those with
+meshes), `ParticleGasScene.*`, `shader/ParticleShared.h`, `shader/ParticleStep.hlsli` (the step, C++ and HLSL alike),
+`shader/ParticleShade*.hlsli` (their shadows), `src/features/particles` (drawing the sprites). How to write an effect
+and judge it: `docs/playbooks/particles.md`. Tests: `air_tests Particle`, `Bodies_`, `Gas_`.
+
+- **Slots, not lists.** Each emitter owns a ring of slots in one pool, and the CPU counts its births but never its
+  deaths: birth number n takes slot n mod capacity. What may be alive is therefore always one window of the ring, from
+  the oldest birth that can still live to the newest: at most two runs of slots per emitter and frame, taken 64 to a
+  group. There are no free lists and no counters to fight over, and nothing depends on the order the GPU works in: a
+  particle's slot and its random numbers follow from its number alone, so a replay is the same to the bit. The price is
+  the slots of those that died early (`dieOnHit`), which are stepped over until their window has passed. An emitter
+  whose `parent` is another is born at that one's living particles, a fixed number of slots for each of the parent's;
+  with `parentAge` only at the young ones, whose window the CPU knows as well. One born where another's particles hit
+  (`hitEmitter`) has a stretch of slots for every hit there may be in a frame, so that no hit waits for a counter.
+- **When a particle is born** follows from its number too: birth number n of a rate lies somewhere between n and n + 1
+  over the rate, where its seed says, and the frame it falls into steps it over what is left of the frame. A stream is
+  therefore the same at 24 and at 144 frames a second, without bunches where a frame took long. An effect with a warm-up
+  runs through it when it appears, in steps of a thirtieth of a second.
+- **The step** (`ParticleStep.hlsli`, `Particles.Update`): gravity, buoyancy that cools, drag towards the air, linear
+  and squared. The air is the scene's wind (§8.28) with the eddies of its own the emitter asks for, the force fields
+  (attraction, vortex, fan, blast), what the dynamics' bodies push aside, and inside a gas's box the gas's flow in the
+  wind's place. Drag is solved exactly over the step for an air that stays the same meanwhile, so that a light particle
+  in a strong wind takes its speed and never overshoots it. Of the wind's gusts, sprites take what goes across it and
+  up, not what goes along it: those are waves that travel with the air, and what is light enough to follow them
+  gathers in their fronts, so that falling snow came in sheets. `flutter` sways each particle on its own.
+- **Meeting the scene** (`Particles.Collide`, emitters with `collide`): one ray along each particle's way, longer by how
+  far its middle keeps from what it touches (`contact`) and bent to where it is pushed, so that it feels the ground it
+  glides over. Where it meets something it goes on from there with what is left of the step, `bounce` of its speed into
+  the surface turned round and `friction` of that along it gone. That speed is the one it had when it touched, not the
+  one the whole step would have given it: a bounce wins no energy at any frame rate (`Particles_BouncesWinNothing`).
+  What comes in slowly glides along the surface instead, and lies still once it hardly moves, for the rest of its life;
+  one kept in a box around the camera falls again when it comes back on the other side. Or it sticks, or dies, and may
+  give birth to others where it hit. Without ray tracing they fly through everything.
+  - *The sea.* It is in the TLAS only in frames whose rays ask for its triangles (§8.36). In every frame the particles
+    meet it by its fields instead, as the bodies float on it (`ParticleCollideSea.hlsl`, in scenes that have one; the
+    rays go on past its triangles): the plane that touches this frame's waves where the step ends. Only what ends lower
+    than the highest wave looks at them, and only what ends in the water or too near to it at the last frame's as well,
+    where its step began: was it above them? What was under water then, by more than a centimetre, sinks or rises
+    freely. The water moves too, so the step is taken as the water sees it: a rising wave takes what hovers in its way
+    and throws back faster what falls onto it, and what glides on it goes along. What would lie on the sea or stick to
+    it ends. A sea whose fields are not its whole surface (an analytic coast's, one with a mover's wake) is in every
+    frame's TLAS, and the rays meet it there, as if it stood still.
+- **Bodies** (`BodyScene`, `ParticleBodies.hlsl`). A particle whose look is a mesh is a body: an instance of the scene
+  with a place, orientation, velocity, spin and scale. Its place, velocity and age also stand in its slot of the
+  particle pool, so that emitters can be born at it or where it hits. `Plate` is the fallen leaf's step (§8.28,
+  `LeafStep.hlsli`). `Chunk` is a box of its mesh's extents (`ChunkStep.hlsli`) that touches the surfaces its rays find
+  with its corners: it bounces (`bounce`), slides and rolls against `friction`, comes to rest on a side, and falls
+  asleep.
+  - *A box's rays.* Two a frame from its middle, along its way and straight down, whose planes its corners meet. Over a
+    gap narrower than itself (a joint of paving, a grate) those see past what it lies on. A box that falls, for which
+    the two would be one, casts the second to under one of four sides in turn; once that finds higher ground than its
+    middle, and where one that lay on something has lost it, up to four more rays look for ground under two opposite
+    sides. At much the same height those hold it up. About one in eighty that come down right over a gap of a third of
+    their size still falls through. Gaps in walls and ceilings are not looked for, and boxes do not meet each other.
+  - *Sleep.* What lies still costs the reading of its state and of what could wake it: a collider near it, the air, a
+    force field, the water's surface or flow, its ground gone. On the bed of the sea, and afloat where nothing moves the
+    surface, it sleeps as on land. What sticks where it hit (`stick`) stays there.
+  - *Order.* `ParticleScene` schedules the frame first. The bodies are born and stepped amid the dynamics' passes
+    (`Particles.Spawn`, `Particles.Bodies`), before the TLAS is built; the sprites follow, at the bodies as they then
+    are. One born this frame moves as its velocity says, not from where its slot's last body ended; one that dies is
+    hidden by a mask of 0.
+  - *Instances.* `Scene` appends hidden instances for each mesh emitter, those of one mesh side by side, unless
+    `instanceCount` names some the description placed, as the leaves do. `Scene::TakesParticles` says whether edited
+    particles fit them or the scene has to be made anew.
+  - *The TLAS.* Births stretch a refitted tree far more than motion does. It is built anew after every eighth birth, in
+    every frame while some may be born at hits, when many that lay take off at once (a blast: `TakeOffs`, a readback
+    later), and, while a burst flies apart, each time it has flown about twice as far as at the last build, for about a
+    second. With 50,000 chunks in the air (RTX 5070, 720p) this took the frame from 120 to 11 ms; their step takes
+    0.13 ms.
+  - *Shadows.* Chunks cast into the sun's shadow maps like balls (§8.32), leaves do not: too many pages would be drawn
+    again in every frame.
+  - *Glass.* Panes that move wear another TLAS mask than panes that stand still (`kInstanceMaskLoosePane`,
+    `kInstanceMaskStillPane`): a body's rays meet a window, but none of the splinters of a broken one. As long as they
+    met those and went on past each, 2,000 of them took 17 ms a frame.
+- **Edits.** One that lays the pool out anew (an emitter comes, goes or outgrows its ring) keeps what lives, sprites and
+  bodies: their slots are copied into the new pool (`ParticleSchedule::Kept`), and the warm-up of what is new passes
+  them by. Which emitter of a new description goes on from which of those there were `ParticleSchedule::Match` says:
+  from the one that is the same in the same place, whatever its number was; from one that `Scene::PlaceEmitter` carries,
+  wherever the description has it; an edited one from that of its number, or of its name and its place. Where others
+  come or go in the same edit its number does only for one of the same look in the same place: give those that are
+  edited as they move names, and move them with `PlaceEmitter`. With another `seed` it is another one: a blast in the
+  place of the last begins anew. A new lifetime is that of the living at once, and shots that still wait (for bodies
+  whose ground streams in) go along with their emitter.
+- **No order to get wrong** (`ParticleBlend.hlsli`). The sprites are not blended in the order they were drawn, nor
+  sorted by their middles, which is what makes puffs of smoke pop when they change places and cards cut each other along
+  hard lines. Every splat fills a range of depths: it begins at one, ends at another and holds its optical depth evenly
+  in between. What a pixel sees is the integral through the medium in which they overlap: two puffs in one another mix,
+  and one that moves through another does it gradually. Where a surface stands inside a splat, only the part in front of
+  it counts, which is all there is to soft edges. Up to five ranges at once are exact; one more joins the one that ends
+  nearest to it (`Particles_Blend*` compare it with the exact integral).
+- **Drawing** (`src/features/particles`, after the denoiser and the upscaler, at the output's resolution).
+  `Particles.Project` turns the living that the camera sees into splats, each at one of three levels of tiles (16, 64
+  and 256 pixels wide), so that a splat is in a few tiles' lists whatever its size; what lies behind all of a tile's
+  surfaces goes into none. `Particles.Bin` writes the lists. `Particles.Sort` picks a tile's splats out of them and
+  sorts them by where they begin (512 at once, a crowded tile in rounds), with a bit per block of 4 x 4 pixels that a
+  splat touches, and says which of the passes after it the tile needs:
+  - `Particles.Soft` looks through the puffs of smoke and the wide soft discs from the nodes of a grid, and notes what
+    they send and let through behind all of them and at up to ten depths, chosen so that every surface and every other
+    splat of the tile lies between two near it. The nodes are two pixels apart, or four where all of a tile's puffs are
+    so thin that nobody sees their folds one by one, or so wide that their folds are wider than that. Where there are
+    more than three depths, every second node notes them (`DepthCells`): so much fits into every tile's own room, and no
+    tile is coarser than those beside it because others were there first.
+  - `Particles.Plain` takes every pixel through the discs and the streaks up to its surfaces, with the smoke between
+    those notes: the edges of what stands in the smoke are as sharp as ever. `Particles.Rich` does the same where there
+    are pictures, spray or flames as well. Looking ends where nothing shines through any more.
+  - *Edges.* The frame they are drawn over is as sharp as the upscaler made it, but the depths that say what stands
+    before them have the render resolution, with a sample somewhere else in every frame. Where the samples around a
+    pixel lie on two surfaces the pixel has both, each with a share of it, and that share is gathered over the frames
+    and follows the nearer surface as it moves (`Particles.Edges`): a post before a cloud of smoke would have teeth
+    that change with every frame otherwise.
+
+  Each of them holds only the looks it draws. A shader that knows them all needs so many registers, for looks its tile
+  has none of, that a GPU keeps few of its threads in flight: 100,000 puffs took 10.8 ms looked through with it and
+  3.4 ms with the puffs' code alone. And their loops ask for an end that is never reached (`kWalkMost`) between finding
+  the next splat and looking at it: the same puffs take 1.4 ms then, and 6.3 where the loop asks first or not at all.
+- **Crowds** get coarser and never break up (`ParticleCrowd.hlsli`). A part of the particles is drawn for all, each for
+  its life, by its own random number; one whose turn comes or goes fades. One that is drawn hides as much as those it is
+  drawn for would: it is thicker. That happens
+  - *where they cost too much.* What a splat costs is counted in the smallest tiles it touches, less where a tile's hide
+    each other (around the eye none does: they all begin there). `Particles.Project` sums that up, binned by what each
+    costs, and `Particles.Light` thins out what costs more than `MostCost` says, so that a tile has some 256 splats on
+    average (`particles.tileSplats`). The large ones go first: 20,000 puffs that all fill the frame thin out themselves
+    and not the few sparks before them. Of those so faint that nobody sees one among many (less than a tenth of an
+    optical depth) as many go as make the rest no longer faint (`FaintShare`), whose heaps even out as those of many seen
+    through each other do.
+  - *where there are too many.* No more than `particles.maxSplats` are drawn, a knob for slower GPUs. Only the emitters
+    with the most are thinned out, a storm and not the camp fire in it: `Particles.Count` counts first how many of theirs
+    and of the others the camera sees. Here one that is opaque already, and hides no more for being thicker, gets larger
+    as well.
+
+  `Particles.Sort` leaves out the puffs and the wide soft discs that begin behind so many others that nothing shines
+  through them, of each the part in front of that place counted: a light in the middle of a dark cloud is seen as far as
+  it is. Where thousands begin in one place (a burst from a point) none lies in front of another, and some hundreds show
+  what all would: once a round of them is kept, a tenth of each counts at least. They are sorted a few steps apart
+  (`kSplatSpread`), or a tile that sorts 512 at a time would have to choose among equals; and splats around the eye,
+  which all begin before it, begin each at a place of its own. (Of more than 4,096 that begin at one depth in one tile
+  some are lost.) Where the memory for the sorted splats runs out nevertheless, a tile keeps its nearest 64 of either
+  kind, in room set aside for that.
+- **Looks** (`ParticleLook`, `ParticleLooks.hlsli`): a soft disc, an image (a material's textures, still or a flipbook,
+  with normals), a puff of smoke, a streak along the motion, spray, a tongue of flame, a mesh. A puff is a ball of
+  medium whose density a volume of curled heaps carves (`Particles.Folds`, made once), looked at in three depths, a thin
+  or small one, where these would not differ, in one; its creases shade themselves by the slope of the heaps towards the
+  sun. Smoke that burns (`emission` on a puff) glows out of its heaps while the creases are soot already. A flame stands
+  on its particle's place and reaches along its motion: a fire's emitter lies on what burns.
+- **Light** (`Particles.Light`, a thread per splat; beyond `particles.lightBudget` of them they take turns): the sun
+  through what stands before it and the particles that shade, one of the scene's lights drawn by its share, and the sky
+  and the frame's own surfaces around it, the last two each found by a ray a frame and kept with the particle's slot.
+  Of a lamp such a ray finds only what it reflects counts, for what it gives off is among the lights. A surface the
+  camera does not see is taken to be lit as the particle is, so that smoke darkens little as the camera turns away from
+  a bright wall.
+  How much of the sun a particle sees the hybrid frame's shadow maps say (§8.34, `slots::kSunShadowAtlas`,
+  `VirtualShadowBall.hlsli`): eight points in its upper half, compared at the one level whose texels are at most a
+  quarter of its radius or four pixels wide, whose pages it asked for before (`VirtualShadow.MarkParticles`, §8.32). It
+  is the same in every frame: nothing gathers and nothing flickers. A ray towards the sun a frame, gathered over six,
+  finds it where no level has the pages yet, and in frames without such maps. Under real-time clouds (§8.19) the sun and
+  the sky are what these leave of them, from their two maps (`slots::kCloudShadowMap`, `kCloudSkyMap`), which an
+  accumulated image keeps for what is drawn over it once it is complete. Scattering is Henyey-Greenstein's, flattened
+  with the depth the light went through (`ParticleShade`).
+- **Shadows** (`ParticleEmitter::shadow`): particles put their share of the sun's light into cells that stand along its
+  direction, four levels of 96 x 96 x 48 before the camera, each four times as wide as the one before
+  (`Particles.Deposit`), which are summed up from the sun's side (`Particles.Transmit`). A place looks its optical depth
+  up in every level, a particle being in one or shared among two. Gases are looked through on the same way: each column
+  of cells marches the boxes it crosses and adds what their density takes, in a channel of its own, for the fog's
+  froxels march the gases for themselves already, and what is tracked meets them on its way. Surfaces, fog and the
+  particles themselves take the same lookup (`ParticleShade.hlsli`). Of very many particles a part casts the shadows of
+  all, as much darker (`ParticleView::shadeShare`). The lookup slows whatever kernel it is compiled into, also where
+  there is nothing to find (the plain one by 7%, water's by 6%): the hybrid frame's passes have it, and of the kernels
+  that trace whole paths those for volumes, `PathTracerWater.hlsl`, which traces the references of scenes with water,
+  and `PathTracerParticles.hlsl`, which runs only while there are such shadows. The others' text holds nothing of it at
+  all (`AIR_PT_PARTICLE_SHADE`): a factor that was always 1 cost the sea's 15%, by the order of the variables alone.
+- **Cost** (RTX 5070, 1920 x 1080 at render scale 0.667 under dlss, the hybrid frame; ms, the mean of 50 frames, in
+  brackets the worst 95th percentile). The passes are all of `Particles.*` and `Gas.*`; bodies cost the frame more than
+  these, in its acceleration structures and shadow maps.
+
+  | Drawn | Passes | Frame |
+  |---|---|---|
+  | `particles`: standing / turning by 150 degrees/s / flying at 6 m/s | 0.7 / 0.4 / 0.7 | 6.6 / 5.5 / 6.6 (6.9) |
+  | `particles_snow`, a million flakes: standing / turning / flying at 18 m/s | 1.4 / 1.5 / 1.7 | 6.5 / 7.5 / 7.2 (8.6) |
+  | `particles_blast`: standing / turning | 1.1 / 0.6 | 6.5 / 5.0 (6.7) |
+  | `particles` with 200 thousand streaks of rain | 1.2 | 6.9 (7.3) |
+  | with 1 / 4 million specks | 2.9 / 7.0 | 8.8 / 12.9 (13.1) |
+  | with 100 thousand / a million puffs of mist | 2.6 / 3.5 | 8.4 / 9.3 (9.6) |
+  | with a million puffs of thick smoke | 5.6 | 11.3 (11.5) |
+  | with 20 thousand puffs that each fill the frame | 3.8 | 9.6 (9.8) |
+  | with 10 / 50 thousand bodies in the air | 0.8 / 0.8 | 9.1 / 11.1 (11.5) |
+  | with 50 thousand bodies come down | 0.8 | 9.1 (9.5) |
+
+  A scene without particles pays nothing (`cornell_box`: 4.55 ms, before there were any 4.59). The frame's thread
+  takes 1.0 to 1.6 ms in all of these. At the size of an editor that fills a large screen (2576 x 1683 at scale
+  0.5): `particles` 8.2, `particles_snow` 8.3, `particles_blast` 8.6, 100 thousand puffs 11.7.
+- **Not there**: sprites light nothing around them and are not in reflections; panes and water between them and the
+  camera do not colour them. Real-time water, what is seen in it or through it, and paths under ReSTIR GI do not know
+  their shadows.
+
 ---
 
 ## 9. Editor
@@ -8112,8 +8361,10 @@ runs) or DLSS Ray Reconstruction and its mode; shader hot reload, feature parame
 Debug (debug views, furnace, NEE), Profiler (GPU pass timeline with one lane per queue, per-thread CPU scopes,
 frame/GPU/CPU/samples-per-second history; pause with P or Pause and step frame by frame; Export
 HTML writes the profile report of §9.2), Profiler (HTML) (that report, live, inside the editor),
-Memory (VRAM budget, process memory, allocator pools and heaps, a filterable resource table) and Log.
-Command line (default features `raytracing,nrd,taa,exposure,tonemap`, real time where nrd runs):
+Memory (VRAM budget, process memory, allocator pools and heaps, a filterable resource table), Particles (the
+scene's emitters, force fields and gases, editable while they run, and effect files to add, reload and save:
+docs/playbooks/particles.md) and Log.
+Command line (default features `raytracing,nrd,taa,particles,exposure,tonemap`, real time where nrd runs):
 `aireditor [--scene NAME] [--features raytracing,example,tonemap] [--no-vsync] [--dlss]
 [--dlss-mode auto|quality|...] [--focus WINDOW] [--lod-error PIXELS[,SHADOW[,OFFSCREEN[,MOTION]]]]
 [--camera EX,EY,EZ,TX,TY,TZ[,FOV]]` (`--lod-error` for clustered meshes, §8.22; `--camera` the view the scene

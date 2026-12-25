@@ -10,14 +10,14 @@
 #include "air/renderer/World.h"
 #include "air/renderer/detail/ParallelFor.h"
 #include "air/renderer/shader/ForestShared.h"
-#include "air/renderer/shader/GlassShared.h"
 
+#include "BodyScene.h"
 #include "ClusterScene.h"
 #include "DynamicScene.h"
 #include "FigureScene.h"
-#include "FluidScene.h"
 #include "ForestScene.h"
 #include "OceanScene.h"
+#include "ParticleScene.h"
 #include "TerrainScene.h"
 #include "WorldStreamer.h"
 
@@ -42,6 +42,8 @@ using rhi::MemoryLocation;
 
 namespace
 {
+
+constexpr u32 kBodiesPerPartition = 1024; // of a partitioned TLAS, those the particles are to wear
 
 // Rows of the inverse transpose of the upper 3x3 (cofactor matrix / determinant). False: it leaves a thing no volume.
 bool NormalMatrix(const float m[3][4], hlsl::float4 out[3])
@@ -359,6 +361,7 @@ Scene::Scene(rhi::Device& device, SceneDesc desc, const ClusterSettings& cluster
         AIR_CHECK(worldProblem.empty(), "scene '{}': {}", mDesc.name, worldProblem);
         mWorld = std::make_unique<WorldStreamer>(mDesc.world, *mDesc.clusterGeometry);
     }
+    mBodyBlocks = AppendBodies(mDesc);
     SceneBounds(mDesc, mGpu.boundsMin, mGpu.boundsMax);
     if (mGpu.boundsMin.x > mGpu.boundsMax.x) // nothing but movers yet to be shown
     {
@@ -394,8 +397,11 @@ Scene::Scene(rhi::Device& device, SceneDesc desc, const ClusterSettings& cluster
     mLightTreeRingCapacity.assign(slots, 0);
     mSkyRing.assign(slots, {});
     mSkyRingCapacity.assign(slots, 0);
-    mFogRing.assign(slots, {});
-    SetFog(mDesc.fog); // the fluids, after the other frame passes (it reads the dynamics' colliders)
+    mFogRing.assign(size_t(2) * slots, {}); // (a frame may write it twice)
+    if (mDesc.particles.Any())
+    {
+        SetParticles(mDesc.particles); // after the other frame passes (they read the dynamics' colliders)
+    }
     for (u32 i = 0; i < slots; ++i)
     {
         mInstanceLightRing.push_back(
@@ -411,7 +417,7 @@ Scene::Scene(rhi::Device& device, SceneDesc desc, const ClusterSettings& cluster
 Scene::~Scene()
 {
     WaitForRebuilds();
-    mFluids.reset();
+    mParticles.reset();
     mWorld.reset(); // waits for the cells being made
     mDynamics.reset();
     mFigures.reset();
@@ -676,7 +682,7 @@ void Scene::Upload()
     std::vector<gpu::InstanceData> instances(mDesc.instances.size());
     std::vector<rhi::TlasInstance> tlasInstances(mDesc.instances.size());
     const Dynamics& dynamics = mDesc.dynamics;
-    const bool dynamic = dynamics.Any() || mDesc.moverCount > 0;
+    const bool dynamic = dynamics.Any() || mDesc.HasBodies() || mDesc.moverCount > 0;
     mGpu.origin = mDesc.origin + mOrigin;
     for (size_t i = 0; i < mDesc.instances.size(); ++i)
     {
@@ -714,8 +720,9 @@ void Scene::Upload()
     const bool clustered = mDesc.clusterGeometry && (!mDesc.clusterInstances.empty() || worldSlots > 0);
     // Clustered meshes: a partitioned TLAS (ClusterSettings::partitionedTlas), which every frame changes in place where
     // instances changed, its partitions made from the instances' bounds (what moves anywhere, thrown balls, in the
-    // global one), and a partition per cell a world may hold at once, which its instances take as they stream in
-    // (ClusterScene::AddPartition; the empty slots lie in the global partition, disabled); else a TLAS built anew.
+    // global one; what particles are to wear in partitions of its own), and a partition per cell a world may hold at
+    // once, which its instances take as they stream in (ClusterScene::AddPartition; the empty slots lie in the global
+    // partition, disabled); else a TLAS built anew.
     std::vector<u32> partitions;
     u32 firstCellPartition = 0;
     u32 cellPartitions = 0;
@@ -740,7 +747,8 @@ void Scene::Upload()
             const Instance& in = mDesc.instances[i];
             bounds.push_back(TransformBounds(meshBounds[in.mesh], in.transform));
             const bool ball = i >= dynamics.firstBall && i - dynamics.firstBall < dynamics.ballCount;
-            global.push_back(ball || mDesc.IsMover(i) ? 1 : 0);
+            const bool born = i >= mDesc.firstBody && i - mDesc.firstBody < mDesc.bodyCount;
+            global.push_back(ball || born || mDesc.IsMover(i) ? 1 : 0);
         }
         for (const ClusterInstance& in : mDesc.clusterInstances)
         {
@@ -750,6 +758,13 @@ void Scene::Upload()
         TlasPartitions split = PartitionInstances(bounds, global);
         partitions = std::move(split.partitionOf);
         u32 perPartition = std::max(split.maxPerPartition, 1u);
+        for (u32 i = 0; i < mDesc.bodyCount; ++i)
+        {
+            partitions[mDesc.firstBody + i] = split.partitionCount + i / kBodiesPerPartition;
+        }
+        split.globalCount -= mDesc.bodyCount;
+        split.partitionCount += (mDesc.bodyCount + kBodiesPerPartition - 1) / kBodiesPerPartition;
+        perPartition = std::max(perPartition, std::min(mDesc.bodyCount, kBodiesPerPartition));
         if (mWorld)
         {
             firstCellPartition = split.partitionCount;
@@ -955,7 +970,7 @@ void Scene::Upload()
                                                    mClusters.get(), mGpu, mClusterSettings.tlasRefits);
         mDynamics->SetFigures(mFigures.get());
         mGpu.framePasses = mDynamics.get(); // it runs the clustered meshes' passes after its own
-        mGpu.movers = dynamics.leafCount > 0 || mDesc.moverCount > 0;
+        mGpu.movers = mDesc.HasBodies() || mDesc.moverCount > 0;
     }
     if (mTerrain)
     {
@@ -1033,18 +1048,15 @@ void Scene::MakeRegularInstance(size_t i, gpu::InstanceData& data, rhi::TlasInst
     const Material& material = mDesc.materials[in.material];
     tlas.opaque = !material.IsCutout() && material.plantCards == kNoPlantCards; // cards: their micromaps decide
     tlas.forceNonOpaque = !mMicromaps || !mMicromaps->Has(in.mesh);             // else its micromaps decide
-    tlas.mask = material.IsFoliage() ? gpu::kInstanceMaskFoliage
-                : material.water     ? gpu::kInstanceMaskWater
-                                     : gpu::kInstanceMaskStatic;
-    // What moves (Dynamics.h): leaves and balls carry their own TLAS masks, which the simulation's rays leave out, and
-    // the balls are out of sight until thrown.
+    tlas.mask = StillMask(material);
+    // What moves carries its own TLAS masks, which the simulation's rays leave out: the bodies of particles, those that
+    // a frame has yet to give a place out of sight until then, and the balls (Dynamics.h), until thrown.
     const Dynamics& dynamics = mDesc.dynamics;
-    if (i >= dynamics.firstLeaf && i - dynamics.firstLeaf < dynamics.leafCount)
+    if (mDesc.IsBody(i))
     {
-        // A dropped leaf is out of sight until the first frame that steps puts it on the ground.
-        const bool dropped = std::ranges::binary_search(dynamics.dropped, u32(i - dynamics.firstLeaf));
-        data.flags |= gpu::kInstanceMoving | (dropped ? gpu::kInstanceHidden : 0u);
-        tlas.mask = dropped ? 0u : gpu::kInstanceMaskLeaf;
+        const bool hidden = StartsHidden(mDesc, u32(i));
+        data.flags |= gpu::kInstanceMoving | (hidden ? gpu::kInstanceHidden : 0u);
+        tlas.mask = hidden ? 0u : MoverMask(material);
     }
     else if (i >= dynamics.firstBall && i - dynamics.firstBall < dynamics.ballCount)
     {
@@ -1059,10 +1071,6 @@ void Scene::MakeRegularInstance(size_t i, gpu::InstanceData& data, rhi::TlasInst
         {
             mFigures->Bind(u32(i), data, tlas);
         }
-    }
-    if (IsLayerPane(material) && tlas.mask != 0)
-    {
-        tlas.mask = gpu::kInstanceMaskPane;
     }
 }
 
@@ -1187,9 +1195,7 @@ void Scene::MakeForestInstance(const ForestInstance& in, u32 slot, rhi::TlasInst
     const Material& material = mDesc.materials[part.material];
     tlas.opaque = !material.IsCutout() && material.plantCards == kNoPlantCards;
     tlas.forceNonOpaque = !mMicromaps || !mMicromaps->Has(part.mesh);
-    tlas.mask = material.IsFoliage() ? gpu::kInstanceMaskFoliage
-                : material.water     ? gpu::kInstanceMaskWater
-                                     : gpu::kInstanceMaskStatic;
+    tlas.mask = StillMask(material);
 }
 
 void Scene::MakeForestTables(bool onGpu)
@@ -1326,9 +1332,9 @@ void Scene::MoveOrigin(const WorldPosition& origin)
     const float3 shift = (origin - mOrigin).ToFloat(); // whole steps (and the description's offset at first)
     mOrigin = origin;
     mGpu.origin = mDesc.origin + mOrigin;
-    if (mFluids)
+    if (mParticles)
     {
-        mFluids->SetOrigin(mOrigin);
+        mParticles->SetOrigin(mOrigin);
     }
     for (std::vector<gpu::Collider>* pressers : {&mGroundPressers, &mGpu.pressers})
     {
@@ -1342,7 +1348,7 @@ void Scene::MoveOrigin(const WorldPosition& origin)
     mGpu.boundsMax = (WorldPosition{} + mBoundsMax - mOrigin).ToFloat();
     // The regular instances' data and TLAS instances, every clustered instance's transform and the world's cells, all
     // from their positions in double precision: the next frame writes them (no BLAS is built again). The bodies the
-    // dynamics move (leaves, balls) are where the GPU put them: it moves them by the shift (Dynamics.Shift).
+    // particles and the dynamics move are where the GPU put them: it moves them by the shift.
     std::vector<gpu::InstanceData> data(mDesc.instances.size());
     std::vector<u8> descs(mDesc.instances.size() * rhi::kTlasInstanceBytes);
     for (size_t i = 0; i < mDesc.instances.size(); ++i)
@@ -1357,9 +1363,13 @@ void Scene::MoveOrigin(const WorldPosition& origin)
         const Dynamics& d = mDesc.dynamics;
         // DynamicScene writes both poses of CPU movers relative to the new origin, even on devices without simulation.
         const bool simulated = mDynamics->IsSimulated();
-        for (const auto& [first, count] :
-             {std::pair{d.firstLeaf, simulated ? d.leafCount : 0u},
-              std::pair{d.firstBall, simulated ? d.ballCount : 0u}, std::pair{mDesc.firstMover, mDesc.moverCount}})
+        std::vector<std::pair<u32, u32>> moved{{d.firstBall, simulated ? d.ballCount : 0u},
+                                               {mDesc.firstMover, mDesc.moverCount}};
+        for (const BodyBlock& b : mBodyBlocks)
+        {
+            moved.emplace_back(b.first, simulated ? b.count : 0u);
+        }
+        for (const auto& [first, count] : moved)
         {
             if (count == 0)
             {
@@ -1432,9 +1442,9 @@ void Scene::SetWind(const Wind& wind)
     {
         mDynamics->SetWind(wind);
     }
-    if (mFluids)
+    if (mParticles)
     {
-        mFluids->SetWind(wind);
+        mParticles->SetWind(wind);
     }
     if (mDesc.fog.Any())
     {
@@ -1468,13 +1478,14 @@ void Scene::SetGroundPressers(std::span<const gpu::Collider> pressers)
 void Scene::SetTimeStep(float seconds)
 {
     mGpu.timeStep = seconds;
+    mTimeStepGiven = true;
     if (mDynamics)
     {
         mDynamics->SetTimeStep(seconds);
     }
-    if (mFluids)
+    if (mParticles)
     {
-        mFluids->SetTimeStep(seconds);
+        mParticles->SetTimeStep(seconds);
     }
     if (mOcean)
     {
@@ -1496,9 +1507,9 @@ bool Scene::Throw(float3 position, float3 velocity, float radius)
     return true;
 }
 
-std::vector<gpu::LeafState> Scene::ReadLeaves()
+std::vector<gpu::BodyState> Scene::ReadBodies(u32 emitter)
 {
-    return mDynamics ? mDynamics->ReadLeaves() : std::vector<gpu::LeafState>{};
+    return mParticles ? mParticles->ReadBodies(emitter) : std::vector<gpu::BodyState>{};
 }
 
 DynamicsStats Scene::GetDynamicsStats() const
@@ -1642,39 +1653,116 @@ void Scene::SetVolumes(std::vector<Volume> volumes)
 
 void Scene::SetFog(const Fog& fog)
 {
-    const bool fluids = std::any_of(fog.fluids.begin(), fog.fluids.end(), [](const Fluid& f) { return f.enabled; });
-    if (fluids && !mFluids)
-    {
-        // Outermost of the frame passes: it runs the others first.
-        mFluids = std::make_unique<FluidScene>(mDevice, mDesc.terrain, &mGpu.fluidVersion);
-        mFluids->SetNext(mGpu.framePasses);
-        mFluids->SetWind(mDesc.dynamics.wind);
-        mFluids->SetTimeStep(mGpu.timeStep);
-        mFluids->SetOrigin(mOrigin);
-        mGpu.framePasses = mFluids.get();
-    }
-    if (mFluids)
-    {
-        mFluids->SetFluids(fog.fluids);
-    }
-    if (!(mDesc.fog == fog) || mGpu.fog.empty() != !fog.Any())
+    if (!(mDesc.fog == fog))
     {
         mDesc.fog = fog;
         mDirty = true;
     }
 }
 
-FluidStats Scene::GetFluidStats() const
+void Scene::SetParticles(const Particles& particles)
 {
-    return mFluids ? mFluids->GetStats() : FluidStats{};
+    const std::string problem = ValidateParticles(particles, u32(mDesc.meshes.size()), u32(mDesc.materials.size()));
+    AIR_CHECK(problem.empty(), "SetParticles: {}", problem);
+    AIR_CHECK(TakesParticles(particles),
+              "SetParticles: scene '{}' was made with other bodies than these particles wear (make it anew)",
+              mDesc.name);
+    if (!mParticles)
+    {
+        // Outermost of the frame passes: it runs the others first.
+        std::unique_ptr<BodyScene> bodies;
+        if (!mBodyBlocks.empty())
+        {
+            bodies = std::make_unique<BodyScene>(mDevice, mDesc, mBodyBlocks, mClusters != nullptr);
+        }
+        mParticles = std::make_unique<ParticleScene>(mDevice, &mGpu.particles, std::move(bodies), mDesc.terrain,
+                                                     &mGpu.gasVersion);
+        mParticles->SetNext(mGpu.framePasses);
+        mParticles->SetSea(mOcean.get());
+        mParticles->SetWind(mDesc.dynamics.wind);
+        mParticles->TellFilledGases(
+            [this]
+            {
+                if (mParticles->FilledGases() != mGasesInFog)
+                {
+                    WriteFog(); // a gas woke, or the last of its smoke is gone
+                }
+            });
+        if (mTimeStepGiven) // (until then a frame is 1/60 s to them, as to the dynamics)
+        {
+            mParticles->SetTimeStep(mGpu.timeStep);
+        }
+        mParticles->SetOrigin(mOrigin);
+        mGpu.framePasses = mParticles.get();
+        if (mDynamics)
+        {
+            mDynamics->SetParticles(mParticles.get()); // whose bodies step amid its passes
+        }
+    }
+    if (&particles != &mDesc.particles)
+    {
+        mDirty = mDirty || !(mDesc.particles.gases == particles.gases); // the fog shows them
+        mDesc.particles = particles;
+    }
+    mParticles->SetParticles(mDesc.particles);
+}
+
+bool Scene::TakesParticles(const Particles& particles) const
+{
+    if (!FitsBodies(particles, mDesc.particles, mBodyBlocks))
+    {
+        return false;
+    }
+    // Nor more bodies than there are instances for.
+    const std::vector<u32> capacities = ParticleCapacities(particles);
+    size_t block = 0;
+    for (size_t i = 0; i < capacities.size(); ++i)
+    {
+        if (particles.emitters[i].look == ParticleLook::Mesh && capacities[i] > mBodyBlocks[block++].count)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+void Scene::EmitParticles(const ParticleShot& shot)
+{
+    if (mParticles)
+    {
+        mParticles->Emit(shot);
+    }
+}
+
+void Scene::PlaceEmitter(u32 emitter, float3 position, float3 direction, float turn, bool jumps)
+{
+    if (mParticles && emitter < mDesc.particles.emitters.size())
+    {
+        ParticleEmitter& e = mDesc.particles.emitters[emitter];
+        e.position = position;
+        e.direction = direction;
+        e.turn = turn;
+        mParticles->Place(emitter, position, direction, turn, jumps);
+    }
+}
+
+ParticleStats Scene::GetParticleStats() const
+{
+    return mParticles ? mParticles->GetStats() : ParticleStats{};
+}
+
+std::vector<gpu::ParticleState> Scene::ReadParticles()
+{
+    return mParticles ? mParticles->ReadStates() : std::vector<gpu::ParticleState>{};
 }
 
 void Scene::WriteFog()
 {
-    // The media relative to the render origin: the layer, the volumes, the fluids with their densities' grids.
+    // The media relative to the render origin: the layer, the volumes, the gases with their densities' grids.
     const Fog& fog = mDesc.fog;
-    mGpu.fog = MakeFogMedia(fog, mOrigin.x, mOrigin.y, mOrigin.z, true);
-    const std::vector<u32> fluids = FogMediaFluids(fog);
+    mGasesInFog = mParticles ? mParticles->FilledGases() : 0u;
+    mGpu.fog = MakeFogMedia(fog, mDesc.particles.gases, mOrigin.x, mOrigin.y, mOrigin.z);
+    const std::vector<u32> gases = FogMediaGases(fog, mDesc.particles.gases);
     size_t next = 0;
     for (size_t i = 0; i < mGpu.fog.size();)
     {
@@ -1683,13 +1771,13 @@ void Scene::WriteFog()
             ++i;
             continue;
         }
-        const FluidScene::Grid grid = mFluids ? mFluids->GetGrid(fluids[next++]) : FluidScene::Grid{};
-        if (!grid.density.IsValid())
+        const rhi::TextureHandle density = mParticles ? mParticles->GetGasDensity(gases[next++]) : rhi::TextureHandle{};
+        if (!density.IsValid())
         {
             mGpu.fog.erase(mGpu.fog.begin() + std::ptrdiff_t(i));
             continue;
         }
-        mGpu.fog[i].texture = mDevice.GetBindlessSRV(grid.density);
+        mGpu.fog[i].texture = mDevice.GetBindlessSRV(density);
         ++i;
     }
     const Wind& wind = mDesc.dynamics.wind;
@@ -1700,14 +1788,15 @@ void Scene::WriteFog()
         mGpu.fogTable = {};
         return;
     }
-    rhi::BufferHandle& buffer = mFogRing[mRingSlot];
+    mFogSlot = (mFogSlot + 1) % u32(mFogRing.size());
+    rhi::BufferHandle& buffer = mFogRing[mFogSlot];
     if (!buffer.IsValid())
     {
         buffer = mDevice.CreateBuffer({.size = gpu::kMaxFogMedia * sizeof(gpu::FogMedium),
                                        .stride = sizeof(gpu::FogMedium),
                                        .usage = BufferUsage::ShaderResource,
                                        .memory = MemoryLocation::DeviceLocalHost,
-                                       .debugName = std::format("{}.Fog[{}]", mDesc.name, mRingSlot)});
+                                       .debugName = std::format("{}.Fog[{}]", mDesc.name, mFogSlot)});
     }
     WriteBuffer(mDevice, buffer, mGpu.fog.data(), mGpu.fog.size() * sizeof(gpu::FogMedium));
     mGpu.fogTable = buffer;

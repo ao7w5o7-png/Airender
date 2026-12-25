@@ -1,12 +1,12 @@
 // The fog (docs/architecture.md §8.38): its media's density against their majorants, delta and ratio tracking through
 // them against their transmittance (FogLookup.hlsli, run on the shader source itself), and the passes of the froxels
-// and of the fluids on the Null backend.
+// on the Null backend, the particles' gas volumes among them (tests/ParticleGasTests.cpp has their own).
 
 #include "TestFramework.h"
 #include "TestHelpers.h"
 
 #include "air/renderer/Fog.h"
-#include "air/renderer/shader/FluidShared.h"
+#include "air/renderer/Particles.h"
 #include "air/renderer/shader/FogShared.h"
 #include "air/renderer/shader/HlslCompat.h"
 
@@ -28,7 +28,7 @@ using namespace air::hlsl;
 using namespace air::gpu;
 // NOLINTBEGIN(readability-identifier-naming)
 #include "air/renderer/shader/Sampling.hlsli"
-// The fluids' grids: a constant density.
+// The gases' grids: a constant density.
 float gGridValue = 0.5f;
 float FogGridSample(FogMedium /*m*/, float3 /*uvw*/)
 {
@@ -106,22 +106,24 @@ bool HasPass(const std::string& graph, std::string_view name)
 } // namespace
 
 // Every medium's density stays under its majorant (the layer's under its majorant times its shape at that height, the
-// bound its segments use), and the media come in the table's order: the layer first, the volumes, the fluids.
+// bound its segments use), and the media come in the table's order: the layer first, the volumes, the gases.
 TEST(Fog_DensityStaysUnderTheMajorants)
 {
     renderer::Fog f = SomeFog();
-    renderer::Fluid fluid;
-    fluid.position = {0.0f, 0.0f, 6.0f};
-    fluid.size = {8.0f, 3.0f, 4.0f};
-    fluid.resolution = 32;
-    f.fluids.push_back(fluid);
-    const std::vector<gpu::FogMedium> media = renderer::MakeFogMedia(f, 0.0, 0.0, 0.0, true);
+    renderer::ParticleGas gas;
+    gas.position = {0.0f, 0.0f, 6.0f};
+    gas.size = {8.0f, 3.0f, 4.0f};
+    gas.resolution = 32;
+    renderer::ParticleGas off = gas;
+    off.enabled = false;
+    const std::vector<renderer::ParticleGas> gases = {off, gas};
+    const std::vector<gpu::FogMedium> media = renderer::MakeFogMedia(f, gases, 0.0, 0.0, 0.0);
     EXPECT(media.size() == 4);
     EXPECT(media[0].type == gpu::kFogLayer);
     EXPECT(media[1].type == gpu::kFogBox && media[2].type == gpu::kFogEllipsoid && media[3].type == gpu::kFogGrid);
-    EXPECT(renderer::FogMediaFluids(f) == std::vector<u32>{0u});
-    EXPECT(renderer::MakeFogMedia(f, 0.0, 0.0, 0.0, false).size() == 3);
-    // The fluid's box: its cells (32 along 8 m: 0.25 m) over its bottom centred on its position.
+    EXPECT(renderer::FogMediaGases(f, gases) == std::vector<u32>{1u});
+    EXPECT(renderer::MakeFogMedia(f, {}, 0.0, 0.0, 0.0).size() == 3);
+    // The gas's box: its cells (32 along 8 m: 0.25 m) over its bottom centred on its position.
     EXPECT(media[3].gridX == 32 && media[3].gridY == 12 && media[3].gridZ == 16);
     EXPECT(std::abs(media[3].center.y - 1.5f) < 1e-5f);
     u32 seed = 7;
@@ -138,7 +140,7 @@ TEST(Fog_DensityStaysUnderTheMajorants)
         }
     }
     // A render origin moves the media by its offset (positions relative to it).
-    const std::vector<gpu::FogMedium> moved = renderer::MakeFogMedia(f, 1000.0, 10.0, -500.0, true);
+    const std::vector<gpu::FogMedium> moved = renderer::MakeFogMedia(f, gases, 1000.0, 10.0, -500.0);
     EXPECT(std::abs(moved[1].center.x - (media[1].center.x - 1000.0f)) < 1e-3f);
     EXPECT(std::abs(moved[0].center.y - (media[0].center.y - 10.0f)) < 1e-5f);
 }
@@ -149,7 +151,7 @@ TEST(Fog_LayerOpticalDepthMatchesItsIntegral)
 {
     renderer::Fog f;
     f.layer = {.enabled = true, .density = 0.05f, .height = 2.0f, .falloff = 10.0f, .noise = 0.0f};
-    const gpu::FogMedium m = renderer::MakeFogMedia(f, 0.0, 0.0, 0.0, false)[0];
+    const gpu::FogMedium m = renderer::MakeFogMedia(f, {}, 0.0, 0.0, 0.0)[0];
     const struct
     {
         float y;
@@ -171,16 +173,14 @@ TEST(Fog_LayerOpticalDepthMatchesItsIntegral)
 }
 
 // Ratio tracking's transmittance and delta tracking's chance of no collision agree with exp(-optical depth) through
-// the noisy layer, a turned box and an ellipsoid with fading edges, and a fluid's grid.
+// the noisy layer, a turned box and an ellipsoid with fading edges, and a gas's grid.
 TEST(Fog_TrackingMatchesTheTransmittance)
 {
     renderer::Fog f = SomeFog();
-    renderer::Fluid fluid;
-    fluid.position = {0.0f, 0.0f, 0.0f};
-    fluid.size = {4.0f, 4.0f, 4.0f};
-    fluid.density = 0.6f;
-    f.fluids.push_back(fluid);
-    const std::vector<gpu::FogMedium> media = renderer::MakeFogMedia(f, 0.0, 0.0, 0.0, true);
+    renderer::ParticleGas gas;
+    gas.size = {4.0f, 4.0f, 4.0f};
+    gas.density = 0.6f;
+    const std::vector<gpu::FogMedium> media = renderer::MakeFogMedia(f, {&gas, 1}, 0.0, 0.0, 0.0);
     const float3 drift(13.0f, 0.0f, -4.0f);
     const struct
     {
@@ -231,64 +231,20 @@ TEST(Fog_TrackingMatchesTheTransmittance)
     }
 }
 
-TEST(Fog_SweptBodiesAndPressure)
-{
-    // A ball passing four cells in a tick must touch the middle pair too.
-    const float3 travel{1, 0, 0};
-    EXPECT(length(gpu::FluidSweep({0.5f, 0.1f, 0}, travel, 0)) < 0.101f);
-    EXPECT(length(gpu::FluidSweep({1.3f, 0, 0}, travel, 0)) > 0.29f);
-    EXPECT(length(gpu::FluidSweep({0.6f, 0.7f, 0}, travel, gpu::kFluidLegLength)) < 1e-6f);
-    EXPECT(length(gpu::FluidSweep({0, 0.9f, 0}, {0, 0.2f, 0}, gpu::kFluidLegLength)) < 1e-6f);
-    EXPECT(length(gpu::FluidSweep({0, 0.5f, 0}, {}, gpu::kFluidLegLength)) < 1e-6f);
-    // A constant pressure is a fixed point against a wall. A solid cell remains zero.
-    EXPECT(gpu::FluidRelax(2, 10, 0, 0.2f) == 2);
-    EXPECT(gpu::FluidRelax(0, 10, 0, 0) == 0);
-}
-
-TEST(Fog_PressureRelaxesADipoleAgainstTheFloor)
-{
-    // A horizontal shove in the first layer. One layer of zero pressure pads the open
-    // boundaries, and the missing floor neighbour comes out of the diagonal.
-    const int n = 11;
-    const int layer = n * n;
-    const int a = 5 * layer + n + 5;
-    std::vector<float> pressure(n * layer);
-    float residual = 0.0f;
-    for (int pass = 0; pass <= 12; ++pass)
-        for (int z = 1; z < n - 1; ++z)
-            for (int y = 1; y < n - 1; ++y)
-                for (int x = 1; x < n - 1; ++x)
-                {
-                    const int i = z * layer + y * n + x;
-                    const float rhs = i == a ? 1.f : i == a + 1 ? -1.f : 0.f;
-                    const float sum = pressure[i - 1] + pressure[i + 1] + pressure[i - n] + pressure[i + n] +
-                                      pressure[i - layer] + pressure[i + layer];
-                    const float diagonal = y == 1 ? 5.f : 6.f;
-                    if (pass == 12)
-                    {
-                        const float error = sum - diagonal * pressure[i] - rhs;
-                        residual += error * error;
-                    }
-                    else if (((x ^ y ^ z ^ pass) & 1) == 0)
-                        pressure[i] = gpu::FluidRelax(pressure[i], sum, rhs, 1.f / diagonal);
-                }
-    EXPECT(residual < 0.002f); // initially 2
-}
-
-// The fog in real time (froxels, its fluid stepping) and accumulating (tracked by the volume kernel) records its passes
-// without validation errors, the froxels' history going on from frame to frame and through a move of the camera.
-TEST(Fog_FroxelsAndFluidsHeadless)
+// The fog in real time (froxels, a gas among its media) and accumulating (tracked by the volume kernel) records its
+// passes without validation errors, the froxels' history going on from frame to frame and through a move of the camera.
+TEST(Fog_FroxelsAndGasesHeadless)
 {
     Headless h({"raytracing", "tonemap"});
     renderer::SceneDesc desc = BuiltinScene("sunset");
     desc.fog = SomeFog();
-    renderer::Fluid fluid;
-    fluid.position = {0.0f, 0.0f, -6.0f};
-    fluid.size = {6.0f, 3.0f, 6.0f};
-    fluid.resolution = 16;
-    fluid.initialDensity = 0.5f;
-    fluid.sources.push_back({.position = {0.0f, 0.5f, -6.0f}, .radius = 0.5f, .rate = 2.0f});
-    desc.fog.fluids.push_back(fluid);
+    renderer::ParticleGas gas;
+    gas.position = {0.0f, 0.0f, -6.0f};
+    gas.size = {6.0f, 3.0f, 6.0f};
+    gas.resolution = 16;
+    gas.initialDensity = 0.5f;
+    desc.particles.gases.push_back(gas);
+    desc.particles.emitters.push_back(renderer::MakeGasSource(gas, 0, {0.0f, 0.5f, -6.0f}, 0.5f, 2.0f));
     desc.dynamics.wind = {.speed = 2.0f, .heading = 45.0f};
     h.device->WaitIdle();
     h.scene = std::make_unique<renderer::Scene>(*h.device, std::move(desc));
@@ -297,31 +253,17 @@ TEST(Fog_FroxelsAndFluidsHeadless)
     EXPECT(h.runner->SetParameter("raytracing.accumulate", "0"));
     renderer::FrameResult frame = h.Frame();
     EXPECT(Valid(frame));
-    for (const char* pass : {"Fog.TileDepth", "Fog.Inject", "Fog.Integrate", "Fluid.Init"})
+    for (const char* pass : {"Fog.TileDepth", "Fog.Inject", "Fog.Integrate", "Gas.Init", "Gas.Ready"})
     {
         EXPECT(HasPass(frame.graphText, pass));
     }
     json::Value status = h.runner->FindFeature("raytracing")->GetStatus();
     EXPECT(status["fog"]["mode"].AsString() == "froxels");
+    EXPECT(std::any_of(h.scene->Get().fog.begin(), h.scene->Get().fog.end(),
+                       [](const gpu::FogMedium& m) { return m.type == gpu::kFogGrid; }));
     frame = h.Frame();
     EXPECT(Valid(frame));
-    for (const char* pass : {"Fluid.Advect", "Fluid.Curl", "Fluid.Confine", "Fluid.Divergence", "Fluid.Pressure",
-                             "Fluid.Project", "Fluid.Ready", "Fog.Inject"})
-    {
-        EXPECT(HasPass(frame.graphText, pass));
-    }
-    EXPECT(h.scene->GetFluidStats().fluids == 1 && h.scene->GetFluidStats().steps == 1);
-    EXPECT(!HasPass(frame.graphText, "Fluid.Output"));
-    auto quiet = h.scene->Desc().fog;
-    quiet.fluids[0].vorticity = 0.0f;
-    h.scene->SetFog(quiet);
-    h.scene->SetTimeStep(0.08f);
-    frame = h.Frame();
-    EXPECT(Valid(frame) && h.scene->GetFluidStats().steps == 3);
-    EXPECT(!HasPass(frame.graphText, "Fluid.Curl") && !HasPass(frame.graphText, "Fluid.Confine"));
-    quiet.fluids[0].vorticity = 2.0f;
-    h.scene->SetFog(quiet);
-    h.scene->SetTimeStep(1.0f / 60.0f);
+    EXPECT(HasPass(frame.graphText, "Gas.Advect") && HasPass(frame.graphText, "Fog.Inject"));
     h.camera.position.x += 0.5f;
     EXPECT(Valid(h.Frame()));
 
@@ -334,16 +276,16 @@ TEST(Fog_FroxelsAndFluidsHeadless)
     EXPECT(Valid(frame));
     EXPECT(!HasPass(frame.graphText, "Fog.Inject"));
 
-    // Fog taken away, and given back with another fluid box: the fluid starts again.
+    // Fog and gas taken away; given back, the gas alone is fog enough.
     h.scene->SetFog({});
+    h.scene->SetParticles({});
     EXPECT(Valid(h.Frame()));
-    renderer::Fog again = SomeFog();
-    fluid.size = {4.0f, 2.0f, 4.0f};
-    again.fluids.push_back(fluid);
-    h.scene->SetFog(again);
+    EXPECT(h.scene->Get().fog.empty());
+    gas.size = {4.0f, 2.0f, 4.0f};
+    h.scene->SetParticles({.gases = {gas}});
     EXPECT(h.runner->SetParameter("raytracing.fog", "1"));
     EXPECT(h.runner->SetParameter("raytracing.accumulate", "0"));
     frame = h.Frame();
     EXPECT(Valid(frame));
-    EXPECT(HasPass(frame.graphText, "Fluid.Init"));
+    EXPECT(HasPass(frame.graphText, "Gas.Init") && HasPass(frame.graphText, "Fog.Inject"));
 }

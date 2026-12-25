@@ -27,6 +27,18 @@ AIR_INLINE float VsmReceiverDepth(float viewDepth, bool grass)
     return grass ? 2.0f * viewDepth : viewDepth;
 }
 
+// The level read for a receiver without a surface, a ball of `radius` metres `viewDepth` metres before the camera: a
+// particle (VirtualShadowBall). Its texels are as wide as four pixels there or a quarter of it: what shades it is soft as
+// it is itself, and it is seen among many.
+AIR_CONST float kVsmBallPixels = 4.0f;
+AIR_CONST float kVsmBallPart = 0.25f;
+
+AIR_INLINE uint VsmBallLevel(VirtualShadowData d, float radius, float viewDepth)
+{
+    return VsmFootprintLevel(max(kVsmBallPart * radius, kVsmBallPixels * viewDepth * d.anchor.w), d.right.w,
+                             d.cameraRight.w, d.levels);
+}
+
 // The march through the frame's depth for the casters a lookup misses beside a surface.
 struct VsmBand
 {

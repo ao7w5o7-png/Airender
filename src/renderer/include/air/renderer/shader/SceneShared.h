@@ -107,8 +107,14 @@ AIR_CONST uint kInstanceSways = 64u;
 // TLAS instance masks. The renderers' rays trace 0xFF; the dynamics' (kRayMaskStatic, Dynamics.h) only what holds
 // their bodies up, and a rasterized first surface's shadow rays against what moves (kInstanceMaskMovers) only that.
 AIR_CONST uint kInstanceMaskStatic = 0x01u;
-AIR_CONST uint kInstanceMaskLeaf = 0x02u;
-AIR_CONST uint kInstanceMaskBall = 0x04u;
+// What a simulation or the program moves: the dynamics' balls, movers, the particles' leaves and other bodies.
+AIR_CONST uint kInstanceMaskLoose = 0x02u;
+// Panes of glass (renderer::IsLayerPane), each a single interface for both its faces: masks of their own let the hybrid
+// frame draw the scene behind them and look for them along the view and the sun's rays. Those that stand still and
+// those that move wear different ones: what flies about meets a window, but none of the splinters of a broken one.
+AIR_CONST uint kInstanceMaskStillPane = 0x04u;
+AIR_CONST uint kInstanceMaskLoosePane = 0x20u;
+AIR_CONST uint kInstanceMaskPane = kInstanceMaskStillPane | kInstanceMaskLoosePane; // for rays: either
 // Static and cut out all over (Material::IsCutout: grass, ferns, foliage): leaves settle through it to the ground, and
 // the clustered geometry's detail grid leaves it out (its blades hardly simplify).
 AIR_CONST uint kInstanceMaskFoliage = 0x08u;
@@ -125,8 +131,8 @@ AIR_CONST uint kInstanceMaskSways = 0x40u;
 // What a rasterized first surface traces the sun against where its shadow maps light it: what the maps leave out, the
 // dynamics' bodies and the sea, whose waves move every frame (never drawn into cached shadow pages). Still water is
 // static and in the maps as well: the ray meets nothing new there.
-AIR_CONST uint kInstanceMaskMovers = kInstanceMaskLeaf | kInstanceMaskBall | kInstanceMaskWater;
-AIR_CONST uint kRayMaskStatic = kInstanceMaskStatic | kInstanceMaskWater | kInstanceMaskSways;
+AIR_CONST uint kInstanceMaskMovers = kInstanceMaskLoose | kInstanceMaskWater;
+AIR_CONST uint kRayMaskStatic = kInstanceMaskStatic | kInstanceMaskStillPane | kInstanceMaskWater | kInstanceMaskSways;
 
 // One TLAS instance. InstanceID() indexes this array.
 struct InstanceData

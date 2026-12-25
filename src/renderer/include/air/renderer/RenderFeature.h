@@ -103,6 +103,16 @@ inline constexpr std::string_view kSpecularHitDistance = "guide.specularHitDista
 // R16F: how much of the surface's light reaches the camera through media in front of it (real-time
 // volumes); absent means 1. sceneColor = what lies in front + this * (emission + diffuse + specular).
 inline constexpr std::string_view kSurfaceTransmittance = "signal.surfaceTransmittance";
+// The fog's froxels, in frames that light them (docs/architecture.md §8.38): RGBA16F Texture3D, per slice the light the
+// fog in front of its far boundary sends to the camera (exposed) and, a, the transmittance to there. Of what is drawn
+// after the frame was resolved, it dims what lies at a depth and stands before it. Slice boundary s lies at view depth
+// near * ((far / near + 1)^(s / slices) - 1); the frame covers kFogWidth x kFogHeight of the texture.
+inline constexpr std::string_view kFogVolume = "fog.volume";
+inline constexpr std::string_view kFogSlices = "fog.slices"; // values
+inline constexpr std::string_view kFogNear = "fog.near";     // metres
+inline constexpr std::string_view kFogFar = "fog.far";
+inline constexpr std::string_view kFogWidth = "fog.width";
+inline constexpr std::string_view kFogHeight = "fog.height";
 // How many new samples a pixel the signals' noisiest part carries this frame, relative to one (absent: 1): the hybrid's
 // GI at half the resolution traces a ray per 2 x 2 pixels, 0.25. A denoiser that accumulates frames keeps them longer
 // (NRD: 1 / sqrt of it, at most twice as long).
@@ -198,6 +208,27 @@ inline constexpr std::string_view kSceneTlasBuilt = "scene.tlasBuilt";
 // The raster grass bends away from them (§8.31).
 inline constexpr std::string_view kDynamicsColliders = "dynamics.colliders";
 inline constexpr std::string_view kDynamicsColliderCount = "dynamics.colliderCount";
+// Buffer, of a scene with particles (docs/architecture.md §8.44): the pool the frame's tables speak of
+// (StructuredBuffer<gpu::ParticleState>, GpuScene::particles), stepped. Set in frames that have some to draw; with a
+// consumer (particles) the producer of such a frame gives it kViewDepth.
+inline constexpr std::string_view kParticleStates = "particles.states";
+// Buffer, set with it: the emitters' curves (StructuredBuffer<gpu::ParticleCurveSample>). Who looks a particle's size
+// or colour up in them (shader/ParticleAccess.hlsli) finds them through the tables, and declares reading them here.
+inline constexpr std::string_view kParticleCurves = "particles.curves";
+// The sun's shadow maps, in frames whose own light reads them (the hybrid's, docs/architecture.md §8.34): the atlas
+// (D32_FLOAT) and the state (raw buffer) of VirtualShadowMaps::Output, and as values its data's bindless index and
+// offset. With a consumer of kParticleStates they hold the pages the particles' light reads (VirtualShadowBall.hlsli).
+inline constexpr std::string_view kSunShadowAtlas = "sunShadow.atlas";
+inline constexpr std::string_view kSunShadowState = "sunShadow.state";
+inline constexpr std::string_view kSunShadowData = "sunShadow.data";
+inline constexpr std::string_view kSunShadowDataOffset = "sunShadow.dataOffset";
+// The real-time clouds' maps (shader/CloudMaps.hlsli, docs/architecture.md §8.19), in frames that march them: what they
+// leave of the sun, and what they add to and leave of the sky; as values the bindless index and the offset of their
+// gpu::CloudData.
+inline constexpr std::string_view kCloudShadowMap = "clouds.shadowMap";
+inline constexpr std::string_view kCloudSkyMap = "clouds.skyMap";
+inline constexpr std::string_view kCloudData = "clouds.data";
+inline constexpr std::string_view kCloudDataOffset = "clouds.dataOffset";
 // Buffers, of a scene with clustered meshes (docs/architecture.md §8.22): the frame's clusters, the same
 // as its TLAS's, for raster views (StructuredBuffer<uint2>: scene instance, slot of the instance's slot
 // table, InstanceData::vertexBuffer), and their count (StructuredBuffer<uint>: [0], clamp it to the list's

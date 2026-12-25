@@ -58,10 +58,8 @@ public:
     // seed) changed reads it again, one whose optics or placement changed reuses its voxels.
     void SetVolumes(std::vector<Volume> volumes);
     void SetVolume(u32 index, const Volume& volume);
-    // The fog (Fog.h): its media from the next Update(); a fluid whose box or resolution changed starts again empty.
+    // The fog (Fog.h): its media from the next Update().
     void SetFog(const Fog& fog);
-    // The fluids' simulation (FluidScene): what the last frame stepped.
-    FluidStats GetFluidStats() const;
     // Why SceneDesc::volumes[index]'s file gave no volume at the last Update() (empty when it loaded,
     // or is disabled).
     std::string_view VolumeError(size_t index) const;
@@ -150,10 +148,26 @@ public:
     // blast), from the next frame until set again. Relative to the render origin, like the camera.
     void SetGroundPressers(std::span<const gpu::Collider> pressers);
     DynamicsStats GetDynamicsStats() const;
+    // The particles (SceneDesc::particles, Particles.h), from the next frame on. New ones: an emitter that was there
+    // goes on from where it was, and with it what lives: the same one in the same place, or carried by PlaceEmitter,
+    // whatever its number is now, and an edited one that kept its number, or its name and its place. One with another
+    // `seed` begins anew: a blast in the place of the last. Emitters with meshes must be those the scene was made with
+    // and need no more slots than they had then (their instances are made with it): TakesParticles says whether that
+    // holds, else make the scene anew. Births now, wherever they are wanted: `shot` names an emitter of the
+    // description, which need not have any of its own. An emitter's place (positions of the description): what it gives
+    // birth to in the next frame is born along the way there, unless it `jumps`.
+    bool TakesParticles(const Particles& particles) const;
+    void SetParticles(const Particles& particles);
+    void EmitParticles(const ParticleShot& shot);
+    void PlaceEmitter(u32 emitter, float3 position, float3 direction, float turn = 0.0f, bool jumps = false);
+    ParticleStats GetParticleStats() const;
+    // Every slot of their pool as the GPU holds it now (waits for the device).
+    std::vector<gpu::ParticleState> ReadParticles();
     // The forest's instances as the GPU last reported them (none without a forest managed on the GPU).
     std::optional<ForestStats> GetForestStats() const;
-    // Every leaf's state as the GPU holds it now (waits for the device; none without dynamics).
-    std::vector<gpu::LeafState> ReadLeaves();
+    // The bodies of an emitter of particles with meshes (the leaves', FindLeaves), one for each of its slots, relative
+    // to the render origin (waits for the device; none of an emitter without). A slot without a living one: kBodyLost.
+    std::vector<gpu::BodyState> ReadBodies(u32 emitter);
 
 private:
     friend class FigureScene;
@@ -302,6 +316,9 @@ private:
     // The render origin moved: the next Update writes the lights again and hands the volume tables written again to the
     // graphics queue (no version bump).
     bool mOriginMoved = false;
+    u32 mGasesInFog = 0;         // which of the particles' gases the fog's table holds: those there is something in
+    u32 mFogSlot = 0;            // of mFogRing, the last written
+    bool mTimeStepGiven = false; // SetTimeStep was called
     u64 mGeometryBytes = 0;
     u32 mTriangleCount = 0;
     ClusterSettings mClusterSettings;
@@ -321,9 +338,10 @@ private:
     TerrainSettings mTerrainSettings;
     std::unique_ptr<class TerrainScene> mTerrain; // with a terrain
     OceanSettings mOceanSettings;
-    std::unique_ptr<class OceanScene> mOcean;   // with a sea
-    std::unique_ptr<class FluidScene> mFluids;  // with fluids (Fog::fluids)
-    std::unique_ptr<class ForestScene> mForest; // with a forest, where the device has a partitioned TLAS
+    std::unique_ptr<class OceanScene> mOcean;        // with a sea
+    std::unique_ptr<class ParticleScene> mParticles; // with particles
+    std::vector<struct BodyBlock> mBodyBlocks;       // the instances those with meshes wear
+    std::unique_ptr<class ForestScene> mForest;      // with a forest, where the device has a partitioned TLAS
 };
 
 } // namespace air::renderer

@@ -1234,7 +1234,11 @@ void PoseFigures(SceneDesc& scene)
     }
     const auto removedBefore = [&](u32 index) { return u32(std::count(remove.begin(), remove.begin() + index, true)); };
     scene.dynamics.firstBall -= removedBefore(scene.dynamics.firstBall);
-    scene.dynamics.firstLeaf -= removedBefore(scene.dynamics.firstLeaf);
+    scene.firstBody -= removedBefore(scene.firstBody);
+    for (ParticleEmitter& e : scene.particles.emitters)
+    {
+        e.firstInstance -= removedBefore(e.firstInstance);
+    }
     scene.moverCount -= removedBefore(u32(remove.size()));
     size_t out = 0;
     for (size_t i = 0; i < remove.size(); ++i)

@@ -6,6 +6,7 @@
 // The wind field is divergence-free and blows at the speed asked for. The passes record on the Null device, and the
 // scenes' descriptions are validated.
 
+#include "BodyWorld.h"
 #include "TestFramework.h"
 #include "TestHelpers.h"
 
@@ -25,162 +26,6 @@
 using namespace air;
 using namespace air::hlsl;
 using namespace air::gpu;
-
-namespace dynamics_cpu
-{
-
-// What the steps trace: rectangles (a centre, two half axes), spheres and boxes turned about +y, each opaque from both
-// sides, and the frame's colliders.
-struct World
-{
-    struct Rect
-    {
-        float3 centre, u, v; // u, v: half axes (perpendicular)
-    };
-    struct Box
-    {
-        float3 centre, half;
-        float yaw = 0.0f;
-    };
-    std::vector<Rect> rects;
-    std::vector<float4> spheres; // centre, radius
-    std::vector<Box> boxes;
-    std::array<Collider, kMaxColliders> colliders{};
-    // The sea (DynamicsWater): its surface's height, velocity and normal at a point `back` seconds before the frame's
-    // end; none by default.
-    std::function<bool(float3 p, float back, float& surface, float3& flow, float3& normal)> water;
-};
-
-World* gWorld = nullptr;
-
-bool DynamicsTrace(float3 origin, float3 direction, float tMax, float& t, float3& normal)
-{
-    bool hit = false;
-    t = tMax;
-    normal = float3(0.0f, 1.0f, 0.0f);
-    for (const World::Rect& r : gWorld->rects)
-    {
-        const float3 n = normalize(cross(r.u, r.v));
-        const float denominator = dot(n, direction);
-        if (std::abs(denominator) < 1e-9f)
-        {
-            continue;
-        }
-        const float at = dot(r.centre - origin, n) / denominator;
-        if (at < 0.0f || at >= t)
-        {
-            continue;
-        }
-        const float3 p = origin + direction * at - r.centre;
-        if (std::abs(dot(p, r.u)) <= dot(r.u, r.u) && std::abs(dot(p, r.v)) <= dot(r.v, r.v))
-        {
-            hit = true;
-            t = at;
-            normal = n;
-        }
-    }
-    for (const float4& s : gWorld->spheres)
-    {
-        const float3 c(s.x, s.y, s.z);
-        const float3 oc = origin - c;
-        const float b = dot(oc, direction);
-        const float k = dot(oc, oc) - s.w * s.w;
-        const float disc = b * b - k;
-        if (disc < 0.0f)
-        {
-            continue;
-        }
-        const float root = std::sqrt(disc);
-        float at = -b - root;
-        if (at < 0.0f)
-        {
-            at = -b + root; // from inside
-        }
-        if (at < 0.0f || at >= t)
-        {
-            continue;
-        }
-        hit = true;
-        t = at;
-        normal = normalize(origin + direction * at - c);
-    }
-    for (const World::Box& box : gWorld->boxes)
-    {
-        // Into the box's frame: turned back about +y.
-        const float c = std::cos(box.yaw);
-        const float s = std::sin(box.yaw);
-        auto toBox = [&](float3 v) { return float3(c * v.x - s * v.z, v.y, s * v.x + c * v.z); };
-        auto toWorld = [&](float3 v) { return float3(c * v.x + s * v.z, v.y, -s * v.x + c * v.z); };
-        const float3 o = toBox(origin - box.centre);
-        const float3 d = toBox(direction);
-        float nearT = -1e30f;
-        float farT = 1e30f;
-        int nearAxis = 0;
-        int farAxis = 0;
-        bool miss = false;
-        for (int axis = 0; axis < 3; ++axis)
-        {
-            const float oa = axis == 0 ? o.x : axis == 1 ? o.y : o.z;
-            const float da = axis == 0 ? d.x : axis == 1 ? d.y : d.z;
-            const float ha = axis == 0 ? box.half.x : axis == 1 ? box.half.y : box.half.z;
-            if (std::abs(da) < 1e-12f)
-            {
-                miss = miss || std::abs(oa) > ha;
-                continue;
-            }
-            float t0 = (-ha - oa) / da;
-            float t1 = (ha - oa) / da;
-            if (t0 > t1)
-            {
-                std::swap(t0, t1);
-            }
-            if (t0 > nearT)
-            {
-                nearT = t0;
-                nearAxis = axis;
-            }
-            if (t1 < farT)
-            {
-                farT = t1;
-                farAxis = axis;
-            }
-        }
-        if (miss || nearT > farT)
-        {
-            continue;
-        }
-        const float at = nearT >= 0.0f ? nearT : farT;
-        const int axis = nearT >= 0.0f ? nearAxis : farAxis;
-        if (at < 0.0f || at >= t)
-        {
-            continue;
-        }
-        hit = true;
-        t = at;
-        normal = toWorld(axis == 0   ? float3(1.0f, 0.0f, 0.0f)
-                         : axis == 1 ? float3(0.0f, 1.0f, 0.0f)
-                                     : float3(0.0f, 0.0f, 1.0f));
-    }
-    return hit;
-}
-
-Collider LoadCollider(uint index)
-{
-    return gWorld->colliders[index];
-}
-
-bool DynamicsWater(float3 p, float back, float& surface, float3& flow, float3& normal)
-{
-    surface = 0.0f;
-    flow = float3(0.0f);
-    normal = float3(0.0f, 1.0f, 0.0f);
-    return gWorld->water && gWorld->water(p, back, surface, flow, normal);
-}
-
-#include "air/renderer/shader/DynamicsStep.hlsli"
-#include "air/scenes/Scenes.h"
-
-} // namespace dynamics_cpu
 
 namespace
 {
@@ -328,12 +173,14 @@ TEST(Dynamics_PlacedLeavesTakeTheirPoses)
         poses.push_back(p);
     }
     renderer::PlaceLeaves(desc, kinds, poses, 0.3f, 7u);
-    const renderer::Dynamics& d = desc.dynamics;
-    EXPECT(d.leafCount == poses.size() && d.dropped.size() == poses.size());
-    EXPECT(std::ranges::all_of(d.reach, [](float r) { return r == 0.3f; }));
-    for (u32 i = 0; i < d.leafCount; ++i)
+    EXPECT(airtest::LeafCount(desc) == poses.size());
+    const renderer::ParticleEmitter& e = desc.particles.emitters.at(0);
+    EXPECT(e.look == renderer::ParticleLook::Mesh && e.body == renderer::ParticleBody::Plate);
+    EXPECT(e.dropped.size() == poses.size());
+    EXPECT(std::ranges::all_of(e.reach, [](float r) { return r == 0.3f; }));
+    for (u32 i = 0; i < e.instanceCount; ++i)
     {
-        const renderer::Instance& in = desc.instances[d.firstLeaf + i];
+        const renderer::Instance& in = desc.instances[e.firstInstance + i];
         const float3 at(in.transform[0][3], in.transform[1][3], in.transform[2][3]);
         const auto pose = std::ranges::find_if(poses, [&](const renderer::LeafPose& p)
                                                { return length(p.position + float3(0.0f, 0.05f, 0.0f) - at) < 1e-4f; });
@@ -357,12 +204,12 @@ TEST(Dynamics_PlacedLeavesTakeTheirPoses)
     }
 }
 
-// Leaves stepped as DynamicsLeaves.hlsl steps them: `substeps` of the frame's `frameSeconds` each frame.
+// Leaves stepped as ParticleBodies.hlsl steps them: `substeps` of the frame's `frameSeconds` each frame.
 struct LeafRun
 {
     World world;
     std::vector<LeafShape> shapes;
-    std::vector<LeafState> leaves;
+    std::vector<BodyState> leaves;
     renderer::Wind wind;
     renderer::WindClock clock;
     float density = 0.08f;
@@ -373,8 +220,8 @@ struct LeafRun
 
     dynamics_cpu::LeafBody Body(u32 i) const
     {
-        const LeafState& s = leaves[i];
-        return dynamics_cpu::MakeLeafBody(shapes[s.flags >> kLeafShapeShift], s.scale, density, i);
+        const BodyState& s = leaves[i];
+        return dynamics_cpu::MakeLeafBody(shapes[s.flags >> kBodyShapeShift], s.scale, density, i);
     }
 
     // Colliders where they stand at the end of a frame (their velocities carry them through it), none by default.
@@ -395,9 +242,9 @@ struct LeafRun
             const WindData data = renderer::MakeWindData(wind, clock);
             for (u32 i = 0; i < u32(leaves.size()); ++i)
             {
-                LeafState& s = leaves[i];
+                BodyState& s = leaves[i];
                 const dynamics_cpu::LeafBody b = Body(i);
-                if ((s.flags & kLeafPlace) != 0u)
+                if ((s.flags & kBodyPlace) != 0u)
                 {
                     dynamics_cpu::LeafPlace(s, b);
                     continue;
@@ -414,17 +261,17 @@ struct LeafRun
 };
 
 // A leaf in the air at `p`, its upper side turned `tilt` radians about +x.
-LeafState LeafAt(float3 p, float tilt, u32 shape)
+BodyState LeafAt(float3 p, float tilt, u32 shape)
 {
-    LeafState s{};
+    BodyState s{};
     s.position = p;
     s.scale = 1.0f;
     s.orientation = float4(std::sin(0.5f * tilt), 0.0f, 0.0f, std::cos(0.5f * tilt));
-    s.flags = shape << kLeafShapeShift;
+    s.flags = shape << kBodyShapeShift;
     return s;
 }
 
-float3 LeafNormal(const LeafState& s)
+float3 LeafNormal(const BodyState& s)
 {
     return dynamics_cpu::QuatRotate(s.orientation, float3(0.0f, 1.0f, 0.0f));
 }
@@ -449,7 +296,7 @@ TEST(Dynamics_LeafFallsGlidingAndSettlesFlat)
         run.Step(1);
         for (size_t i = 0; i < run.leaves.size(); ++i)
         {
-            const LeafState& s = run.leaves[i];
+            const BodyState& s = run.leaves[i];
             if (landed[i] == 0.0f && s.position.y < 0.05f)
             {
                 landed[i] = float(f + 1) / 60.0f;
@@ -465,7 +312,7 @@ TEST(Dynamics_LeafFallsGlidingAndSettlesFlat)
     EXPECT(landedSum / float(landed.size()) > 1.0f);
     EXPECT(farthest > 0.2f);
     run.Step(60 * 10);
-    for (const LeafState& s : run.leaves)
+    for (const BodyState& s : run.leaves)
     {
         const float3 n = LeafNormal(s);
         EXPECT((s.flags & kBodyAsleep) != 0u);
@@ -485,9 +332,10 @@ TEST(Dynamics_DroppedLeavesComeToRestOnWhatTheyMeet)
     LeafRun run;
     run.world = CornellWorld();
     std::vector<u32> shapeOfMesh(desc.meshes.size(), ~0u);
-    for (u32 i = 0; i < desc.dynamics.leafCount; ++i)
+    const renderer::ParticleEmitter& laid = *renderer::FindLeaves(desc);
+    for (u32 i = 0; i < laid.instanceCount; ++i)
     {
-        const renderer::Instance& in = desc.instances[desc.dynamics.firstLeaf + i];
+        const renderer::Instance& in = desc.instances[laid.firstInstance + i];
         if (shapeOfMesh[in.mesh] == ~0u)
         {
             shapeOfMesh[in.mesh] = u32(run.shapes.size());
@@ -497,7 +345,7 @@ TEST(Dynamics_DroppedLeavesComeToRestOnWhatTheyMeet)
     }
     run.Step(1);
     u32 onSphereFlanks = 0;
-    for (const LeafState& s : run.leaves)
+    for (const BodyState& s : run.leaves)
     {
         const float3 d = s.position - float3(0.4f, 0.35f, 0.3f);
         onSphereFlanks += dot(d, d) < 0.42f * 0.42f && d.y < 0.3f && (s.flags & kBodyAsleep) == 0u ? 1u : 0u;
@@ -506,7 +354,7 @@ TEST(Dynamics_DroppedLeavesComeToRestOnWhatTheyMeet)
     run.Step(240);
     u32 awake = 0;
     u32 lost = 0;
-    for (const LeafState& s : run.leaves)
+    for (const BodyState& s : run.leaves)
     {
         awake += (s.flags & (kBodyAsleep | kBodyLost)) == 0u ? 1u : 0u;
         lost += (s.flags & kBodyLost) != 0u ? 1u : 0u;
@@ -531,9 +379,9 @@ TEST(Dynamics_WindStirsLeavesOnlyAboveTheirThreshold)
     float4 flat = float4(0.0f, 0.0f, 0.0f, 1.0f);
     for (u32 i = 0; i < 8; ++i)
     {
-        LeafState s = LeafAt(float3(-20.0f + float(i), 0.0f, 0.0f), 0.0f, i);
+        BodyState s = LeafAt(float3(-20.0f + float(i), 0.0f, 0.0f), 0.0f, i);
         s.orientation = flat;
-        s.flags |= kLeafPlace;
+        s.flags |= kBodyPlace;
         calm.leaves.push_back(s);
     }
     calm.Step(1);
@@ -552,7 +400,7 @@ TEST(Dynamics_WindStirsLeavesOnlyAboveTheirThreshold)
     calm.wind.turbulence = 0.0f;
     windy.wind = calm.wind;
     windy.wind.speed = 2.5f * highest / atTheGround;
-    const std::vector<LeafState> start = calm.leaves;
+    const std::vector<BodyState> start = calm.leaves;
     calm.Step(180);
     windy.Step(180);
     for (size_t i = 0; i < start.size(); ++i)
@@ -561,6 +409,42 @@ TEST(Dynamics_WindStirsLeavesOnlyAboveTheirThreshold)
         const float3 blown = windy.leaves[i].position - start[i].position;
         EXPECT(dot(still, still) < 1e-6f);
         EXPECT(blown.x > 0.3f); // downwind (heading 0: +x)
+    }
+}
+
+TEST(Dynamics_AGasStandsInTheWindsPlaceOverLeaves)
+{
+    // Of eight leaves lying in a row the first four are in a gas: what flows in it moves them as a wind would, and at
+    // rest it shelters them from one (BodyFlow).
+    LeafRun flowing;
+    flowing.world = Floor(50.0f);
+    flowing.shapes = LeafShapes();
+    float threshold = 0.0f;
+    for (u32 i = 0; i < 8; ++i)
+    {
+        BodyState s = LeafAt(float3(float(i), 0.0f, 0.0f), 0.0f, i);
+        s.flags |= kBodyPlace;
+        flowing.leaves.push_back(s);
+        threshold = std::max(threshold, std::sqrt(dynamics_cpu::LeafStirSpeed2(flowing.Body(i))));
+    }
+    flowing.Step(1);
+    const std::vector<BodyState> start = flowing.leaves;
+    const auto gas = [](float3 flow)
+    { return [flow](float3 p) { return p.x < 3.5f ? float4(flow.x, flow.y, flow.z, 1.0f) : float4{}; }; };
+    LeafRun sheltered = flowing;
+    flowing.world.flow = gas(float3(0.0f, 0.0f, 2.5f * threshold));
+    sheltered.world.flow = gas(float3(0.0f, 0.0f, 0.0f));
+    sheltered.wind.speed = 2.5f * threshold / 0.22f; // (WindProfile's minimum)
+    sheltered.wind.heading = 90.0f;                  // along -z
+    sheltered.wind.gustiness = sheltered.wind.turbulence = 0.0f;
+    flowing.Step(120);
+    sheltered.Step(120);
+    for (size_t i = 0; i < start.size(); ++i)
+    {
+        const float3 carried = flowing.leaves[i].position - start[i].position;
+        const float3 blown = sheltered.leaves[i].position - start[i].position;
+        EXPECT(i < 4 ? carried.z > 0.3f : dot(carried, carried) < 1e-6f);
+        EXPECT(i < 4 ? dot(blown, blown) < 1e-6f : std::abs(blown.z) > 0.3f);
     }
 }
 
@@ -574,13 +458,13 @@ TEST(Dynamics_FootKicksLeavesAsideAndLeavesTheRest)
     {
         for (const float z : {0.0f, 0.6f})
         {
-            LeafState s = LeafAt(float3(-0.5f + 0.05f * float(i), 0.0f, z), 0.0f, i % 16u);
-            s.flags |= kLeafPlace;
+            BodyState s = LeafAt(float3(-0.5f + 0.05f * float(i), 0.0f, z), 0.0f, i % 16u);
+            s.flags |= kBodyPlace;
             run.leaves.push_back(s);
         }
     }
     run.Step(1);
-    const std::vector<LeafState> start = run.leaves;
+    const std::vector<BodyState> start = run.leaves;
     const double startTime = run.time;
     run.colliders = [&](double time, std::array<Collider, kMaxColliders>& c)
     {
@@ -743,8 +627,8 @@ TEST(Dynamics_ReturningWaterLiftsAStrandedLeafInStillAir)
     };
     for (float z : {-1.f, 1.f})
     {
-        LeafState s = LeafAt(float3(0.f, 1.f, z), 0.f, 0);
-        s.flags |= kLeafPlace;
+        BodyState s = LeafAt(float3(0.f, 1.f, z), 0.f, 0);
+        s.flags |= kBodyPlace;
         run.leaves.push_back(s);
     }
     run.Step(1);
@@ -812,7 +696,7 @@ TEST(Dynamics_LeavesFloatFlatAndDriftWithTheWaterAndTheWind)
     run.Step(60 * 8);
     for (u32 i = 0; i < u32(run.leaves.size()); ++i)
     {
-        const LeafState& s = run.leaves[i];
+        const BodyState& s = run.leaves[i];
         EXPECT((s.flags & kBodyAfloat) != 0u);
         EXPECT((s.flags & (kBodyAsleep | kBodyLost | kBodyContact)) == 0u);
         EXPECT(std::abs(s.position.y - 0.5f * run.Body(i).layer) < 1e-3f);
@@ -823,7 +707,7 @@ TEST(Dynamics_LeavesFloatFlatAndDriftWithTheWaterAndTheWind)
     LeafRun windy = run;
     windy.wind = {.speed = 8.0f, .heading = 90.0f, .gustiness = 0.0f, .turbulence = 0.0f};
     windy.Step(60 * 4);
-    for (const LeafState& s : windy.leaves)
+    for (const BodyState& s : windy.leaves)
     {
         EXPECT((s.flags & kBodyAfloat) != 0u);
         EXPECT(s.velocity.z > 0.05f && s.velocity.z < 0.03f * 8.0f + 0.01f);
@@ -860,7 +744,7 @@ TEST(Dynamics_LeavesRideTheWaves)
     }
     run.Step(60 * 3);
     std::vector<float3> start;
-    for (const LeafState& s : run.leaves)
+    for (const BodyState& s : run.leaves)
     {
         start.push_back(s.position);
     }
@@ -871,7 +755,7 @@ TEST(Dynamics_LeavesRideTheWaves)
         run.Step(1);
         for (u32 i = 0; i < u32(run.leaves.size()); ++i)
         {
-            const LeafState& s = run.leaves[i];
+            const BodyState& s = run.leaves[i];
             EXPECT((s.flags & kBodyAfloat) != 0u);
             float surface = 0.0f;
             float3 velocity;
@@ -1004,10 +888,10 @@ TEST(Dynamics_DroppedLeavesLandOnlyWithinTheirReach)
     run.leaves.push_back(renderer::MakeLeafState(transform, 1, true, 0.5f));
     run.leaves.push_back(renderer::MakeLeafState(transform, 2, true));
     run.Step(1);
-    EXPECT((run.leaves[0].flags & (kLeafPlace | kBodyLost)) == 0u);
+    EXPECT((run.leaves[0].flags & (kBodyPlace | kBodyLost)) == 0u);
     EXPECT(run.leaves[0].position.y < 0.05f);
     EXPECT((run.leaves[1].flags & kBodyLost) != 0u);
-    EXPECT((run.leaves[2].flags & (kLeafPlace | kBodyLost)) == 0u); // the default reach: 200 m
+    EXPECT((run.leaves[2].flags & (kBodyPlace | kBodyLost)) == 0u); // the default reach: 200 m
     run.Step(240);
     EXPECT((run.leaves[0].flags & kBodyAsleep) != 0u && run.leaves[0].position.y < 0.04f);
 }
@@ -1033,7 +917,7 @@ TEST(Dynamics_LeavesSettleOnAGrateInStillAir)
     }
     run.Step(60 * 10);
     u32 onBars = 0;
-    for (const LeafState& s : run.leaves)
+    for (const BodyState& s : run.leaves)
     {
         EXPECT((s.flags & kBodyAsleep) != 0u);
         EXPECT((s.flags & kBodyLost) == 0u);
@@ -1066,7 +950,7 @@ TEST(Dynamics_LeavesComeToRestInAGrooveInStillAir)
             LeafAt(float3(0.002f * float(i) - 0.015f, 0.3f, -0.3f + 0.04f * float(i)), 0.4f * float(i), i));
     }
     run.Step(60 * 10);
-    for (const LeafState& s : run.leaves)
+    for (const BodyState& s : run.leaves)
     {
         EXPECT((s.flags & (kBodyAsleep | kBodyLost)) == kBodyAsleep);
         // In it, or across its mouth (a cupped leaf upside down: its middle some centimetres over its rim).
@@ -1122,7 +1006,7 @@ TEST(Dynamics_PassesRecordOnTheNullDevice)
             const renderer::FrameResult result = runner.RenderFrame(scene.Get(), camera);
             EXPECT(result.validationErrors.empty());
             EXPECT(airtest::CountLines(result.commands, "Dynamics.Bodies") > 0);
-            EXPECT(airtest::CountLines(result.commands, "Dynamics.Leaves") > 0);
+            EXPECT(airtest::CountLines(result.commands, "Particles.Bodies") > 0);
             if (frame == 0)
             {
                 EXPECT(airtest::CountLines(result.commands, "Dynamics.BuildTlas") > 0);
@@ -1139,7 +1023,7 @@ TEST(Dynamics_PassesRecordOnTheNullDevice)
             }
         }
         EXPECT(scene.GetDynamicsStats().simulated);
-        EXPECT(scene.GetDynamicsStats().leaves == 100);
+        EXPECT(airtest::LeafCount(scene.Desc()) == 100 && scene.GetParticleStats().capacity == 100);
     }
     device->WaitIdle();
 }
@@ -1195,19 +1079,19 @@ TEST(Scene_ValidatesItsDynamics)
     EXPECT(renderer::Validate(good).empty());
 
     renderer::SceneDesc overlap = good;
-    overlap.dynamics.firstBall = overlap.dynamics.firstLeaf + 3;
+    overlap.dynamics.firstBall = overlap.particles.emitters[0].firstInstance + 3;
     EXPECT(!renderer::Validate(overlap).empty());
 
     renderer::SceneDesc beyond = good;
-    beyond.dynamics.leafCount += 50;
+    beyond.particles.emitters[0].instanceCount += 50;
     EXPECT(!renderer::Validate(beyond).empty());
 
     renderer::SceneDesc unsorted = good;
-    std::swap(unsorted.dynamics.dropped[0], unsorted.dynamics.dropped[1]);
+    std::swap(unsorted.particles.emitters[0].dropped[0], unsorted.particles.emitters[0].dropped[1]);
     EXPECT(!renderer::Validate(unsorted).empty());
 
     renderer::SceneDesc stretched = good;
-    stretched.instances[stretched.dynamics.firstLeaf + 2].transform[1][1] *= 2.0f;
+    stretched.instances[stretched.particles.emitters[0].firstInstance + 2].transform[1][1] *= 2.0f;
     EXPECT(!renderer::Validate(stretched).empty());
 
     renderer::SceneDesc tooManyBalls = good;
@@ -1219,11 +1103,12 @@ TEST(Scene_ValidatesItsDynamics)
     EXPECT(!renderer::Validate(storm).empty());
 
     renderer::SceneDesc reached = good;
-    reached.dynamics.reach.assign(reached.dynamics.dropped.size(), 1.0f);
+    renderer::ParticleEmitter& leaves = reached.particles.emitters[0];
+    leaves.reach.assign(leaves.dropped.size(), 1.0f);
     EXPECT(renderer::Validate(reached).empty());
-    reached.dynamics.reach[1] = 0.0f;
+    leaves.reach[1] = 0.0f;
     EXPECT(!renderer::Validate(reached).empty());
-    reached.dynamics.reach.assign(reached.dynamics.dropped.size() + 1, 1.0f);
+    leaves.reach.assign(leaves.dropped.size() + 1, 1.0f);
     EXPECT(!renderer::Validate(reached).empty());
 
     // The balls hidden until thrown do not count in the bounds.

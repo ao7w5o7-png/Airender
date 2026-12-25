@@ -540,22 +540,38 @@ TEST(VirtualShadow_PanesAndLeavesCastNothing)
     desc.instances.push_back({.name = "Window", .mesh = 0, .material = 1});
     desc.instances.push_back({.name = "Walker", .mesh = 0, .material = 0});
     desc.instances.push_back({.name = "Leaf", .mesh = 0, .material = 0});
+    desc.instances.push_back({.name = "Falling leaf", .mesh = 1, .material = 0});
+    desc.instances.push_back({.name = "Chunk", .mesh = 0, .material = 0});
+    desc.meshes.push_back(renderer::MakeBox("Leaf", {1.0f, 0.01f, 1.0f}));
     desc.firstMover = 2;
     desc.moverCount = 1;
-    desc.dynamics.firstLeaf = 3;
-    desc.dynamics.leafCount = 1;
+    renderer::ParticleEmitter leaves;
+    leaves.look = renderer::ParticleLook::Mesh;
+    leaves.body = renderer::ParticleBody::Plate;
+    leaves.firstInstance = 3;
+    leaves.instanceCount = 1;
+    renderer::ParticleEmitter falling = leaves;
+    falling.instanceCount = 0;
+    falling.meshes = {{.mesh = 1, .material = 0}};
+    renderer::ParticleEmitter chunks;
+    chunks.look = renderer::ParticleLook::Mesh;
+    chunks.body = renderer::ParticleBody::Chunk;
+    chunks.meshes = {{.mesh = 0, .material = 0}};
+    desc.particles.emitters = {leaves, falling, chunks};
+    desc.firstBody = 4;
+    desc.bodyCount = 2;
     const auto casts = [&](bool movers, bool omitPanes)
     {
         std::string out;
-        for (u32 i = 0; i < 4; ++i)
+        for (u32 i = 0; i < 6; ++i)
         {
             out += pt::CastsVirtualShadow(desc, i, movers, omitPanes) ? '1' : '0';
         }
         return out;
     };
-    EXPECT(casts(false, false) == "1100"); // the kernel's maps: rays take the movers
-    EXPECT(casts(true, true) == "1010");   // the hybrid's with a glass layer
-    EXPECT(casts(true, false) == "1110");  // and without one: a window stops the sun as it stops the rays
+    EXPECT(casts(false, false) == "110000"); // the kernel's maps: rays take the movers
+    EXPECT(casts(true, true) == "101001");   // the hybrid's with a glass layer
+    EXPECT(casts(true, false) == "111001");  // and without one: a window stops the sun as it stops the rays
 }
 
 // The pixels that ask for pages, and the footprint they are asked and read with.
@@ -574,6 +590,54 @@ TEST(VirtualShadow_ReceiversReadWhatTheyMark)
         { return pt::gpu::VsmFootprintLevel(pt::gpu::VsmReceiverDepth(z, grass) * 1e-3f, 1e-4f, 0.0f, 16u); };
         EXPECT(level(true) == level(false) + 1u);
     }
+}
+
+// A particle asks for the pages of one level, those its lookup reads (VirtualShadowBall.hlsli), however large it is:
+// its points, up to 0.7 of its radius from its middle, lie within them. A surface seen as finely asks for several
+// levels.
+TEST(VirtualShadow_ParticlesReadWhatTheyMark)
+{
+    const float3 camera(0.0f, 1.7f, 0.0f);
+    const auto place = [](u32 i)
+    {
+        const u32 row = i / 8;
+        return float3(0.37f * float(i % 8) - 1.3f, 0.5f * float(row), 3.0f + 0.21f * float(i));
+    };
+    u32 last = 0;
+    for (float radius = 0.004f; radius < 30.0f; radius *= 1.7f)
+    {
+        VirtualShadowModel model({});
+        model.BeginFrame(camera, kSun);
+        u32 level = 0;
+        for (u32 i = 0; i < 64; ++i)
+        {
+            level = model.MarkBall(place(i), radius);
+        }
+        const u32 needed = model.EndFrame().needed;
+        EXPECT(needed > 0 && level >= last);
+        last = level;
+        const float texel = pt::gpu::VsmTexel(pt::gpu::kVsmFinestTexel, level);
+        EXPECT(0.7f * radius + texel <= pt::gpu::kVsmKernelTexels * texel);
+        for (u32 i = 0; i < 64; ++i)
+        {
+            EXPECT(model.LookupReads(place(i), float3(0.0f), level));
+        }
+        VirtualShadowModel surface({});
+        surface.BeginFrame(camera, kSun);
+        for (u32 i = 0; i < 64; ++i)
+        {
+            surface.Mark(place(i), texel);
+        }
+        EXPECT(surface.EndFrame().needed > needed);
+    }
+    EXPECT(last > 8);
+    // A pixel far away is wider than a speck: the level follows the distance.
+    pt::gpu::VirtualShadowData d{};
+    d.anchor.w = 1e-3f;
+    d.right.w = pt::gpu::kVsmFinestTexel;
+    d.levels = 16;
+    EXPECT(pt::gpu::VsmBallLevel(d, 0.01f, 400.0f) == pt::gpu::VsmBallLevel(d, 0.01f, 100.0f) + 2);
+    EXPECT(pt::gpu::VsmBallLevel(d, 4.0f, 100.0f) == pt::gpu::VsmBallLevel(d, 4.0f, 1.0f));
 }
 
 // The march beside the surfaces (VirtualShadowLight.hlsl) reaches what a lookup's bias misses, and takes nothing for

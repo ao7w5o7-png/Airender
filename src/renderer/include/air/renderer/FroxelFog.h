@@ -55,6 +55,12 @@ public:
         rdg::TextureRef far;
         u32 data = 0; // ByteAddressBuffer
         u32 offset = 0;
+        // Where the slices lie, and the share of the textures the frame covers (slots::kFogVolume).
+        u32 slices = 0;
+        float nearDepth = 0.0f;
+        float farDepth = 0.0f;
+        float width = 0.0f;
+        float height = 0.0f;
     };
     Output AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& scene, const FogSettings& settings,
                      const Frame& frame);

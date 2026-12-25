@@ -6,6 +6,7 @@
 
 #include "air/renderer/VirtualShadowMaps.h"
 #include "air/renderer/shader/VirtualShadowPages.hlsli"
+#include "air/renderer/shader/VirtualShadowReceivers.hlsli"
 
 #include <algorithm>
 #include <cmath>
@@ -186,6 +187,14 @@ void VirtualShadowModel::Mark(float3 p, float footprint)
 {
     State& s = *mState;
     s.VsmMarkReceiver(s.data, true, VsmLightPosition(s.data, p), footprint);
+}
+
+u32 VirtualShadowModel::MarkBall(float3 p, float radius)
+{
+    State& s = *mState;
+    const u32 level = VsmBallLevel(s.data, radius, 0.0f);
+    s.VsmMarkLevels(s.data, true, VsmLightPosition(s.data, p), level, level);
+    return level;
 }
 
 void VirtualShadowModel::Change(float3 centre, float radius, float error)

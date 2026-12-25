@@ -175,6 +175,38 @@ TEST(SceneFiles_FillsTheColourUnderACutout)
     EXPECT(none.texels == Image(8, 8, 0u).texels);
 }
 
+// A picture opens at any path the system can hold, and the message about one that does not has its name: neither goes
+// through the system's code page. Names in text are UTF-8.
+TEST(SceneFiles_OpensPicturesAtAnyPath)
+{
+    if (!renderer::ModelFilesAvailable())
+    {
+        return;
+    }
+    std::vector<std::filesystem::path> names = {u8"Bl\u00e4tter.tga", u8"\u706b\u82b1.tga", u8"\u0416\U0001f525.tga"};
+#ifdef _WIN32
+    names.emplace_back(L"half \xDC00.tga"); // which Windows takes and UTF-8 cannot say
+#endif
+    const std::filesystem::path folder = TempDir("any path");
+    for (const std::filesystem::path& name : names)
+    {
+        std::string error;
+        const std::string none = renderer::LoadTextureImage(folder / name, &error) ? "it is there" : error;
+        EXPECT(none.find(renderer::PathToUtf8(name)) != std::string::npos);
+        const char header[18] = {0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 32, 8};
+        std::ofstream(folder / name, std::ios::binary) << std::string(header, sizeof(header)) + "\x10\x20\x30\xff";
+        const std::optional<renderer::TextureImage> image = renderer::LoadTextureImage(folder / name, &error);
+        EXPECT(image && image->texels == std::vector<u32>{0xff102030u});
+    }
+    const std::string fire = "\xe7\x81\xab/a.tga";
+    const std::optional<std::filesystem::path> path = renderer::PathFromUtf8(fire);
+    EXPECT(path && *path == std::filesystem::path(u8"\u706b/a.tga") && renderer::PathToUtf8(*path) == fire);
+#ifdef _WIN32
+    EXPECT(!renderer::PathFromUtf8("Bl\xe4tter.tga"));
+    EXPECT(renderer::PathToUtf8(names.back()) == "half ?.tga");
+#endif
+}
+
 // A quad in glTF (its buffer a data URI, no normals): its node's transform, its material's factors and
 // emission, and normals from its faces.
 TEST(SceneFiles_ImportsGltf)
@@ -674,12 +706,13 @@ TEST(SceneFiles_NamesAndMissingAssets)
 {
     const std::vector<std::string> names = scenes::SceneNames();
     auto listed = [&](const char* name) { return std::find(names.begin(), names.end(), name) != names.end(); };
-    for (const char* name : {"cornell_box", "cumulus_golden", "terrain_forest", "grassland", "ocean", "coast",
-                             "prop_world", "picapica", "sponza", "zorah", "zorah_courtyard", "landscape"})
+    for (const char* name :
+         {"cornell_box", "cumulus_golden", "particles", "particles_blast", "terrain_forest", "grassland", "ocean",
+          "coast", "prop_world", "picapica", "sponza", "zorah", "zorah_courtyard", "landscape"})
     {
         EXPECT(listed(name));
     }
-    EXPECT(names.size() == 14);
+    EXPECT(names.size() == 16);
     EXPECT(names.front() == "cornell_box" && names.back() == "landscape"); // the built-in scenes first
     EXPECT(!listed("coated") && scenes::MakeScene("coated").has_value());
     EXPECT(scenes::MakeScene("cornell_box").has_value());

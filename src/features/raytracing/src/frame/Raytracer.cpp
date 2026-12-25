@@ -79,8 +79,8 @@ Raytracer::~Raytracer()
     mWaterBranch.Destroy(mDevice);
     for (rhi::PipelineHandle pipeline :
          {mTracePipeline, mTracePipelineSer, mTracePipelineGi, mTracePipelineVolume, mTracePipelineVolumeShadows,
-          mTracePipelineLayered, mTracePipelineGiLayered, mTracePipelineWater, mTracePipelineGiWater,
-          mTracePipelineWaterDefer, mTracePipelineGiWaterDefer, mResolvePipeline})
+          mTracePipelineLayered, mTracePipelineGiLayered, mTracePipelineParticles, mTracePipelineWater,
+          mTracePipelineGiWater, mTracePipelineWaterDefer, mTracePipelineGiWaterDefer, mResolvePipeline})
     {
         if (pipeline.IsValid())
         {
@@ -154,6 +154,10 @@ bool Raytracer::Initialize(const std::filesystem::path& shaderDir)
     mTraceLayeredDesc = trace;
     mTraceLayeredDesc.library = renderer::LoadShader(mDevice, shaderDir, "PathTracerLayered.lib", "");
     mTraceLayeredDesc.debugName = "PathTracer.TraceLayered";
+    // The same under the shadows of the scene's particles (AIR_PT_PARTICLE_SHADE), likewise.
+    mTraceParticlesDesc = trace;
+    mTraceParticlesDesc.library = renderer::LoadShader(mDevice, shaderDir, "PathTracerParticles.lib", "");
+    mTraceParticlesDesc.debugName = "PathTracer.TraceParticles";
     // The kernel that records ReSTIR GI's candidates (AIR_PT_RESTIR_GI), and its twin with AIR_PT_LAYERED.
     trace.library = renderer::LoadShader(mDevice, shaderDir, "PathTracerGi.lib", "");
     trace.debugName = "PathTracer.TraceGi";
@@ -301,6 +305,7 @@ void Raytracer::ResetAccumulation()
 {
     mResetPending = true;
     mAccumulatedSamples = 0;
+    mParticlesServed = false;
 }
 
 void Raytracer::ResetSampling(u32 firstFrameIndex)
@@ -337,16 +342,53 @@ void Raytracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sce
     {
         mResetPending = false;
         mAccumulatedSamples += plan.spp;
+        mParticlesServed = mParticlesServed || (mSettings.particles && mSettings.guides);
         AddLightPasses(frame);
     }
-    else if (mSettings.accumulate && std::strcmp(mFogMode, "froxels") == 0)
+    else
     {
-        // The accumulation is complete and nothing is traced: the last traced frame's froxels over it again.
-        const FroxelFog::Kept kept = mFroxelFog->AddKept(graph, mSettings.width, mSettings.height);
-        frame.resolve.fog = kept.output;
-        frame.resolve.depth = kept.viewDepth;
+        // The accumulation is complete and nothing is traced: the last traced frame's froxels over it again, and its
+        // clouds' maps for what is drawn over it.
+        if (std::strcmp(mFogMode, "froxels") == 0)
+        {
+            const FroxelFog::Kept kept = mFroxelFog->AddKept(graph, mSettings.width, mSettings.height);
+            frame.resolve.fog = kept.output;
+            frame.resolve.depth = kept.viewDepth;
+        }
+        if (plan.cloudMarch && mSettings.particles && mCloudMarcher->AddKept(graph, frame.data.clouds))
+        {
+            PublishClouds(frame);
+        }
+    }
+    if (frame.resolve.fog.fog.IsValid())
+    {
+        PublishFog(frame);
     }
     AddResolvePass(frame);
+}
+
+// The fog's froxels and the clouds' maps, for what other features draw over the frame.
+void Raytracer::PublishFog(Frame& frame)
+{
+    namespace slots = renderer::slots;
+    const FroxelFog::Output& fog = frame.resolve.fog;
+    frame.blackboard.SetTexture(slots::kFogVolume, fog.fog);
+    frame.blackboard.SetValue(slots::kFogSlices, double(fog.slices));
+    frame.blackboard.SetValue(slots::kFogNear, fog.nearDepth);
+    frame.blackboard.SetValue(slots::kFogFar, fog.farDepth);
+    frame.blackboard.SetValue(slots::kFogWidth, fog.width);
+    frame.blackboard.SetValue(slots::kFogHeight, fog.height);
+}
+
+void Raytracer::PublishClouds(Frame& frame)
+{
+    namespace slots = renderer::slots;
+    const rdg::UploadAllocator::Allocation data = frame.graph.AllocateUpload(sizeof(frame.data.clouds), 16);
+    std::memcpy(data.cpu, &frame.data.clouds, sizeof(frame.data.clouds));
+    frame.blackboard.SetTexture(slots::kCloudShadowMap, mCloudMarcher->ShadowMap());
+    frame.blackboard.SetTexture(slots::kCloudSkyMap, mCloudMarcher->SkyMap());
+    frame.blackboard.SetValue(slots::kCloudData, data.srv);
+    frame.blackboard.SetValue(slots::kCloudDataOffset, double(data.offset));
 }
 
 // What changed since the frame before: which histories hold, and whether the accumulated image does.
@@ -367,13 +409,15 @@ void Raytracer::BeginFrame(Frame& frame)
     // Clustered meshes streaming (their level of detail) and the dynamics moving instances restart an accumulated
     // image, not the reuse of earlier frames (GpuScene::geometryVersion, motionVersion: motion vectors follow them).
     frame.cutChanged = scene.geometryVersion != mLastGeometryVersion;
-    // (and the fluids stepping, GpuScene::fluidVersion: the fog they make moved)
+    // (and the gas volumes stepping, GpuScene::gasVersion: the fog they make moved)
     const bool geometryChanged =
-        frame.cutChanged || scene.motionVersion != mLastMotionVersion || scene.fluidVersion != mLastFluidVersion;
+        frame.cutChanged || scene.motionVersion != mLastMotionVersion || scene.gasVersion != mLastGasVersion;
     mLastGeometryVersion = scene.geometryVersion;
     mLastMotionVersion = scene.motionVersion;
-    mLastFluidVersion = scene.fluidVersion;
-    if (cameraChanged || frame.historyInvalid || geometryChanged || !mSettings.accumulate)
+    mLastGasVersion = scene.gasVersion;
+    // Once complete the image gives no view depth any more: particles drawn over it from then on have none.
+    const bool depthMissing = mSettings.particles && mSettings.guides && !mParticlesServed && IsConverged();
+    if (cameraChanged || frame.historyInvalid || geometryChanged || !mSettings.accumulate || depthMissing)
     {
         ResetAccumulation();
     }
@@ -409,6 +453,10 @@ void Raytracer::AddLightPasses(Frame& frame)
     {
         frame.clouds->AddPasses(graph, frame.scene, mSettings.cloudMarch, frame.constants.frameData,
                                 frame.constants.frameSlot, frame.constants.skyTable, frame.data.frameIndex);
+        if (mSettings.particles)
+        {
+            PublishClouds(frame);
+        }
     }
 
     // The first surface: the hybrid's passes, the kernel, or (its water) both.

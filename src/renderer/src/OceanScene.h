@@ -112,6 +112,9 @@ public:
     bool Built() const { return mBuilt; }
     // Its triangles were in the TLAS in the last frame.
     bool Traced() const { return mTraced; }
+    // The waves' fields are the whole of its surface: an analytic coast's swell and a mover's wake are its vertices'
+    // alone. (A sea that has these is in the TLAS in every frame.)
+    bool InFields() const { return mInFields; }
     // The sea's buffers and fields in a frame's graph, imported once a frame (by the first to ask: the dynamics' steps,
     // which read the last frame's fields, else its passes). The displacement of the frame before is [mParity ^ 1].
     struct Fields
@@ -266,6 +269,7 @@ private:
     u64 mFrame = 0;
     bool mBuilt = false;
     bool mTraced = false; // its cluster BLAS is this frame's, and in the TLAS
+    bool mInFields = true;
     bool mTracedChanged = false;
     float mLodScale = 1.0f; // the memory-driven scale (NextClusterLodScale over the slots' fill)
     u64 mLodHoldUntil = 0;

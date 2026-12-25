@@ -50,6 +50,10 @@ SceneDesc MakeGrassland();
 // The fog's (FogScenes.cpp, docs/architecture.md §8.38).
 SceneDesc MakeForestFog();
 SceneDesc MakeFogFluid();
+// The particles' (ParticleScenes.cpp, docs/architecture.md §8.44).
+SceneDesc MakeParticleYard();
+SceneDesc MakeParticleSnow();
+SceneDesc MakeParticleBlast();
 // The sea's scenes (OceanScenes.cpp, docs/architecture.md §8.36).
 SceneDesc MakeOcean();
 SceneDesc MakeCoast();

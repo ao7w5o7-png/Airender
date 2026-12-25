@@ -1,5 +1,6 @@
 #include "air/renderer/Fog.h"
 
+#include "air/renderer/Particles.h"
 #include "air/renderer/shader/SceneShared.h"
 
 #include <algorithm>
@@ -9,17 +10,6 @@
 namespace air::renderer
 {
 
-void FluidCells(const Fluid& fluid, u32& x, u32& y, u32& z, float& cellSize)
-{
-    const float longest = std::max({fluid.size.x, fluid.size.y, fluid.size.z, 0.01f});
-    const u32 resolution = std::clamp(fluid.resolution, 8u, 256u);
-    cellSize = longest / float(resolution);
-    const auto cells = [&](float extent) { return std::clamp(u32(std::ceil(extent / cellSize - 1e-3f)), 4u, 256u); };
-    x = cells(fluid.size.x);
-    y = cells(fluid.size.y);
-    z = cells(fluid.size.z);
-}
-
 namespace
 {
 
@@ -28,14 +18,15 @@ hlsl::float3 Relative(hlsl::float3 p, double ox, double oy, double oz)
     return {float(double(p.x) - ox), float(double(p.y) - oy), float(double(p.z) - oz)};
 }
 
-bool Counts(const Fluid& f)
+bool Counts(const ParticleGas& gas)
 {
-    return f.enabled && f.density > 0.0f;
+    return gas.enabled && gas.density > 0.0f;
 }
 
 } // namespace
 
-std::vector<gpu::FogMedium> MakeFogMedia(const Fog& fog, double originX, double originY, double originZ, bool fluids)
+std::vector<gpu::FogMedium> MakeFogMedia(const Fog& fog, std::span<const ParticleGas> gases, double originX,
+                                         double originY, double originZ)
 {
     std::vector<gpu::FogMedium> media;
     if (fog.layer.enabled && fog.layer.density > 0.0f)
@@ -78,9 +69,9 @@ std::vector<gpu::FogMedium> MakeFogMedia(const Fog& fog, double originX, double 
         m.majorant = m.density * (1.0f + m.noise);
         media.push_back(m);
     }
-    for (const Fluid& f : fog.fluids)
+    for (const ParticleGas& gas : gases)
     {
-        if (!fluids || !Counts(f) || media.size() >= gpu::kMaxFogMedia)
+        if (!Counts(gas) || media.size() >= gpu::kMaxFogMedia)
         {
             continue;
         }
@@ -88,43 +79,44 @@ std::vector<gpu::FogMedium> MakeFogMedia(const Fog& fog, double originX, double 
         u32 ny;
         u32 nz;
         float cell;
-        FluidCells(f, nx, ny, nz, cell);
+        ParticleGasCells(gas, nx, ny, nz, cell);
         gpu::FogMedium m{};
         m.type = gpu::kFogGrid;
         m.halfExtent = {0.5f * float(nx) * cell, 0.5f * float(ny) * cell, 0.5f * float(nz) * cell};
-        m.center = Relative({f.position.x, f.position.y + m.halfExtent.y, f.position.z}, originX, originY, originZ);
+        m.center =
+            Relative({gas.position.x, gas.position.y + m.halfExtent.y, gas.position.z}, originX, originY, originZ);
         m.axisX = {1.0f, 0.0f, 0.0f};
-        m.density = f.density;
-        m.albedo = std::clamp(f.albedo, 0.0f, 1.0f);
-        m.anisotropy = std::clamp(f.anisotropy, -0.95f, 0.95f);
+        m.density = gas.density;
+        m.albedo = std::clamp(gas.albedo, 0.0f, 1.0f);
+        m.anisotropy = std::clamp(gas.anisotropy, -0.95f, 0.95f);
         m.noiseFrequency = 1.0f;
         m.texture = gpu::kInvalidIndex;
         m.gridX = nx;
         m.gridY = ny;
         m.gridZ = nz;
-        m.majorant = f.density;
+        m.majorant = gas.density;
         media.push_back(m);
     }
     return media;
 }
 
-std::vector<u32> FogMediaFluids(const Fog& fog)
+std::vector<u32> FogMediaGases(const Fog& fog, std::span<const ParticleGas> gases)
 {
-    std::vector<u32> fluids;
+    std::vector<u32> shown;
     size_t count = (fog.layer.enabled && fog.layer.density > 0.0f) ? 1 : 0;
     for (const FogVolume& v : fog.volumes)
     {
         count += v.enabled && v.density > 0.0f ? 1 : 0;
     }
-    for (size_t i = 0; i < fog.fluids.size(); ++i)
+    for (size_t i = 0; i < gases.size(); ++i)
     {
-        if (Counts(fog.fluids[i]) && count < gpu::kMaxFogMedia)
+        if (Counts(gases[i]) && count < gpu::kMaxFogMedia)
         {
-            fluids.push_back(u32(i));
+            shown.push_back(u32(i));
             ++count;
         }
     }
-    return fluids;
+    return shown;
 }
 
 } // namespace air::renderer

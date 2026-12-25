@@ -252,6 +252,8 @@ void Raytracer::FillFog(Frame& frame)
     data.fogSunLayer = plan.fogFroxels && scene.fog[0].type == air::gpu::kFogLayer ? 1u : 0u;
     data.fogTable = data.fogCount > 0 || data.fogSunLayer != 0u ? mDevice.GetBindlessSRV(scene.fogTable) : 0u;
     data.fogDrift = {wrap(scene.origin.x - mFogTravelX), wrap(scene.origin.y), wrap(scene.origin.z - mFogTravelZ)};
+    // (The gases stand in the sun's light where the froxels show them; tracked, they are media in its rays' way.)
+    data.particleShade = plan.fogFroxels ? scene.particles.shade : scene.particles.shadeTracked;
 }
 
 void Raytracer::FillJitter(Frame& frame)

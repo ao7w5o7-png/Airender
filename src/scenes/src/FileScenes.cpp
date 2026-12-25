@@ -630,17 +630,21 @@ u32 AddZorahLeaves(SceneDesc& scene, const std::map<u32, ImportedClusters::Trian
     {
         return 0;
     }
-    const u32 before = scene.dynamics.leafCount;
+    const auto laid = [&scene]
+    {
+        const ParticleEmitter* leaves = FindLeaves(scene);
+        return leaves ? leaves->instanceCount : 0u;
+    };
+    const u32 before = laid();
     const LeafKinds kinds = AddLeafKinds(scene);
     ScatterLeaves(scene, kinds, patches, 0x1eafu);
-    const u32 scattered = scene.dynamics.leafCount - before;
+    const u32 scattered = laid() - before;
     PlaceLeaves(scene, kinds, poses, 0.3f, 0x57e2u);
     AIR_LOG(Info, "Scene",
             "'{}': {} leaf patches ({:.1f} square metres) became {} leaves the dynamics move, {} meshes of strewn "
             "leaves {} more where they lay ({} found)",
-            scene.name, patches.size(), area, scattered, strewn.size(), scene.dynamics.leafCount - before - scattered,
-            pieces);
-    return scene.dynamics.leafCount - before;
+            scene.name, patches.size(), area, scattered, strewn.size(), laid() - before - scattered, pieces);
+    return laid() - before;
 }
 
 SceneDesc MakeZorahScene(const std::filesystem::path& root, std::string* error, bool mountains)

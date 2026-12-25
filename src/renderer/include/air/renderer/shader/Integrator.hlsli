@@ -32,11 +32,13 @@
 //                 AerialMultipleSample(...)          the aerial perspective tables (SkyLookup.hlsli; defining
 //                                                     AIR_SKY_AERIAL_PARTS before it is included)
 //   FogMedium     LoadFogMedium(uint table, uint index)  the fog's media (FogShared.h, IntegratorParams::fogTable)
-//   float         FogGridSample(FogMedium m, float3 uvw) a fluid's density over its box (FogLookup.hlsli)
+//   float         FogGridSample(FogMedium m, float3 uvw) a gas's density over its box (FogLookup.hlsli)
 //   float         CloudBaseSample(CloudData c, float3 uvw), CloudDetailSample(...),
 //   float         CloudMajorantLoad(CloudData c, uint cell)   the clouds (CloudLookup.hlsli)
 //   float         CloudShadowSample(CloudData c, float2 uv), float4 CloudSkySample(CloudData c, float2 uv)
 //                                                     the real-time clouds' maps (CloudMaps.hlsli)
+//   float         ParticleSunTransmittance(uint shade, float3 p)  the sun's light the scene's particles let through to
+//                                                     p (IntegratorParams::particleShade; AIR_PT_PARTICLE_SHADE)
 //   VolumeData    LoadVolume(uint table, uint index)  the scene's volumes (IntegratorParams::volumeTable)
 //   float         VolumeDensitySample(VolumeData v, float3 uvw), VolumeMajorantLoad(VolumeData v, uint cell)
 //                                                     a volume's voxels (VolumeLookup.hlsli)
@@ -122,6 +124,14 @@
 #ifndef AIR_PT_VOLUME_SHADOWS
 #define AIR_PT_VOLUME_SHADOWS 0
 #endif
+// The shadows the scene's particles cast on the sun's light (PathTracerParticles.hlsl, docs/architecture.md §8.44)
+// likewise: asking for them, even where there are none, costs the plain kernel 7% and the water's 6%. The kernels for
+// volumes have them too, water's for whole paths (PathTracerWater.hlsl), and the hybrid frame's passes but for water.
+// The others' text is the one without particles, to the last parameter and variable: a parameter nobody read and a
+// factor that was always 1 gave their programs another order, and what the driver made of the sea's took 15% longer.
+#ifndef AIR_PT_PARTICLE_SHADE
+#define AIR_PT_PARTICLE_SHADE (AIR_PT_VOLUME || AIR_PT_VOLUME_SHADOWS)
+#endif
 // Their probes (VolumeProbes.hlsl, with AIR_PT_VOLUME): paths with kFlagProbe gather the light that
 // arrives at a point in a volume through the volumes, except what the march adds itself: the sunlight
 // and the light of its light groups that reach the point without scattering on the way.
@@ -156,6 +166,9 @@ struct IntegratorParams
     uint fogSunLayer;
     float3 fogDrift;
     uint textureSets; // the materials' textures: bindless StructuredBuffer<TextureSetData> on the GPU
+#if AIR_PT_PARTICLE_SHADE
+    uint particleShade; // the shadows the scene's particles cast on the sun's light; kInvalidIndex: none
+#endif
     uint coatFrameSeed; // shared by every evaluation of a coat's random walk within this frame
     uint coatModel;   // kCoat*: how coated materials evaluate their coat's inner part
     uint subsurfaceModel; // kSubsurface*: how the light beneath subsurface materials finds where it leaves
@@ -1372,13 +1385,20 @@ float FogSunLayerTransmittance(IntegratorParams params, float3 origin, float3 di
 
 float SunTransmittance(IntegratorParams params, float3 origin, float3 direction, AIR_INOUT(uint) seed)
 {
-#if AIR_PT_VOLUME
-    return VolumesTransmittance(params, origin, direction, 1e30f, seed);
-#elif AIR_PT_VOLUME_SHADOWS
-    return VolumeSunShadow(origin) * FogSunLayerTransmittance(params, origin, direction);
+#if AIR_PT_PARTICLE_SHADE
+    float particles = ParticleSunTransmittance(params.particleShade, origin);
+#define AIR_PT_TIMES_PARTICLES particles *
 #else
-    return FogSunLayerTransmittance(params, origin, direction);
+#define AIR_PT_TIMES_PARTICLES // (nothing, not 1: AIR_PT_PARTICLE_SHADE)
 #endif
+#if AIR_PT_VOLUME
+    return AIR_PT_TIMES_PARTICLES VolumesTransmittance(params, origin, direction, 1e30f, seed);
+#elif AIR_PT_VOLUME_SHADOWS
+    return AIR_PT_TIMES_PARTICLES VolumeSunShadow(origin) * FogSunLayerTransmittance(params, origin, direction);
+#else
+    return AIR_PT_TIMES_PARTICLES FogSunLayerTransmittance(params, origin, direction);
+#endif
+#undef AIR_PT_TIMES_PARTICLES
 }
 
 // --- The air's light where the air is lit (kFlagAirShadows, docs/architecture.md §8.9) -------------------------------
@@ -1570,6 +1590,9 @@ float3 OceanSunLight(IntegratorParams params, float3 origin, float3 n)
     if (HasSun(params.sky) && cosine > 0.0f && TraceVisible(origin, sun, 1e30f))
     {
         float t = FogSunLayerTransmittance(params, origin, sun);
+#if AIR_PT_PARTICLE_SHADE
+        t *= ParticleSunTransmittance(params.particleShade, origin);
+#endif
         if ((params.flags & kFlagCloudMaps) != 0u)
         {
             t *= CloudShadowMapTransmittance(params.clouds, origin, sun);

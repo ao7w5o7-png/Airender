@@ -971,10 +971,9 @@ rdg::BufferRef OceanScene::AddOceanPasses(FrameContext& context, const std::file
         mHeader.coast.parameters = parameters.srv;
         mHeader.coast.offset = u32(parameters.offset);
     }
-    // Its triangles for the rays that ask for them, and where the waves' fields are not the whole surface: an analytic
-    // coast's swell and a mover's wake are its vertices' alone.
-    const bool traced = context.Consumes(slots::kSeaRays) || mHeader.ocean.shallow.depthTexel < 0.f ||
-                        context.scene.desc->firstMoverWake;
+    // Its triangles for the rays that ask for them, and where the waves' fields are not the whole surface.
+    mInFields = mHeader.ocean.shallow.depthTexel >= 0.f && !context.scene.desc->firstMoverWake;
+    const bool traced = context.Consumes(slots::kSeaRays) || !mInFields;
     mTracedChanged = traced != mTraced || first; // (the first frame builds the TLAS, with the sea or without)
     mTraced = traced;
     const WakeRefs wake = context.scene.desc->firstMoverWake ? AddWake(context, dt, camera) : WakeRefs{};

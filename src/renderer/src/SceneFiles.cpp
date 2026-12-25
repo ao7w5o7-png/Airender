@@ -21,6 +21,7 @@
 #include <memory>
 #include <numbers>
 #include <span>
+#include <system_error>
 #include <tuple>
 
 #if AIR_WITH_MODEL_FILES
@@ -195,7 +196,7 @@ std::optional<std::vector<u32>> AddMaterials(SceneDesc& scene, std::vector<Pendi
                             const auto inside = embedded.find(file);
                             work[size_t(i)]->second =
                                 inside != embedded.end()
-                                    ? DecodeTextureImage(inside->second, file.string(), &problems[size_t(i)])
+                                    ? DecodeTextureImage(inside->second, PathToUtf8(file), &problems[size_t(i)])
                                     : LoadTextureImage(file, &problems[size_t(i)]);
                         });
     for (size_t i = 0; i < work.size(); ++i)
@@ -1594,6 +1595,41 @@ std::optional<std::vector<u32>> detail::AddGltfMaterials(SceneDesc& scene, const
 
 #endif
 
+std::optional<std::filesystem::path> PathFromUtf8(std::string_view name)
+{
+    try
+    {
+        return std::filesystem::path(std::u8string(name.begin(), name.end()));
+    }
+    catch (const std::system_error&)
+    {
+        return std::nullopt;
+    }
+}
+
+std::string PathToUtf8(const std::filesystem::path& path)
+{
+    const auto text = [](const std::filesystem::path& p)
+    {
+        const std::u8string name = p.generic_u8string();
+        return std::string(name.begin(), name.end());
+    };
+    try
+    {
+        return text(path);
+    }
+    catch (const std::system_error&)
+    {
+        // Half a pair of surrogates, which only names of 16 bit units have.
+        std::filesystem::path::string_type name = path.native();
+        for (auto& c : name)
+        {
+            c = u32(c) >= 0xD800u && u32(c) <= 0xDFFFu ? std::filesystem::path::value_type('?') : c;
+        }
+        return text(name);
+    }
+}
+
 std::optional<TextureImage> LoadTextureImage(const std::filesystem::path& file, std::string* error)
 {
 #if AIR_WITH_MODEL_FILES
@@ -1603,15 +1639,15 @@ std::optional<TextureImage> LoadTextureImage(const std::filesystem::path& file, 
     {
         if (error)
         {
-            *error = std::format("{}: cannot read it", file.string());
+            *error = std::format("{}: cannot read it", PathToUtf8(file));
         }
         return std::nullopt;
     }
-    return DecodeTextureImage(bytes, file.string(), error);
+    return DecodeTextureImage(bytes, PathToUtf8(file), error);
 #else
     if (error)
     {
-        *error = std::format("{}: built without the model file libraries (AIR_WITH_MODEL_FILES)", file.string());
+        *error = std::format("{}: built without the model file libraries (AIR_WITH_MODEL_FILES)", PathToUtf8(file));
     }
     return std::nullopt;
 #endif

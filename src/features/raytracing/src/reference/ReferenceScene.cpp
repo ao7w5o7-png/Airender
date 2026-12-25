@@ -157,8 +157,8 @@ SceneTables BuildSceneTables(const renderer::SceneDesc& scene)
     SceneTables tables;
     tables.instanceLights = renderer::FirstLightIndices(scene);
     tables.wind = scene.dynamics.wind;
-    // The fog's layer and volumes (its fluids are the GPU's: the reference leaves them out).
-    tables.fog = renderer::MakeFogMedia(scene.fog, 0.0, 0.0, 0.0, false);
+    // The fog's layer and volumes (the particles' gases are the GPU's: the reference leaves them out).
+    tables.fog = renderer::MakeFogMedia(scene.fog, {}, 0.0, 0.0, 0.0);
     std::vector<Triangle> triangles;
     for (size_t i = 0; i < scene.instances.size(); ++i)
     {

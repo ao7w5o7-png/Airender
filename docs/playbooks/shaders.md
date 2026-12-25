@@ -8,3 +8,10 @@
 - An edit compiles the shaders whose program it changes, not each that includes the file: a comment or a function
   for one pass in a header of the integrator costs the others about a second each, and none of them minutes
   (docs/architecture.md §9.1).
+- A large kernel can get slower by an edit that changes nothing it computes: a parameter nobody reads, or a factor
+  that is always 1, gives DXC's program another order, and the driver makes another one of it (the sea's took 15%
+  longer). What a variant does not need stays out of its text (`#if`), and the probes tell
+  (`python3 tools/air.py crew probe sea`).
+- Whether a kernel or the program around it got slower: run the new `aircli` with a copy of `build/shaders` that holds
+  the old build's `.dxil` of this kernel, and the old one the other way round (`--shaders`). The time goes with one of
+  the two.

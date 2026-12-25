@@ -1,8 +1,10 @@
 // The frame's bodies (docs/architecture.md §8.28), one group: the balls thrown this frame start, every ball takes its
-// steps, the walker's feet step under the camera, and the colliders the leaves meet are written. It also clears the
-// frame's counters for DynamicsLeaves.hlsl.
+// steps, the walker's feet step under the camera, and the colliders the particles' bodies meet (ParticleBodies.hlsl)
+// are written.
 
 #include "DynamicsCommon.hlsli"
+
+[[vk::push_constant]] ConstantBuffer<DynamicsConstants> g : register(b0);
 
 Collider LoadCollider(uint index)
 {
@@ -16,7 +18,7 @@ Collider LoadCollider(uint index)
 [numthreads(64, 1, 1)]
 void Main(uint3 id : SV_DispatchThreadID)
 {
-    LoadFrame();
+    LoadFrame(g.frameData, g.frameOffset);
     RWStructuredBuffer<Collider> colliders = ResourceDescriptorHeap[f.colliders];
     Collider none = (Collider)0;
     uint i = id.x;
@@ -54,7 +56,7 @@ void Main(uint3 id : SV_DispatchThreadID)
         {
             // A thrown ball jumps to where it was thrown from: no motion there.
             WriteInstance(f.firstBall + i, s.position, s.orientation, max(s.radius, 1e-3f),
-                          visible ? kInstanceMaskBall : 0u, thrown || !moved);
+                          visible ? kInstanceMaskLoose : 0u, thrown || !moved, float3(0.0f, 0.0f, 0.0f));
         }
         s.flags = moved && !thrown ? (s.flags | kBodyMoved) : (s.flags & ~kBodyMoved);
         balls[i] = s;
@@ -78,11 +80,5 @@ void Main(uint3 id : SV_DispatchThreadID)
         walkers[0] = w;
         colliders[0] = left;
         colliders[1] = right;
-    }
-    else if (i == kMaxBalls + 1u)
-    {
-        RWByteAddressBuffer counters = ResourceDescriptorHeap[f.counters];
-        counters.Store4(0u, uint4(0u, 0u, 0u, 0u));
-        counters.Store4(16u, uint4(0u, 0u, 0u, 0u));
     }
 }

@@ -5,8 +5,8 @@
 
 // A body's transform (rotation q, uniform scale, middle p) into its InstanceData and its TLAS instance (mask 0: out of
 // sight). The transform it replaces becomes the frame before's, unless `still` (it did not move this frame, or jumped
-// there: no motion).
-void WriteInstance(uint index, float3 p, float4 q, float scale, uint mask, bool still)
+// there): the frame before's then is this one less `way`, what it has moved since its birth.
+void WriteInstance(uint index, float3 p, float4 q, float scale, uint mask, bool still, float3 way)
 {
     RWStructuredBuffer<InstanceData> instances = ResourceDescriptorHeap[f.instances];
     InstanceData d = instances[index];
@@ -25,9 +25,9 @@ void WriteInstance(uint index, float3 p, float4 q, float scale, uint mask, bool 
     d.normalToWorld2 = float4(float3(x.z, y.z, z.z) * inverse, 0.0f);
     if (still)
     {
-        d.previousToWorld0 = d.objectToWorld0;
-        d.previousToWorld1 = d.objectToWorld1;
-        d.previousToWorld2 = d.objectToWorld2;
+        d.previousToWorld0 = d.objectToWorld0 - float4(0.0f, 0.0f, 0.0f, way.x);
+        d.previousToWorld1 = d.objectToWorld1 - float4(0.0f, 0.0f, 0.0f, way.y);
+        d.previousToWorld2 = d.objectToWorld2 - float4(0.0f, 0.0f, 0.0f, way.z);
     }
     d.flags = (d.flags & ~kInstanceHidden) | kInstanceMoving | (mask == 0u ? kInstanceHidden : 0u);
     instances[index] = d;

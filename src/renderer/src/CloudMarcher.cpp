@@ -262,6 +262,19 @@ void CloudMarcher::BeginFrame(const renderer::GpuScene& scene, u32 width, u32 he
     frame.cloudDepth = mDevice.GetBindlessSRV(mDepths[mCurrent]);
 }
 
+bool CloudMarcher::AddKept(rdg::RenderGraph& graph, gpu::CloudData& clouds)
+{
+    if (mShadowAccess == Access::None || mSkyAccess == Access::None)
+    {
+        return false; // (no frame has rendered them)
+    }
+    mShadowRef = graph.ImportTexture(mShadowMap, mShadowAccess, kRest);
+    mSkyRef = graph.ImportTexture(mSkyMap, mSkyAccess, kRest);
+    clouds.shadowMap = mDevice.GetBindlessSRV(mShadowMap);
+    clouds.skyMap = mDevice.GetBindlessSRV(mSkyMap);
+    return true;
+}
+
 void CloudMarcher::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& scene,
                              const CloudMarchSettings& settings, u32 frameData, u32 frameSlot, u32 skyTable,
                              u32 frameIndex)

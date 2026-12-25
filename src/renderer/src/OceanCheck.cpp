@@ -173,8 +173,8 @@ OceanCheckResult CheckOcean(rhi::Device& device, TaskSystem& tasks, const std::f
             gpu::DynamicsFrame f{};
             f.sea = device.GetBindlessSRV(ocean.Info());
             f.seaTranslation = ocean.LastTranslation();
-            f.leaves = device.GetBindlessUAV(waterOutput);
-            f.leafCount = kWaterPoints;
+            f.balls = device.GetBindlessUAV(waterOutput);
+            f.ballCount = kWaterPoints;
             const rdg::UploadAllocator::Allocation data = graph.AllocateUpload(sizeof(f), 16);
             std::memcpy(data.cpu, &f, sizeof(f));
             const gpu::DynamicsConstants constants{.frameData = data.srv, .frameOffset = u32(data.offset)};

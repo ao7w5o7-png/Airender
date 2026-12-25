@@ -113,6 +113,9 @@ public:
         // again while it moves; off, the caller traces it (kSunShadowUncovered's rays, kInstanceMaskMovers).
         bool movers = false;
         bool omitPanes = false; // panes of the glass layer (renderer::IsLayerPane) cast nothing: it takes their share
+        // The scene's particles read them too (VirtualShadowBall.hlsli), those the camera may see of
+        // GpuScene::particles.
+        bool particles = false;
     };
     // The frame's passes for the camera's visibility depth (its reversed infinite depth, `width` x `height`), under
     // a sun (sky.sunRadiance > 0); clusterCutouts: some clustered mesh has clusters of cutout materials.
@@ -137,6 +140,7 @@ private:
     rhi::Device& mDevice;
     renderer::LazyComputePipeline mPages;
     renderer::LazyComputePipeline mMark;
+    renderer::LazyComputePipeline mMarkParticles;
     renderer::LazyComputePipeline mChanges;
     renderer::LazyComputePipeline mCull;
     renderer::LazyGraphicsPipeline mClear;

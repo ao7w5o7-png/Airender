@@ -124,6 +124,8 @@ std::string_view RenderCategory(std::string_view feature, std::string_view group
         return "Tone Mapping";
     if (feature == "exposure")
         return "Exposure";
+    if (feature == "particles")
+        return "Particles";
     if (feature == "probegi")
         return "Probe GI";
     return feature;

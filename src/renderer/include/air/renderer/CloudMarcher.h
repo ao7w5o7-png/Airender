@@ -46,8 +46,14 @@ public:
     // The passes, which read the frame's FrameData (with the sky's table).
     void AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& scene, const CloudMarchSettings& settings,
                    u32 frameData, u32 frameSlot, u32 skyTable, u32 frameIndex);
+    // Instead of the two, for a frame that traces nothing (an accumulated image that is complete): the maps are the
+    // last traced one's, which `clouds` is pointed at. False: there are none.
+    bool AddKept(rdg::RenderGraph& graph, gpu::CloudData& clouds);
     // What a pass that reads the maps (the trace) declares.
     void DeclareReads(rdg::PassBuilder& builder) const;
+    // The frame's maps (CloudMaps.hlsli), once its passes are added.
+    rdg::TextureRef ShadowMap() const { return mShadowRef; }
+    rdg::TextureRef SkyMap() const { return mSkyRef; }
 
     bool UsedNeuralSegments() const { return mUsedNeuralSegments; }
     u32 GetShadowRenders() const { return mShadowRenders; }

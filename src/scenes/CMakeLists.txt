@@ -9,6 +9,7 @@ add_library(air_scenes
     src/LandscapeScene.cpp
     src/LilyPads.cpp
     src/OceanScenes.cpp
+    src/ParticleScenes.cpp
     src/PropWorld.cpp
     src/TerrainScenes.cpp
     src/TestScenes.cpp

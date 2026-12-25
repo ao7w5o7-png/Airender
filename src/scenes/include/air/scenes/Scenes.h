@@ -45,7 +45,12 @@ namespace air::scenes
 //                  vegetation assets; without them the meadow alone), the plants clustered meshes;
 //                  forest_mesh the same as meshes
 //   forest_fog     the forest in morning mist, the low sun behind an oak: light shafts through the canopy (Fog.h)
-//   fog_fluid      terrain_snow at dawn, a layer of ground fog a simulation moves (Fluid): the walker stirs it
+//   fog_fluid      terrain_snow at dawn, a layer of ground fog a simulation moves (ParticleGas): the walker stirs it
+//   particles      a yard at sunset: a fire with its smoke and embers, sparks that bounce off the ground, steam from a
+//                  drain, dust in the light (Particles.h)
+//   particles_snow terrain_snow in a storm: a million flakes in the wind around the camera
+//   particles_blast a charge that goes off before a brick wall every seven seconds: fire that turns into smoke, rubble
+//                  that draws trails of dust, grit and sparks
 //   terrain_forest a forest over the terrain's valleys and lower slopes, made cell by cell around the
 //                  camera (World.h)
 //   grassland      a rolling plain of grass in flower, herbs and low shrubs to the horizon (GroundCover.h,

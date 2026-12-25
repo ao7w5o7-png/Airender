@@ -3,6 +3,7 @@
 // broken panels and render graph validation errors in editor-driven frames.
 
 #include "Await.h"
+#include "TestFolder.h"
 #include "TestHelpers.h"
 
 #include "EditorApp.h"
@@ -16,8 +17,9 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <imgui.h>
-#include <imgui_internal.h> // FindWindowByName, ActivateItemByID
+#include <imgui_internal.h> // the log buffer: what the windows say, their tree nodes opened; ActivateItemByID
 #include <map>
 #include <memory>
 #include <string>
@@ -71,6 +73,36 @@ public:
         app.RenderFrame();
     }
 
+    // Presses a control of a window: a button, or a line of text to type in from the next frame on.
+    void Press(editor::EditorApp& app, const char* window, const char* control)
+    {
+        const ImGuiWindow* in = ImGui::FindWindowByName(window);
+        EXPECT(in != nullptr);
+        ImGui::ActivateItemByID(in ? ImHashStr(control, 0, in->ID) : 0);
+        Frame(app);
+        Frame(app);
+    }
+    // Text in place of what a line held.
+    void Type(editor::EditorApp& app, const char* window, const char* control, const char* utf8)
+    {
+        Press(app, window, control); // (it selects all of it)
+        ImGui::GetIO().AddInputCharactersUTF8(utf8);
+        Frame(app);
+        Frame(app);
+    }
+
+    // What a frame's windows say.
+    std::string Text(editor::EditorApp& app)
+    {
+        ImGui::NewFrame();
+        ImGui::LogToBuffer(8);
+        app.BuildUi(1.0f / 60.0f);
+        const std::string text = mContext->LogBuffer.c_str();
+        ImGui::LogFinish();
+        ImGui::Render();
+        return text;
+    }
+
 private:
     ImGuiContext* mContext = nullptr;
 };
@@ -107,8 +139,8 @@ TEST(Editor_RunsFramesHeadless)
     {
         HeadlessUi ui;
         editor::EditorApp app(*device, tasks, SmallOptions());
-        // nrd needs D3D12 and declines here: raytracing, taa, exposure, tonemap.
-        EXPECT(app.GetActiveFeatures().size() == 4);
+        // nrd needs D3D12 and declines here: raytracing, taa, particles, exposure, tonemap.
+        EXPECT(app.GetActiveFeatures().size() == 5);
         for (int i = 0; i < 4; ++i)
         {
             ui.Frame(app);
@@ -211,7 +243,7 @@ TEST(Editor_ThrowsBallsAndDropsLeaves)
     app.MutableCamera().yaw += 0.3f;
     const float yaw = app.MutableCamera().yaw;
     EXPECT(app.DropLeaves(120, 0.6f));
-    EXPECT(app.GetScene()->Desc().dynamics.leafCount == 120);
+    EXPECT(airtest::LeafCount(app.GetScene()->Desc()) == 120);
     EXPECT(app.GetScene()->Desc().dynamics.ballCount == gpu::kMaxBalls);
     EXPECT(app.MutableCamera().yaw == yaw);
     for (int i = 0; i < 4; ++i)
@@ -221,10 +253,10 @@ TEST(Editor_ThrowsBallsAndDropsLeaves)
     }
     EXPECT(app.GetScene()->GetDynamicsStats().simulated);
     EXPECT(app.DropLeaves(30, 0.4f));
-    EXPECT(app.GetScene()->Desc().dynamics.leafCount == 150);
+    EXPECT(airtest::LeafCount(app.GetScene()->Desc()) == 150);
     ui.Frame(app);
     EXPECT(app.LoadScene("furnace"));
-    EXPECT(app.GetScene()->Desc().dynamics.leafCount == 0);
+    EXPECT(airtest::LeafCount(app.GetScene()->Desc()) == 0);
     ui.Frame(app);
     EXPECT(app.GetLastResult().validationErrors.empty());
 }
@@ -242,7 +274,7 @@ TEST(Editor_LoadsAForestWithoutDynamics)
     EXPECT(desc.forest && !desc.dynamics.Any());
     EXPECT(!app.ThrowBall());
     EXPECT(!app.DropLeaves(100, 1.0f));
-    EXPECT(app.GetScene()->Desc().dynamics.leafCount == 0);
+    EXPECT(airtest::LeafCount(app.GetScene()->Desc()) == 0);
     for (int i = 0; i < 4; ++i)
     {
         ui.Frame(app);
@@ -279,10 +311,10 @@ TEST(Editor_KeepsPlacesAcrossRenderOriginMoves)
     EXPECT(app.DropLeaves(8, 0.5f)); // loads the scene again
     EXPECT(kept(eye));
     const renderer::SceneDesc& desc = app.GetScene()->Desc();
-    EXPECT(desc.dynamics.leafCount == 8);
-    for (u32 i = 0; i < desc.dynamics.leafCount; ++i)
+    EXPECT(airtest::LeafCount(desc) == 8);
+    for (u32 i = 0; i < airtest::LeafCount(desc); ++i)
     {
-        const float(&t)[3][4] = desc.instances[desc.dynamics.firstLeaf + i].transform;
+        const float(&t)[3][4] = desc.instances[renderer::FindLeaves(desc)->firstInstance + i].transform;
         EXPECT(std::hypot(double(t[0][3]) - eye.x, double(t[2][3]) - eye.z) < 2.5); // ahead, by the disc's edge
     }
     ui.Frame(app);
@@ -799,6 +831,439 @@ TEST(Editor_ReloadsAChangedModelFile)
     EXPECT(app.GetLastResult().validationErrors.empty());
 }
 
+// The Particles window (docs/playbooks/particles.md): effect files added, edited while they run, loaded again when
+// they change, and saved.
+TEST(Editor_ParticlesPanel)
+{
+    const TestFolder files("particles");
+    const std::filesystem::path& folder = files.path;
+    const auto write = [&](const char* name, std::string_view text)
+    {
+        const std::filesystem::path file = folder / name;
+        std::error_code ec;
+        const auto before = std::filesystem::last_write_time(file, ec);
+        std::ofstream(file, std::ios::binary) << text;
+        if (!ec) // a later time, however coarse the file system's clock
+        {
+            std::filesystem::last_write_time(file, before + std::chrono::seconds(2));
+        }
+        return file;
+    };
+    const auto fire = write("fire.json", R"({"emitters": [
+        {"name": "flame", "rate": 40, "bursts": [{"count": 3}], "opacityCurve": [[0, 1], [1, 0]], "color": [1, 0, 0]},
+        {"name": "smoke", "rate": 2, "parent": "flame"}], "forces": [{"type": "fan"}]})");
+    const auto chips = write("chips.json", R"({"emitters": [
+        {"name": "chips", "bursts": [{"count": 5}], "look": "mesh", "meshes": [{"box": [0.02, 0.01, 0.02]}]},
+        {"name": "dust", "rate": 1, "parent": "chips"}]})");
+
+    auto device = rhi::CreateDevice({.backend = rhi::Backend::Null});
+    TaskSystem tasks(2);
+    HeadlessUi ui;
+    editor::EditorApp app(*device, tasks, SmallOptions());
+    editor::ParticlePanel& panel = app.Particles();
+    const auto particles = [&]() -> const renderer::Particles& { return app.GetScene()->Desc().particles; };
+    const auto frames = [&](float seconds = 1.0f / 60.0f)
+    {
+        ui.Frame(app, seconds);
+        EXPECT(app.GetLastResult().validationErrors.empty());
+    };
+    app.FocusWindow("Particles");
+    frames();
+    frames();
+
+    EXPECT(panel.AddFile(fire, {.position = {0.0f, 1.0f, 0.0f}}));
+    EXPECT(particles().emitters.size() == 2 && particles().forces.size() == 1);
+    frames();
+    // A body brings a mesh: the scene is made again, the view and the effect before it stay.
+    app.MutableCamera().yaw += 0.3f;
+    const float yaw = app.MutableCamera().yaw;
+    const size_t meshes = app.GetScene()->Desc().meshes.size();
+    EXPECT(panel.AddFile(chips, {.position = {0.5f, 0.0f, 0.0f}}));
+    EXPECT(app.GetScene()->Desc().meshes.size() == meshes + 1);
+    EXPECT(particles().emitters.size() == 4 && particles().emitters[3].parent == 2);
+    EXPECT(app.MutableCamera().yaw == yaw);
+    frames();
+
+    const std::string text = ui.Text(app);
+    for (const char* word : {"flame", "smoke", "chips", "dust", "alive", "opacityCurve", "force 0"})
+    {
+        EXPECT(text.find(word) != std::string::npos);
+    }
+
+    // A value edited runs on; one that does not hold is refused and said.
+    renderer::Particles edited = particles();
+    edited.emitters[0].rate = 55.0f;
+    EXPECT(panel.SetParticles(edited));
+    edited.emitters[0].rate = -1.0f;
+    EXPECT(!panel.SetParticles(edited) && !panel.Status().empty());
+    EXPECT(particles().emitters[0].rate == 55.0f);
+    frames();
+
+    // The first file changes: its emitters are taken anew where they were, the second's keep their parents.
+    write("fire.json", R"({"emitters": [{"name": "flame", "rate": 7}, {"name": "glow", "rate": 1},
+        {"name": "smoke", "rate": 3, "parent": "flame"}]})");
+    frames(0.6f);
+    EXPECT(particles().emitters.size() == 5 && particles().forces.empty());
+    if (particles().emitters.size() == 5)
+    {
+        EXPECT(particles().emitters[0].rate == 7.0f && particles().emitters[1].name == "glow");
+        EXPECT(particles().emitters[2].parent == 0 && particles().emitters[3].name == "chips");
+        EXPECT(particles().emitters[4].parent == 3 && particles().emitters[0].position.y == 1.0f);
+    }
+    EXPECT(app.GetScene()->Desc().meshes.size() == meshes + 1);
+    // A file half written changes nothing.
+    write("fire.json", "{\"emitters\": [");
+    frames(0.6f);
+    EXPECT(particles().emitters.size() == 5 && panel.Status().find("fire.json") != std::string::npos);
+
+    // The same scene loaded again (leaves dropped) keeps the effects and what was edited.
+    edited = particles();
+    edited.emitters[3].size = 0.5f;
+    EXPECT(panel.SetParticles(edited));
+    EXPECT(app.DropLeaves(20, 0.5f));
+    // The leaves are an emitter of the scene's own, before the effects': these follow it, and the body's numbers the
+    // leaves' meshes and materials.
+    EXPECT(particles().emitters.size() == 6);
+    if (particles().emitters.size() == 6)
+    {
+        EXPECT(particles().emitters[0].instanceCount == 20 && particles().emitters[3].parent == 1);
+        EXPECT(particles().emitters[5].parent == 4 && particles().emitters[4].size == edited.emitters[3].size);
+        const renderer::ParticleMesh body = particles().emitters[4].meshes.at(0);
+        EXPECT(app.GetScene()->Desc().meshes.at(body.mesh).name.starts_with("particles:box"));
+        EXPECT(app.GetScene()->Desc().materials.at(body.material).name.starts_with("particles:"));
+        edited.emitters[3].meshes = {body};
+        EXPECT(particles().emitters[4] == edited.emitters[3]);
+    }
+    // Once more, now that they are there: nothing changes but their number.
+    edited = particles();
+    EXPECT(app.DropLeaves(20, 0.5f));
+    EXPECT(particles().emitters.size() == 6 && particles().emitters[0].instanceCount == 40);
+    if (particles().emitters.size() == 6)
+    {
+        edited.emitters[0] = particles().emitters[0];
+        edited.emitters[4].meshes = particles().emitters[4].meshes;
+        EXPECT(particles() == edited);
+    }
+    frames();
+
+    // Saved, and read back into a scene of its own; never over a file it watches.
+    EXPECT(!panel.Save(chips));
+    EXPECT(panel.Save(folder / "all.json"));
+    renderer::SceneDesc scene = scenes::MakeCornellBox();
+    std::string error;
+    EXPECT(renderer::AddParticleFile(scene, folder / "all.json", {}, &error));
+    EXPECT(scene.particles.emitters.size() == 5 && scene.particles.emitters[4].parent == 3);
+    EXPECT(scene.particles.emitters.size() == 5 && scene.particles.emitters[3].size == renderer::ParticleRange(0.5f));
+
+    // A gas with its source, and out again: what the others name follows.
+    EXPECT(panel.AddGas({0.0f, 0.0f, 0.0f}));
+    EXPECT(panel.AddFile(chips, {.position = {-0.5f, 0.0f, 0.0f}}));
+    EXPECT(particles().gases.size() == 1 && particles().emitters.size() == 9 && particles().emitters[6].gas == 0);
+    frames();
+    EXPECT(ui.Text(app).find("m2 of smoke") != std::string::npos);
+    EXPECT(panel.RemoveEffect(2));
+    EXPECT(particles().gases.empty() && particles().emitters.size() == 8 && particles().emitters[7].parent == 6);
+    EXPECT(panel.RemoveEffect(0)); // the first, of three emitters
+    EXPECT(particles().emitters.size() == 5 && particles().emitters[2].parent == 1);
+    EXPECT(particles().emitters[4].parent == 3);
+    frames();
+    EXPECT(panel.RemoveEffect(0)); // the bodies: the scene is made anew without them
+    EXPECT(particles().emitters.size() == 3 && particles().emitters[2].parent == 1);
+    frames();
+
+    EXPECT(app.LoadScene("furnace"));
+    EXPECT(particles().emitters.empty());
+    frames();
+}
+
+namespace
+{
+
+// The Particles window over a scene, and effect files to put into it.
+struct ParticlesWindow
+{
+    TestFolder files;
+    const std::filesystem::path& folder = files.path;
+    std::unique_ptr<rhi::Device> device = rhi::CreateDevice({.backend = rhi::Backend::Null});
+    TaskSystem tasks{2};
+    HeadlessUi ui;
+    editor::EditorApp app{*device, tasks, SmallOptions()};
+    editor::ParticlePanel& panel = app.Particles();
+
+    explicit ParticlesWindow(const char* name) : files(std::string("particles_window_") + name)
+    {
+        app.FocusWindow("Particles");
+        Frame();
+        Frame();
+    }
+    // A file; written again it has a later time, however coarse the file system's clock.
+    std::filesystem::path Write(const std::filesystem::path& name, std::string_view text) const
+    {
+        const std::filesystem::path file = folder / name;
+        std::error_code ec;
+        const auto before = std::filesystem::last_write_time(file, ec);
+        std::ofstream(file, std::ios::binary) << text;
+        if (!ec)
+        {
+            std::filesystem::last_write_time(file, before + std::chrono::seconds(2));
+        }
+        return file;
+    }
+    void Frame(float seconds = 1.0f / 60.0f)
+    {
+        ui.Frame(app, seconds);
+        EXPECT(app.GetLastResult().validationErrors.empty());
+    }
+    const renderer::SceneDesc& Scene() { return app.GetScene()->Desc(); }
+    const renderer::ParticleEmitter& Emitter(std::string_view name)
+    {
+        static const renderer::ParticleEmitter kNone;
+        const auto& emitters = Scene().particles.emitters;
+        const auto at = std::ranges::find(emitters, name, &renderer::ParticleEmitter::name);
+        EXPECT(at != emitters.end());
+        return at != emitters.end() ? *at : kNone;
+    }
+    i32 Number(std::string_view name) { return i32(&Emitter(name) - Scene().particles.emitters.data()); }
+    // Sets values of an emitter as its controls do.
+    bool Edit(std::string_view name, const std::function<void(renderer::ParticleEmitter&)>& change)
+    {
+        renderer::Particles edited = Scene().particles;
+        change(edited.emitters.at(size_t(Number(name))));
+        return panel.SetParticles(edited);
+    }
+    std::string MeshOf(const renderer::ParticleMesh& worn) { return Scene().meshes.at(worn.mesh).name; }
+    std::string MaterialOf(const renderer::ParticleMesh& worn) { return Scene().materials.at(worn.material).name; }
+};
+
+constexpr const char* kChips = R"({"emitters": [{"name": "chips", "bursts": [{"count": 5}], "look": "mesh",
+    "meshes": [{"box": [0.02, 0.01, 0.02], "color": [1, 0, 0]}, {"sphere": 0.02}]}]})";
+
+} // namespace
+
+// Values that would stop a Scene are refused and said, whichever way they come, and the scene goes on as it was.
+TEST(Editor_ParticlesPanelRefusesWhatStopsAScene)
+{
+    ParticlesWindow w("refused");
+    EXPECT(w.app.DropLeaves(20, 0.5f));
+    EXPECT(w.panel.AddFile(w.Write("chips.json", kChips), {}));
+    const auto refused = [&](std::string_view name, const std::function<void(renderer::ParticleEmitter&)>& change)
+    {
+        const renderer::Particles before = w.Scene().particles;
+        const bool taken = w.Edit(name, change);
+        w.Frame();
+        return !taken && !w.panel.Status().empty() && w.Scene().particles == before;
+    };
+    EXPECT(refused("leaves", [](renderer::ParticleEmitter& e) { e.body = renderer::ParticleBody::Chunk; }));
+    u32 light = 0;
+    while (w.Scene().materials.at(light).emissionNits <= 0.0f)
+    {
+        ++light;
+    }
+    EXPECT(refused("chips", [&](renderer::ParticleEmitter& e) { e.meshes[0].material = light; }));
+    EXPECT(refused("chips", [](renderer::ParticleEmitter& e) { e.capacity = 300000; }));
+    EXPECT(refused("chips", [](renderer::ParticleEmitter& e) { e.gravity = std::nanf(""); }));
+    const auto rough = w.Write("rough.json", R"({"emitters": [{"bursts": [{"count": 5}], "look": "mesh",
+        "meshes": [{"box": [0.1, 0.1, 0.1], "roughness": 2}]}]})");
+    EXPECT(!w.panel.AddFile(rough, {}) && w.panel.Status().find("roughness") != std::string::npos);
+    // A file changed to what does not hold.
+    w.Write("chips.json", R"({"emitters": [{"name": "chips", "bursts": [{"count": 300000}], "look": "mesh",
+        "meshes": [{"sphere": 0.02}]}]})");
+    w.Frame(0.6f);
+    EXPECT(w.Emitter("chips").bursts.at(0).count == 5 && w.panel.Status().find("at most") != std::string::npos);
+
+    // A forest takes no bodies.
+    EXPECT(w.app.LoadScene("forest_test", ForestScene()));
+    EXPECT(!w.panel.AddFile(w.Write("chips.json", kChips), {}));
+    EXPECT(w.panel.Status().find("forest") != std::string::npos && w.Scene().particles.emitters.empty());
+    w.Frame();
+}
+
+// The names typed into the window are UTF-8, not the system's code page: such a file is found, and written.
+TEST(Editor_ParticlesPanelTakesNamesInUtf8)
+{
+    ParticlesWindow w("names");
+    w.Write(u8"\u706b Bl\u00e4tter.json", R"({"emitters": [{"name": "flame", "rate": 5}]})");
+    const std::string folder = renderer::PathToUtf8(w.folder);
+    w.ui.Type(w.app, "Particles", "effect file", (folder + "/\xe7\x81\xab Bl\xc3\xa4tter.json").c_str());
+    w.ui.Press(w.app, "Particles", "Add effect");
+    EXPECT(w.Scene().particles.emitters.size() == 1 && w.Emitter("flame").rate == 5.0f);
+    EXPECT(w.panel.Status().find("\xe7\x81\xab Bl\xc3\xa4tter.json") != std::string::npos);
+    w.ui.Type(w.app, "Particles", "save as", (folder + "/\xe8\x8a\xb1 \xc3\xa4.json").c_str());
+    w.ui.Press(w.app, "Particles", "Save particles");
+    EXPECT(std::filesystem::exists(w.folder / u8"\u82b1 \u00e4.json"));
+    // One whose name no code page of one or two bytes has.
+    const auto file = w.Write(u8"\u0416\U0001f525.json", R"({"emitters": [{"name": "glow", "rate": 5}]})");
+    EXPECT(w.panel.AddFile(file, {}) && w.Emitter("glow").rate == 5.0f);
+    w.Frame();
+    EXPECT(!w.panel.AddFile(w.folder / u8"\u0416.json", {}) && !w.panel.Save(file));
+#ifdef _WIN32
+    // Nor UTF-8 itself: Windows takes half a pair of surrogates in a name.
+    EXPECT(w.panel.AddFile(w.Write(L"half \xDC00.json", R"({"emitters": [{"name": "dim", "rate": 5}]})"), {}));
+    EXPECT(w.Emitter("dim").rate == 5.0f && w.panel.Status().find("half ?.json") != std::string::npos);
+    w.Frame();
+#endif
+}
+
+// More bodies than the scene was made with, by a file or by hand: it is made anew and has them.
+TEST(Editor_ParticlesPanelMakesRoomForMoreBodies)
+{
+    ParticlesWindow w("room");
+    std::string text = R"({"emitters": [{"name": "chips", "bursts": [{"count": 5}], "look": "mesh",
+        "meshes": [{"sphere": 0.02}]}]})";
+    EXPECT(w.panel.AddFile(w.Write("chips.json", text), {}));
+    EXPECT(w.Scene().bodyCount == 5);
+    text.replace(text.find("5}"), 1, "50");
+    w.Write("chips.json", text);
+    w.Frame(0.6f);
+    EXPECT(w.Emitter("chips").bursts.at(0).count == 50 && w.Scene().bodyCount == 50);
+    EXPECT(w.Edit("chips", [](renderer::ParticleEmitter& e) { e.bursts[0].count = 70; }));
+    EXPECT(w.Scene().bodyCount == 70);
+    EXPECT(w.Edit("chips", [](renderer::ParticleEmitter& e) { e.capacity = 90; }));
+    EXPECT(w.Scene().bodyCount == 90);
+    w.Frame();
+}
+
+// What others name of a file's emitters and gases they name again once the file changed: by name, where a thing has
+// none by its place in the file. What is gone is said.
+TEST(Editor_ParticlesPanelKeepsLinksIntoAChangedFile)
+{
+    ParticlesWindow w("links");
+    w.Write("first.json", R"({"emitters": [{"name": "fire", "rate": 5, "collide": true}, {"name": "ash"}, {"rate": 2}],
+        "gases": [{"name": "mist"}]})");
+    EXPECT(w.panel.AddFile(w.folder / "first.json", {}));
+    EXPECT(w.panel.AddFile(
+        w.Write("second.json", R"({"emitters": [{"name": "smoke", "rate": 1}, {"name": "spark", "rate": 3},
+            {"name": "glow", "rate": 1}]})"),
+        {}));
+    EXPECT(w.Edit("smoke",
+                  [&](renderer::ParticleEmitter& e)
+                  {
+                      e.parent = w.Number("fire");
+                      e.gas = 0;
+                  }));
+    EXPECT(w.Edit("spark",
+                  [&](renderer::ParticleEmitter& e)
+                  {
+                      e.collide = true;
+                      e.hitEmitter = w.Number("ash");
+                      e.hits = 3;
+                  }));
+    EXPECT(w.Edit("glow", [&](renderer::ParticleEmitter& e) { e.parent = w.Number("emitter"); }));
+
+    // One more before them, their order turned round: the third, which has no name, stays the third.
+    w.Write("first.json", R"({"emitters": [{"name": "new"}, {"name": "ash"}, {"rate": 9}, {"name": "fire", "rate": 6}],
+        "gases": [{"name": "other"}, {"name": "mist"}]})");
+    w.Frame(0.6f);
+    EXPECT(w.Scene().particles.emitters.size() == 7 && w.Emitter("fire").rate == 6.0f);
+    EXPECT(w.Emitter("smoke").parent == w.Number("fire") && w.Emitter("smoke").gas == 1);
+    EXPECT(w.Emitter("spark").hitEmitter == w.Number("ash") && w.Emitter("spark").hits == 3);
+    EXPECT(w.Emitter("glow").parent == w.Number("emitter") && w.Emitter("emitter").rate == 9.0f);
+    EXPECT(w.panel.Status().find("any more") == std::string::npos);
+    w.Frame();
+
+    // Without what one of them names: it alone is on its own, and the window says so.
+    w.Write("first.json", R"({"emitters": [{"name": "ash"}], "gases": [{"name": "mist"}]})");
+    w.Frame(0.6f);
+    EXPECT(w.Emitter("smoke").parent == -1 && w.Emitter("smoke").gas == 0);
+    EXPECT(w.Emitter("spark").hitEmitter == w.Number("ash") && w.Emitter("spark").hits == 3);
+    EXPECT(w.panel.Status().find("'fire'") != std::string::npos &&
+           w.panel.Status().find("'smoke'") != std::string::npos);
+    w.Frame();
+}
+
+// Bodies and materials a file made are saved as the file had them, whichever row they stand in by now and whatever else
+// is worn beside them: another scene has none of this one's numbers. What no file can hold is named.
+TEST(Editor_ParticlesPanelSavesWhatFilesMade)
+{
+    ParticlesWindow w("saved");
+    EXPECT(w.panel.AddFile(w.Write("chips.json", kChips), {}));
+    EXPECT(w.panel.AddFile(w.Write("dust.json", R"({"emitters": [{"name": "dust", "rate": 1}]})"), {}));
+    const std::vector<renderer::ParticleMesh> made = w.Emitter("chips").meshes; // a red box, a plain ball
+    EXPECT(made.size() == 2);
+    // The first row gone; the ball twice; the box in the scene's own second material, that material's mesh in red.
+    const std::vector<renderer::ParticleMesh> rows = {
+        made.at(1), made.at(1), {.mesh = made[0].mesh, .material = 1}, {.mesh = 1, .material = made[0].material}};
+    EXPECT(w.Edit("chips", [&](renderer::ParticleEmitter& e) { e.meshes = rows; }));
+    EXPECT(w.Edit("dust",
+                  [&](renderer::ParticleEmitter& e) // an emitter of another file's in them as well
+                  {
+                      e.look = renderer::ParticleLook::Mesh;
+                      e.meshes = {made[0]};
+                  }));
+    EXPECT(w.panel.Save(w.folder / "all.json"));
+    EXPECT(w.panel.Status().find("without") == std::string::npos);
+
+    renderer::SceneDesc other = scenes::MakeCornellBox(); // of as many meshes and materials as the window's scene had
+    const std::string secondMesh = other.meshes.at(1).name;
+    const std::string secondMaterial = other.materials.at(1).name;
+    std::string error;
+    EXPECT(renderer::AddParticleFile(other, w.folder / "all.json", {}, &error));
+    EXPECT(other.particles.emitters.size() == 2 && other.particles.emitters[0].meshes.size() == 4);
+    const auto wears = [&](size_t emitter, size_t row, const std::string& mesh, const std::string& material)
+    {
+        const renderer::ParticleMesh& worn = other.particles.emitters.at(emitter).meshes.at(row);
+        return other.meshes.at(worn.mesh).name == mesh && other.materials.at(worn.material).name == material;
+    };
+    if (other.particles.emitters.size() == 2 && other.particles.emitters[0].meshes.size() == 4)
+    {
+        EXPECT(wears(0, 0, w.MeshOf(made[1]), w.MaterialOf(made[1])));
+        EXPECT(wears(0, 1, w.MeshOf(made[1]), w.MaterialOf(made[1])));
+        EXPECT(wears(0, 2, w.MeshOf(made[0]), secondMaterial));
+        EXPECT(wears(0, 3, secondMesh, w.MaterialOf(made[0])));
+        EXPECT(wears(1, 0, w.MeshOf(made[0]), w.MaterialOf(made[0])));
+    }
+
+    // The leaves lie in this scene: they are left out, and the window says so.
+    EXPECT(w.app.DropLeaves(20, 0.5f));
+    EXPECT(w.Edit("dust", [&](renderer::ParticleEmitter& e) { e.parent = w.Number("leaves"); }));
+    EXPECT(w.panel.Save(w.folder / "all.json"));
+    EXPECT(w.panel.Status().find("without 'leaves'") != std::string::npos);
+    EXPECT(w.panel.Status().find("'dust' goes on without it") != std::string::npos);
+    const std::optional<renderer::ParticleFile> file = renderer::LoadParticleFile(w.folder / "all.json", &error);
+    EXPECT(file && file->particles.emitters.size() == 2);
+}
+
+// The scene loaded again (leaves dropped) gives meshes and materials other numbers: an emitter wears what it wore, the
+// rows added, taken out and changed here included, and what a file made that was taken out since.
+TEST(Editor_ParticlesPanelKeepsEditsWhenTheSceneLoadsAgain)
+{
+    ParticlesWindow w("again");
+    EXPECT(w.panel.AddFile(w.Write("chips.json", kChips), {}));
+    EXPECT(w.panel.AddFile(w.Write("grit.json", R"({"emitters": [{"name": "grit", "bursts": [{"count": 3}],
+        "look": "mesh", "meshes": [{"box": [0.01, 0.01, 0.01], "color": [0, 0, 1]}]}]})"),
+                           {}));
+    const renderer::ParticleMesh box = w.Emitter("chips").meshes.at(0);
+    const renderer::ParticleMesh ball = w.Emitter("chips").meshes.at(1);
+    const renderer::ParticleMesh grit = w.Emitter("grit").meshes.at(0);
+    EXPECT(
+        w.Edit("chips", [&](renderer::ParticleEmitter& e)
+               { e.meshes = {ball, {.mesh = box.mesh, .material = 1}, {.mesh = 1, .material = box.material}, grit}; }));
+    const auto worn = [&]
+    {
+        std::vector<std::string> names;
+        for (const renderer::ParticleMesh& m : w.Emitter("chips").meshes)
+        {
+            names.push_back(w.MeshOf(m) + " in " + w.MaterialOf(m));
+        }
+        return names;
+    };
+    const std::vector<std::string> before = worn();
+    EXPECT(before.size() == 4);
+    EXPECT(w.app.DropLeaves(20, 0.5f));
+    EXPECT(w.Emitter("chips").meshes.at(0).mesh != ball.mesh); // the leaves' came before it
+    EXPECT(worn() == before);
+    w.Frame();
+    EXPECT(w.panel.RemoveEffect(1));
+    EXPECT(w.app.DropLeaves(20, 0.5f));
+    EXPECT(worn() == before);
+    w.Frame();
+    // Its bodies can still be told from the scene's.
+    EXPECT(w.panel.Save(w.folder / "all.json"));
+    std::string error;
+    const std::optional<renderer::ParticleFile> file = renderer::LoadParticleFile(w.folder / "all.json", &error);
+    EXPECT(file && file->assets.size() == 4);
+}
+
 // --- A game made of scripts (EditorOptions::game) ------------------------------------------------------------------
 
 namespace
@@ -1126,6 +1591,32 @@ TEST(Editor_TakesChangedScriptsOver)
     editor.Frames(2);
     editor.Press("Play");
     EXPECT(movers() == 2 && editor.Player().IsRunning() && editor.app->GetParameter("raytracing", "maxBounces") == "3");
+}
+
+// Effects tried out in a running game stay in its scene when that is made again, for the effects or for the scripts.
+TEST(Editor_KeepsEffectsInAGame)
+{
+    const TestFolder folder("game_effects");
+    folder.Write("chips.json", R"({"emitters": [{"name": "chips", "bursts": [{"count": 5}], "look": "mesh",
+        "meshes": [{"sphere": 0.02}]}, {"name": "dust", "rate": 5, "parent": "chips"}]})");
+    GameEditor editor(ListeningGame());
+    const auto scene = [&]() -> const renderer::SceneDesc& { return editor.app->GetScene()->Desc(); };
+    const double before = editor.Value("steps");
+    EXPECT(editor.app->Particles().AddFile(folder.path / "chips.json", {.position = {0.0f, 1.0f, 0.0f}}));
+    editor.Frames(4);
+    EXPECT(scene().particles.emitters.size() == 2 && scene().bodyCount == 5);
+    // The game goes on, what it shows still in sight.
+    EXPECT(editor.Player().IsRunning() && editor.Value("steps") > before);
+    EXPECT(scene().moverCount == 1 && !scene().instances.at(scene().firstMover).hidden);
+    editor.source->Set("main.luau", ListeningGame("2"));
+    EXPECT(editor.Await([&] { return scene().moverCount == 2; }));
+    editor.Frames(4);
+    EXPECT(editor.Player().IsRunning() && scene().particles.emitters.size() == 2 && scene().bodyCount == 5);
+    // Another scene has none of them, nor has the game when it is played again.
+    EXPECT(editor.app->LoadScene("furnace") && scene().particles.emitters.empty());
+    editor.Frames(2);
+    editor.Press("Play");
+    EXPECT(editor.Player().IsRunning() && scene().particles.emitters.empty() && scene().bodyCount == 0);
 }
 
 // A scene that this device cannot draw is refused as one that cannot be read: the devices and the renderer are the

@@ -68,7 +68,13 @@ void Raytracer::CreateGuides(Frame& frame)
     guides.diffuseAlbedo = make(rhi::Format::RGBA16_FLOAT, "Frame.DiffuseAlbedo");
     guides.specularAlbedo = make(rhi::Format::RGBA16_FLOAT, "Frame.SpecularAlbedo");
     guides.normalRoughness = make(rhi::Format::RGBA16_FLOAT, "Frame.NormalRoughness");
-    guides.viewDepth = make(rhi::Format::R32_FLOAT, "Frame.ViewDepth");
+    // (copied by what draws over an accumulated image, whose later frames trace no guides)
+    guides.viewDepth = frame.graph.CreateTexture(
+        {.format = rhi::Format::R32_FLOAT,
+         .width = mSettings.width,
+         .height = mSettings.height,
+         .usage = rhi::TextureUsage::UnorderedAccess | rhi::TextureUsage::ShaderResource | rhi::TextureUsage::CopySrc,
+         .debugName = "Frame.ViewDepth"});
     const auto motionFormat = mSettings.motionDepth ? rhi::Format::RGBA16_FLOAT : rhi::Format::RG16_FLOAT;
     guides.motionVectors = make(motionFormat, "Frame.MotionVectors");
     blackboard.SetValue(slots::kMotionDepth, mSettings.motionDepth ? 1.0 : 0.0);
@@ -115,18 +121,33 @@ void Raytracer::CreateSignals(Frame& frame)
     }
 }
 
-// The kernel that traces this frame's paths.
+// The kernel for paths without volumes, water and ReSTIR GI: the one that asks for the shadows of the scene's particles
+// while there are any. (Of the others those for volumes ask too, and PathTracerWater.hlsl.)
+rhi::PipelineHandle Raytracer::PathKernel(const Frame& frame)
+{
+    if (frame.data.particleShade != air::gpu::kInvalidIndex && HasKernel(mTraceParticlesDesc))
+    {
+        return GetKernel(mTracePipelineParticles, mTraceParticlesDesc);
+    }
+    return mUsedLayeredKernels ? mTracePipelineLayered : mTracePipeline;
+}
+
+// The kernel that traces this frame's paths. A frame of the hybrid's own traces none but the water's.
 void Raytracer::ChooseKernel(Frame& frame)
 {
     const FramePlan& plan = frame.plan;
-    frame.pipeline = plan.panes      ? (mUsedLayeredKernels ? mTracePipelineLayered : mTracePipeline)
-                     : plan.restirGi ? (mUsedLayeredKernels ? mTracePipelineGiLayered : mTracePipelineGi)
-                     : plan.march    ? mTracePipelineVolumeShadows
-                     : plan.volume && mTracePipelineVolume.IsValid()
-                         ? mTracePipelineVolume
-                         : (mUsedLayeredKernels               ? mTracePipelineLayered
-                            : UsesShaderExecutionReordering() ? mTracePipelineSer
-                                                              : mTracePipeline);
+    const bool reorder = mSettings.shaderExecutionReordering && mTracePipelineSer.IsValid() && !mUsedLayeredKernels &&
+                         !mUsedWaterKernels && frame.data.particleShade == air::gpu::kInvalidIndex;
+    if (!plan.hybridOwn)
+    {
+        frame.pipeline = plan.panes      ? PathKernel(frame)
+                         : plan.restirGi ? (mUsedLayeredKernels ? mTracePipelineGiLayered : mTracePipelineGi)
+                         : plan.march    ? mTracePipelineVolumeShadows
+                         : plan.volume && mTracePipelineVolume.IsValid() ? mTracePipelineVolume
+                         : reorder                                       ? mTracePipelineSer
+                                                                         : PathKernel(frame);
+    }
+    mUsedReordering = reorder && frame.pipeline == mTracePipelineSer;
     if (!mUsedWaterKernels)
     {
         return;
@@ -453,7 +474,7 @@ void Raytracer::AddAuxView(Frame& frame)
     const rdg::TextureRef auxMotion = make(rhi::Format::RG16_FLOAT, "PathTracer.Aux.MotionVectors");
     gpu::TraceConstants auxConstants = frame.constants;
     auxConstants.frameSlot = auxSlot;
-    const rhi::PipelineHandle auxPipeline = mUsedLayeredKernels ? mTracePipelineLayered : mTracePipeline;
+    const rhi::PipelineHandle auxPipeline = PathKernel(frame);
     frame.graph.AddPass(
         "PathTracer.AuxView", rdg::PassFlags::RayTracing,
         [&](rdg::PassBuilder& b)

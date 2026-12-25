@@ -24,9 +24,7 @@ add_library(air_renderer
     src/ForestScatter.cpp
     src/ForestScene.cpp
     src/FlowMap.cpp
-    src/FluidScene.cpp
     src/FrameRunner.cpp
-    src/GpuParticles.cpp
     src/Grass.cpp
     src/GrassPlants.cpp
     src/LightTree.cpp
@@ -36,6 +34,13 @@ add_library(air_renderer
     src/OceanSurface.cpp
     src/OpacityMicromaps.cpp
     src/Parameters.cpp
+    src/Bodies.cpp
+    src/BodyScene.cpp
+    src/Particles.cpp
+    src/ParticleFiles.cpp
+    src/ParticleGasScene.cpp
+    src/ParticleScene.cpp
+    src/ParticleSchedule.cpp
     src/PlantCards.cpp
     src/PlantLod.cpp
     src/PlantModel.cpp

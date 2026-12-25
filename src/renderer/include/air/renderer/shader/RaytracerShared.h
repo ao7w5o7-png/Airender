@@ -254,7 +254,7 @@ struct FrameData
     uint volumeCount;      // the scene's volumes (GpuScene::volumes)
     uint volumeTable;      // StructuredBuffer<VolumeData> (GpuScene::volumeTable)
     uint textureSets;      // StructuredBuffer<TextureSetData> (GpuScene::textureSetTable)
-    uint pad0;
+    uint particleShade;    // the shadows particles cast on the sun's light (ParticleView::shade), kInvalidIndex: none
     VolumeShadowsData volumeShadows; // their moment shadow maps, with kFlagVolumeMarch
     // With kFlagCloudMaps: the clouds over the camera's rays at half the render size (Texture2D<float4>:
     // rgb what they add, nits, a what they leave of what lies behind) and the distance to their front

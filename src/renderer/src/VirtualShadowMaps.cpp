@@ -29,6 +29,10 @@ constexpr float kNearPlane = 0.005f; // metres: the visibility depth's (PrimaryR
 // (caster, page) pairs a frame may draw: 32 MiB of them. The cutout ones take the last eighth.
 constexpr u32 kPairCapacity = 1u << 22;
 constexpr u32 kGroupSize = 64; // the compute passes' threads per group
+// Groups of particles that ask for pages in a frame at most (VirtualShadow.MarkParticles), 65,536 of them, and how
+// often they do under a camera that stands while nothing else asks: every so many frames.
+constexpr u32 kParticleGroups = 1024;
+constexpr u32 kParticleFrames = 4;
 
 float3 Xyz(float4 v)
 {
@@ -176,7 +180,7 @@ VirtualShadowMaps::~VirtualShadowMaps()
     {
         mDevice.DestroyBuffer(r.buffer);
     }
-    for (renderer::LazyComputePipeline* p : {&mPages, &mMark, &mChanges, &mCull})
+    for (renderer::LazyComputePipeline* p : {&mPages, &mMark, &mMarkParticles, &mChanges, &mCull})
     {
         p->Destroy(mDevice);
     }
@@ -221,6 +225,7 @@ void VirtualShadowMaps::Initialize(const std::filesystem::path& shaderDir)
     constexpr u32 kPush = sizeof(gpu::VirtualShadowConstants);
     mPages.Load(mDevice, shaderDir, "VirtualShadowPages.cs", "VirtualShadow.Pages", kPush);
     mMark.Load(mDevice, shaderDir, "VirtualShadowMark.cs", "VirtualShadow.Mark", kPush);
+    mMarkParticles.Load(mDevice, shaderDir, "VirtualShadowMarkParticles.cs", "VirtualShadow.MarkParticles", kPush);
     mChanges.Load(mDevice, shaderDir, "VirtualShadowChanges.cs", "VirtualShadow.Changes", kPush);
     mCull.Load(mDevice, shaderDir, "VirtualShadowCull.cs", "VirtualShadow.Cull", kPush);
     rhi::GraphicsPipelineDesc tiles;
@@ -247,8 +252,8 @@ u32 VirtualShadowMaps::PrewarmGraphics()
 bool VirtualShadowMaps::IsAvailable() const
 {
     return mDevice.GetCapabilities().meshShaders && mPages.IsAvailable() && mMark.IsAvailable() &&
-           mChanges.IsAvailable() && mCull.IsAvailable() && mClear.IsAvailable() && mDraw.IsAvailable() &&
-           mDrawCutout.IsAvailable();
+           mMarkParticles.IsAvailable() && mChanges.IsAvailable() && mCull.IsAvailable() && mClear.IsAvailable() &&
+           mDraw.IsAvailable() && mDrawCutout.IsAvailable();
 }
 
 void VirtualShadowDepths::Follow(double boxLo, double boxHi, bool begin)
@@ -269,11 +274,38 @@ void VirtualShadowDepths::Follow(double boxLo, double boxHi, bool begin)
     }
 }
 
+namespace
+{
+
+// Whether an instance is worn by a particle that flutters (a leaf).
+bool IsPlate(const renderer::SceneDesc& desc, u32 instance)
+{
+    if (!desc.IsBody(instance))
+    {
+        return false;
+    }
+    return std::ranges::any_of(
+        desc.particles.emitters,
+        [&](const renderer::ParticleEmitter& e)
+        {
+            if (e.look != renderer::ParticleLook::Mesh || e.body != renderer::ParticleBody::Plate)
+            {
+                return false;
+            }
+            if (e.instanceCount > 0) // which the description placed
+            {
+                return instance >= e.firstInstance && instance - e.firstInstance < e.instanceCount;
+            }
+            return std::ranges::any_of(e.meshes, [&](const renderer::ParticleMesh& m)
+                                       { return m.mesh == desc.instances[instance].mesh; });
+        });
+}
+
+} // namespace
+
 bool CastsVirtualShadow(const renderer::SceneDesc& desc, u32 instance, bool movers, bool omitPanes)
 {
-    const bool leaf =
-        instance >= desc.dynamics.firstLeaf && instance - desc.dynamics.firstLeaf < desc.dynamics.leafCount;
-    if (desc.IsDynamic(instance) && (!movers || leaf))
+    if (desc.IsDynamic(instance) && (!movers || IsPlate(desc, instance)))
     {
         return false;
     }
@@ -632,8 +664,13 @@ VirtualShadowMaps::Output VirtualShadowMaps::AddPasses(rdg::RenderGraph& graph, 
         mFrameKey.swap(frameKey);
         mSteadyFrom = mFrame;
     }
+    // What particles read changes as they fly, also under a camera that stands: now and then they ask again (they cross
+    // a page, 128 texels a quarter of their size or more, in many frames).
+    const std::optional<rdg::BufferRef> particles =
+        use.particles && scene.particles.runCount > 0 ? blackboard.FindBuffer(slots::kParticleStates) : std::nullopt;
+    const bool asked = particles && mFrame % kParticleFrames == 0;
     const VirtualShadowStats& last = mStats;
-    const bool idle = !reset && !compare && !moving && !shifted && casterChangeCount == 0 &&
+    const bool idle = !reset && !compare && !moving && !shifted && !asked && casterChangeCount == 0 &&
                       last.frame >= mSteadyFrom && last.resets == mResets && last.rendered == 0 && last.deferred == 0 &&
                       last.invalidated == 0 && last.overflow == 0 && last.allocated == 0 && !last.pairOverflow;
 
@@ -888,6 +925,39 @@ VirtualShadowMaps::Output VirtualShadowMaps::AddPasses(rdg::RenderGraph& graph, 
                 ctx.cmd.SetPipeline(pipeline);
                 ctx.cmd.PushConstants(&c, sizeof(c));
                 ctx.cmd.Dispatch((width + 7) / 8, (height + 7) / 8, 1);
+            });
+    }
+    if (particles)
+    {
+        const std::optional<rdg::BufferRef> curves = blackboard.FindBuffer(slots::kParticleCurves);
+        AIR_CHECK(curves, "VirtualShadow.MarkParticles: the frame's particles came without their curves");
+        const rhi::PipelineHandle pipeline = mMarkParticles.Get(mDevice);
+        const renderer::ParticleView view = scene.particles;
+        const u32 turns = (view.groups + kParticleGroups - 1) / kParticleGroups;
+        const u32 asking = (view.groups + turns - 1) / turns;
+        graph.AddPass(
+            "VirtualShadow.MarkParticles", rdg::PassFlags::Compute,
+            [&](rdg::PassBuilder& b)
+            {
+                b.Read(*particles, Access::SRVCompute);
+                b.Read(*curves, Access::SRVCompute);
+                b.Write(state, Access::UAVCompute);
+            },
+            [=, states = *particles](rdg::PassContext& ctx)
+            {
+                gpu::VirtualShadowConstants c = base;
+                c.state = ctx.UAV(state);
+                c.list = ctx.SRV(states);
+                c.listCount = view.frameData;
+                c.listCapacity = view.frameOffset;
+                c.chunks = view.firstRun;
+                c.chunkCount = view.runCount;
+                c.width = view.groups;
+                c.height = turns;
+                ctx.cmd.SetPipeline(pipeline);
+                ctx.cmd.PushConstants(&c, sizeof(c));
+                ctx.cmd.Dispatch(std::min(asking, air::gpu::kParticleGroupsWide),
+                                 (asking + air::gpu::kParticleGroupsWide - 1) / air::gpu::kParticleGroupsWide, 1);
             });
     }
     // The cut's new clusters make the pages under them dirty.

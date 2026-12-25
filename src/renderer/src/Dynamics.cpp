@@ -1,4 +1,4 @@
-// Leaves and balls for a scene's dynamics (Dynamics.h, docs/architecture.md §8.28): a leaf mesh's shape, the dry
+// Leaves and balls for a scene (Dynamics.h, docs/architecture.md §8.28): a leaf mesh's shape, the dry
 // leaves made here (four outlines, an oak's, a maple's, a beech's and a linden's, in four colourings of fallen
 // leaves: sixteen kinds on an atlas of 4 x 4 tiles of 256 x 256 texels with their veins, blotches, spots and browned
 // rims, their blades cupped, bowed, twisted and crinkled, each with its stalk), the templates built in Blender from
@@ -217,6 +217,7 @@ constexpr u32 kLeafAtlas = kLeafTile * kLeafTiles;
 constexpr u32 kLeafDirections = 144; // samples of the outline
 constexpr std::array<float, 4> kLeafRings = {0.3f, 0.6f, 0.84f, 1.0f};
 constexpr std::string_view kLeafTexturesName = "DryLeaves";
+constexpr std::string_view kLeavesName = "leaves"; // of their emitter
 
 // An ellipse's radius in the direction theta, its half axes a along x and b along z.
 float Ellipse(float theta, float a, float b)
@@ -1003,14 +1004,14 @@ u32 MarkDetailGrid(std::span<u32> grid, float3 p)
     return set;
 }
 
-gpu::LeafState MakeLeafState(const float transform[3][4], u32 shape, bool dropped, float reach)
+gpu::BodyState MakeLeafState(const float transform[3][4], u32 shape, bool dropped, float reach)
 {
-    gpu::LeafState s{};
+    gpu::BodyState s{};
     float3 position;
     Decompose(transform, position, s.orientation, s.scale);
     s.position = position;
     s.still = dropped ? std::max(reach, 1e-3f) : 1.0f;
-    s.flags = shape << gpu::kLeafShapeShift | (dropped ? gpu::kLeafPlace : gpu::kBodyAsleep | gpu::kBodyContact);
+    s.flags = shape << gpu::kBodyShapeShift | (dropped ? gpu::kBodyPlace : gpu::kBodyAsleep | gpu::kBodyContact);
     return s;
 }
 
@@ -1067,6 +1068,12 @@ gpu::LeafShape LeafShapeOf(const Mesh& mesh)
     }
     s.area = std::min(up, down) > 0.5f * std::max(up, down) ? 0.5f * (up + down) : up + down;
     return s;
+}
+
+const ParticleEmitter* FindLeaves(const SceneDesc& desc)
+{
+    const auto e = std::ranges::find(desc.particles.emitters, kLeavesName, &ParticleEmitter::name);
+    return e != desc.particles.emitters.end() && e->instanceCount > 0 ? &*e : nullptr;
 }
 
 LeafKinds MakeLeafKinds(SceneDesc& desc)
@@ -1202,23 +1209,35 @@ struct LeafPick
     bool flip = false; // the underside up
 };
 
-// The leaves as the description's last instances, sorted by kind (raster views draw each kind at once), dropped onto
-// the first surface below in the first frame.
+// The leaves as the description's last instances, sorted by kind (raster views draw each kind at once), bodies of its
+// emitter of leaves, dropped onto the first surface below in the first frame.
 void AddLeafPicks(SceneDesc& desc, const LeafKinds& kinds, std::vector<LeafPick>& picks)
 {
     AIR_CHECK(!kinds.meshes.empty() && kinds.meshes.size() == kinds.materials.size(),
               "leaves need leaf kinds (a mesh and a material each)");
-    Dynamics& d = desc.dynamics;
-    if (d.leafCount == 0)
+    if (picks.empty())
     {
-        d.firstLeaf = u32(desc.instances.size());
+        return;
     }
-    AIR_CHECK(u64(d.firstLeaf) + d.leafCount == desc.instances.size(),
+    std::vector<ParticleEmitter>& emitters = desc.particles.emitters;
+    auto e = std::ranges::find(emitters, kLeavesName, &ParticleEmitter::name);
+    if (e == emitters.end())
+    {
+        ParticleEmitter leaves;
+        leaves.name = kLeavesName;
+        leaves.look = ParticleLook::Mesh;
+        leaves.body = ParticleBody::Plate;
+        leaves.bodyDensity = kLeafDensity;
+        leaves.collide = true;
+        leaves.firstInstance = u32(desc.instances.size());
+        e = emitters.insert(emitters.end(), std::move(leaves));
+    }
+    AIR_CHECK(u64(e->firstInstance) + e->instanceCount == desc.instances.size(),
               "scene '{}': its leaves must be its last instances (scatter them before adding others)", desc.name);
     std::ranges::stable_sort(picks, {}, &LeafPick::kind);
     for (const LeafPick& p : picks)
     {
-        Instance& in = detail::AddInstance(desc, std::format("Leaf{}", d.leafCount), kinds.meshes[p.kind],
+        Instance& in = detail::AddInstance(desc, std::format("Leaf{}", e->instanceCount), kinds.meshes[p.kind],
                                            kinds.materials[p.kind]);
         // Turned about y by the yaw, the underside up by a half turn about x.
         const float c = std::cos(p.yaw) * p.scale;
@@ -1226,10 +1245,10 @@ void AddLeafPicks(SceneDesc& desc, const LeafKinds& kinds, std::vector<LeafPick>
         const float flip = p.flip ? -1.0f : 1.0f;
         const float m[3][4] = {{c, 0.0f, s * flip, p.x}, {0.0f, p.scale * flip, 0.0f, p.y}, {-s, 0.0f, c * flip, p.z}};
         std::copy(&m[0][0], &m[0][0] + 12, &in.transform[0][0]);
-        d.reach.resize(d.dropped.size(), 200.0f);
-        d.dropped.push_back(d.leafCount);
-        d.reach.push_back(p.reach);
-        ++d.leafCount;
+        e->reach.resize(e->dropped.size(), 200.0f);
+        e->dropped.push_back(e->instanceCount);
+        e->reach.push_back(p.reach);
+        ++e->instanceCount;
     }
 }
 

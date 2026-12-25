@@ -7,6 +7,7 @@
 
 #include "air/core/Assert.h"
 #include "air/core/TaskSystem.h"
+#include "air/renderer/Dynamics.h"
 #include "air/renderer/Forest.h"
 #include "air/renderer/FrameRunner.h"
 #include "air/renderer/RenderFeature.h"
@@ -28,6 +29,13 @@
 
 namespace airtest
 {
+
+// The fallen leaves of a description (renderer::FindLeaves): how many.
+inline air::u32 LeafCount(const air::renderer::SceneDesc& desc)
+{
+    const air::renderer::ParticleEmitter* leaves = air::renderer::FindLeaves(desc);
+    return leaves ? leaves->instanceCount : 0u;
+}
 
 inline bool ContainsLine(const std::vector<std::string>& lines, std::string_view needle)
 {

@@ -180,6 +180,9 @@ struct RaytracerSettings
     // that the hybrid's GI keeps its samples independent (HybridIndirectSettings::reuse).
     bool rayReconstruction = false;
     bool motionDepth = false; // a temporal filter requested previous view depth (slots::kMotionDepth)
+    // Another feature draws the scene's particles (slots::kParticleStates) over the frame: the hybrid's shadow maps
+    // serve them, and a complete image that gave no view depth for them starts again.
+    bool particles = false;
     u32 auxResolution = 128;
     float auxSunExtent = 48.0f; // metres around the camera the view from the sun covers (half its side)
     bool nextEventEstimation = true;
@@ -324,13 +327,9 @@ public:
                    renderer::Blackboard& blackboard, rdg::TextureRef output);
 
     u32 GetAccumulatedSamples() const { return mAccumulatedSamples; }
-    // True when this frame's trace uses the shader execution reordering pipeline (not with ReSTIR GI,
-    // which has a kernel of its own).
-    bool UsesShaderExecutionReordering() const
-    {
-        return mSettings.shaderExecutionReordering && mTracePipelineSer.IsValid() && !mUsedReSTIRGI &&
-               !mUsedLayeredKernels && !mUsedWaterKernels;
-    }
+    // Whether the last traced frame ran the shader execution reordering pipeline (not with ReSTIR GI, volumes, coats,
+    // water or particles that shade the sun, which have kernels of their own).
+    bool UsesShaderExecutionReordering() const { return mUsedReordering; }
     bool IsConverged() const { return mSettings.accumulate && mAccumulatedSamples >= mSettings.targetSamples; }
     // Whether the last traced frame's direct / indirect light came from ReSTIR DI / GI.
     bool UsesReSTIRDI() const { return mUsedReSTIRDI; }
@@ -421,6 +420,7 @@ private:
     void CreateTargets(Frame& frame);
     void CreateGuides(Frame& frame);
     void CreateSignals(Frame& frame);
+    rhi::PipelineHandle PathKernel(const Frame& frame);
     void ChooseKernel(Frame& frame);
     void AddWaterCameraPass(Frame& frame);
     void ChooseSamples(Frame& frame);
@@ -430,6 +430,8 @@ private:
     void AddVolumeMarch(Frame& frame);
     void AddReSTIR(Frame& frame);
     void AddFog(Frame& frame);
+    void PublishFog(Frame& frame);
+    void PublishClouds(Frame& frame);
     void AddResolvePass(Frame& frame);
     // and the hybrid's (HybridPasses.cpp).
     void AddRasterPasses(Frame& frame);
@@ -451,7 +453,7 @@ private:
     u64 mLastSceneVersion = ~0ull;
     u64 mLastGeometryVersion = ~0ull;
     u64 mLastMotionVersion = ~0ull;
-    u64 mLastFluidVersion = ~0ull;
+    u64 mLastGasVersion = ~0ull;
 
     rhi::PipelineHandle mTracePipeline;
     rhi::PipelineHandle mTracePipelineSer; // PathTracerSer.lib (SM 6.9), when the device reorders
@@ -467,6 +469,10 @@ private:
     rhi::RayTracingPipelineDesc mTraceGiLayeredDesc;
     rhi::PipelineHandle mTracePipelineLayered;
     rhi::PipelineHandle mTracePipelineGiLayered;
+    // The kernel under the shadows of the scene's particles (AIR_PT_PARTICLE_SHADE), created the first time there are
+    // any in a frame it traces.
+    rhi::RayTracingPipelineDesc mTraceParticlesDesc;
+    rhi::PipelineHandle mTracePipelineParticles;
     // The water kernels (AIR_PT_WATER: PathTracerWater.lib, PathTracerGiWater.lib), created the first time a scene
     // has water materials, and the pass that finds the water the camera is in for them (WaterCamera.cs).
     rhi::RayTracingPipelineDesc mTraceWaterDesc;
@@ -513,6 +519,7 @@ private:
     bool mUsedReSTIRDI = false;
     bool mUsedReSTIRGI = false;
     bool mUsedLayeredKernels = false;
+    bool mUsedReordering = false;
     bool mUsedWaterKernels = false;
     bool mUsedWaterRefract = false;
     bool mUsedWaterMirror = false;
@@ -531,6 +538,7 @@ private:
     double mRippleDriftX = 0.0;
     double mRippleDriftZ = 0.0;
     bool mResetPending = true;
+    bool mParticlesServed = false; // the accumulated image has given what draws the particles its view depth
 };
 
 } // namespace air::pt

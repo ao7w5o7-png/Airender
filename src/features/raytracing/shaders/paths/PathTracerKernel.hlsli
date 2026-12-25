@@ -1,8 +1,9 @@
-// GPU path tracer kernel: one pixel per thread, bindless resources. Compiled twelve times:
+// GPU path tracer kernel: one pixel per thread, bindless resources. Compiled thirteen times:
 // PathTracer.hlsl (DXR 1.1, SM 6.6, every RTX GPU), PathTracerSer.hlsl (AIR_PT_SER: DXR 1.2 shader
 // execution reordering, SM 6.9), PathTracerGi.hlsl (AIR_PT_RESTIR_GI: records ReSTIR GI's
 // candidates), PathTracerLayered.hlsl and PathTracerGiLayered.hlsl (AIR_PT_LAYERED: the first and the GI
-// kernel with clear coats and subsurface scattering),
+// kernel with clear coats and subsurface scattering), PathTracerParticles.hlsl (AIR_PT_PARTICLE_SHADE: the layered one
+// under the shadows of the scene's particles),
 // PathTracerVolume.hlsl (AIR_PT_VOLUME: tracks the scene's volumes) and PathTracerVolumeShadows.hlsl
 // (AIR_PT_VOLUME_SHADOWS: lights through the volumes the ray march renders), PathTracerWater.hlsl and
 // PathTracerGiWater.hlsl (AIR_PT_WATER: the first and the GI kernel with water's interface and medium, for scenes

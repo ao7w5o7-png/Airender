@@ -32,10 +32,10 @@ SceneDesc MakeForestFog()
     return scene;
 }
 
-// The snow of terrain_snow at dawn, a layer of ground fog in the valley a simulation moves (Fluid): it drifts with a
-// breeze, and the walker (aircli --walker-path 94.34,29.83,2.06,101.38,29.83,5.86,1.4,10, as on terrain_snow) stirs it
-// with every step, and steam rises from a warm spring by its path; the camera looks across the path towards the low
-// sun, which lights the fog from behind.
+// The snow of terrain_snow at dawn, a layer of ground fog in the valley a simulation moves (ParticleGas): it drifts
+// with a breeze, and the walker (aircli --walker-path 94.34,29.83,2.06,101.38,29.83,5.86,1.4,10, as on terrain_snow)
+// stirs it with every step, and steam rises from a warm spring by its path; the camera looks across the path towards
+// the low sun, which lights the fog from behind.
 SceneDesc MakeFogFluid()
 {
     SceneDesc scene = MakeTerrainSnow();
@@ -46,27 +46,25 @@ SceneDesc MakeFogFluid()
     LookAt(scene.camera, eye, terrain.Drop({97.0f, 0.0f, 3.0f}, 0.4f));
     scene.camera.verticalFov = 0.7f;
     const float3 centre = terrain.Drop({98.0f, 0.0f, 4.0f}, 0.0f);
-    Fluid fluid;
-    fluid.position = centre - float3(0.0f, 0.3f, 0.0f); // its floor under the ground's: the terrain's cells are walls
-    fluid.size = {24.0f, 8.0f, 24.0f};
-    fluid.resolution = 96;
-    fluid.density = 0.8f; // per metre where the fluid's density is 1: the steam
-    fluid.albedo = 0.97f;
-    fluid.anisotropy = 0.5f;
-    fluid.initialDensity = 0.35f; // a layer of thinner, cold fog over the snow
-    fluid.buoyancy = 1.5f;        // what is warm rises
-    fluid.weight = 0.3f;          // what is cold lies low
-    fluid.vorticity = 3.0f;
-    fluid.dissipation = 0.02f;
-    fluid.cooling = 0.4f;
-    fluid.windDrag = 0.05f;
+    ParticleGas gas;
+    gas.name = "Ground fog";
+    gas.position = centre - float3(0.0f, 0.3f, 0.0f); // its floor under the ground's: the terrain's cells are walls
+    gas.size = {24.0f, 8.0f, 24.0f};
+    gas.resolution = 96;
+    gas.density = 0.8f; // per metre where the gas's density is 1: the steam
+    gas.albedo = 0.97f;
+    gas.anisotropy = 0.5f;
+    gas.initialDensity = 0.35f; // a layer of thinner, cold fog over the snow
+    gas.buoyancy = 1.5f;        // what is warm rises
+    gas.weight = 0.3f;          // what is cold lies low
+    gas.vorticity = 3.0f;
+    gas.dissipation = 0.02f;
+    gas.cooling = 0.4f;
+    gas.windDrag = 0.05f;
+    scene.particles.gases.push_back(gas);
     // Steam from a warm spring by the path: it rises, cools, and the breeze bends it over.
-    fluid.sources.push_back({.position = terrain.Drop({96.5f, 0.0f, 1.0f}, 0.2f),
-                             .radius = 0.6f,
-                             .rate = 4.0f,
-                             .temperature = 3.0f,
-                             .velocity = {0.0f, 0.8f, 0.0f}});
-    scene.fog.fluids.push_back(fluid);
+    scene.particles.emitters.push_back(
+        MakeGasSource(gas, 0, terrain.Drop({96.5f, 0.0f, 1.0f}, 0.2f), 0.6f, 3.3f, 2.5f, {0.0f, 0.8f, 0.0f}));
     scene.dynamics.wind = {.speed = 0.4f, .heading = 30.0f, .gustiness = 0.2f, .turbulence = 0.1f};
     scene.camera.ev100 = 12.6f;
     return scene;

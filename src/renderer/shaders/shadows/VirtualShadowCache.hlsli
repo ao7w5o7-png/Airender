@@ -1,9 +1,10 @@
 // The virtual shadow maps' page cache (VirtualShadowShared.h, docs/architecture.md §8.32): what each thread of the
 // passes does with the cache's state (marking, invalidation, the page table's update, eviction, allocation, the
 // render list, the culling's walk over the pages to render, the frame's end). Shared by the GPU's passes
-// (VirtualShadowMark.hlsl, VirtualShadowChanges.hlsl, VirtualShadowPages.hlsl, VirtualShadowCull.hlsl) and the CPU
-// model of the cache the tests drive (VirtualShadowModel), which runs the passes' threads one after the other. The
-// including code includes VirtualShadowPages.hlsli and defines, before including this file:
+// (VirtualShadowMark.hlsl, VirtualShadowMarkParticles.hlsl, VirtualShadowChanges.hlsl, VirtualShadowPages.hlsl,
+// VirtualShadowCull.hlsl) and the CPU model of the cache the tests drive (VirtualShadowModel), which runs the passes'
+// threads one after the other. The including code includes VirtualShadowPages.hlsli and defines, before including this
+// file:
 //   uint VsmLoad(uint at)                   the state's word at byte offset `at`
 //   void VsmStore(uint at, uint value)
 //   uint VsmAtomicAdd(uint at, uint value)  atomics on the state's words, returning the word before
@@ -121,16 +122,13 @@ AIR_INLINE void VsmMarkNeeded(VirtualShadowData d, uint entry)
     }
 }
 
-// VirtualShadowMark.hlsl, a thread per pixel: the pages a receiver's lookup reads needed, for a receiver at light
-// space `position` (VsmLightPosition) whose pixel covers `footprint` metres, in every level from its footprint's to
-// the blocker search's (VsmCoarsestLevel), as far around it as the lookup reaches (kVsmMarkTexels: up to 2 x 2
-// pages a level). A lane without a surface walks the levels of its wave's other lanes, marking none.
-AIR_INLINE void VsmMarkReceiver(VirtualShadowData d, bool surface, float2 position, float footprint)
+// The pages needed that a lookup at light space `position` (VsmLightPosition) reads in the levels `fine` to `coarse`, as
+// far around it as it reaches (kVsmMarkTexels: up to 2 x 2 pages a level). A lane that asks for none (not `reads`) walks
+// the levels of its wave's other lanes.
+AIR_INLINE void VsmMarkLevels(VirtualShadowData d, bool reads, float2 position, uint fine, uint coarse)
 {
-    uint fine = VsmFootprintLevel(footprint, d.right.w, d.cameraRight.w, d.levels);
-    uint coarse = VsmCoarsestLevel(fine, d.searchLevel, d.levels);
-    uint first = WaveActiveMin(surface ? fine : 0xFFFFFFFFu);
-    uint last = WaveActiveMax(surface ? coarse : 0u);
+    uint first = WaveActiveMin(reads ? fine : 0xFFFFFFFFu);
+    uint last = WaveActiveMax(reads ? coarse : 0u);
     int lastPage = int(kVsmLevelPages) - 1;
     for (uint level = first; level <= last; ++level)
     {
@@ -142,8 +140,8 @@ AIR_INLINE void VsmMarkReceiver(VirtualShadowData d, bool surface, float2 positi
         int y0 = VsmPageOf(ty - kVsmMarkTexels);
         int x1 = VsmPageOf(tx + kVsmMarkTexels);
         int y1 = VsmPageOf(ty + kVsmMarkTexels);
-        bool marks = surface && level >= fine && level <= coarse && x1 >= 0 && y1 >= 0 && x0 <= lastPage &&
-                     y0 <= lastPage;
+        bool marks =
+            reads && level >= fine && level <= coarse && x1 >= 0 && y1 >= 0 && x0 <= lastPage && y0 <= lastPage;
         x0 = max(x0, 0);
         y0 = max(y0, 0);
         x1 = min(x1, lastPage);
@@ -160,6 +158,14 @@ AIR_INLINE void VsmMarkReceiver(VirtualShadowData d, bool surface, float2 positi
             VsmMarkNeeded(d, entry);
         }
     }
+}
+
+// VirtualShadowMark.hlsl, a thread per pixel: the pages a surface's lookup reads needed, whose pixel covers `footprint`
+// metres: every level from its footprint's to the blocker search's (VsmCoarsestLevel).
+AIR_INLINE void VsmMarkReceiver(VirtualShadowData d, bool surface, float2 position, float footprint)
+{
+    uint fine = VsmFootprintLevel(footprint, d.right.w, d.cameraRight.w, d.levels);
+    VsmMarkLevels(d, surface, position, fine, VsmCoarsestLevel(fine, d.searchLevel, d.levels));
 }
 
 AIR_INLINE bool VsmBitSet(uint offset, uint bit)

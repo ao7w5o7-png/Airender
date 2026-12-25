@@ -5,6 +5,10 @@
 #ifndef AIR_PT_INDIRECT_COMMON_HLSLI
 #define AIR_PT_INDIRECT_COMMON_HLSLI
 
+#ifndef AIR_PT_WATER
+#define AIR_PT_PARTICLE_SHADE 1 // particles shade what the rays meet, in the passes that know no water
+#endif
+
 #include "air/renderer/shader/SceneShared.h"
 #include "HybridIndirectShared.h"
 #include "air/renderer/shader/RaytracerShared.h"

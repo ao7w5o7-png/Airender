@@ -122,7 +122,7 @@ struct SceneTables
     // The currents of running water (renderer::FlowMapWords); MaterialData::flow holds their index here.
     std::vector<std::vector<u32>> flows;
     renderer::Wind wind;        // the scene's, for its ripples (Ripples.hlsli)
-    std::vector<FogMedium> fog; // the fog's media but its fluids (renderer::MakeFogMedia)
+    std::vector<FogMedium> fog; // the fog's media but the gases (renderer::MakeFogMedia)
 };
 
 // The tables of a scene that passes renderer::Validate, its BVH included.
@@ -155,6 +155,7 @@ Params MakeParams(const SceneTables& tables, const ReferenceSettings& settings, 
     params.fogSunLayer = 0;
     params.fogDrift = float3(0.0f, 0.0f, 0.0f);
     params.textureSets = 0;
+    params.particleShade = kInvalidIndex;
     params.coatFrameSeed = 0;
     params.coatModel = settings.coatModel;
     params.subsurfaceModel = settings.subsurfaceModel;
@@ -300,9 +301,10 @@ struct SceneHooks
     // The real-time clouds' maps (kFlagCloudMaps) are the GPU's: the reference walks through the clouds.
     float CloudShadowSample(CloudData /*c*/, float2 /*uv*/) const { return 0.0f; }
     float4 CloudSkySample(CloudData /*c*/, float2 /*uv*/) const { return float4(0.0f, 0.0f, 0.0f, 1.0f); }
+    float ParticleSunTransmittance(uint /*shade*/, float3 /*p*/) const { return 1.0f; } // (the particles are the GPU's)
     VolumeData LoadVolume(uint /*table*/, uint index) const { return tables.volumes[index].data; }
     FogMedium LoadFogMedium(uint /*table*/, uint index) const { return tables.fog[index]; }
-    float FogGridSample(FogMedium /*m*/, float3 /*uvw*/) const { return 0.0f; } // no fluids on the CPU
+    float FogGridSample(FogMedium /*m*/, float3 /*uvw*/) const { return 0.0f; } // no gases on the CPU
     float VolumeDensitySample(VolumeData v, float3 uvw) const
     {
         return renderer::SampleTexture3DClampedR16(tables.volumes[v.density].density.data(), v.sizeX + 2, v.sizeY + 2,

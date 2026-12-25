@@ -57,7 +57,15 @@ void Raytracer::AddRasterPasses(Frame& frame)
                                         .grassReads = grassLight,
                                         .othersRead = frame.hybridMaps,
                                         .movers = true,
-                                        .omitPanes = plan.glassPipeline.IsValid()});
+                                        .omitPanes = plan.glassPipeline.IsValid(),
+                                        .particles = frame.hybridMaps && mSettings.particles});
+        }
+        if (frame.hybridMaps && sunMaps.IsValid())
+        {
+            blackboard.SetTexture(renderer::slots::kSunShadowAtlas, sunMaps.atlas);
+            blackboard.SetBuffer(renderer::slots::kSunShadowState, sunMaps.state);
+            blackboard.SetValue(renderer::slots::kSunShadowData, sunMaps.data);
+            blackboard.SetValue(renderer::slots::kSunShadowDataOffset, sunMaps.dataOffset);
         }
         if (grassLight)
         {

@@ -86,6 +86,9 @@ public:
     void BeginFrame(hlsl::float3 camera, hlsl::float3 toSun);
     // A receiver at p whose pixel covers `footprint` metres: the pages its lookup reads are needed (VsmMarkReceiver).
     void Mark(hlsl::float3 p, float footprint);
+    // A particle of `radius` metres at p that covers many pixels (VirtualShadowMarkParticles.hlsl): the level it asks
+    // for.
+    u32 MarkBall(hlsl::float3 p, float radius);
     // A cluster new in the shadow cut, its sphere and how far it lies from the surface it replaced: the pages under
     // it are made dirty where that shows (VsmInvalidate).
     void Change(hlsl::float3 centre, float radius, float error);
@@ -129,8 +132,9 @@ struct VirtualShadowDepths
     void Follow(double boxLo, double boxHi, bool begin);
 };
 
-// Whether a mesh instance casts into the maps. What moves by itself does with `movers`, blown leaves never: the pages
-// under them would be rendered again every frame. With `omitPanes` the panes of the glass layer do not.
+// Whether a mesh instance casts into the maps. What moves by itself does with `movers`, particles' chunks among it,
+// blown leaves never: the pages under them would be rendered again every frame. With `omitPanes` the panes of the glass
+// layer do not.
 bool CastsVirtualShadow(const renderer::SceneDesc& desc, u32 instance, bool movers, bool omitPanes);
 
 } // namespace air::pt

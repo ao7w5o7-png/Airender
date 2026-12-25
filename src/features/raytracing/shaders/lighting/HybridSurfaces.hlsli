@@ -53,6 +53,7 @@ HitInfo TraceClosest(float3 origin, float3 direction, uint bounce)
 #include "air/renderer/shader/VolumeShadowHooks.hlsli"
 #endif
 #define AIR_PT_GRASS 1 // the visibility buffer may show the raster grass (GrassRecord.hlsli)
+#define AIR_PT_PARTICLE_SHADE 1
 #include "air/renderer/shader/Integrator.hlsli"
 #include "air/renderer/shader/IntegratorFrame.hlsli"
 #include "air/renderer/shader/GlassRays.hlsli"

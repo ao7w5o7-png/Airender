@@ -13,6 +13,7 @@
 #include "air/renderer/Fog.h"
 #include "air/renderer/GroundCover.h"
 #include "air/renderer/OceanSettings.h"
+#include "air/renderer/Particles.h"
 #include "air/renderer/Sky.h"
 #include "air/renderer/Volume.h"
 #include "air/renderer/shader/CoastParameters.h"
@@ -230,9 +231,15 @@ struct SceneDesc
     Sky sky;                                 // physical sky and sun; replaces `environment`
     Clouds clouds;                           // above every instance
     std::vector<Volume> volumes;             // smoke or clouds among the instances, up to gpu::kMaxVolumes
-    Fog fog; // height fog, fog banks and fluids in the air (Fog.h, docs/architecture.md §8.38)
-    // What moves: leaves the wind blows about, balls to throw, a walker's feet (Dynamics.h).
+    Fog fog;                                 // height fog and fog banks in the air (Fog.h, docs/architecture.md §8.38)
+    // The wind, balls to throw, a walker's feet (Dynamics.h).
     Dynamics dynamics;
+    // Everything small and many: sparks, rain, dust, smoke, debris, fallen leaves (Particles.h, docs/architecture.md
+    // §8.44). Those with meshes wear instances: the ones their emitter names, or hidden ones Scene appends when it is
+    // made, instances [firstBody, firstBody + bodyCount) of its description.
+    Particles particles;
+    u32 firstBody = 0;
+    u32 bodyCount = 0;
     // A world of cells (World.h, docs/architecture.md §8.29): clustered instances besides clusterInstances, loaded
     // around the camera and dropped behind it, in slots of the TLAS after clusterInstances'.
     std::shared_ptr<const WorldDesc> world;
@@ -269,9 +276,10 @@ struct SceneDesc
     bool IsMover(size_t i) const { return i >= firstMover && i - firstMover < moverCount; }
     bool IsDynamic(size_t i) const
     {
-        return IsMover(i) || (i >= dynamics.firstLeaf && i - dynamics.firstLeaf < dynamics.leafCount) ||
-               (i >= dynamics.firstBall && i - dynamics.firstBall < dynamics.ballCount);
+        return IsMover(i) || (i >= dynamics.firstBall && i - dynamics.firstBall < dynamics.ballCount) || IsBody(i);
     }
+    bool IsBody(size_t i) const; // what a particle wears
+    bool HasBodies() const;      // some emitter's particles have meshes
 };
 
 // Mesh builders. Quads are emitted so that cross(p1 - p0, p2 - p0) points along `normal`.
@@ -311,6 +319,9 @@ struct MaterialTextureMips
 MaterialTextureMips BuildMaterialTextureMips(const MaterialTextures& set);
 // Checks indices, references and values. Returns the first problem or an empty string.
 std::string Validate(const SceneDesc& desc);
+// The part of it that depends on the particles, were `particles` the description's: for one that is valid with its own,
+// whatever values of theirs change. It reads materials, the bodies' instances and the meshes of plates, not the scene.
+std::string ValidateSceneParticles(const SceneDesc& desc, const Particles& particles);
 // The highest y of the vertices of any instance in sight (clustered instances' and the terrain's by their boxes).
 float HighestPoint(const SceneDesc& desc);
 // The highest y of the geometry within `radius` (horizontally) of `centre`, and of `centre` itself: what a

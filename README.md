@@ -158,7 +158,9 @@ Frames of `aircli render` on an RTX 5070; [how they were made](#the-pictures) is
 - Terrain that keeps footprints; world cells with a render origin that follows the camera.
 - Grass out to the horizon, forests of millions of plants that sway in the wind, fallen leaves.
 - A sea from a wind spectrum, with coasts, wakes and floating bodies; rivers and brooks solved from their beds.
-- Physical sky, volumetric clouds, fog with light shafts, smoke and fluids.
+- Physical sky, volumetric clouds, fog with light shafts.
+- Particles by the million on the GPU: smoke, fire, sparks, rain, snow, spray and debris, blown by the wind, and gases
+  that flow.
 
 **Physics**: rigid bodies, characters, cars, motorcycles, boats and aircraft. The same calls give the same bits on every
 machine.

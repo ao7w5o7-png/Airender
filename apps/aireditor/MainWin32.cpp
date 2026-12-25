@@ -20,10 +20,10 @@
 // it PIX can only capture an editor it launched itself.
 // --crash-dumps: what a GPU crash leaves in out/crashes (DirectX dump files, docs/architecture.md §9.3);
 // on by default, full adds the driver's costly tracking, DRED and PIX's events in the dump.
-// --features replaces the feature chain (default raytracing,nrd,taa,exposure,tonemap). DLSS Ray Reconstruction is the
-// default denoiser: it is inserted after the path tracer in place of nrd and taa (--no-dlss keeps them; where
-// it cannot run, not an RTX GPU, the editor falls back to them). --focus brings a window to front at startup (selects
-// its dock tab), e.g. --focus "Profiler (HTML)".
+// --features replaces the feature chain (default raytracing,nrd,taa,particles,exposure,tonemap). DLSS Ray
+// Reconstruction is the default denoiser: it is inserted after the path tracer in place of nrd and taa (--no-dlss keeps
+// them; where it cannot run, not an RTX GPU, the editor falls back to them). --focus brings a window to front at
+// startup (selects its dock tab), e.g. --focus "Profiler (HTML)".
 //
 // The HTML profiler panel is a WebView2 control (WebViewHost.cpp) in a child window over the
 // panel; the main window clips its children so the swapchain does not paint over it.

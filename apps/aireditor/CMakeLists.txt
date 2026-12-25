@@ -7,6 +7,7 @@ add_library(air_editor_ui
     EditorApp.cpp
     DiagnosticsPanels.cpp
     GameView.cpp
+    ParticlePanel.cpp
     Widgets.cpp
 )
 target_include_directories(air_editor_ui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

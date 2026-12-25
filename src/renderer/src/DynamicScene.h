@@ -1,19 +1,20 @@
 #pragma once
 
 // The GPU side of a scene's dynamics (Dynamics.h, docs/architecture.md §8.28). Internal to the renderer: Scene owns
-// one when its description has simulated bodies or CPU movers and makes it its frame passes (GpuScene::framePasses).
-// Every frame:
+// one when its description has balls, a walker, particles with meshes or CPU movers and makes it its frame passes
+// (GpuScene::framePasses). Every frame:
 //   1. Dynamics.Bodies (one group): the balls thrown since the last frame start, every ball takes its steps, the
-//      walker's feet step under the camera, and the colliders the leaves meet are written.
-//   2. Dynamics.Leaves (a thread per leaf): dropped leaves put on the ground, sleeping ones stirred by the air or a
-//      collider, awake ones stepped; the moved ones' InstanceData (the transform before kept for motion vectors) and
-//      TLAS instances written into the scene's buffers.
+//      walker's feet step under the camera, and the colliders the particles' bodies meet are written. The balls'
+//      InstanceData (the transform before kept for motion vectors) and TLAS instances are written into the scene's
+//      buffers.
+//   2. The particles that are bodies are born and take their steps (ParticleScene::AddBodyPasses), and write theirs.
 //   3. Dynamics.Movers: the CPU-driven poses that changed, with motion from the last rendered poses.
 //   4. The TLAS, from the regular instances so rewritten: built here for a scene without clustered meshes, else by
 //      the ClusterScene, which takes them from here and builds its TLAS even in frames its cut is kept. A terrain's
 //      passes (TerrainScene) come between the steps and the TLAS, which is built again when they built its BLAS.
-//   5. Dynamics.Readback: the counters and the balls, read a few frames later (DynamicsStats).
-// In a frame after the render origin moved, Dynamics.Shift first moves every body by the move (MoveOrigin).
+//   5. Dynamics.Readback: the balls, read a few frames later (DynamicsStats).
+// In a frame after the render origin moved, Dynamics.Shift first moves the balls and the walker by the move
+// (MoveOrigin), the particles' step its bodies.
 // The steps trace the scene (the ground, walls) as the frame before built it. Without ray tracing, or before a
 // clustered scene's coarsest geometry is in, nothing moves.
 
@@ -37,17 +38,19 @@ namespace air::renderer
 
 class ClusterScene;
 class OceanScene;
+class ParticleScene;
 class TerrainScene;
 
-// The TLAS mask of a mover in sight. Same visibility as thrown rigid bodies: present in traced shadows, absent from
-// static collision rays.
+// The TLAS mask of an instance that stands still, by what it is made of, and of one in sight that moves (a mover, a
+// particle's body): in traced shadows as well, but no ray of what looks for ground to land on meets it.
+u32 StillMask(const Material& material);
 u32 MoverMask(const Material& material);
 
 class DynamicScene final : public SceneFramePasses
 {
 public:
     // `regularDescs`: the regular instances' TLAS instances as the CPU wrote them (rhi::kTlasInstanceBytes each);
-    // `instances`: the scene's InstanceData (UnorderedAccess), which the steps rewrite for the leaves and balls;
+    // `instances`: the scene's InstanceData (UnorderedAccess), which the steps rewrite for the bodies and balls;
     // `clusters`: the scene's clustered meshes, whose frame passes build the TLAS (none: built here, refit at most
     // `tlasRefits` times in a row, TlasRefits); `shown`: the scene as features see it, whose motionVersion and
     // castersVersion are bumped in frames things may have moved, and whose moversMin and moversMax follow the movers.
@@ -79,12 +82,12 @@ public:
     void MoveRegular(std::vector<gpu::InstanceData> data, std::vector<u8> descs,
                      std::vector<std::pair<u32, u32>> ranges);
     DynamicsStats GetStats() const { return mStats; }
-    // Every leaf's state as the GPU holds it now: waits for the device (aircli --leaf-dump).
-    std::vector<gpu::LeafState> ReadLeaves();
     // The simulation can run here (ray tracing and its shaders).
     bool IsSimulated() const { return mSimulated; }
 
     void AddFramePasses(FrameContext& context, const std::filesystem::path& shaderRoot) override;
+    // The scene's particles, whose bodies step here.
+    void SetParticles(ParticleScene* particles) { mParticles = particles; }
     // The scene's terrain, whose passes run here after the steps (they trace the TLAS of the frame before, made of its
     // clusters as they were).
     void SetFigures(class FigureScene* figures) { mFigures = figures; }
@@ -122,6 +125,7 @@ private:
     class FigureScene* mFigures = nullptr;
     TerrainScene* mTerrain = nullptr;
     OceanScene* mOcean = nullptr;
+    ParticleScene* mParticles = nullptr;
     GpuScene& mShown;
     rhi::BufferHandle mInstances; // the scene's
     rhi::AccelStructHandle mTlas; // the scene's
@@ -130,19 +134,9 @@ private:
     rhi::BufferHandle mTlasScratch;  // without clustered meshes
     rhi::BufferHandle mTlasToken;    // without clustered meshes: slots::kSceneTlasBuilt
     TlasRefits mTlasRefits;          // without clustered meshes
-    rhi::BufferHandle mLeaves;
-    rhi::BufferHandle mShapes;
     rhi::BufferHandle mBalls;
     rhi::BufferHandle mColliders;
     rhi::BufferHandle mWalkerState;
-    rhi::BufferHandle mCounters;
-    // With clustered meshes: the cells around the leaves where the cut keeps their geometry fine (BuildDetailGrid), and
-    // a version that changes when the leaves set cells (so the cut is built again), at most every kDetailFrames frames
-    // (leaves blown about set cells every frame; each version builds every clustered instance's BLAS again).
-    rhi::BufferHandle mDetailGrid;
-    u64 mDetailVersion = 1;
-    u64 mDetailVersionFrame = 0;
-    bool mDetailMarked = false; // cells were set since the version changed
     struct Readback
     {
         rhi::BufferHandle buffer;
@@ -152,7 +146,6 @@ private:
     };
     std::vector<Readback> mReadbacks;
     LazyComputePipeline mBodiesPipeline;
-    LazyComputePipeline mLeavesPipeline;
     LazyComputePipeline mShiftPipeline;
     float3 mShift{};                             // the render origin's moves since the last frame
     std::vector<gpu::InstanceData> mRegularData; // MoveRegular's, until written
@@ -175,11 +168,8 @@ private:
     bool mPipelinesLoaded = false;
     bool mSimulated = false;
 
-    u32 mFirstLeaf = 0;
-    u32 mLeafCount = 0;
     u32 mFirstBall = 0;
     u32 mBallCount = 0;
-    float mLeafDensity = 0.08f;
     float mBallMass = 0.45f;
     float mBottom = -1e30f;
     Wind mWind;
@@ -191,12 +181,12 @@ private:
     std::vector<gpu::BallThrow> mThrows;
     u32 mNextBall = 0;
     u64 mFrame = 0;
-    bool mStarted = false;   // the first frame that could trace the scene ran (it places the dropped leaves)
-    u32 mCoarseFrames = 0;   // frames since a clustered scene's coarsest groups came in
-    u32 mSettledFrames = 0;  // of them, the last ones in a row with nothing streaming
-    bool mMovedLast = false; // the last frame stepped: this one settles the motion vectors even when paused
-    u64 mBallsMoveUntil = 0; // the frames up to this one may move balls (castersVersion)
-    u64 mMovingUntil = 0;    // the frames up to this one move instances: they build the TLAS and bump motionVersion
+    bool mStarted = false;     // the first frame that could trace the scene ran (it places the dropped leaves)
+    u32 mCoarseFrames = 0;     // frames since a clustered scene's coarsest groups came in
+    u32 mSettledFrames = 0;    // of them, the last ones in a row with nothing streaming
+    bool mMovedLast = false;   // the last frame stepped: this one settles the motion vectors even when paused
+    u64 mCastersMoveUntil = 0; // the frames up to this one may move balls or chunks (castersVersion)
+    u64 mMovingUntil = 0;      // the frames up to this one move instances: they build the TLAS and bump motionVersion
     DynamicsStats mStats;
     // Where the bodies may press a terrain this frame (TerrainScene::Handover), and the walker's last eyes.
     std::vector<hlsl::float4> mStampRegions;

@@ -19,6 +19,9 @@ IntegratorParams FrameIntegratorParams(FrameData f)
     params.fogSunLayer = f.fogSunLayer;
     params.fogDrift = f.fogDrift;
     params.textureSets = f.textureSets;
+#if AIR_PT_PARTICLE_SHADE
+    params.particleShade = f.particleShade;
+#endif
     gTextureSets = f.textureSets;
     gSceneMask = SceneRayMask(f.flags);
     SetSea(f);

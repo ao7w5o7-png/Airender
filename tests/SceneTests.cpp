@@ -83,9 +83,10 @@ TEST(Scene_TestScenesContainWhatTheyTest)
     const auto& a = again.instances.back().transform;
     const auto& b = hall.instances.back().transform;
     EXPECT(std::equal(&a[0][0], &a[0][0] + 12, &b[0][0]));
-    // Only the Cornell box and the world, cloud and sea showcases appear in the scene browser.
-    const std::set<std::string> listed = {"cornell_box",    "prop_world", "terrain_vista", "forest",        "grassland",
-                                          "terrain_forest", "ocean",      "coast",         "cumulus_golden"};
+    // Only the Cornell box and the world, cloud, sea and particle showcases appear in the scene browser.
+    const std::set<std::string> listed = {"cornell_box", "prop_world",     "terrain_vista",  "forest",
+                                          "grassland",   "ocean",          "terrain_forest", "coast",
+                                          "particles",   "cumulus_golden", "particles_blast"};
     for (const std::string& name : scenes::BuiltinSceneNames())
     {
         EXPECT(scenes::IsTestScene(name) == !listed.contains(name));

@@ -16,6 +16,11 @@
 #include <filesystem>
 #include <vector>
 
+namespace air::gpu
+{
+struct ParticleRun; // shader/ParticleShared.h
+}
+
 namespace air::renderer
 {
 
@@ -29,6 +34,27 @@ class SceneFramePasses
 public:
     virtual ~SceneFramePasses() = default;
     virtual void AddFramePasses(FrameContext& context, const std::filesystem::path& shaderRoot) = 0;
+};
+
+// The scene's particles this frame as the passes that draw them find them (ParticleScene, docs/architecture.md §8.44):
+// the frame's tables in upload memory (gpu::ParticleFrame) and which of its runs hold sprites; the pool itself is
+// slots::kParticleStates.
+struct ParticleView
+{
+    u32 frameData = 0; // ByteAddressBuffer
+    u32 frameOffset = 0;
+    u32 firstRun = 0;
+    u32 runCount = 0;                       // 0: nothing to draw
+    const gpu::ParticleRun* runs = nullptr; // these, as long as the frame is put together
+    u32 groups = 0;                         // of gpu::kParticleGroup of their slots
+    u32 particles = 0;                      // the slots: at most so many live
+    u32 slots = 0;                          // of the pool
+    // ByteAddressBuffer: gpu::ParticleShadeData, the shadows they and the gases cast (shader/ParticleShade.hlsli);
+    // gpu::kInvalidIndex: none do. The same without the gases', for what tracks these as media of the fog.
+    u32 shade = gpu::kInvalidIndex;
+    u32 shadeTracked = gpu::kInvalidIndex;
+    float shadeShare =
+        1.0f; // of the particles that cast them so many stand for all (gpu::ParticleShadeConstants::share)
 };
 
 struct GpuScene
@@ -106,13 +132,14 @@ struct GpuScene
     rhi::BufferHandle volumeMarchTable;
     rhi::BufferHandle volumeLevelTable;
     // The fog's media (SceneDesc::fog; shader/FogShared.h, docs/architecture.md §8.38), relative to the render origin:
-    // the layer, the fog volumes, the fluids (whose densities FluidScene moves on the GPU every frame: kFogGrid, their
+    // the layer, the fog volumes, the particles' gases (whose densities ParticleScene moves on the GPU: kFogGrid, their
     // textures' bindless indices filled in), and the same on the GPU (StructuredBuffer<gpu::FogMedium>; none without
     // fog). Their noise drifts at `fogWind` (m/s: the dynamics' wind times Fog::drift).
     std::vector<gpu::FogMedium> fog;
     rhi::BufferHandle fogTable;
     float3 fogWind{};
-    u64 version = 0; // bumped whenever anything that changes the image changes; no two scenes share one
+    ParticleView particles; // of the frame whose framePasses ran last
+    u64 version = 0;        // bumped whenever anything that changes the image changes; no two scenes share one
     // Bumped when clustered meshes' groups stream in or out (their level of detail changed): what is
     // rendered from the geometry itself starts again (accumulated images, shadow maps), but not the reuse
     // of earlier frames (ReSTIR, denoisers, radiance caches), whose per-pixel checks take a level of detail
@@ -123,13 +150,15 @@ struct GpuScene
     // kInstanceMoving, whose previousToWorld give their motion): an accumulated image starts again, while the reuse of
     // earlier frames follows them through their motion vectors.
     u64 motionVersion = 0;
-    // Bumped in frames the fluids stepped (FluidScene): an accumulated image starts again (nothing else depends on it).
-    u64 fluidVersion = 0;
+    // Bumped in frames a gas volume stepped (ParticleGasScene): an accumulated image starts again (nothing else depends
+    // on it).
+    u64 gasVersion = 0;
     // Instances that move are in view: movers, leaves, sea or thrown balls (a rasterized first surface's shadow maps
     // leave them out and trace them instead; kFlagRasterMovers).
     bool movers = false;
     // Bumped in frames in which something that moves and casts a shadow may have moved: movers, figures' poses, thrown
-    // balls; not blown leaves and the sea. Shadow maps that hold such casters keep their pages while it stands.
+    // balls, particles' chunks; not blown leaves and the sea. Shadow maps that hold such casters keep their pages while
+    // it stands.
     u64 castersVersion = 0;
     // The instances an animated figure's joints deform (SceneDesc::figures), as this frame poses them: a sphere (the
     // instance's coordinates) around their triangles, and a number that changes with every pose.

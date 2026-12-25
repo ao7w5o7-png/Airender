@@ -3,19 +3,22 @@
 // Fog (docs/architecture.md §8.38): media in the air between the surfaces that scatter and absorb light, so that the
 // sun's light shows in shafts where the scene shadows it (god rays) and lamps glow in cones. A scene's fog is a
 // height fog over all of it (a layer of a density that falls off above a height, patchy, drifting with the wind),
-// local fog volumes (boxes and ellipsoids: a bank in a hollow, mist over a pond) and fluids: boxes whose density a
-// simulation moves (smoke or fog that rises, sinks, drifts with the wind and swirls round the bodies that pass through
-// it; FluidScene). All of them are media of shader/FogShared.h, which the path tracer tracks when it accumulates (the
-// reference: every scattering order, every light, exact) and lights in froxels in real time.
+// local fog volumes (boxes and ellipsoids: a bank in a hollow, mist over a pond); beside them it shows the particles'
+// gas volumes, whose density a simulation moves (Particles.h ParticleGas). All of them are media of shader/FogShared.h,
+// which the path tracer tracks when it accumulates (the reference: every scattering order, every light, exact) and
+// lights in froxels in real time.
 
 #include "air/core/Types.h"
 #include "air/renderer/shader/FogShared.h"
 #include "air/renderer/shader/HlslCompat.h"
 
+#include <span>
 #include <vector>
 
 namespace air::renderer
 {
+
+struct ParticleGas;
 
 // Fog over the whole scene: its density per metre is `density` at `height` and below, and falls off by e every
 // `falloff` metres above it.
@@ -58,61 +61,10 @@ struct FogVolume
     bool operator==(const FogVolume&) const = default;
 };
 
-// Where a fluid takes in smoke or fog: a sphere that adds density and heat at a rate, and pushes.
-struct FluidSource
-{
-    hlsl::float3 position = {0.0f, 0.0f, 0.0f};
-    float radius = 0.5f;      // metres
-    float rate = 1.0f;        // density added per second at its centre (the fluid's density saturates at 1)
-    float temperature = 1.0f; // heat added per second (warmer than the air rises: buoyancy)
-    hlsl::float3 velocity = {0.0f, 0.0f, 0.0f}; // m/s it pushes the fluid at
-
-    bool operator==(const FluidSource&) const = default;
-};
-
-// A box of `size` metres, its bottom centred on `position`, whose density a simulation on the GPU moves (FluidScene,
-// docs/architecture.md §8.39): an incompressible flow on cells of a grid `resolution` cells along its longest side,
-// carrying density and heat, lifted by buoyancy, weighed down by its density, dragged by the scene's wind, curled by
-// vorticity confinement and pushed by the dynamics' bodies (the walker's feet, balls). Its floor and the terrain under
-// it are walls; its other faces are open.
-struct Fluid
-{
-    bool enabled = true;
-    hlsl::float3 position = {0.0f, 0.0f, 0.0f};
-    hlsl::float3 size = {16.0f, 6.0f, 16.0f};
-    u32 resolution = 64;  // cells along the longest side (8 - 256)
-    float density = 1.0f; // extinction per metre at density 1
-    float albedo = 0.9f;
-    float anisotropy = 0.3f;
-    float buoyancy = 2.0f;     // m/s^2 per unit of heat
-    float weight = 0.0f;       // m/s^2 per unit of density, downwards (cold fog sinks and pools: > 0)
-    float vorticity = 2.0f;    // confinement's strength (keeps the small eddies)
-    float dissipation = 0.05f; // of the density per second
-    float cooling = 0.5f;      // of the heat per second
-    float windDrag = 0.5f;     // per second: how fast the flow takes the scene's wind's velocity
-    bool bodies = true;        // the dynamics' bodies push it
-    float initialDensity =
-        0.0f; // density the box starts with, in a layer over the ground (a third of the box, at most 1.2 m)
-    std::vector<FluidSource> sources;
-
-    bool operator==(const Fluid&) const = default;
-};
-
-// What the fluids' simulation did in the last frame (Scene::GetFluidStats).
-struct FluidStats
-{
-    u32 fluids = 0;         // simulated
-    u32 cells = 0;          // over all of them
-    u32 steps = 0;          // this frame
-    u32 iterations = 0;     // of the pressure's solve, per step
-    bool simulated = false; // the device runs them (their shaders are there)
-};
-
 struct Fog
 {
     FogLayer layer;
     std::vector<FogVolume> volumes;
-    std::vector<Fluid> fluids;
     // How fast the media's noise drifts with the scene's wind (Dynamics::wind), times its velocity.
     float drift = 1.0f;
 
@@ -129,28 +81,19 @@ struct Fog
                 return true;
             }
         }
-        for (const Fluid& f : fluids)
-        {
-            if (f.enabled && f.density > 0.0f)
-            {
-                return true;
-            }
-        }
         return false;
     }
     bool operator==(const Fog&) const = default;
 };
 
-// A fluid's cells: `resolution` along its box's longest side, each side at least 4 (cellSize: metres).
-void FluidCells(const Fluid& fluid, u32& x, u32& y, u32& z, float& cellSize);
+// The media of the fog (shader/FogShared.h) in the table's order, positions less (originX, originY, originZ) (the
+// render origin): the layer, the enabled volumes, then the boxes of the enabled gases (their `texture` kInvalidIndex:
+// the caller gives them their densities' grid), at most gpu::kMaxFogMedia. The CPU reference, which simulates no gas,
+// passes none.
+std::vector<gpu::FogMedium> MakeFogMedia(const Fog& fog, std::span<const ParticleGas> gases, double originX,
+                                         double originY, double originZ);
 
-// The media of `fog` (shader/FogShared.h) in the table's order, positions less (originX, originY, originZ) (the render
-// origin): the layer, the enabled volumes, then the enabled fluids' boxes (their `texture` kInvalidIndex: the caller
-// gives them their densities' grid), at most gpu::kMaxFogMedia. `fluids`: false leaves the fluids out (the CPU
-// reference, which has none).
-std::vector<gpu::FogMedium> MakeFogMedia(const Fog& fog, double originX, double originY, double originZ, bool fluids);
-
-// The fluid each kFogGrid medium of MakeFogMedia came from (its index in fog.fluids), in their order.
-std::vector<u32> FogMediaFluids(const Fog& fog);
+// The gas each kFogGrid medium of MakeFogMedia came from (its index in `gases`), in their order.
+std::vector<u32> FogMediaGases(const Fog& fog, std::span<const ParticleGas> gases);
 
 } // namespace air::renderer

@@ -843,6 +843,66 @@ TEST(World_SmallInstancesLeaveTheTlasHeadless)
     EXPECT(s.instances > 0 && s.instancesDropped == 0);
 }
 
+// The render origin moves before the scene the leaves lie on is there (a camera that starts far out): that frame moves
+// them with it and does nothing else, and they are put down once the ground has come, all of them.
+TEST(World_RenderOriginMovesBodiesBeforeTheirGroundIsThere)
+{
+    renderer::SceneDesc desc = BoxWorld(32.0, 48.0f, 96.0f, 4);
+    renderer::ScatterLeaves(desc, renderer::MakeLeafKinds(desc), {0.0f, 1.5f, 0.0f}, 0.8f, 50, 3);
+    desc.camera.position.x = 1100.0f;
+    WorldHarness h(std::move(desc));
+    h.Frame();
+    EXPECT(h.moved && airtest::CountLines(h.result.commands, "SetPipeline pipeline 'Dynamics.Shift'") == 1);
+    EXPECT(airtest::CountLines(h.result.commands, "SetPipeline pipeline 'Dynamics.ShiftBodies'") == 1);
+    EXPECT(airtest::CountLines(h.result.commands, "SetPipeline pipeline 'Particles.Bodies'") == 0);
+    EXPECT(h.scene->GetParticleStats().stepped == 0);
+    u32 stepped = 0;
+    for (u32 frame = 0; frame < 300 && stepped == 0; ++frame)
+    {
+        h.Frame();
+        stepped = h.scene->GetParticleStats().stepped;
+        EXPECT(airtest::CountLines(h.result.commands, "SetPipeline pipeline 'Dynamics.ShiftBodies'") == 0);
+    }
+    EXPECT(stepped == 50);
+}
+
+// An emitter comes with a warm-up in the very frame the render origin moves: what is there already goes along with the
+// origin first, in a step of no time, and takes no part in those of the warm-up.
+TEST(World_RenderOriginMovesAsParticlesWarmUp)
+{
+    renderer::SceneDesc desc = BoxWorld(32.0, 48.0f, 96.0f, 4);
+    renderer::ScatterLeaves(desc, renderer::MakeLeafKinds(desc), {0.0f, 1.5f, 0.0f}, 0.8f, 50, 3);
+    renderer::ParticleEmitter sparks;
+    sparks.rate = 500.0f;
+    desc.particles.emitters.push_back(sparks);
+    WorldHarness h(std::move(desc));
+    const auto passes = [&](std::string_view name)
+    { return airtest::CountLines(h.result.commands, std::format("SetPipeline pipeline 'Particles.{}'", name)); };
+    h.Settle();
+    for (u32 frame = 0; frame < 300 && passes("Bodies") == 0; ++frame)
+    {
+        h.Frame();
+    }
+    EXPECT(passes("Bodies") == 1 && passes("Update") == 1);
+    sparks.warmUp = 1.0f; // thirty steps
+    for (const bool moves : {false, true})
+    {
+        renderer::Particles more = h.scene->Desc().particles;
+        more.emitters.push_back(sparks);
+        h.scene->SetParticles(more);
+        h.camera.position.x += moves ? 1100.0f : 0.0f;
+        h.Frame();
+        EXPECT(h.moved == moves);
+        EXPECT(passes("Update") == (moves ? 32 : 31));
+        EXPECT(passes("Bodies") == (moves ? 2 : 1));
+        for (u32 frame = 0; frame < 4; ++frame)
+        {
+            h.Frame();
+            EXPECT(passes("Update") == 1);
+        }
+    }
+}
+
 // The render origin moves with dynamics and volumes (docs/architecture.md §8.29): the bodies move on the GPU in the
 // frame after the move only (Dynamics.Shift), the volumes' places in their tables, and no frame has validation errors.
 TEST(World_RenderOriginMovesBodiesAndVolumesHeadless)

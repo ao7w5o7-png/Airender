@@ -281,7 +281,8 @@ std::optional<ClusteredMeshes> ClusterSceneMeshes(SceneDesc& scene, const Cluste
                                 toCluster.size()));
     }
 
-    // The instances move; the dynamics' and the movers (after them all) keep their places among those that stay.
+    // The instances move; the balls, the particles' bodies and the movers (after them all) keep their places among
+    // those that stay.
     std::vector<u32> newIndex(scene.instances.size(), ~0u);
     std::vector<Instance> kept;
     for (u32 i = 0; i < scene.instances.size(); ++i)
@@ -302,8 +303,12 @@ std::optional<ClusteredMeshes> ClusterSceneMeshes(SceneDesc& scene, const Cluste
         AIR_CHECK(count == 0 || newIndex[first] == first - removed, "a dynamics instance was clustered");
         return first - removed;
     };
-    scene.dynamics.firstLeaf = moved(scene.dynamics.firstLeaf, scene.dynamics.leafCount);
     scene.dynamics.firstBall = moved(scene.dynamics.firstBall, scene.dynamics.ballCount);
+    scene.firstBody = moved(scene.firstBody, scene.bodyCount);
+    for (ParticleEmitter& e : scene.particles.emitters)
+    {
+        e.firstInstance = moved(e.firstInstance, e.instanceCount);
+    }
     scene.firstMover = moved(scene.firstMover, scene.moverCount);
     for (Figure& figure : scene.figures)
     {
@@ -317,11 +322,18 @@ std::optional<ClusteredMeshes> ClusterSceneMeshes(SceneDesc& scene, const Cluste
         }
     }
     scene.instances = std::move(kept);
-    // Meshes no instance uses any more are dropped.
+    // Meshes no instance and no particle uses any more are dropped.
     std::vector<u32> meshIndex(scene.meshes.size(), ~0u);
     for (const Instance& in : scene.instances)
     {
         meshIndex[in.mesh] = 0;
+    }
+    for (const ParticleEmitter& e : scene.particles.emitters)
+    {
+        for (const ParticleMesh& m : e.meshes)
+        {
+            meshIndex[m.mesh] = 0;
+        }
     }
     std::vector<Mesh> meshes;
     for (u32 m = 0; m < scene.meshes.size(); ++m)
@@ -335,6 +347,13 @@ std::optional<ClusteredMeshes> ClusterSceneMeshes(SceneDesc& scene, const Cluste
     for (Instance& in : scene.instances)
     {
         in.mesh = meshIndex[in.mesh];
+    }
+    for (ParticleEmitter& e : scene.particles.emitters)
+    {
+        for (ParticleMesh& m : e.meshes)
+        {
+            m.mesh = meshIndex[m.mesh];
+        }
     }
     scene.meshes = std::move(meshes);
     scene.clusterGeometry = std::move(geometry);

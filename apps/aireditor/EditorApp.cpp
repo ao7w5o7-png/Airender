@@ -139,6 +139,9 @@ EditorApp::EditorApp(rhi::Device& device, TaskSystem& tasks, EditorOptions optio
             }
         });
     Profiler::Get().SetEnabled(true);
+    mParticlePanel = std::make_unique<ParticlePanel>(
+        ParticlePanel::Host{.scene = [this] { return mScene.get(); },
+                            .rebuild = [this](renderer::SceneDesc desc) { RebuildScene(std::move(desc)); }});
     if (mOptions.game)
     {
         stage::PlayerDesc game = *mOptions.game;
@@ -242,8 +245,8 @@ bool EditorApp::LoadScene(const std::string& name, renderer::SceneDesc desc)
     }
     if (!drops.empty())
     {
-        if (dynamics.ballCount > 0 ||
-            (dynamics.leafCount > 0 && u64(dynamics.firstLeaf) + dynamics.leafCount != desc.instances.size()))
+        const renderer::ParticleEmitter* laid = renderer::FindLeaves(desc);
+        if (dynamics.ballCount > 0 || (laid && u64(laid->firstInstance) + laid->instanceCount != desc.instances.size()))
         {
             AIR_LOG(Warning, "Editor", "scene '{}': its leaves are not its last instances, so none are dropped", name);
             drops.clear();
@@ -261,6 +264,7 @@ bool EditorApp::LoadScene(const std::string& name, renderer::SceneDesc desc)
     {
         renderer::AddBalls(desc, gpu::kMaxBalls);
     }
+    mParticlePanel->OnSceneLoad(desc, sameScene);
     SetScene(name, std::move(desc));
     mSceneFileTime = fileTime;
     mLeafDrops = std::move(drops);
@@ -314,7 +318,7 @@ bool EditorApp::StartGame()
         player.Refuse(std::format("scene: {}", fault));
         desc.reset();
     }
-    mGameShown = true; // scripts that failed are tried again where the game would be
+    const bool again = std::exchange(mGameShown, true); // also with scripts that failed: they are tried again there
     const bool loaded = desc.has_value();
     if (!loaded && !mScene)
     {
@@ -325,6 +329,7 @@ bool EditorApp::StartGame()
     }
     if (desc)
     {
+        mParticlePanel->OnSceneLoad(*desc, again);
         SetScene("game", std::move(*desc));
         if (flown)
         {
@@ -357,6 +362,15 @@ bool EditorApp::ReloadScene()
     }
     mCamera = camera;
     return true;
+}
+
+void EditorApp::RebuildScene(renderer::SceneDesc desc)
+{
+    mCamera.position = ToDescription(mCamera.position); // the new scene's origin starts at the description's zero
+    mDevice.WaitIdle();
+    mScene.reset();
+    mScene = std::make_unique<renderer::Scene>(mDevice, std::move(desc), mOptions.clusters);
+    mScene->SetAsyncRebuilds(mOptions.asyncSceneRebuilds);
 }
 
 bool EditorApp::ThrowBall()
@@ -973,6 +987,7 @@ void EditorApp::BuildUi(float deltaSeconds)
     // Before any window is built, like the resize below: a reload recreates the runner.
     PollShaderReload();
     PollSceneFile(deltaSeconds);
+    mParticlePanel->Poll(deltaSeconds);
     // Apply a viewport resize once the size stopped changing, for both a while and a few frames: one
     // slow frame (pipelines compiling at startup) must not commit a transient layout size such as
     // 1328x20. Done before any window is built so this frame's draw data only references the new
@@ -1029,6 +1044,7 @@ void EditorApp::BuildUi(float deltaSeconds)
                 ImGui::DockBuilderDockWindow("Game", above);
             }
             ImGui::DockBuilderDockWindow("Viewport", center);
+            ImGui::DockBuilderDockWindow("Particles", left);
             ImGui::DockBuilderDockWindow("Scene", left);
             ImGui::DockBuilderDockWindow("Render", right);
             ImGui::DockBuilderDockWindow("Debug", right);
@@ -1070,6 +1086,14 @@ void EditorApp::BuildPanels()
     if (mShowScene)
     {
         BuildScenePanel();
+    }
+    if (mFocusWindow == "Particles")
+    {
+        mShowParticles = true; // closed until asked for
+    }
+    if (mShowParticles)
+    {
+        mParticlePanel->Build(&mShowParticles, ToDescription(mCamera.position), mCamera.Forward());
     }
     if (mShowRender)
     {
@@ -1228,6 +1252,7 @@ void EditorApp::BuildMenuBar()
             ImGui::MenuItem("Game", nullptr, &mShowGame);
         }
         ImGui::MenuItem("Scene", nullptr, &mShowScene);
+        ImGui::MenuItem("Particles", nullptr, &mShowParticles);
         ImGui::MenuItem("Render", nullptr, &mShowRender);
         ImGui::MenuItem("Debug", nullptr, &mShowDebug);
         ImGui::MenuItem("Profiler", nullptr, &mShowProfiler);
@@ -1940,7 +1965,7 @@ void EditorApp::BuildFogSection()
     bool changed = false;
     auto slider = [&](const char* label, float* value, float lo, float hi, const char* format, int flags = 0)
     { changed |= ImGui::SliderFloat(label, value, lo, hi, format, flags); };
-    // Where a new volume or fluid goes: on what lies a few metres ahead of the camera.
+    // Where a new volume goes: on what lies a few metres ahead of the camera.
     auto ahead = [&](float distance)
     {
         renderer::float3 forward = mCamera.Forward();
@@ -1982,22 +2007,6 @@ void EditorApp::BuildFogSection()
         fog.volumes.push_back(v);
         changed = true;
     }
-    ImGui::SameLine();
-    if (ImGui::Button("Add fluid ahead"))
-    {
-        renderer::Fluid f;
-        f.position = ahead(10.0f) - renderer::float3(0.0f, 0.2f, 0.0f);
-        f.size = {16.0f, 5.0f, 16.0f};
-        f.resolution = 64;
-        f.density = 0.6f;
-        f.initialDensity = 0.7f;
-        f.buoyancy = 0.5f;
-        f.weight = 0.2f;
-        fog.fluids.push_back(f);
-        changed = true;
-    }
-    ImGui::SetItemTooltip("A box of fog a simulation moves (Fluid): the wind carries it, bodies stir it, sources\n"
-                          "add to it. Thrown balls and the feet under the camera push it about.");
     for (size_t i = 0; i < fog.volumes.size();)
     {
         renderer::FogVolume& v = fog.volumes[i];
@@ -2033,78 +2042,6 @@ void EditorApp::BuildFogSection()
             continue;
         }
         ++i;
-    }
-    const renderer::FluidStats stats = mScene->GetFluidStats();
-    for (size_t i = 0; i < fog.fluids.size();)
-    {
-        renderer::Fluid& f = fog.fluids[i];
-        ImGui::PushID(int(1000 + i));
-        bool remove = false;
-        if (ImGui::TreeNode("Fluid", "Fluid %zu", i))
-        {
-            changed |= ImGui::Checkbox("Enabled", &f.enabled);
-            changed |= ImGui::DragFloat3("Position", &f.position.x, 0.05f);
-            ImGui::SetItemTooltip("The centre of its bottom face. Changing the box starts the simulation again.");
-            changed |= ImGui::DragFloat3("Size", &f.size.x, 0.05f, 1.0f, 200.0f);
-            int resolution = int(f.resolution);
-            if (ImGui::SliderInt("Resolution", &resolution, 16, 160))
-            {
-                f.resolution = u32(resolution);
-                changed = true;
-            }
-            ImGui::SetItemTooltip("Cells along its longest side.");
-            slider("Density", &f.density, 0.01f, 10.0f, "%.2f /m", ImGuiSliderFlags_Logarithmic);
-            slider("Albedo", &f.albedo, 0.0f, 1.0f, "%.2f");
-            slider("Anisotropy", &f.anisotropy, -0.5f, 0.95f, "%.2f");
-            slider("Buoyancy", &f.buoyancy, 0.0f, 10.0f, "%.2f");
-            slider("Weight", &f.weight, 0.0f, 2.0f, "%.2f");
-            ImGui::SetItemTooltip("Cold fog sinks and pools in hollows.");
-            slider("Vorticity", &f.vorticity, 0.0f, 10.0f, "%.2f");
-            slider("Dissipation", &f.dissipation, 0.0f, 1.0f, "%.3f /s");
-            slider("Wind drag", &f.windDrag, 0.0f, 2.0f, "%.2f /s");
-            slider("Initial layer", &f.initialDensity, 0.0f, 1.0f, "%.2f");
-            changed |= ImGui::Checkbox("Bodies stir it", &f.bodies);
-            if (ImGui::Button("Add source"))
-            {
-                f.sources.push_back({.position = f.position + renderer::float3(0.0f, 0.5f, 0.0f), .radius = 0.6f});
-                changed = true;
-            }
-            for (size_t s = 0; s < f.sources.size();)
-            {
-                renderer::FluidSource& src = f.sources[s];
-                ImGui::PushID(int(s));
-                ImGui::Text("Source %zu", s);
-                changed |= ImGui::DragFloat3("Position", &src.position.x, 0.05f);
-                slider("Radius", &src.radius, 0.05f, 5.0f, "%.2f m");
-                slider("Rate", &src.rate, 0.0f, 10.0f, "%.2f /s");
-                slider("Heat", &src.temperature, 0.0f, 10.0f, "%.2f /s");
-                changed |= ImGui::DragFloat3("Velocity", &src.velocity.x, 0.05f);
-                const bool drop = ImGui::Button("Remove source");
-                ImGui::PopID();
-                if (drop)
-                {
-                    f.sources.erase(f.sources.begin() + std::ptrdiff_t(s));
-                    changed = true;
-                    continue;
-                }
-                ++s;
-            }
-            remove = ImGui::Button("Remove fluid");
-            ImGui::TreePop();
-        }
-        ImGui::PopID();
-        if (remove)
-        {
-            fog.fluids.erase(fog.fluids.begin() + std::ptrdiff_t(i));
-            changed = true;
-            continue;
-        }
-        ++i;
-    }
-    if (!fog.fluids.empty())
-    {
-        ImGui::TextDisabled("%u fluids, %u cells, %u steps this frame%s", stats.fluids, stats.cells, stats.steps,
-                            stats.simulated ? "" : " (not simulated: no shaders)");
     }
     if (changed)
     {
@@ -2175,12 +2112,13 @@ void EditorApp::BuildDynamicsSection()
         }
     }
     const renderer::DynamicsStats stats = mScene->GetDynamicsStats();
-    if (dynamics.leafCount > 0 && stats.simulated)
+    const renderer::ParticleStats particles = mScene->GetParticleStats();
+    if (mScene->Desc().HasBodies() && particles.bodiesFrame > 0)
     {
-        ImGui::Text("%u leaves: %u stirring, %u in the air (fastest %.1f m/s)", stats.leaves, stats.awakeLeaves,
-                    stats.airborneLeaves, double(stats.fastestLeaf));
+        ImGui::Text("%u leaves and other bodies stirring, %u in the air (fastest %.1f m/s)", particles.awakeBodies,
+                    particles.airborneBodies, double(particles.fastestBody));
     }
-    else if (dynamics.Any() && !stats.simulated)
+    else if ((dynamics.Any() || mScene->Desc().HasBodies()) && !stats.simulated)
     {
         ImGui::TextDisabled("The dynamics need ray tracing: everything stays where it lies.");
     }

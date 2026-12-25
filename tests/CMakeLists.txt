@@ -9,7 +9,6 @@ add_executable(air_tests
     CrashHandlerTests.cpp
     TaskSystemTests.cpp
     GpuMemoryTests.cpp
-    GpuParticleTests.cpp
     RenderGraphTests.cpp
     UploadTests.cpp
     RendererTests.cpp
@@ -31,6 +30,10 @@ add_executable(air_tests
     SkyTests.cpp
     CloudTests.cpp
     DynamicsTests.cpp
+    ParticleGasTests.cpp
+    ParticleTests.cpp
+    BodyTests.cpp
+    ParticleFileTests.cpp
     MoverTests.cpp
     StageTests.cpp
     ${PROJECT_SOURCE_DIR}/apps/aircli/RenderedGame.cpp
@@ -72,12 +75,6 @@ if(AIR_RHI_D3D12)
     air_target_defaults(air_coastcheck)
     air_use_engine_allocator(air_coastcheck)
     air_target_d3d12_runtime(air_coastcheck)
-
-    add_executable(air_particlecheck EXCLUDE_FROM_ALL GpuParticleCheck.cpp)
-    target_link_libraries(air_particlecheck PRIVATE air_renderer)
-    air_target_defaults(air_particlecheck)
-    air_use_engine_allocator(air_particlecheck)
-    air_target_d3d12_runtime(air_particlecheck)
 endif()
 
 # A process that crashes on purpose, and a DLL that crashes in its loader notifications: CrashHandlerTests.cpp checks

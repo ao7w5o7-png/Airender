@@ -1797,7 +1797,7 @@ TEST(Ocean_WavesKeepSleepingLeavesButNotEmptyBallSlotsStepping)
             {
                 EXPECT(h.scene->GetDynamicsStats().frame > 0);
                 EXPECT(SeaHasPass(r.graphText, "Dynamics.Bodies") == leaves);
-                EXPECT(SeaHasPass(r.graphText, "Dynamics.Leaves") == leaves);
+                EXPECT(SeaHasPass(r.graphText, "Particles.Bodies") == leaves);
             }
         }
         h.scene->SetTimeStep(0.f);
@@ -1805,7 +1805,7 @@ TEST(Ocean_WavesKeepSleepingLeavesButNotEmptyBallSlotsStepping)
         const auto stopped = h.Frame();
         EXPECT(stopped.validationErrors.empty());
         EXPECT(!SeaHasPass(stopped.graphText, "Dynamics.Bodies"));
-        EXPECT(!SeaHasPass(stopped.graphText, "Dynamics.Leaves"));
+        EXPECT(!SeaHasPass(stopped.graphText, "Particles.Bodies"));
     }
 }
 
@@ -2079,6 +2079,59 @@ TEST(Ocean_RaysFindTheWaves)
                                               false,
                                               {}});
     EXPECT(flat.found && flat.below && std::abs(flat.t - std::sqrt(101.0f)) < 0.1f);
+}
+
+// Particles that collide meet the waves by the frame's own fields (docs/architecture.md §8.44), whether the frame's
+// rays have the sea in the TLAS or not, and in their warm-up too. An analytic coast's swell is not in the fields: the
+// particles' rays meet that sea in the TLAS.
+TEST(Ocean_ParticlesMeetTheWavesOnNull)
+{
+    struct Variant
+    {
+        bool traced;
+        bool overLand;
+        bool swell;
+    };
+    for (const auto& [traced, overLand, swell] :
+         {Variant{}, Variant{.traced = true}, Variant{.overLand = true}, Variant{.traced = true, .swell = true}})
+    {
+        Headless h(traced && !swell ? std::vector<std::string>{"raytracing"} : std::vector<std::string>{}, 320, 180);
+        renderer::SceneDesc desc = overLand ? SeaOverThePatch() : SmallSea();
+        if (swell)
+        {
+            desc.coast = CoastFixture();
+        }
+        renderer::ParticleEmitter rain;
+        rain.position = desc.camera.position;
+        rain.rate = 500.0f;
+        rain.lifetime = 2.0f;
+        rain.warmUp = 0.5f;
+        rain.collide = true;
+        desc.particles.emitters = {rain};
+        const std::string name = desc.name;
+        h.scene = std::make_unique<renderer::Scene>(*h.device, std::move(desc));
+        h.camera = h.scene->Desc().camera;
+        if (swell)
+        {
+            h.scene->SetCoast({.time = 3.0f});
+        }
+        for (u32 i = 0; i < 4; ++i)
+        {
+            const renderer::FrameResult r = h.Frame();
+            EXPECT(r.validationErrors.empty());
+            EXPECT(SeaHasPass(r.graphText, "Ocean.Blas") == traced);
+            const size_t byFields = airtest::CountLines(r.commands, "SetPipeline pipeline 'Particles.CollideSea'");
+            const size_t byRays = airtest::CountLines(r.commands, "SetPipeline pipeline 'Particles.Collide'");
+            EXPECT((byFields > 0) == !swell && (byRays > 0) == swell);
+            EXPECT(i == 0 ? byFields + byRays > 1 : byFields + byRays == 1); // (the warm-up's steps)
+            for (const char* field :
+                 {".Ocean.Info", ".Ocean.Displacement0", ".Ocean.Displacement1", ".Ocean.Derivatives"})
+            {
+                EXPECT(airtest::PassReads(r.graphText, "Particles.Collide", name + field) == !swell);
+            }
+            EXPECT(airtest::PassReads(r.graphText, "Particles.Collide", name + ".Ocean.Depth") == overLand);
+        }
+    }
 }
 
 // The hybrid's own frames leave the sea out of the TLAS (slots::kSeaRays, docs/architecture.md §8.36): its waves move

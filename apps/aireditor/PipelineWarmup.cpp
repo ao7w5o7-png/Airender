@@ -62,7 +62,8 @@ bool GameLibrary(std::string_view stem)
 bool ReferenceLibrary(std::string_view stem)
 {
     return stem == "PathTracerGiLayered.lib" || stem == "PathTracerGiWater.lib" || stem == "PathTracerLayered.lib" ||
-           stem == "PathTracerVolume.lib" || stem == "PathTracerVolumeShadows.lib" || stem == "PathTracerWater.lib";
+           stem == "PathTracerParticles.lib" || stem == "PathTracerVolume.lib" ||
+           stem == "PathTracerVolumeShadows.lib" || stem == "PathTracerWater.lib";
 }
 
 bool Supported(const rhi::DeviceCaps& caps, std::string_view stem)

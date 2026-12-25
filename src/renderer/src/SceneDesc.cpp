@@ -1,6 +1,7 @@
 // Camera math, mesh builders, and a description's checks and bounds (SceneDesc.h).
 
 #include "air/renderer/SceneDesc.h"
+#include "Bodies.h"
 #include "air/renderer/Forest.h"
 
 #include "air/renderer/ClusterGeometry.h"
@@ -346,12 +347,13 @@ void ClusterBounds(const SceneDesc& desc, float3& lo, float3& hi)
 namespace
 {
 
-// Movers that wait for their place and the balls to throw (Dynamics.h), until they are thrown: where the description
-// puts them does not count.
+// Movers that wait for their place, the balls to throw (Dynamics.h) until they are thrown, what a Scene appended for
+// particles until they are born: where the description puts them does not count.
 bool OutOfSight(const SceneDesc& desc, size_t instance)
 {
     return desc.instances[instance].hidden ||
-           (instance >= desc.dynamics.firstBall && instance - desc.dynamics.firstBall < desc.dynamics.ballCount);
+           (instance >= desc.dynamics.firstBall && instance - desc.dynamics.firstBall < desc.dynamics.ballCount) ||
+           (instance >= desc.firstBody && instance - desc.firstBody < desc.bodyCount);
 }
 
 } // namespace
@@ -484,29 +486,16 @@ void SceneBounds(const SceneDesc& desc, float3& lo, float3& hi)
 namespace
 {
 
-// A transform without shear whose axes have one length: what the dynamics write back for a leaf or a ball.
-bool Uniform(const float m[3][4])
-{
-    const float3 x(m[0][0], m[1][0], m[2][0]);
-    const float3 y(m[0][1], m[1][1], m[2][1]);
-    const float3 z(m[0][2], m[1][2], m[2][2]);
-    const float lx = hlsl::dot(x, x);
-    const float ly = hlsl::dot(y, y);
-    const float lz = hlsl::dot(z, z);
-    const float largest = std::max({lx, ly, lz});
-    const float tolerance = 0.04f * largest;
-    return largest > 0.0f && std::abs(lx - ly) <= tolerance && std::abs(lx - lz) <= tolerance &&
-           std::abs(hlsl::dot(x, y)) <= tolerance && std::abs(hlsl::dot(x, z)) <= tolerance &&
-           std::abs(hlsl::dot(y, z)) <= tolerance && hlsl::dot(hlsl::cross(x, y), z) > 0.0f;
-}
+constexpr const char* kForestAlone =
+    "a forest takes no clustered meshes, dynamics, particles with meshes, movers, sea or world besides it";
 
 std::string ValidateDynamics(const SceneDesc& desc)
 {
     const Dynamics& d = desc.dynamics;
     const auto inside = [&](u32 first, u32 count) { return u64(first) + count <= desc.instances.size(); };
-    if (!inside(d.firstLeaf, d.leafCount) || !inside(d.firstBall, d.ballCount))
+    if (!inside(d.firstBall, d.ballCount))
     {
-        return "dynamics: the leaves and balls must be instances of the scene";
+        return "dynamics: the balls must be instances of the scene";
     }
     if (!inside(desc.firstMover, desc.moverCount))
     {
@@ -517,7 +506,7 @@ std::string ValidateDynamics(const SceneDesc& desc)
         const u32 i = desc.firstMover + j;
         const Instance& instance = desc.instances[i];
         const Material& material = desc.materials[instance.material];
-        if ((i >= d.firstLeaf && i - d.firstLeaf < d.leafCount) || (i >= d.firstBall && i - d.firstBall < d.ballCount))
+        if (i >= d.firstBall && i - d.firstBall < d.ballCount)
         {
             return "movers cannot overlap simulated bodies";
         }
@@ -527,29 +516,13 @@ std::string ValidateDynamics(const SceneDesc& desc)
                                instance.name);
         }
     }
-    if (d.leafCount > 0 && d.ballCount > 0 && d.firstLeaf < d.firstBall + d.ballCount &&
-        d.firstBall < d.firstLeaf + d.leafCount)
-    {
-        return "dynamics: the leaves' and the balls' instances overlap";
-    }
     if (d.ballCount > gpu::kMaxBalls)
     {
         return std::format("dynamics: {} balls, at most {}", d.ballCount, gpu::kMaxBalls);
     }
-    for (size_t i = 0; i < d.dropped.size(); ++i)
+    if (!(d.ballMass > 0.0f))
     {
-        if (d.dropped[i] >= d.leafCount || (i > 0 && d.dropped[i] <= d.dropped[i - 1]))
-        {
-            return "dynamics: the dropped leaves must be leaf indices, sorted, each once";
-        }
-    }
-    if (d.reach.size() > d.dropped.size() || !std::ranges::all_of(d.reach, [](float r) { return r > 0.0f; }))
-    {
-        return "dynamics: a dropped leaf's reach must be > 0 (one per dropped leaf at most)";
-    }
-    if (!(d.leafDensity > 0.0f) || !(d.ballMass > 0.0f))
-    {
-        return "dynamics: the leaves' density and the balls' mass must be > 0";
+        return "dynamics: the balls' mass must be > 0";
     }
     const Wind& w = d.wind;
     if (!(w.speed >= 0.0f && w.speed <= 60.0f) || !std::isfinite(w.heading) ||
@@ -558,31 +531,35 @@ std::string ValidateDynamics(const SceneDesc& desc)
     {
         return "wind: needs a speed of 0 to 60 m/s, gustiness and turbulence in [0, 2], gust and eddy sizes > 0";
     }
-    std::vector<u8> checked(desc.meshes.size(), 0);
-    for (u32 i = 0; i < d.leafCount + d.ballCount; ++i)
+    for (u32 i = 0; i < d.ballCount; ++i)
     {
-        const bool leaf = i < d.leafCount;
-        const Instance& instance = desc.instances[leaf ? d.firstLeaf + i : d.firstBall + (i - d.leafCount)];
-        if (!Uniform(instance.transform))
+        const Instance& instance = desc.instances[d.firstBall + i];
+        if (!IsUniform(instance.transform))
         {
             return std::format("dynamics: '{}' must be placed by a rotation, a uniform scale and a translation",
                                instance.name);
-        }
-        if (leaf && !checked[instance.mesh])
-        {
-            checked[instance.mesh] = 1;
-            const gpu::LeafShape shape = LeafShapeOf(desc.meshes[instance.mesh]);
-            if (!(shape.halfLength > 0.0f && shape.halfWidth > 0.0f && shape.area > 0.0f))
-            {
-                return std::format("dynamics: leaf mesh '{}' must lie in the x-z plane around its middle",
-                                   desc.meshes[instance.mesh].name);
-            }
         }
     }
     return {};
 }
 
 } // namespace
+
+std::string ValidateSceneParticles(const SceneDesc& desc, const Particles& particles)
+{
+    if (std::string problem = ValidateParticles(particles, u32(desc.meshes.size()), u32(desc.materials.size()));
+        !problem.empty())
+    {
+        return problem;
+    }
+    if (std::string problem = ValidateBodies(desc, particles); !problem.empty())
+    {
+        return problem;
+    }
+    const bool bodies =
+        std::ranges::any_of(particles.emitters, [](const ParticleEmitter& e) { return e.look == ParticleLook::Mesh; });
+    return desc.forest && bodies ? kForestAlone : "";
+}
 
 std::string Validate(const SceneDesc& desc)
 {
@@ -714,12 +691,16 @@ std::string Validate(const SceneDesc& desc)
             return std::format("instance '{}' is hidden, and nothing could show it: it is no mover", instance.name);
         }
     }
+    if (std::string problem = ValidateSceneParticles(desc, desc.particles); !problem.empty())
+    {
+        return problem;
+    }
     if (desc.forest)
     {
         const Forest& forest = *desc.forest;
         if (desc.clusterGeometry || desc.dynamics.Any() || desc.moverCount > 0 || desc.sea.enabled || desc.world)
         {
-            return "a forest takes no clustered meshes, dynamics, movers, sea or world besides it";
+            return kForestAlone;
         }
         for (const ForestPart& part : forest.parts)
         {

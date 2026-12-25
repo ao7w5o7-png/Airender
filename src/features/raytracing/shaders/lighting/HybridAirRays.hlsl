@@ -101,6 +101,7 @@ void Main(uint2 id : SV_DispatchThreadID)
             uint seed = Pcg(id.x + Pcg(id.y + Pcg(f.frameIndex + 0x41495253u)));
             sun = (f.flags & kFlagCloudMaps) != 0u ? CloudShadowMapTransmittance(f.clouds, p, wi)
                                                    : CloudTransmittance(f.clouds, p, wi, 1e30f, seed);
+            sun *= ParticleSunTransmittance(f.particleShade, p);
         }
     }
     float sky = 0.0f;

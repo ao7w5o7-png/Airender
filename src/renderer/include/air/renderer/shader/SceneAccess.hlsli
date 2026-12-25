@@ -382,6 +382,35 @@ float CloudShadowSample(CloudData c, float2 uv)
     return map.SampleLevel(gLinearWrap, uv, 0.0f);
 }
 
+#include "air/renderer/shader/ParticleShadeShared.h"
+
+float2 ParticleShadeSample(ParticleShadeData s, float3 uvw)
+{
+    Texture3D<float2> depths = ResourceDescriptorHeap[s.depths];
+    return depths.SampleLevel(gLinearClamp, uvw, 0.0f);
+}
+
+#include "air/renderer/shader/ParticleShade.hlsli"
+
+// What the scene's particles let through of the sun's light to p, and its gases, times `gases`; `shade`:
+// ParticleView::shade.
+float ParticleSunTransmittance(uint shade, float3 p, float gases)
+{
+    if (shade == kInvalidIndex)
+    {
+        return 1.0f;
+    }
+    ByteAddressBuffer data = ResourceDescriptorHeap[shade];
+    ParticleShadeData s = data.Load<ParticleShadeData>(0u);
+    s.gases *= gases;
+    return exp(-ParticleShadeDepth(s, ParticleShadeAxes(s, p)));
+}
+
+float ParticleSunTransmittance(uint shade, float3 p)
+{
+    return ParticleSunTransmittance(shade, p, 1.0f);
+}
+
 float4 CloudSkySample(CloudData c, float2 uv)
 {
     Texture2D<float4> map = ResourceDescriptorHeap[c.skyMap];
