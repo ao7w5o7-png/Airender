@@ -178,6 +178,8 @@ private:
     std::vector<std::array<u32, 2>> mDrawEntries;
 };
 
+class OceanScene;
+
 // Building the TLAS where no other part of the scene does (no clustered meshes, no dynamics): from every TLAS instance
 // as the CPU wrote them (the regular ones, then the terrain's and the sea's), on the GPU in the frames a surface built
 // its BLAS again or the render origin moved: a refit of the last build's tree where only a BLAS changed (TlasRefits).
@@ -202,10 +204,11 @@ public:
     // The TLAS's token (slots::kSceneTlasBuilt), imported once a frame before the surfaces' passes, which write it.
     rdg::BufferRef ImportToken(rdg::RenderGraph& graph) const;
     // After the surfaces' passes: the regular instances' moves (into `instances`, imported from `sceneInstances` when
-    // invalid), then the TLAS when a surface built its BLAS again (`blas`, valid ones read) or `moved`.
+    // invalid), then the TLAS when a surface built its BLAS again (`blas`, valid ones read), `moved`, or with `ocean`:
+    // the sea came into the TLAS or left it (OceanScene::TracedChanged).
     void AddPasses(FrameContext& context, rdg::BufferRef token, rdg::BufferRef& instances,
                    rhi::BufferHandle sceneInstances, std::span<const rdg::BufferRef> blas, bool moved,
-                   std::string_view passName);
+                   std::string_view passName, const OceanScene* ocean = nullptr);
 
 private:
     rhi::Device& mDevice;

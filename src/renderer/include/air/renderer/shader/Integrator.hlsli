@@ -9,11 +9,18 @@
 //                                                     the part of the sun's disc a surface vertex sees (a
 //                                                     shadow ray; or the shadow maps of a rasterized first
 //                                                     surface, PathTracerKernel.hlsli)
+//   bool          WavesHideSun(float3 origin, float3 direction)
+//                                                     whether a wave hides the sun from a point on the water, where
+//                                                     no other ray here finds the sea (OceanField.hlsli)
 //   InstanceData  LoadInstance(uint instance)
 //   uint          LoadInstanceLight(uint instance)   first light-list entry, kInvalidIndex if none
 //   void          LoadTriangle(InstanceData instance, uint primitive, out Vertex v0, out Vertex v1, out Vertex v2,
 //                              out uint material)   a hit's triangle (HitInfo::primitive, ClusterHitPrimitive)
 //                                                   and its material: a mesh's or a clustered mesh's
+//   void          LoadHitTriangle(InstanceData instance, HitInfo hit, float3 direction, out Vertex v0, out Vertex v1,
+//                                 out Vertex v2, out uint material, out float2 barycentrics)
+//                                                   LoadTriangle for the hit of a ray along `direction`, and the
+//                                                   barycentrics in it (a hit on the sea's fields has neither)
 //   MaterialData  LoadMaterial(uint material)
 //   TextureSetData LoadTextureSet(uint table, uint set)  a material's textures (IntegratorParams::textureSets)
 //   float4        MaterialTextureSample(uint texture, float2 uv)  one of them, bilinear, repeating
@@ -636,9 +643,10 @@ Surface LoadSurface(HitInfo hit, float3 rayDirection, IntegratorParams params, u
     Vertex v1;
     Vertex v2;
     uint materialIndex;
-    LoadTriangle(instance, hit.primitive, v0, v1, v2, materialIndex);
-    float b1 = hit.barycentrics.x;
-    float b2 = hit.barycentrics.y;
+    float2 barycentrics;
+    LoadHitTriangle(instance, hit, rayDirection, v0, v1, v2, materialIndex, barycentrics);
+    float b1 = barycentrics.x;
+    float b2 = barycentrics.y;
     float b0 = 1.0f - b1 - b2;
 
     float3 p0 = TransformRow3(instance.objectToWorld0, instance.objectToWorld1, instance.objectToWorld2, v0.position, 1.0f);
@@ -1647,7 +1655,7 @@ float3 OceanSky(IntegratorParams params, float3 origin, float3 d, float spread)
         FogEscape(params, origin, d, sky);
     }
     if (Luminance(sky.sun) > 0.005f * Luminance(sky.rest) &&
-        !TraceVisible(origin, params.sky.sunDirection, 1e30f))
+        (!TraceVisible(origin, params.sky.sunDirection, 1e30f) || WavesHideSun(origin, params.sky.sunDirection)))
     {
         sky.sun = float3(0.0f, 0.0f, 0.0f);
     }
@@ -1815,7 +1823,13 @@ WaterUnder TraceWaterUnder(WaterMedium water, float ior, float3 pWater, float3 d
     mask &= gSceneMask; // (panes that are a layer of their own are no bed: TraceClosest's)
 #endif
     u.bed = TraceClosestMasked(pWater, u.direction, 1e30f, mask);
+#ifndef __cplusplus
+    gSeaSide = -1.0f;
+#endif
     HitInfo exit = TraceClosestMasked(pWater, u.direction, u.bed.hit ? u.bed.t : 1e30f, kInstanceMaskWater);
+#ifndef __cplusplus
+    gSeaSide = 0.0f;
+#endif
     u.leaves = exit.hit;
     u.distance = min(exit.hit ? exit.t : (u.bed.hit ? u.bed.t : 1e4f), 1e4f);
     float3 k = water.absorption + WaterBackscatter(water);
@@ -2880,7 +2894,7 @@ PathSample TracePath(float3 origin, float3 direction, IntegratorParams params, A
                 if (dot(wiSun, upGeometric) > 0.0f && wiLocal.z > 0.0f && any(fCos))
                 {
                     float visible = SunVisibility(pAir, wiSun, upGeometric, bounce);
-                    if (visible > 0.0f)
+                    if (visible > 0.0f && !WavesHideSun(pAir, wiSun))
                     {
                         // One estimate after the other: the operands of * are unsequenced in C++.
                         float t = visible * CloudSunTransmittance(params, pAir, wiSun, seed);

@@ -54,6 +54,9 @@ struct [raypayload] Payload
 
 // --- Integrator hooks ----------------------------------------------------------------------------
 
+// The sea's fields only for the two kernels of the hybrid's own frames, the others find its triangles in the TLAS
+// (RaytracingFeature's ConsumedSlots): one search costs the largest kernels minutes to compile.
+#define AIR_SEA_RAYS ((AIR_PT_WATER_DEFER && !AIR_PT_RESTIR_GI) || AIR_PT_WATER_BRANCH)
 #define AIR_PT_SUN_VISIBILITY 1 // ours reads the shadow maps of a rasterized first surface
 #include "air/renderer/shader/SceneAccess.hlsli"
 #include "air/renderer/shader/SkinnedMotion.hlsli"
@@ -137,7 +140,7 @@ HitInfo TraceClosest(float3 origin, float3 direction, uint bounce)
     hit.primitive = hit.hit ? ClusterHitPrimitive(query.CommittedPrimitiveIndex(), query.CommittedGeometryIndex()) : 0u;
     hit.barycentrics = hit.hit ? query.CommittedTriangleBarycentrics() : float2(0.0f, 0.0f);
 #endif
-    return hit;
+    return ClosestWithSea(hit, origin, direction, 1e30f);
 }
 
 #include "air/renderer/shader/RasterShadows.hlsli"

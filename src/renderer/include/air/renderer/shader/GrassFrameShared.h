@@ -170,6 +170,7 @@ struct GrassMapConstants
     uint refresh; // of its rows of 8 x 8 texels one in so many is traced again this frame (the ground's levels of
     uint row;     // detail change under it, what grows on it, the sun): row `row` of them
     float top;    // the rays' start height
+    float sea;    // the sea's mean level where the TLAS leaves it out (slots::kSeaLevel), else far below everything
 };
 
 // GrassCull.hlsl: patches and cells around the camera into mesh shader groups (a record each), then their dispatches.

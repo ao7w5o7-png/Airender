@@ -300,7 +300,14 @@ struct FrameData
     uint fogSunLayer;
     uint waterMirror; // kWaterMirror*: the water the camera sees shown without a random choice
     float3 fogDrift;
-    uint motionDepth;  // motion guide carries view-depth deltas (slots::kMotionDepth)
+    uint motionDepth; // motion guide carries view-depth deltas (slots::kMotionDepth)
+    // The sea where the TLAS leaves it out (slots::kSeaInstance; kInvalidIndex: none, or its triangles are there): its
+    // InstanceData, its mean height relative to the render origin and how far its waves reach from it (metres). The
+    // rays find it in its waves' fields (OceanField.hlsli).
+    uint seaInstance;
+    float seaLevel;
+    float seaReach;
+    uint pad1;
     RasterData raster; // with kFlagRaster
     GrassData grass;   // the raster grass (GrassShared.h)
 };
@@ -404,7 +411,7 @@ struct MirrorSeaConstants
 #ifdef __cplusplus
 static_assert(sizeof(CameraData) == 64);
 static_assert(sizeof(RasterData) == 288);
-static_assert(sizeof(FrameData) == 816 + sizeof(SkyData) + sizeof(GrassData));
+static_assert(sizeof(FrameData) == 832 + sizeof(SkyData) + sizeof(GrassData));
 static_assert(sizeof(FrameData) <= 2048, "a structured buffer's stride is at most 2048 bytes");
 static_assert(sizeof(TraceConstants) <= 128, "push constants are limited to 128 bytes");
 static_assert(sizeof(ResolveConstants) <= 128, "push constants are limited to 128 bytes");

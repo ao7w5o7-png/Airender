@@ -240,10 +240,17 @@ void OceanScene::WriteTlasInstance(u8* out) const
     // (DynamicsTrace), and the raster's first surface traces the sun against it (kInstanceMaskMovers).
     words[12] = (mInstance & 0xFFFFFFu) | gpu::kInstanceMaskWater << 24;
     words[13] = (rhi::kTlasInstanceFlagCullDisable | rhi::kTlasInstanceFlagForceOpaque) << 24;
-    const u64 address = mDevice.GetGpuAddress(mClusters->Blas());
+    const u64 address = mTraced ? mDevice.GetGpuAddress(mClusters->Blas()) : 0;
     words[14] = u32(address);
     words[15] = u32(address >> 32);
     std::memcpy(out, words, sizeof(words));
+}
+
+void OceanScene::AddTlasInstance(rdg::RenderGraph& graph, rdg::BufferRef descs, u32 count) const
+{
+    u8 desc[rhi::kTlasInstanceBytes];
+    WriteTlasInstance(desc);
+    graph.UploadToBuffer(descs, u64(count - 1) * rhi::kTlasInstanceBytes, desc, sizeof(desc));
 }
 
 void OceanScene::SetTlasBuilder(bool dynamics, TerrainScene* terrain, ClusterScene* clusters,
@@ -676,6 +683,7 @@ void OceanScene::AddFramePasses(FrameContext& context, const std::filesystem::pa
         }
         input.oceanBlas = AddOceanPasses(context, shaderRoot, handover);
         input.instances = handover.instances;
+        input.ocean = mTracedChanged ? this : nullptr;
         mClusterScene->AddFramePasses(context, shaderRoot, input);
         return;
     }
@@ -695,7 +703,7 @@ void OceanScene::AddFramePasses(FrameContext& context, const std::filesystem::pa
     }
     blas[1] = AddOceanPasses(context, shaderRoot, handover);
     mOwnTlas->AddPasses(context, handover.tlasToken, handover.instances, mSceneInstances, blas, moved || Moved(),
-                        "Ocean.BuildTlas");
+                        "Ocean.BuildTlas", mTracedChanged ? this : nullptr);
 }
 
 const OceanScene::Fields& OceanScene::ImportFields(rdg::RenderGraph& graph)
@@ -963,6 +971,12 @@ rdg::BufferRef OceanScene::AddOceanPasses(FrameContext& context, const std::file
         mHeader.coast.parameters = parameters.srv;
         mHeader.coast.offset = u32(parameters.offset);
     }
+    // Its triangles for the rays that ask for them, and where the waves' fields are not the whole surface: an analytic
+    // coast's swell and a mover's wake are its vertices' alone.
+    const bool traced = context.Consumes(slots::kSeaRays) || mHeader.ocean.shallow.depthTexel < 0.f ||
+                        context.scene.desc->firstMoverWake;
+    mTracedChanged = traced != mTraced || first; // (the first frame builds the TLAS, with the sea or without)
+    mTraced = traced;
     const WakeRefs wake = context.scene.desc->firstMoverWake ? AddWake(context, dt, camera) : WakeRefs{};
     if (context.scene.desc->firstMoverWake)
     {
@@ -1020,6 +1034,7 @@ rdg::BufferRef OceanScene::AddOceanPasses(FrameContext& context, const std::file
     const u32 change = FloatToHalf(2.0f * (mSurface->Reach() + wakeReach));
     mJobs.clear();
     u32 entered = 0;
+    u32 instantiated = 0;
     for (const QuadtreeNode& n : cut)
     {
         const bool waves = n.level < flat;
@@ -1042,11 +1057,16 @@ rdg::BufferRef OceanScene::AddOceanPasses(FrameContext& context, const std::file
         {
             mSlotCorners[slot] = corners;
             mJobs.push_back(mSurface->Job(n, slot, corners));
+        }
+        if (traced && (make || mTracedChanged)) // (the CLAS of what stood still while no ray asked are none, or old)
+        {
             mClusters->Instantiate(slot);
+            ++instantiated;
         }
     }
     const bool cutChanged = first || entered > 0 || left > 0;
-    const bool build = cutChanged || !mJobs.empty();
+    const bool changed = cutChanged || !mJobs.empty();
+    const bool build = traced && (changed || mTracedChanged);
 
     // --- The passes ---
     const Fields& fields = ImportFields(graph);
@@ -1094,6 +1114,12 @@ rdg::BufferRef OceanScene::AddOceanPasses(FrameContext& context, const std::file
     context.blackboard.SetValue(slots::kOceanDrawCapacity, double(maxNodes));
     context.blackboard.SetBuffer(slots::kOceanInfo, refs.info);
     context.blackboard.SetBuffer(slots::kOceanVertices, refs.vertices);
+    if (!traced)
+    {
+        context.blackboard.SetValue(slots::kSeaInstance, double(mInstance));
+        context.blackboard.SetValue(slots::kSeaLevel, double(translation.y + mHeader.ocean.surface.seaLevel));
+        context.blackboard.SetValue(slots::kSeaReach, double(mSurface->Reach()));
+    }
 
     // The nodes' vertices, a group each, from this frame's fields.
     if (!mJobs.empty())
@@ -1143,11 +1169,15 @@ rdg::BufferRef OceanScene::AddOceanPasses(FrameContext& context, const std::file
             });
         written = true;
     }
-    // Their CLAS, then the cluster BLAS over the cut.
+    // Their CLAS, then the cluster BLAS over the cut, for the rays that ask for them.
     written = mClusters->AddClas(graph, refs) || written;
     if (build)
     {
         mClusters->AddBlas(graph, refs);
+        written = true;
+    }
+    if (changed || mTracedChanged)
+    {
         mBuilt = true;
         if (dt > 0.0f)
         {
@@ -1207,6 +1237,7 @@ rdg::BufferRef OceanScene::AddOceanPasses(FrameContext& context, const std::file
     }
     mStats.flatLevel = flat;
     mStats.madeThisFrame = u32(mJobs.size());
+    mStats.clasThisFrame = instantiated;
     mStats.depthBaked = u32(std::popcount(depthLevels));
     mStats.seabed = mHeader.ocean.shallow.depthMap != gpu::kOceanNoDepth;
     mStats.entered = entered;

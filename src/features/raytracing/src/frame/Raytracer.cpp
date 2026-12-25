@@ -47,8 +47,8 @@ bool SameImage(const RaytracerSettings& a, const RaytracerSettings& b)
            a.separateMirrorSea == b.separateMirrorSea && a.waterSplit == b.waterSplit &&
            a.waterShadows == b.waterShadows && a.waterSunOnce == b.waterSunOnce && a.sunAlone == b.sunAlone &&
            a.water == b.water && a.waterRoulette == b.waterRoulette && a.waterBody == b.waterBody &&
-           a.waterMirror == b.waterMirror && a.seaLobe == b.seaLobe && a.ripples == b.ripples && a.hybrid == b.hybrid &&
-           a.hybridIndirect == b.hybridIndirect && a.fog == b.fog;
+           a.waterMirror == b.waterMirror && a.seaField == b.seaField && a.seaLobe == b.seaLobe &&
+           a.ripples == b.ripples && a.hybrid == b.hybrid && a.hybridIndirect == b.hybridIndirect && a.fog == b.fog;
 }
 
 } // namespace

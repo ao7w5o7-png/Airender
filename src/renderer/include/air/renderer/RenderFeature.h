@@ -258,6 +258,16 @@ inline constexpr std::string_view kOceanDrawCount = "ocean.drawCount";
 inline constexpr std::string_view kOceanDrawCapacity = "ocean.drawCapacity"; // value: the list's elements
 inline constexpr std::string_view kOceanInfo = "ocean.info";
 inline constexpr std::string_view kOceanVertices = "ocean.vertices";
+// Consumed (ConsumedSlots) by the features whose rays must meet the sea's triangles in the scene's TLAS. Only then, and
+// where its waves' fields are not the whole surface (an analytic coast's swell, a mover's wake), are their cluster BLAS
+// built, every frame the waves move, and its instance there.
+inline constexpr std::string_view kSeaRays = "ocean.rays";
+// Values, only in frames whose TLAS leaves the sea out: its InstanceData's index, its mean surface's height relative to
+// the render origin and how far its waves reach from it at most (metres). Rays find it in its waves' fields
+// (OceanField.hlsli).
+inline constexpr std::string_view kSeaInstance = "ocean.instance";
+inline constexpr std::string_view kSeaLevel = "ocean.level";
+inline constexpr std::string_view kSeaReach = "ocean.reach";
 } // namespace slots
 
 // Per-frame named exchange between features: what is set holds for one RenderFrame(). FrameRunner keeps

@@ -21,6 +21,7 @@ IntegratorParams FrameIntegratorParams(FrameData f)
     params.textureSets = f.textureSets;
     gTextureSets = f.textureSets;
     gSceneMask = SceneRayMask(f.flags);
+    SetSea(f);
     params.coatFrameSeed = f.frameIndex;
     params.coatModel = f.coatModel;
     params.subsurfaceModel = f.subsurfaceModel;

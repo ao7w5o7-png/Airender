@@ -18,8 +18,9 @@
 //      or the terrain's height pages changed, from those pages.
 //   4. Ocean.Vertices: the vertices of the nodes entering the cut and, in frames the sea moves, of every node with
 //      waves (below OceanSurface::FlatLevel), from the cascades at each vertex's filter level and the shallow water's
-//      factors (OceanSurface.hlsli); their CLAS are instantiated (Ocean.Clas) and the cluster BLAS is built over the
-//      cut (Ocean.Blas). Flat nodes are made once.
+//      factors (OceanSurface.hlsli). Flat nodes are made once. In frames whose rays ask for the sea's triangles
+//      (slots::kSeaRays) their CLAS are instantiated (Ocean.Clas) and the cluster BLAS is built over the cut
+//      (Ocean.Blas); in the others the sea is not in the TLAS.
 //   5. Ocean.Ready: the resources back in the states the features read them in, and the TLAS's token written.
 // A sea standing still (timeStep 0) under a camera that does not move makes nothing.
 //
@@ -71,8 +72,14 @@ public:
     OceanScene& operator=(const OceanScene&) = delete;
 
     // Its InstanceData and TLAS instance (rhi::kTlasInstanceBytes, laid out as Scene writes the regular ones').
+    // The TLAS instance has no BLAS while no ray asks for the sea's triangles (slots::kSeaRays).
     gpu::InstanceData MakeInstanceData() const;
     void WriteTlasInstance(u8* out) const;
+    // This frame's passes put the sea into the TLAS or took it out, or are the first: whoever builds it writes the
+    // instance (the last of the regular ones, `count` in `descs`), after the moves of the render origin, and builds it
+    // anew.
+    bool TracedChanged() const { return mTracedChanged; }
+    void AddTlasInstance(rdg::RenderGraph& graph, rdg::BufferRef descs, u32 count) const;
     void SetSceneInstances(rhi::BufferHandle instances) { mSceneInstances = instances; }
     // The render origin moved (Scene::MoveOrigin, in the description's coordinates): the anchor follows it, the next
     // frame makes every node again and writes the sea's InstanceData; its TLAS instance comes with the regular ones'.
@@ -103,6 +110,8 @@ public:
     bool Moved() const { return mMovedFrame == mFrame && mFrame > 0; }
     // A frame made the sea (its info buffer holds a header).
     bool Built() const { return mBuilt; }
+    // Its triangles were in the TLAS in the last frame.
+    bool Traced() const { return mTraced; }
     // The sea's buffers and fields in a frame's graph, imported once a frame (by the first to ask: the dynamics' steps,
     // which read the last frame's fields, else its passes). The displacement of the frame before is [mParity ^ 1].
     struct Fields
@@ -256,6 +265,8 @@ private:
     double mTime = 0.0;
     u64 mFrame = 0;
     bool mBuilt = false;
+    bool mTraced = false; // its cluster BLAS is this frame's, and in the TLAS
+    bool mTracedChanged = false;
     float mLodScale = 1.0f; // the memory-driven scale (NextClusterLodScale over the slots' fill)
     u64 mLodHoldUntil = 0;
     hlsl::float3 mLastCamera{};

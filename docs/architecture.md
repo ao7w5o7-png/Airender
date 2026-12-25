@@ -6850,9 +6850,9 @@ slots, CLAS, BLAS, draw list and TLAS shared with the terrain), `OceanScene.*` (
   where its node splits to where its parent does: a node splits and its children merge as they look alike, and a moving
   camera sees no jump (`Ocean_CutChangesDoNotMoveTheSurface`). A vertex's move depends on its grid point, filter level
   and the camera alone, so neighbours still make it alike; nodes with waves are made again when the camera moves. Splits
-  the restriction forces and those of nodes outside the view (coarser) still change the surface. Then `Ocean.Clas`
-  instantiates each made node's CLAS and `Ocean.Blas` builds one cluster BLAS (`TemplateSurface`, shared with the
-  terrain).
+  the restriction forces and those of nodes outside the view (coarser) still change the surface. Then, in frames whose
+  rays ask for the sea's triangles (`slots::kSeaRays`, below), `Ocean.Clas` instantiates each made node's CLAS and
+  `Ocean.Blas` builds one cluster BLAS (`TemplateSurface`, shared with the terrain).
 - **In the scene**: one instance after the terrain's (`kInstanceTerrain | kInstanceOcean`: a hit's triangle is found as
   the terrain's, its rest point from the slot's node, `OceanTriangleRest`), a water surface (§8.37) of mask
   `kInstanceMaskWater`: water's rays find it as they find any water (the camera's water, the shadow rays that cross it),
@@ -6866,6 +6866,38 @@ slots, CLAS, BLAS, draw list and TLAS shared with the terrain), `OceanScene.*` (
   cut holds, `kRasterCullSea`), for the camera alone: as a mover it casts into no shadow map, cascades or virtual pages
   (it would dirty every page over it every frame), and its shadows are traced (`GpuScene::movers`). It does not take
   part in the partitioned TLAS.
+- **Out of the TLAS** (`raytracing.seaField`, on): in the hybrid's own frames (§8.35) no pass needs the sea's triangles.
+  The raster draws them for the camera, and what its rays find of the sea is a mirror's or a bounce's: the frame's shaders
+  look for it in the waves' fields instead (`OceanField.hlsli`), where `ClosestWithSea` follows the ray after the TLAS
+  query (`TraceClosest`, and `TraceClosestMasked` where it asks for water). The waves lie within a slab about the mean
+  level (`OceanSurface::Reach`); a flat ray through it takes its height above them at 6 points, averaged over a 32nd of
+  their distance as a path's further hits are, and narrows the first change of sides down in 3 steps. A ray that climbs
+  or falls by 24 degrees or more crosses waves once, and 2 - 4 steps from the mean level find where; one that left the
+  surface by 14 degrees or more meets no wave again. A mirror's ray knows that it starts in the air (`gSeaSide`): off the
+  far sea many dip under the waves beside their start and have met them there, as they meet the triangles; taken for rays
+  into the water, they found the bright sky behind and doubled a sunset's glitter on the far waves' dark sides. The
+  fields are read from the nearest mip: filtering 32-bit floats is most of a search's time. `OceanSearch.hlsli` runs on
+  the CPU too, over waves `Ocean_RaysFindTheWaves` knows: no crossing at 12 degrees or steeper lost, none where nothing
+  is, and of the rays along the surface that meet a crest before them one in five goes past it (twice the points find
+  most of these). The hit carries the point at rest in place of a triangle (`kSeaFieldHit`), which `LoadHitTriangle`
+  turns into the waves' tangent plane, and everything after shades it as any other. A feature whose rays must meet the
+  triangles says so by consuming `slots::kSeaRays` (the mirrors, `probegi`, and `raytracing` but in those frames:
+  accumulating, mode A, the debug views and the paths' kernels keep the exact surface); without one `OceanScene` makes
+  no CLAS and no BLAS, its TLAS instance has none, and it publishes where the sea is (`slots::kSeaInstance`,
+  `kSeaLevel`, `kSeaReach`). A change of sides builds the TLAS anew (`Ocean_HybridFramesLeaveTheSeaOutOfTheTlasOnNull`).
+  An analytic coast's swell and a mover's wake are in the vertices alone: those seas stay in the TLAS. Shadow rays do not
+  look for the fields, but the sea's own (`WavesHideSun`, for the sun's light on it and the glitter in its mirror): the
+  waves before a sun lower than 14 degrees hide it from those behind. What stands in the sea is not shaded by its waves
+  nor is the light on a mirrored sea, which cost a sixth of `Water.Mirror` for nothing seen, and the light in the water
+  finds the surface as any water ray. The grass maps take the sea at its mean level. Rivers,
+  lakes and ponds stay in the TLAS: they stand still, cost nothing there, and are nobody's fields.
+  Measured with the triangles against the fields (`raytracing.seaField` 0, 1; 1920 x 1080 at render scale 0.67, NRD, GPU
+  ms a frame, medians of three rounds): `ocean` 6.86 and 6.79, turning 3 degrees a frame 6.98 and 6.36, flying low over
+  it 6.00 and 5.92; `coast` 5.45 and 5.41, turning 8.49 and 8.41, flying 9.95 and 10.44. What the BLAS cost (0.25 ms)
+  goes into the search: under the low sun of `ocean` into the waves that hide it (`Water.Mirror` 0.69 and 0.99), over
+  the coast into the random reflection paths (`PathTracer.WaterBranch` 1.20 and 2.12 in the flight). Against the
+  accumulated paths of a still sea both are as far off (mean difference of 8-bit values: towards the sunset 6.5 and 6.9,
+  low 4.0 and 4.3, from under water 3.7 and 4.0, from 120 m 8.5 and 8.5, `coast` 0.75 and 0.75).
 - **Large worlds**: each cascade's phase at the anchor is reduced per tile in double precision (`SetAnchor`): the sea
   is right anywhere in a world. A move of the render origin (§8.29) changes the instance's translation (the anchor less
   the origin) alone: no vertex, CLAS or BLAS is made again (`Ocean_RenderOriginMovesOnlyItsInstanceOnNull`). Only an
@@ -7049,7 +7081,8 @@ material hook in `LoadSurface` (and `LoadWaterHit` for the shadow rays that cros
 - **On the GPU** `MaterialData` grows by 48 bytes to 160: `waterIor` (> 0 marks water), the coefficients, `foam`,
   `foamColor`. Every instance of a water material carries the instance mask `kInstanceMaskWater` (0x10, `SceneShared.h`;
   set by `Scene.cpp`, the sea's by `OceanScene`, the CPU reference's BVH likewise): rays that look for water find it
-  alone (`TraceClosestMasked`), every other ray sees it (0xFF; grass maps trace static and water: no grass on water).
+  alone (`TraceClosestMasked`), every other ray sees it (0xFF; grass maps trace static and water: no grass on water;
+  the sea is in the TLAS only in frames that ask for it, §8.36).
 - **The interface** is pbrt-v4's rough dielectric that the clear coats use (§8.17; `Bsdf.hlsli`, with `eta` a
   parameter): GGX with visible-normal sampling, exact Fresnel, either side (seen from the water, total internal
   reflection beyond the critical angle), radiance transport (light entering the water gains eta^2 in radiance, and loses

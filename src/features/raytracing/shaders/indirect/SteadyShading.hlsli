@@ -216,6 +216,10 @@ float3 SteadyMirrorHit(FrameData f, IndirectFrame q, IntegratorParams params, ui
     HitInfo wide = hit;
     wide.t = max(params.pixelSpread * (before + hit.t) + spread * hit.t, 1e-6f);
     Surface s = LoadSurface(wide, direction, cone, kSurfaceDetail);
+    if (IsSeaFieldHit(LoadInstance(hit.instance), hit.primitive))
+    {
+        s.position = origin + direction * hit.t; // (the waves averaged over the cone lie elsewhere)
+    }
     float3 pass = PaneFilter(params.flags, origin, direction, hit.t);
     float3 light;
 #if AIR_PT_WATER
@@ -254,7 +258,9 @@ float4 MirrorImage(FrameData f, IndirectFrame q, IntegratorParams params, uint2 
     float3 view = CameraRayDirection(f.camera, float2(pixel) + 0.5f + f.jitter, float2(f.width, f.height));
     float cosine = saturate(-dot(view, normalize(direction - view))); // the facet's between the two
     float3 ray = MirrorRay(view, direction, ng, spread, pixel.x, pixel.y);
+    gSeaSide = ng.y < 0.0f ? -1.0f : 1.0f;
     HitInfo hit = TraceClosest(origin, ray, 1u);
+    gSeaSide = 0.0f;
     float width = MirrorWidth(spread * MirrorSeenShare(0.5f * spread, cosine), before, hit.hit ? hit.t : 1e9f,
                               params.pixelSpread);
     float3 light;

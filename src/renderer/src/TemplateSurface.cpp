@@ -1,6 +1,7 @@
 #include "TemplateSurface.h"
 
 #include "ClusterScene.h"
+#include "OceanScene.h"
 
 #include "air/core/Log.h"
 #include "air/renderer/Terrain.h"
@@ -551,7 +552,7 @@ rdg::BufferRef SurfaceTlas::ImportToken(rdg::RenderGraph& graph) const
 
 void SurfaceTlas::AddPasses(FrameContext& context, rdg::BufferRef token, rdg::BufferRef& instances,
                             rhi::BufferHandle sceneInstances, std::span<const rdg::BufferRef> blas, bool moved,
-                            std::string_view passName)
+                            std::string_view passName, const OceanScene* ocean)
 {
     rdg::RenderGraph& graph = context.graph;
     const auto import = [&](rhi::BufferHandle b, Access access) { return graph.ImportBuffer(b, access, access); };
@@ -572,7 +573,11 @@ void SurfaceTlas::AddPasses(FrameContext& context, rdg::BufferRef token, rdg::Bu
     {
         built = built || b.IsValid();
     }
-    if (!built && !moved)
+    if (ocean)
+    {
+        ocean->AddTlasInstance(graph, descs, mCount);
+    }
+    if (!built && !moved && !ocean)
     {
         return; // the last TLAS holds
     }
@@ -580,7 +585,7 @@ void SurfaceTlas::AddPasses(FrameContext& context, rdg::BufferRef token, rdg::Bu
     const rdg::BufferRef moves = instances;
     const rhi::AccelStructHandle tlas = mTlas;
     const u32 count = mCount;
-    const bool refit = mRefits.Next(!moved); // (the render origin moved them all, else a surface's BLAS changed)
+    const bool refit = mRefits.Next(!moved && !ocean); // (the render origin moved them all, else a BLAS changed)
     graph.AddPass(
         passName, rdg::PassFlags::Compute | rdg::PassFlags::NeverCull,
         [&](rdg::PassBuilder& b)

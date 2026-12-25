@@ -116,7 +116,8 @@ AIR_CONST uint kInstanceMaskFoliage = 0x08u;
 // that look for water (the water the camera is in, WaterScene.hlsli); rays that must pass through water leave it out
 // (0xFF & ~kInstanceMaskWater), so a water surface carries no other bit. Still water holds the dynamics' bodies up
 // (leaves float on a pond), the sea does not: they float on its own surface (DynamicsFrame::sea), their rays going on
-// past its instance (kInstanceOcean, DynamicsTrace). The grass maps see water.
+// past its instance (kInstanceOcean, DynamicsTrace). The grass maps see water. The hybrid's own frames leave the sea
+// out of the TLAS (slots::kSeaRays).
 AIR_CONST uint kInstanceMaskWater = 0x10u;
 // A clustered plant that sways (kInstanceSways: trees, shrubs, reeds): it holds up what falls on it as other static
 // things do, but it is no ground, and the grass maps' rays straight down pass it by without a look at its leaves.

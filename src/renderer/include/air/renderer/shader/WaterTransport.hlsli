@@ -53,7 +53,13 @@ float3 WaterShadow(IntegratorParams params, uint medium, float3 p, float3 d, flo
     float left = tMax;
     for (uint i = 0u; i < kWaterShadowCrossings && medium != kInvalidIndex; ++i)
     {
+#ifndef __cplusplus
+        gSeaSide = -1.0f; // (in the water, however near its surface: OceanField.hlsli)
+#endif
         HitInfo hit = TraceClosestMasked(p, d, left, kInstanceMaskWater);
+#ifndef __cplusplus
+        gSeaSide = 0.0f;
+#endif
         if (!TraceVisibleMasked(p, d, hit.hit ? hit.t : left, kWaterShadowBlockers))
         {
             return float3(0.0f, 0.0f, 0.0f);

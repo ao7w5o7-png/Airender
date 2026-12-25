@@ -116,6 +116,12 @@ void Raytracer::FillFrameData(Frame& frame)
     data.waterBody = mSettings.accumulate ? 0.0f : mSettings.waterBody;
     data.waterMirror = plan.waterMirror;
     data.seaLobe = mSettings.seaLobe;
+    // The sea where the scene left it out of the TLAS (slots::kSeaRays).
+    const double sea = blackboard.GetValue(slots::kSeaInstance, -1.0);
+    mUsedSeaField = sea >= 0.0;
+    data.seaInstance = mUsedSeaField ? u32(sea) : air::gpu::kInvalidIndex;
+    data.seaLevel = float(blackboard.GetValue(slots::kSeaLevel));
+    data.seaReach = float(blackboard.GetValue(slots::kSeaReach));
     FillRipples(frame, coast);
     if (plan.march && plan.spp > 0)
     {

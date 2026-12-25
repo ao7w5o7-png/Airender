@@ -52,7 +52,7 @@ public:
     // The path tracer leaves the mirrors' specular lobes out while this draws them.
     std::vector<std::string_view> ConsumedSlots() const override
     {
-        return mEnabled ? std::vector<std::string_view>{renderer::slots::kMirrorSurfaces}
+        return mEnabled ? std::vector<std::string_view>{renderer::slots::kMirrorSurfaces, renderer::slots::kSeaRays}
                         : std::vector<std::string_view>{};
     }
 

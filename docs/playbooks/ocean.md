@@ -13,6 +13,9 @@
   across levels), the amplitudes' hash
   `Ocean_AmplitudesAreTheSameEverywhere` (check a change, then take it). Debug views 31 (cascades' heights, foam) and 32
   (the cut's levels); the report's `ocean` (nodes, made, levels, significant height, `cpuMs`). The sea is a mover:
-  out of every shadow map, its shadows traced. Leaves and balls float on it (`Dynamics_*Float*`, `--leaves` / `--throw`
+  out of every shadow map, its shadows traced. The hybrid's own frames leave it out of the TLAS and find it in its waves'
+  fields (`OceanSearch.hlsli`, `OceanField.hlsli`): compare with the triangles by `--set raytracing.seaField=0`, still,
+  turning and flying low over the waves, and with the camera in the water; the report's `seaField` says what a frame
+  did, and `Ocean_RaysFindTheWaves` holds the search to waves it knows. Leaves and balls float on it (`Dynamics_*Float*`, `--leaves` / `--throw`
   over the water). Time it on `coast` at 1280 x 720 rendered (`--render-scale 0.667` of 1920 x 1080), `--profile`:
   the `Ocean.*` passes and the visibility's share, against 1.5 ms.

@@ -1041,6 +1041,7 @@ void DynamicScene::AddFramePasses(FrameContext& context, const std::filesystem::
     }
     const rdg::BufferRef terrainBlas = terrainPasses(token, instances, steps);
     const rdg::BufferRef oceanBlas = oceanPasses(token, instances);
+    const bool oceanChanged = mOcean && mOcean->TracedChanged(); // it came into the TLAS or left it
     if (mClusters)
     {
         clusterInput.moved = clusterInput.moved || moving || uploadMovers;
@@ -1048,16 +1049,21 @@ void DynamicScene::AddFramePasses(FrameContext& context, const std::filesystem::
         clusterInput.instances = instances;
         clusterInput.terrainBlas = terrainBlas;
         clusterInput.oceanBlas = oceanBlas;
+        clusterInput.ocean = oceanChanged ? mOcean : nullptr;
         mClusters->AddFramePasses(context, shaderRoot, clusterInput);
     }
     else if (const bool originMoved = placeRegular(descs, instances) || shift || terrainMoved() || oceanMoved();
-             originMoved || moving || uploadMovers || terrainBlas.IsValid() || oceanBlas.IsValid())
+             originMoved || moving || uploadMovers || terrainBlas.IsValid() || oceanBlas.IsValid() || oceanChanged)
     {
         if (!descs.IsValid())
         {
             descs = import(mRegularDescs, Access::SRVCompute);
         }
-        buildTlas(descs, token, instances, terrainBlas, oceanBlas, originMoved || moversCame);
+        if (oceanChanged)
+        {
+            mOcean->AddTlasInstance(graph, descs, mRegularCount);
+        }
+        buildTlas(descs, token, instances, terrainBlas, oceanBlas, originMoved || moversCame || oceanChanged);
     }
 }
 

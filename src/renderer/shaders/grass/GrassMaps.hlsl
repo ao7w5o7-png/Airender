@@ -130,12 +130,21 @@ bool FindGround(GrassFrame d, float2 xz, float texel, out GroundHit ground)
         ray.TMax = 1e5f;
         query.TraceRayInline(tlas, RAY_FLAG_NONE, kInstanceMaskStatic | kInstanceMaskWater, ray);
         query.Proceed();
-        if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+        bool met = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+        float y = met ? top - query.CommittedRayT() : -1e30f;
+        top = y - 0.005f;
+        if (!wet && inside == 0u && y < g.sea)
+        {
+            // The sea where the TLAS leaves it out (slots::kSeaLevel), as still water at its mean level.
+            ground.height = g.sea;
+            ground.normal = float3(0.0f, 1.0f, 0.0f);
+            pending = true;
+            wet = true;
+        }
+        if (!met)
         {
             return pending;
         }
-        float y = top - query.CommittedRayT();
-        top = y - 0.005f;
         if (wet && ground.height - y > kGrassDeepest)
         {
             return true;

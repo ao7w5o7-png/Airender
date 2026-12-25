@@ -1,7 +1,7 @@
 // The water among the scene's surfaces (docs/architecture.md §8.37): which surface a ray met, whether it is water and
 // from which side, and which water a point is in. Shared by the path tracer's water kernels (Integrator.hlsli,
 // WaterTransport.hlsli), the pass that finds the camera's water (WaterCamera.hlsl) and the CPU reference. The
-// including code supplies the integrator's hooks LoadInstance, LoadTriangle, LoadMaterial, LoadTextureSet,
+// including code supplies the integrator's hooks LoadInstance, LoadHitTriangle, LoadMaterial, LoadTextureSet,
 // MaterialTextureSample and TraceClosest(origin, direction, bounce), with bounce > 0 a traced ray (never the
 // rasterized first surface).
 //
@@ -35,7 +35,8 @@ WaterHit LoadWaterHit(HitInfo hit, float3 direction, uint textureSets, float sea
     Vertex v1;
     Vertex v2;
     uint material;
-    LoadTriangle(instance, hit.primitive, v0, v1, v2, material);
+    float2 barycentrics;
+    LoadHitTriangle(instance, hit, direction, v0, v1, v2, material, barycentrics);
     float3 p[3] = {v0.position, v1.position, v2.position};
     AIR_UNROLL
     for (uint k = 0u; k < 3u; ++k)
@@ -56,8 +57,8 @@ WaterHit LoadWaterHit(HitInfo hit, float3 direction, uint textureSets, float sea
     if (m.waterIor > 0.0f && (instance.flags & kInstanceOcean) != 0u && textureSets != kInvalidIndex)
     {
         // The sea's foam at the hit's rest point, as its surface's vertex has it (LoadSurface).
-        float b1 = hit.barycentrics.x;
-        float b2 = hit.barycentrics.y;
+        float b1 = barycentrics.x;
+        float b2 = barycentrics.y;
         float2 rest = float2(v0.u, v0.v) * (1.0f - b1 - b2) + float2(v1.u, v1.v) * b1 + float2(v2.u, v2.v) * b2;
         float3 normal;
         float slopes;
@@ -69,16 +70,16 @@ WaterHit LoadWaterHit(HitInfo hit, float3 direction, uint textureSets, float sea
     }
     else if (m.waterIor > 0.0f && m.flow != kInvalidIndex && textureSets != kInvalidIndex)
     {
-        float b1 = hit.barycentrics.x;
-        float b2 = hit.barycentrics.y;
+        float b1 = barycentrics.x;
+        float b2 = barycentrics.y;
         float3 at = p[0] * (1.0f - b1 - b2) + p[1] * b1 + p[2] * b2;
         w.foam *= SampleFlow(m.flow, float2(at.x - instance.objectToWorld0.w, at.z - instance.objectToWorld2.w)).foam;
     }
     else if (m.waterIor > 0.0f && m.foam > 0.0f && m.textureSet != kInvalidIndex && textureSets != kInvalidIndex)
     {
         TextureSetData set = LoadTextureSet(textureSets, m.textureSet);
-        float b1 = hit.barycentrics.x;
-        float b2 = hit.barycentrics.y;
+        float b1 = barycentrics.x;
+        float b2 = barycentrics.y;
         float2 uv =
             (float2(v0.u, v0.v) * (1.0f - b1 - b2) + float2(v1.u, v1.v) * b1 + float2(v2.u, v2.v) * b2) * m.uvScale;
         w.foam *= MaterialTextureSample(set.color, uv).w;
@@ -92,7 +93,13 @@ WaterHit LoadWaterHit(HitInfo hit, float3 direction, uint textureSets, float sea
 uint WaterMediumAt(float3 p)
 {
     float3 up = float3(0.0f, 1.0f, 0.0f);
+#ifndef __cplusplus
+    gSeaExact = true;
+#endif
     HitInfo hit = TraceClosestMasked(p, up, 1e30f, kInstanceMaskWater);
+#ifndef __cplusplus
+    gSeaExact = false;
+#endif
     if (!hit.hit)
     {
         return kInvalidIndex;

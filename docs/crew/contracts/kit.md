@@ -324,3 +324,9 @@ Changed:
   itself `Fog.Light`), `PathTracer.GlassLayer` `Glass.Layer`, `PathTracer.CoastComposite` `Coast.Composite`,
   `PathTracer.DirectLight` `Hybrid.SurfaceLight`, and the frame's own (`PathTracer.Resolve`, the guides, the signals)
   `Frame.*`. `PathTracer.Trace*`, `WaterBranch*`, `Aux*` stay.
+- The sea is in the scene's TLAS only in frames in which a feature consumes `slots::kSeaRays`: a feature whose rays must
+  meet it lists the slot in `ConsumedSlots()`, or finds it in its waves' fields where `slots::kSeaInstance` is published
+  (`SceneAccess.hlsli` does, once the shader has called `SetSea`). `InstanceData` and `FrameData` readers: `FrameData` has
+  grown by `seaInstance`, `seaLevel` and `seaReach`. `Integrator.hlsli` and `WaterScene.hlsli` load a hit's triangle by
+  the hook `LoadHitTriangle`, and `Integrator.hlsli` asks `WavesHideSun` for the sun on water; `SceneAccess.hlsli` defines
+  both.

@@ -42,7 +42,7 @@ HitInfo TraceClosest(float3 origin, float3 direction, uint bounce)
     hit.instance = hit.hit ? query.CommittedInstanceID() : 0u;
     hit.primitive = hit.hit ? ClusterHitPrimitive(query.CommittedPrimitiveIndex(), query.CommittedGeometryIndex()) : 0u;
     hit.barycentrics = hit.hit ? query.CommittedTriangleBarycentrics() : float2(0.0f, 0.0f);
-    return hit;
+    return ClosestWithSea(hit, origin, direction, 1e30f);
 }
 
 #include "air/renderer/shader/GrassRecord.hlsli"

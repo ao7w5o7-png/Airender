@@ -1881,6 +1881,296 @@ TEST(Ocean_ScenePassesOnNull)
     }
 }
 
+// Waves whose every crossing with a ray is known, for the search the hybrid frame's rays run over the cascades'
+// textures (OceanSearch.hlsli): five long-crested ones of 60 to 0.8 metres that carry the surface sideways as the sea's
+// do, each averaged away as a footprint grows past it.
+struct KnownWaves
+{
+    float scale = 1.0f; // of their height
+    // NOLINTBEGIN(readability-identifier-naming)
+    float3 OceanSearchDisplacement(float2 rest, float footprint) const
+    {
+        constexpr float kWaves[5][4] = {{60.0f, 0.6f, 0.3f, 0.0f},
+                                        {25.0f, 0.3f, -0.5f, 1.0f},
+                                        {9.0f, 0.12f, 0.9f, 2.0f},
+                                        {3.0f, 0.04f, 0.1f, 3.0f},
+                                        {0.8f, 0.01f, -1.2f, 4.0f}}; // length, amplitude, heading, phase
+        float3 d(0.0f);
+        for (const auto& w : kWaves)
+        {
+            const float k = 6.2831853f / w[0];
+            const float x = std::cos(w[2]);
+            const float z = std::sin(w[2]);
+            const float phase = k * (x * rest.x + z * rest.y) + w[3];
+            const float a = w[1] * std::exp(-0.5f * (0.3f * k * footprint) * (0.3f * k * footprint));
+            d = d + float3(-a * x * std::sin(phase), a * std::cos(phase), -a * z * std::sin(phase));
+        }
+        return d * scale;
+    }
+    void OceanSearchStart(float2) {}
+    using uint = air::u32;
+#include "air/renderer/shader/OceanSearch.hlsli"
+    // NOLINTEND(readability-identifier-naming)
+
+    // The surface's point over (x, z) by many fixed-point steps, and how far a point lies above it.
+    float2 Rest(float x, float z) const
+    {
+        float2 rest(x, z);
+        for (int i = 0; i < 15; ++i)
+        {
+            const float3 d = OceanSearchDisplacement(rest, 0.0f);
+            rest = float2(x - d.x, z - d.z);
+        }
+        return rest;
+    }
+    float Height(float x, float z) const { return OceanSearchDisplacement(Rest(x, z), 0.0f).y; }
+    float3 Normal(float x, float z) const
+    {
+        constexpr float kStep = 0.01f;
+        return hlsl::normalize(float3(Height(x - kStep, z) - Height(x + kStep, z), 2.0f * kStep,
+                                      Height(x, z - kStep) - Height(x, z + kStep)));
+    }
+    // Where a ray that leaves the surface meets it again before `farthest`, in small steps; `farthest` where it does
+    // not.
+    float Meets(float3 o, float3 d, float side, float farthest) const
+    {
+        float t = 0.02f;
+        while (t < farthest && (o.y + t * d.y - Height(o.x + t * d.x, o.z + t * d.z)) * side > 0.0f)
+        {
+            t += t < 0.6f ? 0.01f : 0.1f;
+        }
+        return std::min(t, farthest);
+    }
+};
+
+// Rays find the waves where they are (docs/architecture.md §8.36): from the air and from the water, within what the
+// footprint of their distance averages away; a ray that leaves the surface, a few centimetres off it as the triangles
+// are off the fields, does not meet it where it starts, but the crest before it; one that misses the waves finds none.
+// A mirror's ray, known to start in the air, that dips under the waves beside its start has met them there.
+TEST(Ocean_RaysFindTheWaves)
+{
+    KnownWaves waves;
+    constexpr float kReach = 1.3f;
+    std::mt19937 random(7);
+    const auto uniform = [&](float lo, float hi) { return std::uniform_real_distribution<float>(lo, hi)(random); };
+    const auto cast =
+        [&](float3 origin, float3 direction, float farthest = 1e30f, float pixel = 0.005f, float from = 0.0f)
+    { return waves.FindOceanCrossing({origin, direction, farthest, 0.0f, kReach, pixel, from, false, false, {}}); };
+    int lost = 0;
+    float worst = 0.0f;
+    for (int i = 0; i < 2000; ++i)
+    {
+        // From the air down and from the water up, at 12 degrees and steeper.
+        const bool below = i % 2 == 1;
+        const float turn = uniform(0.0f, 6.28f);
+        const float climb = uniform(0.2f, 1.0f);
+        const float across = std::sqrt(1.0f - climb * climb);
+        const float3 d(across * std::cos(turn), below ? climb : -climb, across * std::sin(turn));
+        const float3 o(uniform(-100.0f, 100.0f), below ? uniform(-8.0f, -1.0f) : uniform(1.0f, 20.0f),
+                       uniform(-100.0f, 100.0f));
+        if (std::abs(o.y - waves.Height(o.x, o.z)) < 0.1f)
+        {
+            continue;
+        }
+        const auto hit = cast(o, d);
+        if (!hit.found || hit.below != below)
+        {
+            ++lost;
+            continue;
+        }
+        const float3 p = o + d * hit.t;
+        const float off = std::abs(p.y - waves.Height(p.x, p.z));
+        worst = std::max(worst, off / (0.02f + hit.t / 32.0f));
+        const float3 moved = waves.OceanSearchDisplacement(hit.rest, 0.0f);
+        EXPECT(std::abs(hit.rest.x + moved.x - p.x) < 0.1f + hit.t / 32.0f);
+    }
+    std::printf("  rays to the waves: %d of 2000 lost, off by %.2f footprints at most\n", lost, double(worst));
+    EXPECT(lost == 0 && worst < 1.0f);
+    int leaving = 0;
+    int wrong = 0;
+    int meet = 0;
+    int missed = 0;
+    int dips = 0;
+    int through = 0;
+    int differ = 0;
+    for (int i = 0; i < 1000; ++i)
+    {
+        // Off the surface, into the air and into the water, half of them along it.
+        const float side = i % 2 == 0 ? 1.0f : -1.0f;
+        const float x = uniform(-100.0f, 100.0f);
+        const float z = uniform(-100.0f, 100.0f);
+        const float3 n = waves.Normal(x, z) * side;
+        const float turn = uniform(0.0f, 6.28f);
+        const float climb = i % 4 < 2 ? uniform(-0.1f, 0.1f) : uniform(0.1f, 1.0f);
+        const float across = std::sqrt(1.0f - climb * climb);
+        const float3 d(across * std::cos(turn), side * climb, across * std::sin(turn));
+        const float3 o(x, waves.Height(x, z), z);
+        const float3 start = o + n * uniform(-0.015f, 0.015f);
+        if (hlsl::dot(n, d) < 0.05f)
+        {
+            if (hlsl::dot(n, d) < -0.05f && climb < 0.2f)
+            {
+                const auto dip = cast(start, d, 1e30f, 0.005f, side);
+                ++dips;
+                through += dip.found && dip.t < 0.5f && dip.below == (side < 0.0f) ? 0 : 1;
+            }
+            continue;
+        }
+        const auto hit = cast(start, d, 1e30f, 0.005f, i % 8 < 4 ? side : 0.0f);
+        const float t = waves.Meets(o, d, side, 60.0f);
+        ++leaving;
+        meet += t < 60.0f ? 1 : 0;
+        missed += t < 60.0f && !hit.found ? 1 : 0;
+        // Another ray from the same point needs one read there, and finds the same.
+        const auto again =
+            waves.FindOceanCrossing({start, d, 1e30f, 0.0f, kReach, 0.005f, 0.0f, true, hit.started, hit.start});
+        const auto first = cast(start, d);
+        differ += again.found == first.found ? 0 : 1;
+        // Stopped by nothing, or taken for one on the other side.
+        wrong += hit.found && hit.t < 60.0f && (t == 60.0f || hit.below != (side < 0.0f)) ? 1 : 0;
+    }
+    std::printf(
+        "  rays off the waves: %d, %d wrong; %d meet a wave, %d of them found none; %d differ as a second ray\n",
+        leaving, wrong, meet, missed, differ);
+    std::printf("  rays into the waves beside their start: %d, %d went through\n", dips, through);
+    EXPECT(dips > 30 && through * 20 < dips);
+    EXPECT(leaving > 300 && wrong * 100 < leaving && differ * 50 < leaving);
+    EXPECT(meet > 50 && missed * 3 < meet);
+    for (int i = 0; i < 200; ++i)
+    {
+        // A point in the water a hand's breadth or less under the surface finds it, one a little over the fields' too
+        // when it is known to be in the water; which side a point is on is told to the millimetre (pixel 0).
+        const float x = uniform(-100.0f, 100.0f);
+        const float z = uniform(-100.0f, 100.0f);
+        const float3 o(x, waves.Height(x, z), z);
+        const float3 up(0.0f, 1.0f, 0.0f);
+        const auto out =
+            cast(o - up * uniform(-0.015f, 0.1f), hlsl::normalize(float3(0.3f, 1.0f, 0.1f)), 1e30f, 0.03f, -1.0f);
+        EXPECT(out.found && out.below && out.t < 0.3f);
+        EXPECT(cast(o - up * 0.005f, up, 1e30f, 0.0f).found && !cast(o + up * 0.005f, up, 1e30f, 0.0f).found);
+    }
+    // Above the waves' reach and along it or away, or ending before them: none.
+    EXPECT(!cast(float3(0.0f, 1.5f, 0.0f), float3(1.0f, 0.0f, 0.0f)).found);
+    EXPECT(!cast(float3(0.0f, 1.5f, 0.0f), float3(0.0f, 1.0f, 0.0f)).found);
+    EXPECT(!cast(float3(0.0f, -9.0f, 0.0f), float3(0.0f, -1.0f, 0.0f)).found);
+    EXPECT(!cast(float3(0.0f, 10.0f, 0.0f), float3(0.0f, -1.0f, 0.0f), 8.0f).found);
+    // A sea without waves is a plane.
+    KnownWaves calm;
+    calm.scale = 0.0f;
+    const auto down = calm.FindOceanCrossing({float3(1.0f, 5.0f, 2.0f),
+                                              hlsl::normalize(float3(1.0f, -1.0f, 0.0f)),
+                                              1e30f,
+                                              0.0f,
+                                              0.0f,
+                                              0.005f,
+                                              0.0f,
+                                              false,
+                                              false,
+                                              {}});
+    EXPECT(down.found && !down.below && std::abs(down.t - 5.0f * std::sqrt(2.0f)) < 0.01f);
+    const auto flat = calm.FindOceanCrossing({float3(1.0f, -1.0f, 2.0f),
+                                              hlsl::normalize(float3(1.0f, 0.1f, 0.0f)),
+                                              1e30f,
+                                              0.0f,
+                                              0.0f,
+                                              0.005f,
+                                              0.0f,
+                                              false,
+                                              false,
+                                              {}});
+    EXPECT(flat.found && flat.below && std::abs(flat.t - std::sqrt(101.0f)) < 0.1f);
+}
+
+// The hybrid's own frames leave the sea out of the TLAS (slots::kSeaRays, docs/architecture.md §8.36): its waves move
+// and its vertices are made as ever, no CLAS and no BLAS, and the rays get its instance, level and reach. The first
+// frame builds the TLAS all the same, whoever does. raytracing.seaField=0 puts the sea's triangles back, every node's
+// CLAS among them though most stood still, and accumulating frames have them as well; each change builds the TLAS anew.
+TEST(Ocean_HybridFramesLeaveTheSeaOutOfTheTlasOnNull)
+{
+    const char* builders[] = {"Ocean.BuildTlas", "Dynamics.BuildTlas", "Ocean.BuildTlas", "Clusters.BuildTlas"};
+    for (int variant = 0; variant < 4; ++variant)
+    {
+        Headless h({"raytracing", "tonemap"}, 320, 180);
+        renderer::SceneDesc desc = variant >= 2 ? SeaOverThePatch() : SmallSea();
+        if (variant == 1)
+        {
+            renderer::AddBalls(desc, 2);
+        }
+        if (variant == 3)
+        {
+            AddClusteredPlates(desc);
+        }
+        h.scene = std::make_unique<renderer::Scene>(
+            *h.device, std::move(desc), renderer::ClusterSettings{.geometryBytes = 8u << 20, .clasBytes = 8u << 20});
+        h.camera = h.scene->Desc().camera;
+        for (const char* name : {"accumulate=0", "spp=1", "hybrid=1"})
+        {
+            const std::string_view text(name);
+            const size_t at = text.find('=');
+            EXPECT(h.runner->SetParameter("raytracing." + std::string(text.substr(0, at)),
+                                          std::string(text.substr(at + 1))));
+        }
+        const auto frame = [&](bool traced, bool changed)
+        {
+            const renderer::FrameResult r = h.Frame();
+            EXPECT(r.validationErrors.empty());
+            EXPECT(SeaHasPass(r.graphText, "Ocean.Vertices"));
+            EXPECT(SeaHasPass(r.graphText, "Ocean.Clas") == traced);
+            EXPECT(SeaHasPass(r.graphText, "Ocean.Blas") == traced);
+            EXPECT(h.runner->FindFeature("raytracing")->GetStatus()["seaField"].AsBool() == !traced);
+            const std::string builds = airtest::TlasBuilds(r.commands);
+            if (changed)
+            {
+                EXPECT(SeaHasPass(r.graphText, builders[variant]));
+                EXPECT(builds == "B");
+            }
+            else if (variant == 0)
+            {
+                EXPECT(builds.empty() == !traced); // nothing else moves
+            }
+        };
+        frame(false, true);
+        EXPECT(h.runner->FindFeature("raytracing")->GetStatus()["hybrid"]["ownFrame"].AsBool());
+        EXPECT(h.scene->GetOceanStats().clasThisFrame == 0);
+        frame(false, false);
+        frame(false, false);
+        EXPECT(h.runner->SetParameter("raytracing.seaField", "0"));
+        frame(true, true);
+        const renderer::OceanStats all = h.scene->GetOceanStats();
+        EXPECT(all.built && all.clasThisFrame == all.nodes);
+        frame(true, false);
+        EXPECT(h.scene->GetOceanStats().clasThisFrame == h.scene->GetOceanStats().madeThisFrame);
+        EXPECT(h.runner->SetParameter("raytracing.seaField", "1"));
+        frame(false, true);
+        frame(false, false);
+        EXPECT(h.runner->SetParameter("raytracing.accumulate", "1"));
+        frame(true, true);
+        const auto set = [&](std::string_view name, std::string_view value)
+        { EXPECT(h.runner->SetParameter("raytracing." + std::string(name), std::string(value))); };
+        set("accumulate", "0");
+        frame(true, false); // (the frame before was not the hybrid's own)
+        frame(false, true);
+        // Without the water kernel or a rasterized first surface the hybrid stands aside: the triangles, at once.
+        set("water", "0");
+        frame(true, true);
+        set("water", "1");
+        frame(true, false);
+        frame(false, true);
+        for (const char* part : {"hybridDirect", "hybridIndirect", "raster"})
+        {
+            set(part, "1");
+        }
+        set("hybrid", "0");
+        frame(false, false);
+        set("raster", "0");
+        frame(true, true);
+        if (variant == 1)
+        {
+            EXPECT(h.scene->GetDynamicsStats().frame > 0); // the balls float on the fields throughout
+        }
+    }
+}
+
 // The visibility buffer draws the sea's cut with the terrain's mesh shaders, for the camera alone (it casts into no
 // shadow map: its shadows are traced, as the dynamics' movers' are).
 TEST(Ocean_RasterDrawsTheCutOnNull)

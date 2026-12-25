@@ -183,7 +183,8 @@ public:
         u32 detailGridIndex = 0;
         u64 detailVersion = 0;
         rdg::BufferRef terrainBlas;
-        rdg::BufferRef oceanBlas; // the sea's, as the terrain's (OceanScene)
+        rdg::BufferRef oceanBlas;                // the sea's, as the terrain's (OceanScene)
+        const class OceanScene* ocean = nullptr; // it came into the TLAS or left it (OceanScene::TracedChanged)
     };
     void AddFramePasses(FrameContext& context, const std::filesystem::path& shaderRoot, const DynamicInput& dynamic);
     bool CoarseReady() const { return mStats.coarseReady; }

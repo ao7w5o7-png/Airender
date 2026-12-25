@@ -209,6 +209,12 @@ struct SceneHooks
     uint LoadIndex(InstanceData instance, uint index) const { return tables.indices[instance.indexBuffer][index]; }
     Vertex LoadVertex(InstanceData instance, uint index) const { return tables.vertices[instance.vertexBuffer][index]; }
     // The CPU tables hold meshes only: clustered meshes are drawn by the GPU (ClusterScene).
+    void LoadHitTriangle(InstanceData instance, HitInfo hit, float3 /*direction*/, Vertex& v0, Vertex& v1, Vertex& v2,
+                         uint& material, float2& barycentrics) const
+    {
+        barycentrics = hit.barycentrics;
+        LoadTriangle(instance, hit.primitive, v0, v1, v2, material);
+    }
     void LoadTriangle(InstanceData instance, uint primitive, Vertex& v0, Vertex& v1, Vertex& v2, uint& material) const
     {
         v0 = LoadVertex(instance, LoadIndex(instance, primitive * 3u));
@@ -341,6 +347,8 @@ struct SceneHooks
     {
         return TraceVisible(origin, direction, 1e30f) ? 1.0f : 0.0f;
     }
+    // Its scene has no sea but as triangles, which the shadow rays meet.
+    bool WavesHideSun(float3 /*origin*/, float3 /*direction*/) { return false; }
 };
 
 // --- The real-time volumes' probes (VolumeProbes.hlsl), traced by ReferenceRenderer.cpp's kernel ----

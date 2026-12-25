@@ -145,10 +145,16 @@ void OceanMaterialSample(InstanceData instance, float2 rest, float3 displaced, f
     foamAlbedo = OceanFilmColor(o.film, absorption);
 }
 
+#include "air/renderer/shader/OceanField.hlsli"
+
 // The variance of the sea's slopes at a hit that its triangle does not show: the waves its node's vertices filter out,
 // over a footprint of two spacings (OceanFacetWeight).
 float OceanTriangleSlopeVariance(InstanceData instance, uint primitive, float2 rest)
 {
+    if (IsSeaFieldHit(instance, primitive))
+    {
+        return 0.0f; // (the fields show them all)
+    }
     ByteAddressBuffer info = ResourceDescriptorHeap[NonUniformResourceIndex(instance.indexBuffer)];
     OceanHeader h = OceanLoadHeader(info);
     float spacing = h.surface.spacing0 * float(1u << OceanSlotLevel(TerrainHitWord(info, primitive)));
@@ -160,13 +166,17 @@ float OceanTriangleSlopeVariance(InstanceData instance, uint primitive, float2 r
 float3 OceanHitPreviousPosition(InstanceData instance, uint primitive, float2 barycentrics, float3 position)
 {
     ByteAddressBuffer info = ResourceDescriptorHeap[NonUniformResourceIndex(instance.indexBuffer)];
+    OceanHeader h = OceanLoadHeader(info);
+    if (IsSeaFieldHit(instance, primitive)) // (its barycentrics are the rest point)
+    {
+        return OceanPreviousPosition(h, gLinearWrap, position, barycentrics, h.surface.spacing0);
+    }
     uint3 index = TerrainTriangleVertices(info, primitive);
     float2 r0;
     float2 r1;
     float2 r2;
     OceanTriangleRest(info, primitive, index, r0, r1, r2);
     float2 rest = r0 * (1.0f - barycentrics.x - barycentrics.y) + r1 * barycentrics.x + r2 * barycentrics.y;
-    OceanHeader h = OceanLoadHeader(info);
     uint level = OceanSlotLevel(TerrainHitWord(info, primitive));
     float spacing = h.surface.spacing0 * float(1u << level);
     float3 prev = OceanPreviousPosition(h, gLinearWrap, position, rest, spacing);
@@ -255,6 +265,23 @@ void LoadTriangle(InstanceData instance, uint primitive, out Vertex v0, out Vert
     v1 = LoadVertex(instance, LoadIndex(instance, primitive * 3u + 1u));
     v2 = LoadVertex(instance, LoadIndex(instance, primitive * 3u + 2u));
     material = instance.materialIndex;
+}
+
+// LoadTriangle for a ray's hit along `direction` and the barycentrics it takes: a hit on the sea's fields
+// (OceanField.hlsli) has no triangle, but one in the waves' tangent plane.
+void LoadHitTriangle(InstanceData instance, HitInfo hit, float3 direction, out Vertex v0, out Vertex v1, out Vertex v2,
+                     out uint material, out float2 barycentrics)
+{
+    barycentrics = hit.barycentrics;
+    [branch]
+    if (IsSeaFieldHit(instance, hit.primitive))
+    {
+        LoadSeaTriangle(instance, hit, direction, v0, v1, v2, material, barycentrics);
+    }
+    else
+    {
+        LoadTriangle(instance, hit.primitive, v0, v1, v2, material);
+    }
 }
 
 MaterialData LoadMaterial(uint material)
@@ -484,6 +511,10 @@ HitInfo TraceClosestMasked(float3 origin, float3 direction, float tMax, uint mas
     hit.instance = hit.hit ? query.CommittedInstanceID() : 0u;
     hit.primitive = hit.hit ? ClusterHitPrimitive(query.CommittedPrimitiveIndex(), query.CommittedGeometryIndex()) : 0u;
     hit.barycentrics = hit.hit ? query.CommittedTriangleBarycentrics() : float2(0.0f, 0.0f);
+    if ((mask & kInstanceMaskWater) != 0u)
+    {
+        hit = ClosestWithSea(hit, origin, direction, tMax);
+    }
     return hit;
 }
 

@@ -111,7 +111,8 @@ struct OceanStats
     u32 nodes = 0;         // in the cut
     u32 levels[25] = {};   // of them per level
     u32 flatLevel = 0;     // the first level without waves (its nodes are made once)
-    u32 madeThisFrame = 0; // nodes whose vertices were made and CLAS instantiated
+    u32 madeThisFrame = 0; // nodes whose vertices were made
+    u32 clasThisFrame = 0; // nodes whose CLAS were instantiated: those made, or all when rays ask for them anew
     u32 entered = 0;       // of them, nodes new to the cut (or with another template)
     u32 leftThisFrame = 0; // slots their nodes left: they rest
     u32 restingSlots = 0;

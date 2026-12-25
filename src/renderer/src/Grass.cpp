@@ -442,6 +442,7 @@ PrimaryRaster::Sway Grass::BeginFrame(rdg::RenderGraph& graph, const renderer::G
     maps.pressers = air::gpu::kInvalidIndex;
     maps.flags = restart ? gpu::kGrassMapAll : 0u;
     maps.top = eye.y + 500.0f;
+    maps.sea = float(blackboard.GetValue(renderer::slots::kSeaLevel, -1e30));
     const u32 turn = mFrame++;
     const bool settling = mSettling > 0;
     const bool traceAll = restart || !mGroundTraced;

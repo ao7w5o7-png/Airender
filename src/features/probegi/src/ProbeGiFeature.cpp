@@ -331,7 +331,8 @@ public:
         }
         std::vector<std::string_view> consumed = {
             slots::kExternalGi,    slots::kNormalRoughness, slots::kViewDepth, slots::kMotionVectors,
-            slots::kDiffuseAlbedo, slots::kSpecularAlbedo,  slots::kEmission,  slots::kAirLight};
+            slots::kDiffuseAlbedo, slots::kSpecularAlbedo,  slots::kEmission,  slots::kAirLight,
+            slots::kSeaRays}; // (its probes, voxels and cache trace the TLAS)
         if (mVoxel.source == kSourceDepth && mAuxView)
         {
             consumed.push_back(slots::kAuxView);

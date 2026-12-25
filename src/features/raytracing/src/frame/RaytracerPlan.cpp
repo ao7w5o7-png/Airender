@@ -328,6 +328,7 @@ void Raytracer::PlanWater(Frame& frame)
     // In mode B the hybrid's passes take the pixels whose camera ray meets no water, and the water kernel runs alone
     // (after its surfaces, before ReSTIR DI).
     plan.waterOnly = plan.hybridOwn && plan.hybridIndirect && mUsedWaterKernels;
+    mSeaFieldFits = plan.hybridOwn && (!mUsedWaterKernels || (plan.deferWater && !plan.restirGi));
 }
 
 void Raytracer::PlanGlass(Frame& frame)

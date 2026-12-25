@@ -19,6 +19,7 @@ void Main()
     gTextureSets = g.textureSets;
     StructuredBuffer<FrameData> frames = ResourceDescriptorHeap[g.frameData];
     RWStructuredBuffer<uint> result = ResourceDescriptorHeap[g.result];
+    SetSea(frames[g.frameSlot]);
     uint medium = WaterMediumAt(frames[g.frameSlot].camera.position.xyz);
     result[0] = medium;
     if (g.branches != kInvalidIndex)

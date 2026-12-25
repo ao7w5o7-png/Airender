@@ -497,6 +497,10 @@ public:
                         "and one refracted ray under it, without a random choice: 0 off, 1 all water, 2 under NRD, "
                         "which leaves its pixels alone (but for the sea over a terrain, which has its own filter)",
                         kWaterMirrorOff, kWaterMirrorDenoised);
+        mParameters.Add(
+            "seaField", &mSettings.seaField,
+            "The hybrid frame's rays find the sea in its waves' height field, its triangles stay out of the "
+            "scene's acceleration structure (0: they meet its triangles, as the paths' rays always do)");
         mParameters.Add("seaLobe", &mSettings.seaLobe,
                         "The sea in real time: the share of the slope variance a pixel's footprint averages away that "
                         "the waves' GGX lobe takes as alpha^2 (less: a brighter far sea and a narrower glitter)",
@@ -739,11 +743,25 @@ public:
         live.motionDepth =
             live.guides && !live.accumulate && !live.rayReconstruction && context.Consumes(slots::kMotionDepth);
         mTracer->AddPasses(context.graph, context.scene, context.camera, context.blackboard, context.sceneColor);
+        mSeaFieldUnfit = !mTracer->CouldUseSeaField();
         // Real-time frames advance the clouds' clock.
         mSettings.cloudMarch.time = live.cloudMarch.time;
     }
 
     renderer::FeatureStage GetStage() const override { return renderer::FeatureStage::Scene; }
+
+    std::vector<std::string_view> ConsumedSlots() const override
+    {
+        // The sea's triangles, but for the hybrid's own frames. Asked before the frame is planned: a frame the hybrid
+        // stands aside in unforeseen lacks the sea in its paths' rays, the next has its triangles.
+        const bool hybrid = mSettings.hybrid.preset || (mSettings.raster.enabled && mSettings.hybrid.direct &&
+                                                        mSettings.hybridIndirect.mode != kHybridIndirectOff);
+        const bool field = mSettings.seaField && hybrid && !mSettings.accumulate && mSettings.water == 1 &&
+                           mSettings.waterBranchPass && mSettings.waterSplit != kReSTIROff &&
+                           mSettings.samplesPerPixelPerFrame == 1 && mSettings.debugView == gpu::kDebugNone &&
+                           !mSeaFieldUnfit;
+        return field ? std::vector<std::string_view>{} : std::vector<std::string_view>{renderer::slots::kSeaRays};
+    }
 
     json::Value GetStatus() const override
     {
@@ -758,6 +776,7 @@ public:
         status["waterKernels"] = mTracer && mTracer->UsesWaterKernels();     // AIR_PT_WATER
         status["waterRefract"] = mTracer && mTracer->UsesWaterRefract();
         status["waterMirror"] = mTracer && mTracer->UsesWaterMirror();
+        status["seaField"] = mTracer && mTracer->UsesSeaField();
         status["sunAlone"] = mTracer && mTracer->UsesSunAlone();
         status["cloudMarch"] = mTracer && mTracer->UsesCloudMarch();
         status["cloudNeuralSegments"] = mTracer && mTracer->UsesCloudNeuralSegments();
@@ -808,6 +827,7 @@ private:
     RaytracerSettings mSettings;
     std::unique_ptr<Raytracer> mTracer;
     u32 mCaptureFrame = 0;
+    bool mSeaFieldUnfit = false; // the last frame needed the sea's triangles (Raytracer::CouldUseSeaField)
     bool mCaptureReset = false;
 };
 

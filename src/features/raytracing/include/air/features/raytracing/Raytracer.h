@@ -260,6 +260,9 @@ struct RaytracerSettings
     // glitter, which flickers under DLSS. 0.42 of it, without the facet weight (real time leaves it out): every band
     // within 4% of the reference, the open sea's flickering pixels 1.62 times the whole variance's.
     float seaLobe = 0.42f;
+    // seaField: in the hybrid's own frames the rays find the sea in its waves' fields (OceanField.hlsli) and the scene
+    // leaves its triangles out of the TLAS (slots::kSeaRays); false, and in every other frame: they meet the triangles.
+    bool seaField = true;
     // ripples: a scale of every material's ripples (renderer::Material::ripples, Ripples.hlsli); 0: still water.
     float ripples = 1.0f;
     // waterBranchPass: at one sample a pixel without a debug view the water kernel leaves the reflection paths it
@@ -341,6 +344,11 @@ public:
     bool UsesWaterRefract() const { return mUsedWaterRefract; }
     // Whether the last frame showed water without a random choice (RaytracerSettings::waterMirror).
     bool UsesWaterMirror() const { return mUsedWaterMirror; }
+    // The last frame's rays found the sea in its waves' fields (RaytracerSettings::seaField); could have, had the scene
+    // left its triangles out of the TLAS: a frame of the hybrid's own, whose water kernel looks for them
+    // (AIR_SEA_RAYS).
+    bool UsesSeaField() const { return mUsedSeaField; }
+    bool CouldUseSeaField() const { return mSeaFieldFits; }
     // Whether the last traced frame's first vertices took the sun alone (RaytracerSettings::sunAlone: an external GI,
     // nothing emitting).
     bool UsesSunAlone() const { return mUsedSunAlone; }
@@ -508,6 +516,8 @@ private:
     bool mUsedWaterKernels = false;
     bool mUsedWaterRefract = false;
     bool mUsedWaterMirror = false;
+    bool mUsedSeaField = false;
+    bool mSeaFieldFits = false;
     bool mUsedSunAlone = false;
     bool mUsedHybridIndirect = false;
     const char* mHybridIndirectReason = "";
