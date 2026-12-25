@@ -371,7 +371,7 @@ bool FigureScene::Prepare(FrameContext& context, const std::filesystem::path& sh
     for (u32 i = 0; i < mRigs.size(); ++i)
     {
         auto& rig = mRigs[i];
-        rig.changed = (rig.dirty || reskin) && mSkin.IsAvailable() && mSkin.Get(mDevice).IsValid();
+        rig.changed = (rig.dirty || reskin) && mSkin.Create(mDevice);
         if (rig.changed)
             mUpdates.push_back(i);
     }

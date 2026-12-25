@@ -51,8 +51,13 @@ public:
     bool Flows(size_t i) const { return i < mSims.size() && mSims[i] && mSims[i]->started && !mSims[i]->asleep; }
     bool Shades() const; // there is something in one of them that stands in the sun's light
 
+    // Before Begin, every frame: with a gas its pipelines are asked for, then waited for. What a refused one should
+    // have written into a gas's textures is whatever their memory held: without one of them no gas moves (Plan), and
+    // one that has not begun has nothing in it (Filled). So too where the particles do not step (`steps`).
+    void AskForPipelines(const std::filesystem::path& shaderRoot);
+    void WaitForPipelines(bool steps);
     // A frame begins (its number, ascending). The render origin in the description's coordinates.
-    void Begin(const std::filesystem::path& shaderRoot, u64 frame, const WorldPosition& origin);
+    void Begin(u64 frame, const WorldPosition& origin);
     // What the gases held at the end of an earlier frame, one that took a step of some seconds: gpu::kGasCounts words
     // for each.
     void TakeCounts(u64 frame, std::span<const u32> counts);
@@ -129,7 +134,7 @@ private:
     void Import(rdg::RenderGraph& graph, Sim& sim) const;
     // There is something in it to simulate in the step being planned (`carried`: for particles that ride on it).
     bool Wakes(const Sim& sim, bool carried) const;
-    static bool Filled(const Sim& sim);  // something came into it and may be there still
+    bool Filled(const Sim& sim) const;   // something came into it and may be there still
     float3 Corner(const Sim& sim) const; // of its box, the lowest, relative to the render origin
     void WriteFrame(rdg::RenderGraph& graph, const Particles& particles, Sim& sim, u32 index) const;
     void AddFeeding(rdg::RenderGraph& graph, const Particles& particles);
@@ -150,6 +155,9 @@ private:
     LazyComputePipeline mStepPipeline;
     LazyComputePipeline mFeedPipeline;
     bool mPipelinesLoaded = false;
+    bool mPipelinesKnown = false; // whether the driver took them:
+    bool mTaken = true;           // it did (or will: until then)
+    bool mBegins = true;          // and a gas that has not begun will
 };
 
 } // namespace air::renderer

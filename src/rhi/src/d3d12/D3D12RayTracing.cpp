@@ -791,6 +791,27 @@ PipelineHandle D3D12Device::CreateComputePipeline(const ComputePipelineDesc& des
     }
     AIR_CHECK(desc.pushConstantBytes <= kRootConstantCount * 4, "pipeline '{}': {} push constant bytes > {}",
               desc.debugName, desc.pushConstantBytes, kRootConstantCount * 4);
+    return AddPipeline(desc, {});
+}
+
+template <typename Desc> PipelineHandle D3D12Device::AddPipeline(const Desc& desc, D3D12Pipeline pipeline)
+{
+    pipeline.name = desc.debugName;
+    pipeline.creation =
+        std::make_shared<PipelineCreation<NativePipeline>>(desc.debugName, [this, desc] { return CreateNative(desc); });
+    if (desc.async)
+    {
+        mPipelineTasks.Launch(desc.debugName, pipeline.creation);
+    }
+    else if (!pipeline.creation->Get())
+    {
+        return {};
+    }
+    return mPipelines.Allocate(std::move(pipeline));
+}
+
+NativePipeline D3D12Device::CreateNative(const ComputePipelineDesc& desc)
+{
     D3D12_COMPUTE_PIPELINE_STATE_DESC pso = {};
     pso.pRootSignature = mRootSignature.Get();
     pso.CS = {desc.shader.bytecode.data(), desc.shader.bytecode.size()};
@@ -807,8 +828,7 @@ PipelineHandle D3D12Device::CreateComputePipeline(const ComputePipelineDesc& des
     {
         pso.Flags |= D3D12_PIPELINE_STATE_FLAG_RAYQUERY_ALLOW_OPACITY_MICROMAPS_ON_PRE_SM69_SHADERS;
     }
-    D3D12Pipeline pipeline;
-    pipeline.name = desc.debugName;
+    NativePipeline pipeline;
     const HRESULT hr = mPipelineCache->Compute(pso, desc.debugName, pipeline.pso);
     if (FAILED(hr))
     {
@@ -817,7 +837,7 @@ PipelineHandle D3D12Device::CreateComputePipeline(const ComputePipelineDesc& des
         return {};
     }
     PipelineRecipes::Record(desc);
-    return mPipelines.Allocate(std::move(pipeline));
+    return pipeline;
 }
 
 namespace
@@ -884,6 +904,12 @@ PipelineHandle D3D12Device::CreateGraphicsPipeline(const GraphicsPipelineDesc& d
               desc.debugName, desc.pushConstantBytes, kRootConstantCount * 4);
     AIR_CHECK(desc.colorFormats.size() <= D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT, "pipeline '{}': {} render targets",
               desc.debugName, desc.colorFormats.size());
+    return AddPipeline(desc, {.graphics = true});
+}
+
+NativePipeline D3D12Device::CreateNative(const GraphicsPipelineDesc& desc)
+{
+    const bool mesh = !desc.mesh.bytecode.empty();
     auto bytecode = [](const ShaderBlob& blob)
     { return D3D12_SHADER_BYTECODE{blob.bytecode.data(), blob.bytecode.size()}; };
 
@@ -901,7 +927,7 @@ PipelineHandle D3D12Device::CreateGraphicsPipeline(const GraphicsPipelineDesc& d
     {
         stream.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS>(bytecode(desc.vertex));
     }
-    // All raster stages emit triangles. Supply the same explicit topology on creation and library reload.
+    // All raster stages emit triangles.
     stream.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY>(D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
     if (!desc.pixel.bytecode.empty())
     {
@@ -942,9 +968,7 @@ PipelineHandle D3D12Device::CreateGraphicsPipeline(const GraphicsPipelineDesc& d
         desc.depthFormat == Format::Unknown ? DXGI_FORMAT_UNKNOWN : ToDxgi(desc.depthFormat));
     stream.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC>(DXGI_SAMPLE_DESC{1, 0});
 
-    D3D12Pipeline pipeline;
-    pipeline.graphics = true;
-    pipeline.name = desc.debugName;
+    NativePipeline pipeline;
     const D3D12_PIPELINE_STATE_STREAM_DESC streamDesc = stream.Desc();
     const HRESULT hr = mPipelineCache->Graphics(desc, streamDesc, pipeline.pso);
     if (FAILED(hr))
@@ -954,7 +978,7 @@ PipelineHandle D3D12Device::CreateGraphicsPipeline(const GraphicsPipelineDesc& d
         return {};
     }
     PipelineRecipes::Record(desc);
-    return mPipelines.Allocate(std::move(pipeline));
+    return pipeline;
 }
 
 PipelineHandle D3D12Device::CreateRayTracingPipeline(const RayTracingPipelineDesc& desc)
@@ -970,7 +994,11 @@ PipelineHandle D3D12Device::CreateRayTracingPipeline(const RayTracingPipelineDes
                 desc.debugName);
         return {};
     }
+    return AddPipeline(desc, {.rayTracing = true});
+}
 
+NativePipeline D3D12Device::CreateNative(const RayTracingPipelineDesc& desc)
+{
     // Wide strings must outlive CreateStateObject.
     std::vector<std::wstring> names;
     names.reserve(desc.hitGroups.size() * 3 + desc.missShaders.size() + 1);
@@ -1039,9 +1067,7 @@ PipelineHandle D3D12Device::CreateRayTracingPipeline(const RayTracingPipelineDes
     stateDesc.NumSubobjects = UINT(subobjects.size());
     stateDesc.pSubobjects = subobjects.data();
 
-    D3D12Pipeline pipeline;
-    pipeline.rayTracing = true;
-    pipeline.name = desc.debugName;
+    NativePipeline pipeline;
     const HRESULT hr =
         mPipelineCache->Trace(desc, stateDesc, pipelineConfig1.Flags, stateConfig.Flags, pipeline.stateObject);
     if (FAILED(hr))
@@ -1102,7 +1128,19 @@ PipelineHandle D3D12Device::CreateRayTracingPipeline(const RayTracingPipelineDes
     pipeline.miss = {base + missOffset, kRecord * desc.missShaders.size(), kRecord};
     pipeline.hitGroups = {base + hitOffset, kRecord * desc.hitGroups.size(), kRecord};
     PipelineRecipes::Record(desc);
-    return mPipelines.Allocate(std::move(pipeline));
+    return pipeline;
+}
+
+bool D3D12Device::IsPipelineRefused(PipelineHandle handle)
+{
+    const D3D12Pipeline* pipeline = mPipelines.Get(handle);
+    return pipeline && pipeline->creation->IsRefused();
+}
+
+bool D3D12Device::WaitForPipeline(PipelineHandle handle)
+{
+    const D3D12Pipeline* pipeline = mPipelines.Get(handle);
+    return pipeline && bool(pipeline->creation->Get());
 }
 
 void D3D12Device::DestroyPipeline(PipelineHandle handle)

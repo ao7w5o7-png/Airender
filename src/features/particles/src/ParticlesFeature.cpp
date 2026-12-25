@@ -202,7 +202,7 @@ public:
         const bool draws = scene.particles.runCount > 0 && states;
         const bool may = bb.GetValue(slots::kRealTime) == 0.0 && !scene.desc->particles.emitters.empty();
         const std::optional<rdg::TextureRef> viewDepth = draws || may ? SceneDepth(context) : std::nullopt;
-        if (!draws || !viewDepth)
+        if (!draws || !viewDepth || !CreatePipelines())
         {
             return;
         }
@@ -354,6 +354,24 @@ private:
     {
         return {&mNoiseMaker, &mClear, &mTileDepth, &mProject, &mLists, &mLighting,
                 &mBin,        &mSort,  &mSoft,      &mPlain,   &mRich};
+    }
+
+    // Asks for all of them side by side, then waits: the passes run as many groups as those before them counted, in
+    // memory of the graph that holds anything until Particles.Clear has run. Without one of them nothing is drawn.
+    bool CreatePipelines()
+    {
+        if (!mTaken)
+        {
+            const auto pipelines = Pipelines();
+            std::ranges::for_each(pipelines, [this](renderer::LazyComputePipeline* p) { p->Get(*mDevice); });
+            mTaken = std::ranges::all_of(pipelines,
+                                         [this](renderer::LazyComputePipeline* p) { return p->Create(*mDevice); });
+            if (!*mTaken)
+            {
+                AIR_LOG(Error, "Particles", "the driver refused a pipeline that draws the particles: none are drawn");
+            }
+        }
+        return *mTaken;
     }
 
     static constexpr size_t kBindings = 14;
@@ -729,8 +747,9 @@ private:
     renderer::LazyComputePipeline mSoft;
     renderer::LazyComputePipeline mPlain;
     renderer::LazyComputePipeline mRich;
-    rhi::TextureHandle mNoise; // of the flames
-    rhi::TextureHandle mFolds; // of the puffs
+    std::optional<bool> mTaken; // the driver took them all
+    rhi::TextureHandle mNoise;  // of the flames
+    rhi::TextureHandle mFolds;  // of the puffs
     Access mNoiseAccess = Access::None;
     bool mNoiseMade = false;
     rhi::BufferHandle mLight; // gpu::SplatLight per slot of the pool

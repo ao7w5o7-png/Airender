@@ -340,6 +340,36 @@ void OceanScene::LoadPipelines(const std::filesystem::path& shaderRoot)
     mPipelines.loaded = true;
 }
 
+void OceanScene::AskForPipelines(const std::filesystem::path& shaderRoot)
+{
+    if (mPipelines.loaded)
+    {
+        return;
+    }
+    LoadPipelines(shaderRoot);
+    Pipelines& p = mPipelines;
+    std::vector<LazyComputePipeline*> needed = {&p.spectrum, &p.fft, &p.foam, &p.mips, &p.vertices};
+    if (mDepth.IsValid())
+    {
+        needed.push_back(&p.depth); // the waves die away by its map
+    }
+    p.needed.Ask(mDevice, std::move(needed));
+    if (mTerrain)
+    {
+        mTerrain->AskForPipelines(shaderRoot);
+    }
+    if (mClusterScene)
+    {
+        mClusterScene->AskForPipelines(shaderRoot);
+    }
+}
+
+bool OceanScene::WaitForPipelines()
+{
+    return mPipelines.needed.Wait(mDevice, "the sea") && (!mTerrain || mTerrain->WaitForPipelines()) &&
+           (!mClusterScene || mClusterScene->WaitForPipelines());
+}
+
 gpu::ClusterTraversalConstants OceanScene::MakeView(const FrameContext& context, float3 camera, float lodScale) const
 {
     // As the clustered meshes' cut (ClusterScene) and the terrain's: their pixel errors at the render height, offscreen
@@ -500,12 +530,12 @@ OceanScene::WakeRefs OceanScene::AddWake(FrameContext& context, float dt, float3
         k.impact = contact * impact;
         k.slip = contact * std::clamp(hlsl::dot(mWakeVelocity, float2(-bow.y, bow.x)), -3.f, 3.f);
         k.trim = {std::clamp(-m[1][2], -0.24f, 0.24f), std::clamp(m[1][0], -0.32f, 0.32f)};
-        const auto pipeline = mPipelines.wake.Get(mDevice);
-        if (!pipeline.IsValid())
+        if (!mPipelines.wake.Create(mDevice))
         {
             mWakeRemaining = 0.f;
             return {};
         }
+        const auto pipeline = mPipelines.wake.Get(mDevice);
         rdg::TextureRef fields[2], air[2];
         for (u32 i = 0; i < 2; ++i)
         {

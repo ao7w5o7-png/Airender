@@ -13,6 +13,7 @@
 #include "water/WaterRefract.h"
 #include "water/WaterShared.h"
 
+#include <algorithm>
 #include <cstring>
 #include <utility>
 
@@ -77,15 +78,15 @@ Raytracer::~Raytracer()
     mGlassLayer.Destroy(mDevice);
     mWaterCamera.Destroy(mDevice);
     mWaterBranch.Destroy(mDevice);
-    for (rhi::PipelineHandle pipeline :
-         {mTracePipeline, mTracePipelineSer, mTracePipelineGi, mTracePipelineVolume, mTracePipelineVolumeShadows,
-          mTracePipelineLayered, mTracePipelineGiLayered, mTracePipelineParticles, mTracePipelineWater,
-          mTracePipelineGiWater, mTracePipelineWaterDefer, mTracePipelineGiWaterDefer, mResolvePipeline})
+    for (Kernel* kernel :
+         {&mTrace, &mTraceSer, &mTraceGi, &mTraceLayered, &mTraceGiLayered, &mTraceVolume, &mTraceVolumeShadows,
+          &mTraceParticles, &mTraceWater, &mTraceGiWater, &mTraceWaterDefer, &mTraceGiWaterDefer})
     {
-        if (pipeline.IsValid())
-        {
-            mDevice.DestroyPipeline(pipeline);
-        }
+        kernel->Destroy(mDevice);
+    }
+    if (mResolvePipeline.IsValid())
+    {
+        mDevice.DestroyPipeline(mResolvePipeline);
     }
 }
 
@@ -133,62 +134,32 @@ bool Raytracer::Initialize(const std::filesystem::path& shaderDir)
                 mDevice.GetCapabilities().adapterName);
         return false;
     }
-    auto trace = TracePipelineDesc();
-    trace.library = renderer::LoadShader(mDevice, shaderDir, "PathTracer.lib", "");
-    trace.debugName = "PathTracer.Trace";
-    mTracePipeline = mDevice.CreateRayTracingPipeline(trace);
+    const auto load = [&](Kernel& kernel, const char* stem, const char* name)
+    {
+        rhi::RayTracingPipelineDesc desc = TracePipelineDesc();
+        desc.debugName = name;
+        kernel.Load(mDevice, shaderDir, std::move(desc), stem);
+    };
+    load(mTrace, "PathTracer.lib", "PathTracer.Trace");
     if (mDevice.GetCapabilities().shaderExecutionReordering)
     {
         // Same entry points, built from the same kernel with AIR_PT_SER.
-        trace.library = renderer::LoadShader(mDevice, shaderDir, "PathTracerSer.lib", "");
-        trace.debugName = "PathTracer.TraceSer";
-        if (!trace.library.bytecode.empty())
-        {
-            mTracePipelineSer = mDevice.CreateRayTracingPipeline(trace);
-        }
+        load(mTraceSer, "PathTracerSer.lib", "PathTracer.TraceSer");
         AIR_LOG(Info, "Raytracer", "shader execution reordering {}",
-                mTracePipelineSer.IsValid() ? "available" : "unavailable (PathTracerSer.lib missing)");
+                mTraceSer.IsAvailable() ? "available" : "unavailable (PathTracerSer.lib missing)");
     }
-    // The plain kernel with coats and subsurface scattering (AIR_PT_LAYERED), created the first time a scene needs
-    // them.
-    mTraceLayeredDesc = trace;
-    mTraceLayeredDesc.library = renderer::LoadShader(mDevice, shaderDir, "PathTracerLayered.lib", "");
-    mTraceLayeredDesc.debugName = "PathTracer.TraceLayered";
-    // The same under the shadows of the scene's particles (AIR_PT_PARTICLE_SHADE), likewise.
-    mTraceParticlesDesc = trace;
-    mTraceParticlesDesc.library = renderer::LoadShader(mDevice, shaderDir, "PathTracerParticles.lib", "");
-    mTraceParticlesDesc.debugName = "PathTracer.TraceParticles";
-    // The kernel that records ReSTIR GI's candidates (AIR_PT_RESTIR_GI), and its twin with AIR_PT_LAYERED.
-    trace.library = renderer::LoadShader(mDevice, shaderDir, "PathTracerGi.lib", "");
-    trace.debugName = "PathTracer.TraceGi";
-    mTracePipelineGi = mDevice.CreateRayTracingPipeline(trace);
-    mTraceGiLayeredDesc = trace;
-    mTraceGiLayeredDesc.library = renderer::LoadShader(mDevice, shaderDir, "PathTracerGiLayered.lib", "");
-    mTraceGiLayeredDesc.debugName = "PathTracer.TraceGiLayered";
-    // The kernel that tracks the scene's volume (AIR_PT_VOLUME), created the first time a scene has one.
-    mTraceVolumeDesc = trace;
-    mTraceVolumeDesc.library = renderer::LoadShader(mDevice, shaderDir, "PathTracerVolume.lib", "");
-    mTraceVolumeDesc.debugName = "PathTracer.TraceVolume";
-    // The kernel under real-time volumes (AIR_PT_VOLUME_SHADOWS), likewise.
-    mTraceVolumeShadowsDesc = trace;
-    mTraceVolumeShadowsDesc.library = renderer::LoadShader(mDevice, shaderDir, "PathTracerVolumeShadows.lib", "");
-    mTraceVolumeShadowsDesc.debugName = "PathTracer.TraceVolumeShadows";
-    // The water kernels (AIR_PT_WATER), likewise, and the pass that finds the camera's water for them.
-    mTraceWaterDesc = trace;
-    mTraceWaterDesc.library = renderer::LoadShader(mDevice, shaderDir, "PathTracerWater.lib", "");
-    mTraceWaterDesc.debugName = "PathTracer.TraceWater";
-    mTraceGiWaterDesc = trace;
-    mTraceGiWaterDesc.library = renderer::LoadShader(mDevice, shaderDir, "PathTracerGiWater.lib", "");
-    mTraceGiWaterDesc.debugName = "PathTracer.TraceGiWater";
+    load(mTraceGi, "PathTracerGi.lib", "PathTracer.TraceGi");
+    load(mTraceLayered, "PathTracerLayered.lib", "PathTracer.TraceLayered");
+    load(mTraceGiLayered, "PathTracerGiLayered.lib", "PathTracer.TraceGiLayered");
+    load(mTraceVolume, "PathTracerVolume.lib", "PathTracer.TraceVolume");
+    load(mTraceVolumeShadows, "PathTracerVolumeShadows.lib", "PathTracer.TraceVolumeShadows");
+    load(mTraceParticles, "PathTracerParticles.lib", "PathTracer.TraceParticles");
+    load(mTraceWater, "PathTracerWater.lib", "PathTracer.TraceWater");
+    load(mTraceGiWater, "PathTracerGiWater.lib", "PathTracer.TraceGiWater");
+    load(mTraceWaterDefer, "PathTracerWaterDefer.lib", "PathTracer.TraceWaterDefer");
+    load(mTraceGiWaterDefer, "PathTracerGiWaterDefer.lib", "PathTracer.TraceGiWaterDefer");
     mGlassLayer.Load(mDevice, shaderDir, "GlassLayer.cs", "Glass.Layer", sizeof(gpu::GlassConstants));
     mWaterCamera.Load(mDevice, shaderDir, "WaterCamera.cs", "Water.Camera", sizeof(gpu::WaterCameraConstants));
-    // With waterBranchPass: the water kernels that leave their reflection paths to a pass of their own, and that pass.
-    mTraceWaterDeferDesc = trace;
-    mTraceWaterDeferDesc.library = renderer::LoadShader(mDevice, shaderDir, "PathTracerWaterDefer.lib", "");
-    mTraceWaterDeferDesc.debugName = "PathTracer.TraceWaterDefer";
-    mTraceGiWaterDeferDesc = trace;
-    mTraceGiWaterDeferDesc.library = renderer::LoadShader(mDevice, shaderDir, "PathTracerGiWaterDefer.lib", "");
-    mTraceGiWaterDeferDesc.debugName = "PathTracer.TraceGiWaterDefer";
     mWaterBranch.Load(mDevice, shaderDir, "PathTracerWaterBranch.cs", "PathTracer.WaterBranch",
                       sizeof(gpu::TraceConstants));
 
@@ -245,7 +216,7 @@ bool Raytracer::Initialize(const std::filesystem::path& shaderDir)
                                        .memory = rhi::MemoryLocation::DeviceLocalHost,
                                        .debugName = "Frame.Data"});
 
-    return mTracePipeline.IsValid() && mResolvePipeline.IsValid() && mAccumulation.IsValid() && mBsdfLut.IsValid() &&
+    return mTrace.IsAvailable() && mResolvePipeline.IsValid() && mAccumulation.IsValid() && mBsdfLut.IsValid() &&
            mFrameRing.IsValid();
 }
 
@@ -301,6 +272,21 @@ const char* Raytracer::GetHybridUnsupportedReason() const
                                                                  : "";
 }
 
+// Whether the driver refused a kernel of the last frame, whose dispatches did nothing then: its samples count for
+// nothing, and the kernel is not chosen again.
+bool Raytracer::WasLastFrameRefused() const
+{
+    return std::ranges::any_of(mLastKernels,
+                               [&](Kernel* kernel)
+                               {
+                                   if (kernel)
+                                   {
+                                       kernel->Get(mDevice); // hears of it
+                                   }
+                                   return kernel && !kernel->IsAvailable();
+                               });
+}
+
 void Raytracer::ResetAccumulation()
 {
     mResetPending = true;
@@ -324,6 +310,21 @@ void Raytracer::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sce
                           renderer::Blackboard& blackboard, rdg::TextureRef output)
 {
     AIR_CHECK(mAccumulation.IsValid(), "Raytracer::AddPasses before Initialize()");
+    if (WasLastFrameRefused())
+    {
+        ResetAccumulation();
+        mLastCamera.reset(); // nor did it leave a history
+    }
+    mLastKernels = {};
+    if (!mTrace.IsAvailable())
+    {
+        // As a feature that is not in the chain (Initialize): what came in goes on.
+        if (!std::exchange(mSaidRefused, true))
+        {
+            AIR_LOG(Error, "Raytracer", "the driver refused PathTracer.Trace: nothing is traced");
+        }
+        return;
+    }
     Frame frame{.graph = graph, .scene = scene, .camera = camera, .blackboard = blackboard, .output = output};
     const FramePlan& plan = frame.plan;
 

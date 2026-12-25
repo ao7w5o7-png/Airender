@@ -112,10 +112,11 @@ struct Raytracer::Frame
     bool airShadows = false;
     rdg::TextureRef airLight; // the air's light the samples took where the air is lit
 
-    rhi::PipelineHandle pipeline;      // the kernel
-    rhi::PipelineHandle plainPipeline; // before a water kernel: the one for the pixels that see no water
-    rdg::BufferRef waterCamera;        // the water the camera is in (Water.Camera)
-    rdg::BufferRef waterBranches;      // the reflection paths the water kernel leaves (WaterShared.h)
+    // What PathTracer.Trace runs, created where that pass is added: many frames have a kernel and trace nothing by it.
+    renderer::LazyRayTracingPipeline* kernel = nullptr;
+    renderer::LazyRayTracingPipeline* plainKernel = nullptr; // before a water kernel: for the pixels that see no water
+    rdg::BufferRef waterCamera;                              // the water the camera is in (Water.Camera)
+    rdg::BufferRef waterBranches; // the reflection paths the water kernel leaves (WaterShared.h)
 
     VolumeMarcher* marcher = nullptr; // whose shadow maps the light reads
     CloudMarcher* clouds = nullptr;

@@ -267,9 +267,13 @@ TEST(Fog_FroxelsAndGasesHeadless)
     h.camera.position.x += 0.5f;
     EXPECT(Valid(h.Frame()));
 
-    // Accumulating: the paths track it (the volume kernel; on the Null backend, without shaders, the froxels).
+    // Accumulating: the paths track it (the volume kernel).
     EXPECT(h.runner->SetParameter("raytracing.accumulate", "1"));
-    EXPECT(Valid(h.Frame()));
+    frame = h.Frame();
+    EXPECT(Valid(frame));
+    status = h.runner->FindFeature("raytracing")->GetStatus();
+    EXPECT(status["fog"]["mode"].AsString() == "tracked");
+    EXPECT(!HasPass(frame.graphText, "Fog.Inject"));
     // Off: no fog passes.
     EXPECT(h.runner->SetParameter("raytracing.fog", "0"));
     frame = h.Frame();

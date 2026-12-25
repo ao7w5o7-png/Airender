@@ -42,6 +42,7 @@ void D3D12CommandList::Begin()
     mEventDepth = 0;
     mRayTracingPipeline = nullptr;
     mGraphicsPipeline = false;
+    mRefusedPipeline = false;
     mCapture = mDevice.CaptureEnabled();
     mTimestamps = mQueue == QueueType::Copy ? nullptr : mDevice.CurrentTimestampFrame();
     mTimestampBlocks.clear();
@@ -348,16 +349,22 @@ void D3D12CommandList::SetPipeline(PipelineHandle handle)
     D3D12Pipeline* pipeline = mDevice.Pipeline(handle);
     AIR_CHECK(pipeline, "SetPipeline: invalid pipeline");
     BindRootState();
-    if (pipeline->rayTracing)
+    const NativePipeline& native = pipeline->creation->Get(); // created here, or waited for, where no task has yet
+    mRefusedPipeline = !native;
+    if (mRefusedPipeline)
     {
-        mList->SetPipelineState1(pipeline->stateObject.Get());
-        mRayTracingPipeline = pipeline;
+        mDevice.ReportValidation(
+            std::format("VALIDATION: SetPipeline: the driver refused pipeline '{}'", pipeline->name));
+    }
+    else if (pipeline->rayTracing)
+    {
+        mList->SetPipelineState1(native.stateObject.Get());
     }
     else
     {
-        mList->SetPipelineState(pipeline->pso.Get());
-        mRayTracingPipeline = nullptr;
+        mList->SetPipelineState(native.pso.Get());
     }
+    mRayTracingPipeline = pipeline->rayTracing ? &native : nullptr;
     mGraphicsPipeline = pipeline->graphics;
     Capture("SetPipeline '{}'", pipeline->name);
 }
@@ -381,6 +388,10 @@ void D3D12CommandList::PushConstants(const void* data, u32 size)
 
 void D3D12CommandList::Dispatch(u32 x, u32 y, u32 z)
 {
+    if (mRefusedPipeline)
+    {
+        return;
+    }
     mList->Dispatch(x, y, z);
     Capture("Dispatch {}x{}x{}", x, y, z);
 }
@@ -393,6 +404,10 @@ void D3D12CommandList::DispatchIndirect(BufferHandle args, u64 offset)
               b->desc.debugName);
     AIR_CHECK(offset % 4 == 0 && offset + 12 <= b->desc.size, "DispatchIndirect: offset {} out of '{}' ({} bytes)",
               offset, b->desc.debugName, b->desc.size);
+    if (mRefusedPipeline)
+    {
+        return;
+    }
     mList->ExecuteIndirect(mDevice.DispatchSignature(), 1, b->resource.Get(), b->packed.offset + offset, nullptr, 0);
     Capture("DispatchIndirect '{}' +{}", b->desc.debugName, offset);
 }
@@ -400,6 +415,10 @@ void D3D12CommandList::DispatchIndirect(BufferHandle args, u64 offset)
 void D3D12CommandList::DispatchRays(u32 width, u32 height, u32 depth)
 {
     AIR_CHECK(mRayTracingPipeline, "DispatchRays without a ray tracing pipeline");
+    if (mRefusedPipeline)
+    {
+        return;
+    }
     D3D12_DISPATCH_RAYS_DESC desc = {};
     desc.RayGenerationShaderRecord = mRayTracingPipeline->rayGen;
     desc.MissShaderTable = mRayTracingPipeline->miss;
@@ -492,6 +511,10 @@ void D3D12CommandList::EndRendering()
 void D3D12CommandList::Draw(u32 vertexCount, u32 instanceCount, u32 firstVertex, u32 firstInstance)
 {
     AIR_CHECK(mGraphicsPipeline, "Draw without a graphics pipeline");
+    if (mRefusedPipeline)
+    {
+        return;
+    }
     mList->DrawInstanced(vertexCount, instanceCount, firstVertex, firstInstance);
     Capture("Draw {} x{}", vertexCount, instanceCount);
 }
@@ -499,6 +522,10 @@ void D3D12CommandList::Draw(u32 vertexCount, u32 instanceCount, u32 firstVertex,
 void D3D12CommandList::DispatchMesh(u32 x, u32 y, u32 z)
 {
     AIR_CHECK(mGraphicsPipeline && mNative->list6, "DispatchMesh without a mesh pipeline on a mesh shader device");
+    if (mRefusedPipeline)
+    {
+        return;
+    }
     mNative->list6->DispatchMesh(x, y, z);
     Capture("DispatchMesh {}x{}x{}", x, y, z);
 }
@@ -513,6 +540,10 @@ void D3D12CommandList::DispatchMeshIndirect(BufferHandle args, u64 offset)
               b->desc.debugName);
     AIR_CHECK(offset % 4 == 0 && offset + 12 <= b->desc.size, "DispatchMeshIndirect: offset {} out of '{}' ({} bytes)",
               offset, b->desc.debugName, b->desc.size);
+    if (mRefusedPipeline)
+    {
+        return;
+    }
     mList->ExecuteIndirect(mDevice.DispatchMeshSignature(), 1, b->resource.Get(), b->packed.offset + offset, nullptr,
                            0);
     Capture("DispatchMeshIndirect '{}' +{}", b->desc.debugName, offset);

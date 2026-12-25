@@ -759,6 +759,26 @@ void ForestScene::LoadPipelines(const std::filesystem::path& shaderRoot)
     mPipelines.loaded = true;
 }
 
+void ForestScene::AskForPipelines(const std::filesystem::path& shaderRoot)
+{
+    if (mPipelines.loaded)
+    {
+        return;
+    }
+    LoadPipelines(shaderRoot);
+    Pipelines& p = mPipelines;
+    p.needed.Ask(mDevice, {&p.begin, &p.stream, &p.cells, &p.select, &p.allocate, &p.collect, &p.finish});
+    if (mTerrain)
+    {
+        mTerrain->AskForPipelines(shaderRoot);
+    }
+}
+
+bool ForestScene::WaitForPipelines()
+{
+    return mPipelines.needed.Wait(mDevice, "the forest") && (!mTerrain || mTerrain->WaitForPipelines());
+}
+
 void ForestScene::ReadStats(u64 frame)
 {
     // The slot frame `frame`'s copy reuses: its frame has completed (framesInFlight + 1 frames before).

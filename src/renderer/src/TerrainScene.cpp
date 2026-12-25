@@ -794,6 +794,30 @@ void TerrainScene::LoadPipelines(const std::filesystem::path& shaderRoot)
     mPipelines.loaded = true;
 }
 
+void TerrainScene::AskForPipelines(const std::filesystem::path& shaderRoot)
+{
+    if (mPipelines.loaded)
+    {
+        return;
+    }
+    LoadPipelines(shaderRoot);
+    std::vector<LazyComputePipeline*> needed = {&mPipelines.vertices};
+    if (mDeformMap.IsValid())
+    {
+        needed.push_back(&mPipelines.deform); // the vertices sink by its map
+    }
+    mPipelines.needed.Ask(mDevice, std::move(needed));
+    if (mClusters)
+    {
+        mClusters->AskForPipelines(shaderRoot);
+    }
+}
+
+bool TerrainScene::WaitForPipelines()
+{
+    return mPipelines.needed.Wait(mDevice, "the terrain") && (!mClusters || mClusters->WaitForPipelines());
+}
+
 gpu::ClusterTraversalConstants TerrainScene::MakeView(const FrameContext& context, float lodScale) const
 {
     // As the clustered meshes' cut (ClusterScene): their pixel errors at the render height, offscreen coarser.

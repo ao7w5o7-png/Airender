@@ -1076,7 +1076,7 @@ void VoxelScene::AddRebuild(rdg::RenderGraph& graph, const renderer::GpuScene& s
 void VoxelScene::AddObserve(rdg::RenderGraph& graph, u32 frameData, u32 frameOffset, const Frame& all,
                             const std::vector<Observed>& jobs)
 {
-    if (jobs.empty())
+    if (jobs.empty() || !mObserveSelect.Create(mDevice)) // (it chooses the bricks the others are dispatched over)
     {
         return;
     }
@@ -1692,7 +1692,7 @@ void VoxelScene::AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& sc
     {
         anyFresh = anyFresh || (mCascades[i].freshUntil != 0 && mFrames <= mCascades[i].freshUntil);
     }
-    if (anyFresh)
+    if (anyFresh && mFreshArgs.Create(mDevice))
     {
         const rdg::UploadAllocator::Allocation rings = graph.AllocateUpload(8 * gpu::kMaxCascades, 16);
         u32 values[2 * gpu::kMaxCascades];

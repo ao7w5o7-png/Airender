@@ -5,7 +5,7 @@
 //   D3D12Device.cpp        adapter / device / queues / memory / resources / descriptors / frames
 //   D3D12CommandList.cpp   command recording and barrier translation
 //   D3D12RayTracing.cpp    acceleration structures, ray tracing state objects, shader tables
-//   D3D12PipelineCache.cpp device-local reuse and driver pipeline library
+//   D3D12PipelineCache.cpp pipelines kept in memory and, as the driver compiled them, on disk
 //   D3D12Swapchain.cpp     DXGI flip-model swapchain
 //   D3D12CrashDumps.cpp    GPU crash dumps (DirectX dump files) and what they carry of ours
 //
@@ -36,6 +36,7 @@
 
 #include "../Backends.h"
 #include "../CrashContext.h"
+#include "../PipelineTasks.h"
 
 #include "air/core/HandlePool.h"
 #include "air/core/LockFree.h"
@@ -203,17 +204,25 @@ struct D3D12AccelStruct
     u32 builtInstances = kNotBuilt;
 };
 
+// What the driver made of a pipeline's description; false where it refused it.
+struct NativePipeline
+{
+    ComPtr<ID3D12PipelineState> pso;
+    ComPtr<ID3D12StateObject> stateObject; // a ray tracing pipeline's, with its shader table
+    ComPtr<ID3D12Resource> shaderTable;    // upload heap
+    D3D12_GPU_VIRTUAL_ADDRESS_RANGE rayGen{};
+    D3D12_GPU_VIRTUAL_ADDRESS_RANGE_AND_STRIDE miss{};
+    D3D12_GPU_VIRTUAL_ADDRESS_RANGE_AND_STRIDE hitGroups{};
+
+    explicit operator bool() const { return pso || stateObject; }
+};
+
 struct D3D12Pipeline
 {
     bool rayTracing = false;
     bool graphics = false; // a raster pipeline: its root constants are the graphics root's
     std::string name;
-    ComPtr<ID3D12PipelineState> pso;
-    ComPtr<ID3D12StateObject> stateObject;
-    ComPtr<ID3D12Resource> shaderTable; // upload heap
-    D3D12_GPU_VIRTUAL_ADDRESS_RANGE rayGen{};
-    D3D12_GPU_VIRTUAL_ADDRESS_RANGE_AND_STRIDE miss{};
-    D3D12_GPU_VIRTUAL_ADDRESS_RANGE_AND_STRIDE hitGroups{};
+    std::shared_ptr<PipelineCreation<NativePipeline>> creation;
 };
 
 // GPU timestamps of one frame. Command lists reserve blocks of query indices, resolve them into
@@ -404,8 +413,9 @@ private:
     bool mRootStateBound = false; // false after Begin() or after native code got the list
     bool mCapture = false;
     u32 mEventDepth = 0;
-    const D3D12Pipeline* mRayTracingPipeline = nullptr;
+    const NativePipeline* mRayTracingPipeline = nullptr;
     bool mGraphicsPipeline = false; // the bound pipeline rasterizes: PushConstants sets the graphics root
+    bool mRefusedPipeline = false;  // the driver refused the bound one: its draws and dispatches do nothing
     std::vector<std::string> mCaptured;
 
     // Profiling (graphics / compute queues only)
@@ -484,6 +494,10 @@ public:
     PipelineHandle CreateRayTracingPipeline(const RayTracingPipelineDesc& desc) override;
     PipelineHandle CreateGraphicsPipeline(const GraphicsPipelineDesc& desc) override;
     void DestroyPipeline(PipelineHandle pipeline) override;
+    bool IsPipelineRefused(PipelineHandle pipeline) override;
+    bool WaitForPipeline(PipelineHandle pipeline) override;
+    void WaitForPipelines() override { mPipelineTasks.Wait(); }
+    u32 GetPendingPipelineCount() const override { return mPipelineTasks.GetPending(); }
     D3D12PipelineCache& PipelineCache() { return *mPipelineCache; }
 
     std::unique_ptr<Swapchain> CreateSwapchain(const SwapchainDesc& desc) override;
@@ -576,6 +590,13 @@ private:
         u64 frame;
         u64 fences[size_t(QueueType::Count)];
     };
+
+    // Creates a checked description's pipeline, here or by a task (desc.async), and gives it a handle.
+    template <typename Desc> PipelineHandle AddPipeline(const Desc& desc, D3D12Pipeline pipeline);
+    // The driver's part of it; empty, and logged, where it refuses. Any thread.
+    NativePipeline CreateNative(const ComputePipelineDesc& desc);
+    NativePipeline CreateNative(const GraphicsPipelineDesc& desc);
+    NativePipeline CreateNative(const RayTracingPipelineDesc& desc);
 
     bool CreateDeviceAndQueues();
     bool CreateRootSignature();
@@ -715,6 +736,7 @@ private:
 
     ComPtr<ID3D12RootSignature> mRootSignature;
     std::unique_ptr<D3D12PipelineCache> mPipelineCache;
+    PipelineTasks mPipelineTasks; // they use the device and the cache: the destructor waits for them
     ComPtr<ID3D12CommandSignature> mDispatchSignature;     // DispatchIndirect: one D3D12_DISPATCH_ARGUMENTS
     ComPtr<ID3D12CommandSignature> mDispatchMeshSignature; // DispatchMeshIndirect (meshShaders)
 

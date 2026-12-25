@@ -92,6 +92,9 @@ public:
     u32 PrewarmGraphics();
     // The shaders exist and the device has mesh shaders (the casters are drawn by them).
     bool IsAvailable() const;
+    // The same, asked by a frame that is to add its passes: what pages are rendered by, indirectly, is there too
+    // (renderer::CreatePipelines).
+    bool Create();
 
     struct Output
     {

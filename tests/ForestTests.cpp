@@ -1,6 +1,7 @@
 // The forest (docs/architecture.md §8.42): plant models read from the content pack's XML exports into the renderer's
 // frame (y up), their branches split by bone, their twigs placed by quaternion; malformed exports are refused.
 
+#include "RefusedPipelines.h"
 #include "TestHelpers.h"
 
 #include "air/core/Json.h"
@@ -2362,6 +2363,20 @@ TEST(Forest_SceneDrawsItsPlants)
         ran += skipped ? 0u : 1u;
     }
     EXPECT(skipped && ran == rhi::DeviceDesc{}.framesInFlight + 1);
+}
+
+// The forest's TLAS stays as it was loaded where the driver refuses one of the pipelines that write into it.
+TEST(Forest_RefusedPipelines)
+{
+    const std::vector<const char*> gone = {"BuildPartitionedTlas"};
+    airtest::refused::Check({.scene = [] { return ForestScene(); },
+                             .settings = {{"raytracing.accumulate", "0"}},
+                             .refusals = {{"Forest.Begin", gone},
+                                          {"Forest.Cells", gone},
+                                          {"Forest.Select", gone},
+                                          {"Forest.Allocate", gone},
+                                          {"Forest.Collect", gone},
+                                          {"Forest.Finish", gone}}});
 }
 
 // A forest whose undergrowth is a layer: its plants go to the GPU as the camera moves (Forest.Stream), and are drawn

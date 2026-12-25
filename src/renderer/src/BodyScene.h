@@ -69,7 +69,9 @@ public:
     // The emitters as they are now.
     void SetEmitters(const Particles& particles);
 
-    bool Load(const std::filesystem::path& directory); // its pipeline; false: its shader is missing
+    // Its pipelines, asked for and waited for (they write TLAS instances): false where the driver has not taken both.
+    void AskForPipelines(const std::filesystem::path& directory);
+    bool WaitForPipelines();
     // Whether every slot has been stepped since the last Restart (which hides what is not born): until then a step
     // takes them all.
     bool Swept() const { return mSwept; }

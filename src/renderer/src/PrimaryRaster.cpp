@@ -275,7 +275,7 @@ void PrimaryRaster::Initialize(const std::filesystem::path& shaderDir)
 
 u32 PrimaryRaster::PrewarmGraphics()
 {
-    const auto prepare = [this](renderer::LazyGraphicsPipeline* p) { return p->Get(mDevice).IsValid(); };
+    const auto prepare = [this](renderer::LazyGraphicsPipeline* p) { return p->Create(mDevice); };
     const auto vertex = VertexPipelines();
     if (!std::ranges::all_of(vertex, prepare))
     {
@@ -294,14 +294,29 @@ u32 PrimaryRaster::PrewarmGraphics()
     return shadows ? u32(vertex.size() + mesh.size()) + shadows : 0;
 }
 
+namespace
+{
+
+// The scene's geometry is drawn by cluster, all of it or a part.
+bool HasClusters(const renderer::GpuScene& scene)
+{
+    return scene.clustered || (scene.desc && (scene.desc->terrain || scene.desc->sea.enabled));
+}
+
+} // namespace
+
 bool PrimaryRaster::IsAvailable(const renderer::GpuScene& scene) const
 {
     if (scene.desc && scene.desc->forest)
     {
         return false; // a forest's plants are in the TLAS alone (docs/architecture.md §8.42): traced first surfaces
     }
-    const bool clusters = scene.clustered || (scene.desc && (scene.desc->terrain || scene.desc->sea.enabled));
-    return MeshesAvailable() && (!clusters || ClustersAvailable());
+    return MeshesAvailable() && (!HasClusters(scene) || ClustersAvailable());
+}
+
+bool PrimaryRaster::Create(const renderer::GpuScene& scene)
+{
+    return IsAvailable(scene) && (!HasClusters(scene) || renderer::CreatePipelines(mDevice, mCull, mArgs));
 }
 
 bool PrimaryRaster::IsAvailable() const
@@ -524,7 +539,8 @@ PrimaryRaster::Output PrimaryRaster::AddPasses(rdg::RenderGraph& graph, const re
     {
         UpdateMeshlets(*scene.desc);
     }
-    const bool meshlets = settings.meshlets && meshletPipelines && mMeshlets.entryCount > 0;
+    const bool meshlets = settings.meshlets && meshletPipelines && mMeshlets.entryCount > 0 &&
+                          renderer::CreatePipelines(mDevice, mCull, mArgs);
     rdg::BufferRef meshletEntryList;
     rdg::BufferRef meshletEntryCount;
     rdg::BufferRef meshletTable;
@@ -572,7 +588,7 @@ PrimaryRaster::Output PrimaryRaster::AddPasses(rdg::RenderGraph& graph, const re
     std::vector<gpu::RasterView> views = {CameraView(camera, jitter, width, height)};
     raster = {};
     const bool sunLight = settings.sunShadowMaps && hlsl::dot(sky.sunRadiance, float3(1.0f)) > 0.0f;
-    const bool virtualShadows = sunLight && settings.virtualShadows && mVirtualShadows->IsAvailable();
+    const bool virtualShadows = sunLight && settings.virtualShadows && mVirtualShadows->Create();
     const bool sun = sunLight && !virtualShadows; // the cascades
     if (sun)
     {

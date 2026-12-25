@@ -229,6 +229,7 @@ void ParticleScene::SetParticles(const Particles& particles)
     {
         mBodies->SetEmitters(particles);
     }
+    mPipelinesKnown = false; // (these may call for others)
     if (anew || mEmitters != particles.emitters.size())
     {
         MakeBuffers();
@@ -381,6 +382,87 @@ void ParticleScene::ReadStats(u64 frame)
     }
 }
 
+void ParticleScene::AskForPipelines(const std::filesystem::path& shaderRoot)
+{
+    if (!mPipelinesLoaded)
+    {
+        mPipelinesLoaded = true;
+        Load(shaderRoot / "renderer");
+    }
+    if (!mPipelinesKnown)
+    {
+        const std::vector<ParticleEmitter>& emitters = mSchedule.Get().emitters;
+        const auto any = [&](auto&& does)
+        {
+            return std::ranges::any_of(emitters, [&](const ParticleEmitter& e)
+                                       { return e.look != ParticleLook::Mesh && does(e); });
+        };
+        if (mSlots > 0)
+        {
+            mSpawnPipeline.Get(mDevice);
+        }
+        if (mSchedule.Slots() > 0)
+        {
+            mUpdatePipeline.Get(mDevice);
+        }
+        mCollides = mDevice.GetCapabilities().rayTracing && any([](const ParticleEmitter& e) { return e.collide; });
+        if (mCollides)
+        {
+            mCollidePipeline.Get(mDevice);
+            mCollideSeaPipeline.Get(mDevice); // (without a sea there is none; which of the two is for the sea to say)
+        }
+        const bool sprites =
+            any([](const ParticleEmitter& e) { return e.look != ParticleLook::Gas && e.shadow > 0.0f; });
+        if (sprites || mGas.Any())
+        {
+            mTransmitPipeline.Get(mDevice);
+        }
+        if (sprites)
+        {
+            mDepositPipeline.Get(mDevice);
+        }
+    }
+    mGas.AskForPipelines(shaderRoot);
+    if (mNext)
+    {
+        mNext->AskForPipelines(shaderRoot);
+    }
+}
+
+bool ParticleScene::WaitForPipelines()
+{
+    if (!mPipelinesKnown)
+    {
+        // The bodies' write TLAS instances, and the pool holds anything where nothing was born: without one of these
+        // there are no particles, and the bodies lie where the scene was loaded with them. (Without the rays the
+        // sprites fly on through what they should meet: Traces. The shadows' are waited for where they start:
+        // AddShade.)
+        mPipelinesKnown = true;
+        const bool did = std::exchange(
+            mAvailable, (mSlots == 0 || mSpawnPipeline.Create(mDevice)) &&
+                            (mSchedule.Slots() == 0 || mUpdatePipeline.Create(mDevice)) &&
+                            (!mBodies || !mDevice.GetCapabilities().rayTracing || mBodies->WaitForPipelines()));
+        if (mCollides)
+        {
+            mCollidePipeline.Create(mDevice);
+            mCollideSeaPipeline.Create(mDevice);
+        }
+        if (did && !mAvailable)
+        {
+            AIR_LOG(Warning, "Particles",
+                    "the particles' shaders are missing (build the renderer's shaders) or refused by the driver: "
+                    "there are none");
+        }
+    }
+    mGas.WaitForPipelines(mAvailable);
+    if (!mAvailable && mTellFilled)
+    {
+        mTellFilled(); // (without steps nobody else does)
+    }
+    mNextBuilds = !mNext || mNext->WaitForPipelines();
+    return true;
+}
+
 void ParticleScene::Load(const std::filesystem::path& directory)
 {
     mSpawnPipeline.Load(mDevice, directory, "ParticleSpawn.cs", "Particles.Spawn", sizeof(gpu::ParticleConstants));
@@ -396,16 +478,10 @@ void ParticleScene::Load(const std::filesystem::path& directory)
                           sizeof(gpu::ParticleShadeConstants));
     mTransmitPipeline.Load(mDevice, directory, "ParticleTransmit.cs", "Particles.Transmit",
                            sizeof(gpu::ParticleShadeConstants));
-    const bool bodies = !mBodies || !mDevice.GetCapabilities().rayTracing || mBodies->Load(directory);
-    mPipelinesLoaded = true;
-    if (!mSpawnPipeline.IsAvailable() || !mUpdatePipeline.IsAvailable() || !bodies)
+    if (mBodies && mDevice.GetCapabilities().rayTracing)
     {
-        AIR_LOG(Warning, "Particles",
-                "the particles' shaders are missing in {} (build the renderer's shaders): there are none",
-                directory.string());
-        return;
+        mBodies->AskForPipelines(directory);
     }
-    mAvailable = true;
 }
 
 void ParticleScene::Prepare(FrameContext& context, float seconds, float3 shift, bool everyBody, bool last)
@@ -623,17 +699,13 @@ void ParticleScene::ClearCounters(rdg::RenderGraph& graph, bool bodies)
     graph.UploadToBuffer(mImports.counters, 0, mZeros.data(), mZeros.size() * sizeof(u32));
 }
 
-BodyActivity ParticleScene::Begin(FrameContext& context, const std::filesystem::path& shaderRoot, bool ready)
+BodyActivity ParticleScene::Begin(FrameContext& context, bool ready)
 {
     AIR_PROFILE_SCOPE("Particles.Begin");
     mBegun = true;
     mBodiesStep = false;
     mStepCount = 0;
     *mView = {};
-    if (!mPipelinesLoaded)
-    {
-        Load(shaderRoot / "renderer");
-    }
     mStats.simulated = mAvailable;
     mStats.capacity = mSlots;
     mStats.births = mStats.stepped = 0;
@@ -643,7 +715,7 @@ BodyActivity ParticleScene::Begin(FrameContext& context, const std::filesystem::
         return {};
     }
     ReadStats(++mFrame);
-    mGas.Begin(shaderRoot, mFrame, mOrigin);
+    mGas.Begin(mFrame, mOrigin);
     rdg::RenderGraph& graph = context.graph;
     const auto import = [&](rhi::BufferHandle b)
     { return graph.ImportBuffer(b, Access::SRVCompute, Access::SRVCompute); };
@@ -789,14 +861,14 @@ void ParticleScene::AddBodyPasses(FrameContext& context, const BodyInput& input)
 void ParticleScene::AddFramePasses(FrameContext& context, const std::filesystem::path& shaderRoot)
 {
     mBegun = false;
-    if (mNext)
+    if (mNext && mNextBuilds)
     {
         mNext->AddFramePasses(context, shaderRoot);
     }
     AIR_PROFILE_SCOPE("Particles.AddFramePasses");
     if (!mBegun)
     {
-        Begin(context, shaderRoot, false);
+        Begin(context, false);
     }
     if (mStepCount == 0)
     {
@@ -877,8 +949,8 @@ bool ParticleScene::AddShade(FrameContext& context, const gpu::ParticleConstants
     const ParticleSection& section = mTables.shading;
     const gpu::SkyData& sky = context.scene.sky;
     const bool sun = std::max({sky.sunRadiance.x, sky.sunRadiance.y, sky.sunRadiance.z}) > 0.0f;
-    if ((section.particles == 0 && !mGas.Shades()) || !sun || !mDepositPipeline.IsAvailable() ||
-        !mTransmitPipeline.IsAvailable())
+    if ((section.particles == 0 && !mGas.Shades()) || !sun || !mTransmitPipeline.Create(mDevice) ||
+        (section.particles > 0 && !mDepositPipeline.Create(mDevice)))
     {
         return false;
     }

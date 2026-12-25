@@ -188,9 +188,9 @@ bool ParticleGasScene::Starts() const
                        [](const std::unique_ptr<Sim>& sim) { return sim && !sim->started; });
 }
 
-bool ParticleGasScene::Filled(const Sim& sim)
+bool ParticleGasScene::Filled(const Sim& sim) const
 {
-    return sim.started ? sim.filledAt > 0 && !sim.asleep : sim.desc.initialDensity > 0.0f;
+    return sim.started ? sim.filledAt > 0 && !sim.asleep : sim.desc.initialDensity > 0.0f && mBegins;
 }
 
 rhi::TextureHandle ParticleGasScene::GetDensity(size_t i) const
@@ -210,7 +210,7 @@ u32 ParticleGasScene::Filled() const
 
 bool ParticleGasScene::Shades() const
 {
-    return std::any_of(mSims.begin(), mSims.end(), [](const std::unique_ptr<Sim>& sim)
+    return std::any_of(mSims.begin(), mSims.end(), [this](const std::unique_ptr<Sim>& sim)
                        { return sim && sim->started && Filled(*sim) && sim->desc.density > 0.0f; });
 }
 
@@ -222,24 +222,42 @@ float3 ParticleGasScene::Corner(const Sim& sim) const
     return (WorldPosition{} + corner - mOrigin).ToFloat();
 }
 
-void ParticleGasScene::Begin(const std::filesystem::path& shaderRoot, u64 frame, const WorldPosition& origin)
+void ParticleGasScene::AskForPipelines(const std::filesystem::path& shaderRoot)
+{
+    if (!mPipelinesLoaded && Any())
+    {
+        mPipelinesLoaded = true;
+        const std::filesystem::path directory = shaderRoot / "renderer";
+        mAdvectPipeline.Load(mDevice, directory, "ParticleGasAdvect.cs", "Gas.Advect", sizeof(gpu::GasConstants));
+        mStepPipeline.Load(mDevice, directory, "ParticleGasStep.cs", "Gas.Step", sizeof(gpu::GasConstants));
+        mFeedPipeline.Load(mDevice, directory, "ParticleGasFeed.cs", "Gas.Feed", sizeof(gpu::GasFeedConstants));
+        for (LazyComputePipeline* pipeline : {&mAdvectPipeline, &mStepPipeline, &mFeedPipeline})
+        {
+            pipeline->Get(mDevice);
+        }
+    }
+}
+
+void ParticleGasScene::WaitForPipelines(bool steps)
+{
+    if (mPipelinesLoaded && !mPipelinesKnown)
+    {
+        mPipelinesKnown = true;
+        mTaken = CreatePipelines(mDevice, mAdvectPipeline, mStepPipeline, mFeedPipeline);
+        if (!mTaken)
+        {
+            AIR_LOG(Warning, "Particles",
+                    "the gas volumes' shaders are missing (build the renderer's shaders) or refused by the driver: "
+                    "no gas moves");
+        }
+    }
+    mBegins = steps && mTaken;
+}
+
+void ParticleGasScene::Begin(u64 frame, const WorldPosition& origin)
 {
     mFrame = frame;
     mOrigin = origin;
-    if (!mPipelinesLoaded && Any())
-    {
-        const std::filesystem::path dir = shaderRoot / "renderer";
-        mAdvectPipeline.Load(mDevice, dir, "ParticleGasAdvect.cs", "Gas.Advect", sizeof(gpu::GasConstants));
-        mStepPipeline.Load(mDevice, dir, "ParticleGasStep.cs", "Gas.Step", sizeof(gpu::GasConstants));
-        mFeedPipeline.Load(mDevice, dir, "ParticleGasFeed.cs", "Gas.Feed", sizeof(gpu::GasFeedConstants));
-        mPipelinesLoaded = true;
-        if (!mAdvectPipeline.IsAvailable() || !mStepPipeline.IsAvailable() || !mFeedPipeline.IsAvailable())
-        {
-            AIR_LOG(Warning, "Particles",
-                    "the gas volumes' shaders are missing in {} (build the renderer's shaders): no gas moves",
-                    dir.string());
-        }
-    }
     for (std::unique_ptr<Sim>& sim : mSims)
     {
         if (sim)

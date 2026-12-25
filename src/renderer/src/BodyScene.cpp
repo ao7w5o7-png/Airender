@@ -206,12 +206,18 @@ void BodyScene::SetEmitters(const Particles& particles)
     }
 }
 
-bool BodyScene::Load(const std::filesystem::path& directory)
+void BodyScene::AskForPipelines(const std::filesystem::path& directory)
 {
     mPipeline.Load(mDevice, directory, "ParticleBodies.cs", "Particles.Bodies", sizeof(gpu::BodyConstants));
     mShiftPipeline.Load(mDevice, directory, "DynamicsShiftBodies.cs", "Dynamics.ShiftBodies",
                         sizeof(gpu::BodyShiftConstants));
-    return mPipeline.IsAvailable() && mShiftPipeline.IsAvailable();
+    mPipeline.Get(mDevice);
+    mShiftPipeline.Get(mDevice);
+}
+
+bool BodyScene::WaitForPipelines()
+{
+    return CreatePipelines(mDevice, mPipeline, mShiftPipeline);
 }
 
 void BodyScene::Import(rdg::RenderGraph& graph)

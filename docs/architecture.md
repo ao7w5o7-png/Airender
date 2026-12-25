@@ -156,7 +156,8 @@ These are how the engine avoids locks; follow them in new code.
 | Scene rebuilds (editor) | `Scene::SetAsyncRebuilds`: the sky table, the clouds and the volumes are built as Background tasks from a copy of their description (volumes in parallel with each other); the frame thread keeps drawing the old ones and swaps the new ones in when they finished, uploading them through its own `UploadQueue`. |
 | CPU precomputation | Sky tables, cloud bakes, volume bricks, texture decoding of file scenes, CPU reference rendering, network training: `ParallelFor` on the current scheduler (no thread is created per call). |
 | Shader hot reload | Background file scans and cache validations run one at a time. Task completion hands results to the frame thread. An atomic revision notifies persistent scene pipelines. |
-| D3D12 pipeline cache | A device mutex guards lookup and eviction. A mutex per entry serializes creation of the same state. An exclusive file lease protects merging and replacement at shutdown. |
+| D3D12 pipeline cache | A device mutex guards lookup and eviction. A mutex per entry serializes creation of the same state. On disk every pipeline is a file of its own, written beside its place and renamed into it: processes share the folder without a lock. |
+| Pipelines created with `async` | Each is a Normal task of the current scheduler (`rhi/src/PipelineTasks.h`), so a frame's pipelines compile side by side. `SetPipeline` creates the one it binds where nobody has begun, else it sleeps until the thread that has is done. Meanwhile it helps with no other task, unlike `TaskHandle::Wait`: a creation waits for the driver alone and nobody waits for a thread that waits, so that it cannot deadlock even where every worker records. A device that goes drops what nobody has begun. |
 | Scripts | A game's rules run as one task; what they start in the engine (physics, casts, `air.jobs`) spreads over the workers (§11.6). The files of a check, a test run or a set of plays are worked on side by side. |
 | RHI lookups while recording | Handle lookups, descriptor views and slots, command allocators and deferred deletes are lock-free (§2.6). |
 
@@ -8474,8 +8475,8 @@ for live editing. The packer requires a separate clean destination.
 For local D3D12 preparation, add `--prewarm all` to that command after
 building the Release editor. The tool runs windowless processes, by default in eight batches
 for all or compute. `--batch 3 --batches 8` runs one partition of the same inventory.
-Each successful process saves its new entries on device shutdown. Select `--batches 1` for
-a single process. The standalone editor also accepts `--prewarm-pipelines` with a preset or
+A process keeps each pipeline as soon as it is compiled, so that one which fails loses only what it
+had not reached. Select `--batches 1` for a single process. The standalone editor also accepts `--prewarm-pipelines` with a preset or
 one compute/library key, e.g. `raytracing/PathTracerWaterDefer.lib.dxil`. Use
 `--warmup-batch 3 8` for one partition.
 
@@ -8499,15 +8500,45 @@ one compute/library key, e.g. `raytracing/PathTracerWaterDefer.lib.dxil`. Use
   overlap the built-in graphics passes. Use the device counters to distinguish memory
   hits from disk hits. Unseen custom graphics layouts and ray tracing exports require
   one successful creation in an application before replay.
-- Graphics and compute states use the driver pipeline library, including the denoiser's
-  custom compute root signatures. The file in
-  `%LOCALAPPDATA%/Airender/PSO` is adapter, driver, SDK and root-signature specific. This
-  data stays on the machine. Set `AIR_PSO_CACHE_DIR` to isolate a test, or
-  `AIR_PSO_CACHE=0` to bypass the engine cache. An incompatible or damaged library falls
-  back to normal creation. Inspect the `PSOCache` counters for actual disk reuse and writes.
+- Graphics and compute states, the denoiser's with their own root signatures included, are kept on disk
+  as the driver compiled them (`GetCachedBlob`, `rhi/src/PipelineStore.h`): one file per pipeline in
+  `%LOCALAPPDATA%/Airender/PSO/<adapter, driver, SDK and root signature>/`, named by the hash of its
+  bytecode and state and written as soon as it is compiled. A changed shader adds a file and leaves
+  the others valid, a crash loses nothing that was compiled, and every program of the machine finds
+  what another has compiled. At shutdown the files used longest ago leave a folder over 512 MiB, those
+  of earlier drivers among them. A damaged file, or one the driver refuses, is a miss: the pipeline is
+  compiled again and its file replaced. The data stays on the machine. Set `AIR_PSO_CACHE_DIR` to
+  isolate a test, or `AIR_PSO_CACHE=0` to bypass the engine cache. The `PSOCache` line at exit counts
+  disk hits, compiles (`misses`), what was `stored`, and the time for reading the files, for the driver to load them
+  and to compile.
+- A pipeline is asked for by the first frame that runs its pass, not by its feature's start: the lazy pipelines of
+  `renderer/ShaderLoader.h` load the shader with the feature, answer `IsAvailable()` from that, and ask in `Get()`.
+  A frame therefore pays for the kernels it runs and no others (the hybrid's own frame runs no trace kernel, §8.35),
+  and turning something on in the middle of a session may wait for the driver once. The log names every pipeline that
+  took it a second or more (`PSOCache`).
+- They are created with `async` (`ComputePipelineDesc`, and the graphics and ray tracing ones): the handle comes at once
+  and a task creates the pipeline (§2.4). A frame asks for all it needs while its graph is built, before its command
+  lists wait for the first, so a first frame takes about as long as its slowest kernel. A runner's very first frame
+  waits for them all before its graph takes memory: the path tracer's kernel, created after that, traced 1.4 % slower
+  (cornell_box at 1080p, 9.01 ms against 8.89, whatever else was the same). The driver's refusal comes after the handle
+  then: the log names it, binding the pipeline is a validation error, its draws and dispatches do nothing,
+  and `IsAvailable()` is false from the lazy pipeline's next `Get()` on. A valid handle is therefore not the driver's
+  answer: `Create()` is, which waits for it.
+- What the GPU acts on by itself never comes from a refused pipeline: TLAS instances, the vertices of a BLAS, the
+  arguments of an indirect dispatch or draw and their counts. The pipelines that write those are created together and
+  waited for before their pass is added (`renderer::CreatePipelines`), and a refusal leaves out the pass and those that
+  follow from it. Arguments that an upload starts at zero groups are safe without. A scene's parts ask for theirs at the
+  first frame (`SceneFramePasses::AskForPipelines`, `WaitForPipelines`); where one is refused the frames go on without
+  the scene's passes, over the TLAS it was loaded with: every scene's is built then, from its regular instances (the
+  forest's from its plants too, a partitioned one empty). Refused dynamics or particles (§8.44) leave
+  their bodies where they lie; the particles go on where the rest of the scene has none of its passes, and are drawn
+  whole or not at all.
+- A raytracer frame whose kernel was refused counts no samples and leaves no history; the next takes the kernel without
+  the refused one's speciality. Without `PathTracer.Trace` the feature adds no passes, as one that is not in the chain.
 - Ray tracing state objects can be reused across runner rebuilds on the same device.
-  The pipeline library cannot serialize them. Across launches only the driver's own
-  shader cache can help. A new driver or changed library may still make creation expensive.
+  Direct3D has no way to serialize them. Across launches only the driver's own shader cache helps,
+  which it keeps by the program's file name. A new driver or changed library may still make creation
+  expensive.
   Runtime-only third-party states are populated on use.
 
 Shader debug information (`-DAIR_SHADER_DEBUG=pdb`, the default): every shader is compiled with `-Zi

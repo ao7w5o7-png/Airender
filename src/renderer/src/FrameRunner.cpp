@@ -294,7 +294,11 @@ FrameResult FrameRunner::RenderFrame(const GpuScene& scene, const Camera& camera
         {
             // The scene's own work comes first: clustered meshes stream and build this frame's TLAS.
             AIR_PROFILE_SCOPE("FrameRunner.ScenePasses");
-            scene.framePasses->AddFramePasses(context, mDesc.shaderRoot);
+            scene.framePasses->AskForPipelines(mDesc.shaderRoot);
+            if (scene.framePasses->WaitForPipelines())
+            {
+                scene.framePasses->AddFramePasses(context, mDesc.shaderRoot);
+            }
         }
         {
             AIR_PROFILE_SCOPE("FrameRunner.AddPasses");
@@ -317,6 +321,12 @@ FrameResult FrameRunner::RenderFrame(const GpuScene& scene, const Camera& camera
             {
                 extraPasses(context);
             }
+        }
+        if (mFrameIndex == 0)
+        {
+            // The passes wait for their pipelines anyway; all of them before the graph takes its memory, because a ray
+            // tracing kernel that the driver creates after it traces about 1 % slower (docs/architecture.md §9.1).
+            mDevice.WaitForPipelines();
         }
         graph.Execute();
 

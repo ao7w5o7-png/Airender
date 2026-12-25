@@ -5,6 +5,7 @@
 // HLODs (built, cached, shown in their instances' place far away) and small instances out of the TLAS, and no frame has
 // validation errors.
 
+#include "RefusedPipelines.h"
 #include "TestHelpers.h"
 
 #include "air/renderer/ClusterGeometry.h"
@@ -864,6 +865,26 @@ TEST(World_RenderOriginMovesBodiesBeforeTheirGroundIsThere)
         EXPECT(airtest::CountLines(h.result.commands, "SetPipeline pipeline 'Dynamics.ShiftBodies'") == 0);
     }
     EXPECT(stepped == 50);
+}
+
+// A pipeline the driver refuses in a world whose render origin moves in its first frame: the bodies lie where the CPU
+// places them, or the scene stays as it was loaded.
+TEST(World_RefusedPipelinesHeadless)
+{
+    const std::vector<const char*> scene = {"ClusterOperation", "BuildTlasFromBuffer"};
+    airtest::refused::Check({.scene =
+                                 []
+                             {
+                                 renderer::SceneDesc desc = BoxWorld(32.0, 48.0f, 96.0f, 4);
+                                 renderer::ScatterLeaves(desc, renderer::MakeLeafKinds(desc), {0.0f, 1.5f, 0.0f}, 0.8f,
+                                                         50, 3);
+                                 desc.camera.position.x = 1100.0f;
+                                 return desc;
+                             },
+                             .settings = airtest::refused::kHybrid,
+                             .refusals = {{"Clusters.Instances", scene},
+                                          {"Dynamics.Shift", {"BeginEvent 'Dynamics.Shift"}, scene},
+                                          {"Dynamics.ShiftBodies", {"BeginEvent 'Dynamics.ShiftBodies'"}, scene}}});
 }
 
 // An emitter comes with a warm-up in the very frame the render origin moves: what is there already goes along with the

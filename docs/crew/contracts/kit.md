@@ -402,3 +402,18 @@ shadow maps, for what has no surface: `shader/VirtualShadowBall.hlsli`); `kCloud
 or, one that moves, `kInstanceMaskLoosePane`. `kRayMaskStatic` has a bit more, the first of the two: a ray that looks for
 what stands still meets windows with it alone. With `kInstanceMaskPane` besides it would meet every splinter of glass in
 the air. 0x04 is one of those bits: rebuild shaders that name masks by their numbers.
+
+## Pipelines on disk and by tasks (2026-12-25)
+
+- The pipelines a driver has compiled are one file each in a folder per driver, under `%LOCALAPPDATA%/Airender/PSO` or
+  `AIR_PSO_CACHE_DIR`. The one `.airpso` file of older kits is not read, and goes with the files used longest ago.
+- `ComputePipelineDesc`, `GraphicsPipelineDesc` and `RayTracingPipelineDesc` gain a trailing `async`, false by default:
+  a task creates the pipeline and the handle comes at once. `rhi::Device` gains `IsPipelineRefused`, `WaitForPipeline`
+  (one), `WaitForPipelines` and `GetPendingPipelineCount`, `DeviceDesc` at its end the Null device's `refusedPipeline`.
+  Nothing changes for who leaves them.
+- `LazyComputePipeline` and `LazyGraphicsPipeline` (`renderer/ShaderLoader.h`) create that way, so `Get()` returns a
+  handle also for a pipeline that the driver then refuses. Who took `Get().IsValid()` for its answer calls `Create()`,
+  or `renderer::CreatePipelines` for several: always before the GPU itself acts on what they write (TLAS instances,
+  vertices of a BLAS, indirect arguments).
+- `SceneFramePasses` gains `AskForPipelines` and `WaitForPipelines`, which do nothing unless overridden, `PrimaryRaster`
+  and `VirtualShadowMaps` a `Create`.

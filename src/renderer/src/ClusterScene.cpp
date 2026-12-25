@@ -925,6 +925,23 @@ void ClusterScene::LoadPipelines(const std::filesystem::path& shaderRoot)
     p.loaded = true;
 }
 
+void ClusterScene::AskForPipelines(const std::filesystem::path& shaderRoot)
+{
+    if (mPipelines.loaded)
+    {
+        return;
+    }
+    LoadPipelines(shaderRoot);
+    Pipelines& p = mPipelines;
+    p.needed.Ask(mDevice, {&p.clear, &p.update, &p.seed, &p.traverse, &p.hash, &p.scan, &p.fill, &p.instances,
+                           &p.tlasOps, &p.drawList});
+}
+
+bool ClusterScene::WaitForPipelines()
+{
+    return mPipelines.needed.Wait(mDevice, "the clustered meshes");
+}
+
 gpu::InstanceData ClusterScene::MakeInstanceData(u32 instance) const
 {
     const ClusterInstance& in = mInstances[instance];

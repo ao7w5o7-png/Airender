@@ -25,7 +25,7 @@ void Raytracer::AddRasterPasses(Frame& frame)
     VirtualShadowMaps::Output& sunMaps = frame.sunMaps;
     const bool sunShines = hlsl::dot(frame.data.sky.sunRadiance, hlsl::float3(1.0f)) > 0.0f;
     frame.hybridMaps = plan.hybrid && plan.raster && sunShines && mSettings.raster.sunShadowMaps &&
-                       mSettings.raster.virtualShadows && mSunShadows->IsAvailable();
+                       mSettings.raster.virtualShadows && mSunShadows->Create();
     // Sampling may restart while earlier GPU frames are still using the upload ring.
     frame.slot = mFrameIndex++ % mFrameRingSize;
     frame.data.grass = {};
@@ -45,7 +45,7 @@ void Raytracer::AddRasterPasses(Frame& frame)
         // The debug views show the rays' light.
         const bool grassLight =
             plan.hybrid && mSettings.grass.rasterLight && grassOutput.records.IsValid() && plan.view == gpu::kDebugNone;
-        if (frame.hybridMaps || (grassLight && sunShines))
+        if (frame.hybridMaps || (grassLight && sunShines && mSunShadows->Create()))
         {
             VirtualShadowSettings maps = mSettings.raster.VirtualShadows();
             maps.traceEdges = false;

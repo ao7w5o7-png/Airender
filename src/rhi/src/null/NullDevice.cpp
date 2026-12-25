@@ -4,6 +4,7 @@
 
 #include "../Backends.h"
 #include "../CrashContext.h"
+#include "../PipelineTasks.h"
 
 #include "air/core/Assert.h"
 #include "air/core/Log.h"
@@ -148,6 +149,7 @@ struct NullPipeline
     bool mesh = false; // a mesh pipeline (graphics)
     u32 colorCount = 0;
     bool depth = false;
+    std::shared_ptr<PipelineCreation<bool>> creation; // false: refused (DeviceDesc::refusedPipeline)
 };
 
 class NullDevice;
@@ -211,6 +213,10 @@ public:
     void Dispatch(u32 x, u32 y, u32 z) override
     {
         AIR_CHECK(mPipeline.IsValid(), "Dispatch without pipeline");
+        if (mRefusedPipeline)
+        {
+            return;
+        }
         Record(std::format("Dispatch {}x{}x{}", x, y, z));
         CheckGroupCounts("Dispatch", x, y, z);
     }
@@ -218,6 +224,10 @@ public:
     void DispatchRays(u32 w, u32 h, u32 d) override
     {
         AIR_CHECK(mPipeline.IsValid(), "DispatchRays without pipeline");
+        if (mRefusedPipeline)
+        {
+            return;
+        }
         Record(std::format("DispatchRays {}x{}x{}", w, h, d));
     }
     void BuildBlas(AccelStructHandle blas, BufferHandle scratch) override;
@@ -281,6 +291,7 @@ private:
     u64 mTimedFrame = kNoFrame; // whose timings it belongs to
     u32 mEventDepth = 0;
     PipelineHandle mPipeline;
+    bool mRefusedPipeline = false; // the bound one: its draws and dispatches do nothing
     TextureHandle mRenderPassTarget;
     bool mRendering = false; // between BeginRendering and EndRendering
     u32 mRenderingColors = 0;
@@ -342,7 +353,11 @@ public:
         mCaps.adapterName = "Null Adapter";
     }
 
-    ~NullDevice() override { WaitIdle(); }
+    ~NullDevice() override
+    {
+        mPipelineTasks.Drop();
+        WaitIdle();
+    }
 
     Backend GetBackend() const override { return Backend::Null; }
     const DeviceCaps& GetCapabilities() const override { return mCaps; }
@@ -980,7 +995,7 @@ public:
 
     PipelineHandle CreateComputePipeline(const ComputePipelineDesc& desc) override
     {
-        return mPipelines.Allocate(NullPipeline{false, desc.debugName});
+        return AddPipeline({false, desc.debugName}, desc.async);
     }
     PipelineHandle CreateGraphicsPipeline(const GraphicsPipelineDesc& desc) override
     {
@@ -1001,13 +1016,48 @@ public:
         pipeline.mesh = !vertex;
         pipeline.colorCount = u32(desc.colorFormats.size());
         pipeline.depth = desc.depthFormat != Format::Unknown;
+        return AddPipeline(std::move(pipeline), desc.async);
+    }
+    // As a real device: a handle at once and the pipeline by a task, or no handle for one that is refused.
+    PipelineHandle AddPipeline(NullPipeline pipeline, bool async)
+    {
+        pipeline.creation = std::make_shared<PipelineCreation<bool>>(
+            pipeline.name,
+            [name = pipeline.name, refused = !mDesc.refusedPipeline.empty() && pipeline.name == mDesc.refusedPipeline]
+            {
+                if (refused)
+                {
+                    AIR_LOG(Error, "NullRHI", "pipeline '{}' refused (DeviceDesc::refusedPipeline)", name);
+                }
+                return !refused;
+            });
+        if (async)
+        {
+            mPipelineTasks.Launch(pipeline.name, pipeline.creation);
+        }
+        else if (!pipeline.creation->Get())
+        {
+            return {};
+        }
         return mPipelines.Allocate(std::move(pipeline));
     }
+    bool IsPipelineRefused(PipelineHandle handle) override
+    {
+        const NullPipeline* pipeline = mPipelines.Get(handle);
+        return pipeline && pipeline->creation->IsRefused();
+    }
+    bool WaitForPipeline(PipelineHandle handle) override
+    {
+        const NullPipeline* pipeline = mPipelines.Get(handle);
+        return pipeline && pipeline->creation->Get();
+    }
+    void WaitForPipelines() override { mPipelineTasks.Wait(); }
+    u32 GetPendingPipelineCount() const override { return mPipelineTasks.GetPending(); }
     const NullPipeline* Pipeline(PipelineHandle handle) { return mPipelines.Get(handle); }
     PipelineHandle CreateRayTracingPipeline(const RayTracingPipelineDesc& desc) override
     {
         AIR_CHECK(!desc.rayGen.empty(), "ray tracing pipeline '{}' has no raygen shader", desc.debugName);
-        return mPipelines.Allocate(NullPipeline{true, desc.debugName});
+        return AddPipeline({true, desc.debugName}, desc.async);
     }
     void DestroyPipeline(PipelineHandle handle) override
     {
@@ -1577,6 +1627,7 @@ private:
     HandlePool<HeapTag, NullHeap> mHeaps;
     HandlePool<AccelStructTag, NullAccelStruct> mAccelStructs;
     HandlePool<PipelineTag, NullPipeline> mPipelines;
+    PipelineTasks mPipelineTasks;
 
     std::mutex mResidencyMutex; // serialises Evict / MakeResident / deferred page-outs
     u64 mEvictRequests = 0;     // NullHeap::evictRequest counter
@@ -1631,6 +1682,7 @@ void NullCommandList::Begin()
     mCommands.clear();
     mRecording = true;
     mEventDepth = 0;
+    mRefusedPipeline = false;
     mTimedFrame = mDevice.TimedFrame();
 }
 
@@ -1681,6 +1733,10 @@ void NullCommandList::CopyBuffer(BufferHandle dst, u64 dstOffset, BufferHandle s
 void NullCommandList::DispatchIndirect(BufferHandle args, u64 offset)
 {
     AIR_CHECK(mPipeline.IsValid(), "DispatchIndirect without pipeline");
+    if (mRefusedPipeline)
+    {
+        return;
+    }
     const BufferDesc* desc = mDevice.GetBufferDesc(args);
     AIR_CHECK(desc, "DispatchIndirect: invalid buffer");
     AIR_CHECK(offset % 4 == 0 && offset + 12 <= desc->size, "DispatchIndirect: offset {} out of {}", offset,
@@ -1794,6 +1850,10 @@ void NullCommandList::CheckRasterCommand(const char* command)
 void NullCommandList::Draw(u32 vertexCount, u32 instanceCount, u32 firstVertex, u32 firstInstance)
 {
     CheckRasterCommand("Draw");
+    if (mRefusedPipeline)
+    {
+        return;
+    }
     AIR_CHECK(!mDevice.Pipeline(mPipeline)->mesh, "Draw with mesh pipeline '{}'", mDevice.Pipeline(mPipeline)->name);
     Record(std::format("Draw {} vertices x{} from {} instance {}", vertexCount, instanceCount, firstVertex,
                        firstInstance));
@@ -1815,6 +1875,10 @@ void NullCommandList::CheckGroupCounts(const char* command, u32 x, u32 y, u32 z)
 void NullCommandList::DispatchMesh(u32 x, u32 y, u32 z)
 {
     CheckRasterCommand("DispatchMesh");
+    if (mRefusedPipeline)
+    {
+        return;
+    }
     AIR_CHECK(mDevice.Pipeline(mPipeline)->mesh, "DispatchMesh with vertex pipeline '{}'",
               mDevice.Pipeline(mPipeline)->name);
     Record(std::format("DispatchMesh {}x{}x{}", x, y, z));
@@ -1823,6 +1887,10 @@ void NullCommandList::DispatchMesh(u32 x, u32 y, u32 z)
 void NullCommandList::DispatchMeshIndirect(BufferHandle args, u64 offset)
 {
     CheckRasterCommand("DispatchMeshIndirect");
+    if (mRefusedPipeline)
+    {
+        return;
+    }
     AIR_CHECK(mDevice.Pipeline(mPipeline)->mesh, "DispatchMeshIndirect with vertex pipeline '{}'",
               mDevice.Pipeline(mPipeline)->name);
     const BufferDesc* desc = mDevice.GetBufferDesc(args);
@@ -1846,6 +1914,16 @@ void NullCommandList::ClearTexture(TextureHandle texture, const float c[4])
 void NullCommandList::SetPipeline(PipelineHandle pipeline)
 {
     mPipeline = pipeline;
+    const NullPipeline* bound = mDevice.Pipeline(pipeline);
+    mRefusedPipeline = bound && !bound->creation->Get(); // waits for one that a task still creates
+    if (mRefusedPipeline)
+    {
+        const std::string message =
+            std::format("VALIDATION: SetPipeline: the driver refused {}", mDevice.Describe(pipeline));
+        AIR_LOG(Error, "NullRHI", "{}", message);
+        Record(message);
+        return;
+    }
     Record(std::format("SetPipeline {}", mDevice.Describe(pipeline)));
 }
 void NullCommandList::BuildBlas(AccelStructHandle blas, BufferHandle scratch)

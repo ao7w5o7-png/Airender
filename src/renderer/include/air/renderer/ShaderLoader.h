@@ -25,7 +25,8 @@ void InvalidateSceneShaders();
 
 // A compute pipeline whose shader is loaded up front and which is created the first time it is used:
 // large kernels take the driver a while to compile, which then costs nothing while the feature that
-// needs them is off. Use from the thread that builds frames.
+// needs them is off. A task creates it: a frame asks for all it needs while its graph is built, the driver
+// compiles them side by side, and the command lists that bind them wait. Use from the thread that builds frames.
 class LazyComputePipeline
 {
 public:
@@ -35,10 +36,13 @@ public:
     // Get calls this automatically. Call before planning a cached pass to invalidate its baked
     // data only when different bytecode was accepted. Failed replacements keep the old pipeline.
     bool Refresh(rhi::Device& device);
-    // The shader exists (always on the Null backend) and creating the pipeline has not failed.
+    // The shader exists (always on the Null backend) and the driver has not refused the pipeline.
     bool IsAvailable() const { return mAvailable; }
-    // The pipeline, created on first use; invalid when that fails.
+    // The pipeline, asked for on first use. Once the driver has refused it (a validation error of the frame that bound
+    // it, whose draws and dispatches do nothing) IsAvailable() is false from the next call on.
     rhi::PipelineHandle Get(rhi::Device& device);
+    // Get(), and waits for the driver: whether it took the pipeline, for who has to know at once (CreatePipelines).
+    bool Create(rhi::Device& device);
     void Destroy(rhi::Device& device);
 
 private:
@@ -59,6 +63,7 @@ public:
               const std::string& vertexOrMeshStem, const std::string& pixelStem);
     bool IsAvailable() const { return mAvailable; }
     rhi::PipelineHandle Get(rhi::Device& device);
+    bool Create(rhi::Device& device);
     void Destroy(rhi::Device& device);
 
 private:
@@ -66,5 +71,30 @@ private:
     rhi::PipelineHandle mPipeline;
     bool mAvailable = false;
 };
+
+// The same for a ray tracing pipeline: `desc` without its library, which is <dir>/<stem>.dxil|spv.
+class LazyRayTracingPipeline
+{
+public:
+    void Load(const rhi::Device& device, const std::filesystem::path& dir, rhi::RayTracingPipelineDesc desc,
+              const std::string& stem);
+    bool IsAvailable() const { return mAvailable; }
+    rhi::PipelineHandle Get(rhi::Device& device);
+    void Destroy(rhi::Device& device);
+
+private:
+    rhi::RayTracingPipelineDesc mDesc;
+    rhi::PipelineHandle mPipeline;
+    bool mAvailable = false;
+};
+
+// Creates them side by side and waits: whether the driver took them all. For the pipelines whose results the GPU itself
+// acts on (TLAS instances, the vertices of a BLAS, indirect arguments and their counts), before a pass is added that
+// binds them: what a refused one should have written is whatever the memory held, and can take the device down.
+template <typename... Lazy> bool CreatePipelines(rhi::Device& device, Lazy&... pipelines)
+{
+    (pipelines.Get(device), ...);
+    return (pipelines.Create(device) && ...);
+}
 
 } // namespace air::renderer

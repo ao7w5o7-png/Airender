@@ -7,6 +7,7 @@
 
 #include "air/features/raytracing/Raytracer.h"
 #include "air/rdg/RenderGraph.h"
+#include "air/renderer/ShaderLoader.h"
 #include "air/rhi/RHIDevice.h"
 
 #include "lighting/ReSTIRShared.h"
@@ -28,12 +29,8 @@ public:
 
     // Loads the ReSTIRDI*.cs and ReSTIRGI*.cs shaders from shaderDir.
     void Initialize(const std::filesystem::path& shaderDir);
-    bool IsDiAvailable() const
-    {
-        const Pipelines& p = mPipelines[0];
-        return p.diInitial.IsValid() && p.diTemporal.IsValid() && p.diSpatial.IsValid();
-    }
-    bool IsGiAvailable() const { return mPipelines[0].giTemporal.IsValid() && mPipelines[0].giSpatial.IsValid(); }
+    bool IsDiAvailable() const { return mPipelines[0].HasDi(); }
+    bool IsGiAvailable() const { return mPipelines[0].HasGi(); }
 
     // What PathTracer.Trace writes for the passes this frame.
     struct TraceOutputs
@@ -71,18 +68,22 @@ private:
     void Release(History& history);
 
     rhi::Device& mDevice;
-    // The passes' pipelines: [0] the plain ones, [1] with the clear coats
+    // The passes' pipelines, each created with its first pass: [0] the plain ones, [1] with the clear coats
     // (ReSTIR*Layered.hlsl, AIR_PT_LAYERED: what the trace's layered kernels shade coated materials with),
-    // created the first time a scene with coated materials comes.
+    // loaded the first time a scene with coated materials comes.
     struct Pipelines
     {
-        rhi::PipelineHandle diInitial;
-        rhi::PipelineHandle diTemporal;
-        rhi::PipelineHandle diSpatial;
-        rhi::PipelineHandle giTemporal;
-        rhi::PipelineHandle giSpatial;
+        renderer::LazyComputePipeline diInitial;
+        renderer::LazyComputePipeline diTemporal;
+        renderer::LazyComputePipeline diSpatial;
+        renderer::LazyComputePipeline giTemporal;
+        renderer::LazyComputePipeline giSpatial;
+        bool loaded = false; // once: a set the driver has refused stays refused
+
+        bool HasDi() const { return diInitial.IsAvailable() && diTemporal.IsAvailable() && diSpatial.IsAvailable(); }
+        bool HasGi() const { return giTemporal.IsAvailable() && giSpatial.IsAvailable(); }
     };
-    Pipelines LoadPipelines(bool coatModels);
+    void LoadPipelines(bool coatModels);
     std::filesystem::path mShaderDir;
     Pipelines mPipelines[2];
     History mPrimaryHits;

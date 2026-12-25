@@ -28,6 +28,7 @@
 #include "air/renderer/VirtualShadows.h"
 #include "air/rhi/RHIDevice.h"
 
+#include <array>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -326,11 +327,11 @@ public:
     void AddPasses(rdg::RenderGraph& graph, const renderer::GpuScene& scene, const renderer::Camera& camera,
                    renderer::Blackboard& blackboard, rdg::TextureRef output);
 
-    u32 GetAccumulatedSamples() const { return mAccumulatedSamples; }
+    u32 GetAccumulatedSamples() const { return WasLastFrameRefused() ? 0u : mAccumulatedSamples; }
     // Whether the last traced frame ran the shader execution reordering pipeline (not with ReSTIR GI, volumes, coats,
     // water or particles that shade the sun, which have kernels of their own).
     bool UsesShaderExecutionReordering() const { return mUsedReordering; }
-    bool IsConverged() const { return mSettings.accumulate && mAccumulatedSamples >= mSettings.targetSamples; }
+    bool IsConverged() const { return mSettings.accumulate && GetAccumulatedSamples() >= mSettings.targetSamples; }
     // Whether the last traced frame's direct / indirect light came from ReSTIR DI / GI.
     bool UsesReSTIRDI() const { return mUsedReSTIRDI; }
     bool UsesReSTIRGI() const { return mUsedReSTIRGI; }
@@ -391,6 +392,7 @@ private:
     struct Frame;
 
     // AddPasses' and AddLightPasses' steps; their order is in Raytracer.cpp.
+    bool WasLastFrameRefused() const;
     void BeginFrame(Frame& frame);
     void AddLightPasses(Frame& frame);
     // What the frame does (RaytracerPlan.cpp).
@@ -401,10 +403,6 @@ private:
     void PlanGlass(Frame& frame);
     // Whether a setting of kReSTIROff, kReSTIRRealTime or kReSTIRAlways is on this frame.
     bool IsOn(u32 mode) const;
-    // A DXR state object can take many seconds to build: a frame chooses its kernel by whether its library is there,
-    // and creates the one it runs. The Null backend records the same dispatches without reading the libraries.
-    bool HasKernel(const rhi::RayTracingPipelineDesc& desc) const;
-    rhi::PipelineHandle GetKernel(rhi::PipelineHandle& pipeline, const rhi::RayTracingPipelineDesc& desc);
 
     // What its shaders are told (RaytracerFrameData.cpp).
     void FillFrameData(Frame& frame);
@@ -420,7 +418,10 @@ private:
     void CreateTargets(Frame& frame);
     void CreateGuides(Frame& frame);
     void CreateSignals(Frame& frame);
-    rhi::PipelineHandle PathKernel(const Frame& frame);
+    // The trace kernels (PathTracerKernel.hlsli's variants). The driver compiles the largest for the better part of a
+    // minute: a frame chooses its kernel by whether the library is there, and creates only what its passes run.
+    using Kernel = renderer::LazyRayTracingPipeline;
+    Kernel& PathKernel(const Frame& frame);
     void ChooseKernel(Frame& frame);
     void AddWaterCameraPass(Frame& frame);
     void ChooseSamples(Frame& frame);
@@ -455,39 +456,25 @@ private:
     u64 mLastMotionVersion = ~0ull;
     u64 mLastGasVersion = ~0ull;
 
-    rhi::PipelineHandle mTracePipeline;
-    rhi::PipelineHandle mTracePipelineSer; // PathTracerSer.lib (SM 6.9), when the device reorders
-    rhi::PipelineHandle mTracePipelineGi;  // PathTracerGi.lib: records ReSTIR GI's candidates
-    // The kernel with the scene's volume (AIR_PT_VOLUME), created the first time a scene has one.
-    rhi::RayTracingPipelineDesc mTraceVolumeDesc;
-    rhi::PipelineHandle mTracePipelineVolume;
-    // The kernel under real-time volumes (AIR_PT_VOLUME_SHADOWS), created the first time they run.
-    rhi::RayTracingPipelineDesc mTraceVolumeShadowsDesc;
-    rhi::PipelineHandle mTracePipelineVolumeShadows;
-    // Create the trace variants for coats and subsurface scattering on first use.
-    rhi::RayTracingPipelineDesc mTraceLayeredDesc;
-    rhi::RayTracingPipelineDesc mTraceGiLayeredDesc;
-    rhi::PipelineHandle mTracePipelineLayered;
-    rhi::PipelineHandle mTracePipelineGiLayered;
-    // The kernel under the shadows of the scene's particles (AIR_PT_PARTICLE_SHADE), created the first time there are
-    // any in a frame it traces.
-    rhi::RayTracingPipelineDesc mTraceParticlesDesc;
-    rhi::PipelineHandle mTracePipelineParticles;
-    // The water kernels (AIR_PT_WATER: PathTracerWater.lib, PathTracerGiWater.lib), created the first time a scene
-    // has water materials, and the pass that finds the water the camera is in for them (WaterCamera.cs).
-    rhi::RayTracingPipelineDesc mTraceWaterDesc;
-    rhi::RayTracingPipelineDesc mTraceGiWaterDesc;
-    rhi::PipelineHandle mTracePipelineWater;
-    rhi::PipelineHandle mTracePipelineGiWater;
+    Kernel mTrace;
+    Kernel mTraceSer;           // PathTracerSer.lib (SM 6.9), when the device reorders
+    Kernel mTraceGi;            // records ReSTIR GI's candidates
+    Kernel mTraceLayered;       // coats and subsurface scattering (AIR_PT_LAYERED)
+    Kernel mTraceGiLayered;     // the two together
+    Kernel mTraceVolume;        // tracks the scene's volume (AIR_PT_VOLUME)
+    Kernel mTraceVolumeShadows; // under real-time volumes (AIR_PT_VOLUME_SHADOWS)
+    Kernel mTraceParticles;     // under the shadows of the scene's particles (AIR_PT_PARTICLE_SHADE)
+    Kernel mTraceWater;         // water materials (AIR_PT_WATER)
+    Kernel mTraceGiWater;
+    std::array<Kernel*, 2> mLastKernels{}; // what the last frame traced with
+    bool mSaidRefused = false;
     renderer::LazyComputePipeline mGlassLayer;
-    renderer::LazyComputePipeline mWaterCamera;
+    renderer::LazyComputePipeline mWaterCamera; // finds the water the camera is in, for the water kernels
     // RaytracerSettings::waterBranchPass: the water kernels that leave their reflection paths to
     // PathTracer.WaterBranch (AIR_PT_WATER_DEFER: PathTracerWaterDefer.lib, PathTracerGiWaterDefer.lib), and that pass
     // (PathTracerWaterBranch.cs).
-    rhi::RayTracingPipelineDesc mTraceWaterDeferDesc;
-    rhi::RayTracingPipelineDesc mTraceGiWaterDeferDesc;
-    rhi::PipelineHandle mTracePipelineWaterDefer;
-    rhi::PipelineHandle mTracePipelineGiWaterDefer;
+    Kernel mTraceWaterDefer;
+    Kernel mTraceGiWaterDefer;
     renderer::LazyComputePipeline mWaterBranch;
     rhi::PipelineHandle mResolvePipeline;
     rhi::TextureHandle mAccumulation;

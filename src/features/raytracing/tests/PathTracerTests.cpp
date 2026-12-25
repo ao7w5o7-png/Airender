@@ -1,5 +1,6 @@
 #include "TestHelpers.h"
 
+#include "air/core/Log.h"
 #include "air/features/raytracing/Raytracer.h"
 #include "air/renderer/Particles.h"
 #include "air/renderer/detail/SceneBuilders.h"
@@ -10,9 +11,15 @@
 
 #include <algorithm>
 #include <cmath>
+#include <format>
 #include <initializer_list>
 #include <limits>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <string>
 #include <utility>
+#include <vector>
 
 using namespace airtest;
 
@@ -42,6 +49,189 @@ TEST(PathTracer_AccumulatesAcrossFrames)
     const auto status = h.runner->DescribeFeatures().Dump(0);
     EXPECT(status.find("\"accumulatedSamples\":6") != std::string::npos);
     EXPECT(status.find("\"converged\":true") != std::string::npos);
+}
+
+// The driver compiles the largest kernels for the better part of a minute where no cache has them: each is created by
+// the first frame that runs it, and a frame creates nothing that it does not run.
+TEST(PathTracer_FramesCreateOnlyThePipelinesTheyRun)
+{
+    struct Case
+    {
+        const char* scene; // a built-in one, or none: clear water
+        std::vector<std::pair<const char*, const char*>> settings;
+        std::vector<const char*> kernels; // the trace kernels the frame runs
+        const char* others;               // further pipelines of it, by the beginning of their names
+    };
+    using Settings = std::vector<std::pair<const char*, const char*>>;
+    const Settings hybrid = {{"accumulate", "0"}, {"spp", "1"}, {"hybrid", "1"}};
+    const Case cases[] = {
+        {"cornell_box", {}, {"PathTracer.Trace"}, "Frame.Resolve"},
+        {"cornell_box", hybrid, {}, "Hybrid.Surfaces"},
+        {"coated", hybrid, {}, "Hybrid.SurfacesLayered"},
+        {"cornell_box", {{"accumulate", "0"}, {"restirDi", "0"}}, {"PathTracer.TraceGi"}, "ReSTIRGI."},
+        {"coated", {{"accumulate", "0"}}, {"PathTracer.TraceGiLayered"}, "ReSTIRGI.SpatialLayered"},
+        {nullptr, hybrid, {"PathTracer.TraceWaterDefer"}, "PathTracer.WaterBranch"},
+        {nullptr, {}, {"PathTracer.TraceWater"}, "Water.Camera"},
+    };
+    for (const Case& c : cases)
+    {
+        Headless h({"raytracing"});
+        h.device->WaitIdle();
+        h.scene =
+            std::make_unique<air::renderer::Scene>(*h.device, c.scene ? BuiltinScene(c.scene) : ClearWaterScene());
+        h.camera = h.scene->Desc().camera;
+        for (const auto& [name, value] : c.settings)
+        {
+            EXPECT(h.runner->SetParameter(std::string("raytracing.") + name, value));
+        }
+        const auto frame = h.Frame();
+        EXPECT(frame.validationErrors.empty());
+        std::set<std::string> bound;
+        for (const std::string& line : frame.commands)
+        {
+            constexpr std::string_view kSet = "SetPipeline pipeline '";
+            if (const size_t at = line.find(kSet); at != std::string::npos)
+            {
+                bound.insert(line.substr(at + kSet.size(), line.find('\'', at + kSet.size()) - at - kSet.size()));
+            }
+        }
+        std::vector<std::string> kernels;
+        for (const std::string& name : bound)
+        {
+            if (name.starts_with("PathTracer.Trace"))
+            {
+                kernels.push_back(name);
+            }
+        }
+        EXPECT(std::ranges::equal(kernels, c.kernels));
+        EXPECT(std::ranges::any_of(bound, [&](const std::string& name) { return name.starts_with(c.others); }));
+        // The instances' small raster pipeline is there before the camera meets the first of them.
+        const bool spare = bound.contains("Raster.Cull") && !bound.contains("Raster.VisibilityInstances");
+        EXPECT(h.device->GetMemoryStats().livePipelines == bound.size() + (spare ? 1 : 0));
+    }
+}
+
+namespace
+{
+
+// A box in the sun under smoke that casts `shadow`.
+air::renderer::SceneDesc SmokyBox(float shadow)
+{
+    air::renderer::SceneDesc desc = air::scenes::MakeCornellBox();
+    air::renderer::detail::SetSun(desc, 40.0f, 30.0f);
+    desc.particles.emitters.resize(1);
+    desc.particles.emitters[0].rate = 500.0f;
+    desc.particles.emitters[0].look = air::renderer::ParticleLook::Smoke;
+    desc.particles.emitters[0].shadow = shadow;
+    return desc;
+}
+
+} // namespace
+
+// The driver's word on a kernel comes after its handle: a frame that runs a refused one says so and traces nothing by
+// it. The next does with another kernel, and the first one's samples count for nothing: neither towards convergence nor
+// in the image, which begins again.
+TEST(PathTracer_ARefusedKernelIsDoneWithout)
+{
+    struct Refused
+    {
+        const char* kernel;
+        air::renderer::SceneDesc scene;
+        bool accumulate;
+        const char* instead;
+    };
+    const Refused cases[] = {
+        {"PathTracer.TraceGi", BuiltinScene("cornell_box"), false, "PathTracer.Trace"},
+        {"PathTracer.TraceGiLayered", BuiltinScene("coated"), false, "PathTracer.TraceLayered"},
+        {"PathTracer.TraceLayered", BuiltinScene("coated"), true, "PathTracer.Trace"},
+        {"PathTracer.TraceParticles", SmokyBox(1.0f), true, "PathTracer.Trace"},
+        {"PathTracer.TraceVolumeShadows", BuiltinScene("smoke"), false, "PathTracer.TraceVolume"},
+        {"PathTracer.TraceVolume", BuiltinScene("smoke"), true, "PathTracer.Trace"},
+        {"PathTracer.TraceWater", ClearWaterScene(), true, "PathTracer.Trace"},
+    };
+    for (const Refused& c : cases)
+    {
+        Headless h({"raytracing"}, 64, 32, true, c.kernel);
+        h.device->WaitIdle();
+        h.scene = std::make_unique<air::renderer::Scene>(*h.device, c.scene);
+        h.camera = h.scene->Desc().camera;
+        EXPECT(h.runner->SetParameter("raytracing.accumulate", c.accumulate ? "1" : "0"));
+        EXPECT(h.runner->SetParameter("raytracing.spp", "2"));
+        EXPECT(h.runner->SetParameter("raytracing.targetSamples", "2"));
+        EXPECT(h.runner->SetParameter("raytracing.volumeMarch", c.accumulate ? "0" : "1"));
+        const auto converged = [&] { return h.runner->FindFeature("raytracing")->GetStatus()["converged"].AsBool(); };
+        const auto samples = [&]
+        { return h.runner->FindFeature("raytracing")->GetStatus()["accumulatedSamples"].AsNumber(); };
+        const auto first = h.Frame();
+        EXPECT(first.validationErrors.size() == 1);
+        EXPECT(ContainsLine(first.validationErrors, std::format("the driver refused pipeline '{}'", c.kernel)));
+        EXPECT(!ContainsLine(first.commands, "DispatchRays"));
+        EXPECT(ContainsLine(first.commands, "SetPipeline pipeline 'Frame.Resolve'"));
+        EXPECT(samples() == 0.0 && !converged());
+        const auto second = h.Frame();
+        EXPECT(second.validationErrors.empty());
+        EXPECT(ContainsLine(second.commands, std::format("SetPipeline pipeline '{}'", c.instead)));
+        EXPECT(ContainsLine(second.commands, "DispatchRays"));
+        EXPECT(!ContainsLine(second.commands, "ReSTIRGI."));
+        EXPECT(samples() == 2.0 && converged() == c.accumulate);
+    }
+}
+
+// Without PathTracer.Trace, which every other kernel falls back to, the raytracer steps out of the chain, and says so
+// once. A pipeline it is refused at the start keeps it out from there on.
+TEST(PathTracer_WithoutItsPlainKernelItStepsAside)
+{
+    std::mutex mutex;
+    int said = 0;
+    air::SetLogSink(
+        [&](air::LogLevel, std::string_view, std::string_view message)
+        {
+            const std::lock_guard lock(mutex);
+            said += message.find("nothing is traced") != std::string_view::npos ? 1 : 0;
+        });
+    Headless h({"raytracing", "tonemap"}, 64, 32, true, "PathTracer.Trace");
+    EXPECT(h.Frame().validationErrors.size() == 1);
+    for (int frame = 0; frame < 3; ++frame)
+    {
+        const auto later = h.Frame();
+        EXPECT(later.validationErrors.empty());
+        EXPECT(!ContainsLine(later.commands, "DispatchRays") && !ContainsLine(later.commands, "'Frame.Resolve'"));
+        EXPECT(ContainsLine(later.commands, "Tonemap"));
+    }
+    air::SetLogSink({});
+    EXPECT(said == 1);
+
+    const auto device =
+        air::rhi::CreateDevice({.backend = air::rhi::Backend::Null, .refusedPipeline = "Frame.Resolve"});
+    air::renderer::FeatureRegistry registry;
+    air::renderer::RegisterBuiltinFeatures(registry);
+    air::renderer::FrameRunner runner(*device, h.tasks, {.width = 64, .height = 32});
+    EXPECT(!runner.AddFeature("raytracing", registry.Create("raytracing")));
+    EXPECT(runner.FindFeature("raytracing") == nullptr);
+}
+
+// ReSTIR's set for coats is loaded once: refused, it stays so, and the plain one takes its place.
+TEST(PathTracer_ARefusedReservoirPassFallsBackToThePlainOnes)
+{
+    for (const char* refused : {"ReSTIRDI.InitialLayered", "ReSTIRGI.SpatialLayered"})
+    {
+        Headless h({"raytracing"}, 64, 32, true, refused);
+        h.device->WaitIdle();
+        air::renderer::SceneDesc desc = BuiltinScene("cornell_box");
+        desc.materials.front().coat = true;
+        h.scene = std::make_unique<air::renderer::Scene>(*h.device, std::move(desc));
+        h.camera = h.scene->Desc().camera;
+        EXPECT(h.runner->SetParameter("raytracing.accumulate", "0"));
+        EXPECT(ContainsLine(h.Frame().validationErrors, std::format("the driver refused pipeline '{}'", refused)));
+        h.Frame(); // hears of it, if the first has not
+        for (int frame = 0; frame < 3; ++frame)
+        {
+            const auto later = h.Frame();
+            EXPECT(later.validationErrors.empty());
+            EXPECT(ContainsLine(later.commands, "SetPipeline pipeline 'ReSTIRGI.Spatial'"));
+            EXPECT(!ContainsLine(later.commands, "ReSTIRGI.SpatialLayered"));
+        }
+    }
 }
 
 TEST(PathTracer_ParameterChangeRestartsAccumulation)
@@ -410,11 +600,7 @@ TEST(PathTracer_VolumeTurnsReSTIROff)
 // and the first one before and after.
 TEST(PathTracer_ParticlesShadeInAKernelOfTheirOwn)
 {
-    air::renderer::SceneDesc desc = air::scenes::MakeCornellBox();
-    air::renderer::detail::SetSun(desc, 40.0f, 30.0f);
-    desc.particles.emitters.resize(1);
-    desc.particles.emitters[0].rate = 500.0f;
-    desc.particles.emitters[0].look = air::renderer::ParticleLook::Smoke;
+    air::renderer::SceneDesc desc = SmokyBox(0.0f);
     // How many traces of the next frame run a kernel, which has to be all of them.
     const auto traces = [](Headless& h, const std::string& kernel)
     {

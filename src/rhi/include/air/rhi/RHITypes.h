@@ -539,6 +539,11 @@ struct ComputePipelineDesc
     ShaderBlob shader;
     u32 pushConstantBytes = 0; // root constants / push constants, max 128
     std::string debugName;
+    // Has a task create it and returns the handle at once; a command list that binds the pipeline waits for it. So the
+    // driver compiles the many pipelines of a first frame side by side (docs/architecture.md §9.1). The handle is valid
+    // even where the driver refuses the pipeline: the log says so, binding it is a validation error, and its draws and
+    // dispatches do nothing (Device::IsPipelineRefused). Without this a refused pipeline has no handle.
+    bool async = false;
 };
 
 struct RayTracingHitGroup
@@ -559,6 +564,7 @@ struct RayTracingPipelineDesc
     u32 maxRecursionDepth = 1; // path tracer loops in raygen; keep recursion at 1
     u32 pushConstantBytes = 0;
     std::string debugName;
+    bool async = false; // as ComputePipelineDesc::async
 };
 
 enum class CullMode : u8
@@ -601,6 +607,7 @@ struct GraphicsPipelineDesc
     float depthBiasClamp = 0.0f;
     u32 pushConstantBytes = 0;
     std::string debugName;
+    bool async = false; // as ComputePipelineDesc::async
 };
 
 // The targets of a raster pass (CommandList::BeginRendering): render targets in Access::RenderTarget and a

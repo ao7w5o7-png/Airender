@@ -214,7 +214,8 @@ PrimaryRaster::Sway Grass::BeginFrame(rdg::RenderGraph& graph, const renderer::G
     mScene = scene.serial;
     const bool grows = settings.enabled && scene.desc && Grows(*scene.desc);
     const bool sways = settings.sway && HasSwayingPlants(scene);
-    if ((!grows && !sways) || !IsAvailable() || !scene.tlas.IsValid())
+    // (the blades are drawn by as many groups as the cull counts)
+    if ((!grows && !sways) || !IsAvailable() || !scene.tlas.IsValid() || !mCull.Create(mDevice))
     {
         mStarted = false;
         return {};

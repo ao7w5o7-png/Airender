@@ -44,6 +44,7 @@
 // dynamics' steps alone (DynamicScene runs these passes after them), and every frame ends with the graphics queue
 // waiting for the compute queue (RenderGraph).
 
+#include "ScenePipelines.h"
 #include "TemplateSurface.h"
 #include "air/rdg/RenderGraph.h"
 #include "air/renderer/ClusterSettings.h"
@@ -97,6 +98,8 @@ public:
                         std::span<const u8> regular);
 
     // SceneFramePasses: the terrain's passes, then the clustered meshes' (which build the TLAS) or its TLAS build.
+    void AskForPipelines(const std::filesystem::path& shaderRoot) override;
+    bool WaitForPipelines() override;
     void AddFramePasses(FrameContext& context, const std::filesystem::path& shaderRoot) override;
     // What the terrain's passes share with the part that builds the TLAS after them, each imported once in a frame's
     // graph: the scene's InstanceData (the import of the part that ran before, else the terrain's own where it writes
@@ -136,6 +139,7 @@ private:
         LazyComputePipeline vertices;
         LazyComputePipeline bake;
         LazyComputePipeline deform;
+        ScenePipelines needed; // for the geometry
         bool loaded = false;
     };
     // The deformation (none without a virtual texture: nothing says how deep the ground gives).

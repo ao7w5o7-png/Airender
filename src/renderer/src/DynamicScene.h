@@ -85,6 +85,8 @@ public:
     // The simulation can run here (ray tracing and its shaders).
     bool IsSimulated() const { return mSimulated; }
 
+    void AskForPipelines(const std::filesystem::path& shaderRoot) override;
+    bool WaitForPipelines() override;
     void AddFramePasses(FrameContext& context, const std::filesystem::path& shaderRoot) override;
     // The scene's particles, whose bodies step here.
     void SetParticles(ParticleScene* particles) { mParticles = particles; }
@@ -166,6 +168,7 @@ private:
     bool mMoversCame = false; // or went, or jumped: the TLAS is built anew
     WorldPosition mMovedFrom; // and since the scene was made: the wind's field stays where it is in the world
     bool mPipelinesLoaded = false;
+    bool mPipelinesKnown = false; // whether the driver took them
     bool mSimulated = false;
 
     u32 mFirstBall = 0;

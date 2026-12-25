@@ -920,6 +920,14 @@ void Scene::Upload()
             uploadBuffer(instances.data(), instances.size() * sizeof(gpu::InstanceData), sizeof(gpu::InstanceData),
                          BufferUsage::ShaderResource | BufferUsage::CopyDst, mDesc.name + ".Instances");
     }
+    // The frames change a partitioned TLAS in place: it starts with no instances, by no operations.
+    rhi::BufferHandle noTlasOps;
+    if (!partitions.empty())
+    {
+        const u8 none[rhi::kPtlasOpBytes + sizeof(u32)] = {};
+        noTlasOps = uploadBuffer(none, sizeof(none), 0, BufferUsage::ShaderResource | BufferUsage::CopyDst,
+                                 mDesc.name + ".NoTlasOps");
+    }
     // The graphics queue waits for the copies on the GPU, then takes everything into SRVCompute.
     mUploads->MakeAvailable(rhi::QueueType::Graphics, Access::SRVCompute);
     scratchSize = std::max(scratchSize, mDevice.GetAccelStructScratchSize(mGpu.tlas));
@@ -954,7 +962,14 @@ void Scene::Upload()
     {
         mForest->RecordInitialBuild(*cmd); // after the BLAS whose bounds it reads
     }
-    else if (!mClusters && !tlasInstances.empty()) // else every frame builds it (ClusterScene; a terrain's first frame)
+    // The regular instances from the start, also where the frames build it anew with the clustered meshes, a terrain or
+    // a sea: a scene whose frame passes the driver has no pipelines for (SceneFramePasses) is traced as it is here.
+    else if (noTlasOps.IsValid())
+    {
+        cmd->BuildPartitionedTlas(mGpu.tlas, {noTlasOps, 0}, {noTlasOps, rhi::kPtlasOpBytes}, scratch, true);
+        mDevice.DestroyBuffer(noTlasOps); // deferred, as the scratch buffer
+    }
+    else
     {
         cmd->BuildTlas(mGpu.tlas, tlasInstances, scratch);
     }
@@ -1367,7 +1382,7 @@ void Scene::MoveOrigin(const WorldPosition& origin)
                                                {mDesc.firstMover, mDesc.moverCount}};
         for (const BodyBlock& b : mBodyBlocks)
         {
-            moved.emplace_back(b.first, simulated ? b.count : 0u);
+            moved.emplace_back(b.first, simulated && mParticles && mParticles->MovesBodies() ? b.count : 0u);
         }
         for (const auto& [first, count] : moved)
         {

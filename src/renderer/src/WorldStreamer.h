@@ -45,6 +45,8 @@ public:
     // dynamics', which run theirs).
     void Attach(ClusterScene* clusters, SceneFramePasses* next);
 
+    void AskForPipelines(const std::filesystem::path& shaderRoot) override;
+    bool WaitForPipelines() override;
     void AddFramePasses(FrameContext& context, const std::filesystem::path& shaderRoot) override;
     // The render origin moved (Scene::FollowCamera; in the description's coordinates): the loaded instances move
     // with it, placed again from their cells' corners in double precision, and later ones are placed relative to it.

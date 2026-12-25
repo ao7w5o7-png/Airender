@@ -435,6 +435,19 @@ void WorldStreamer::MoveOrigin(const WorldPosition& origin)
     }
 }
 
+void WorldStreamer::AskForPipelines(const std::filesystem::path& shaderRoot)
+{
+    if (mNext)
+    {
+        mNext->AskForPipelines(shaderRoot);
+    }
+}
+
+bool WorldStreamer::WaitForPipelines()
+{
+    return !mNext || mNext->WaitForPipelines();
+}
+
 void WorldStreamer::AddFramePasses(FrameContext& context, const std::filesystem::path& shaderRoot)
 {
     AIR_CHECK(mClusters, "world '{}' streams without clustered meshes", mWorld->name);

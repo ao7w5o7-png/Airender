@@ -15,3 +15,9 @@
 - Whether a kernel or the program around it got slower: run the new `aircli` with a copy of `build/shaders` that holds
   the old build's `.dxil` of this kernel, and the old one the other way round (`--shaders`). The time goes with one of
   the two.
+- A scene that takes long to open waits for the driver, which compiles a kernel once for each change of its DXIL:
+  `[PSOCache] the driver took N s for 'PASS'` names those of a second or more, and the line at exit sums up (`misses`,
+  `load_ms` and `compile_ms` over all threads; docs/architecture.md §9.1). With no misses the wait is elsewhere. To time a
+  cold start, point `AIR_PSO_CACHE_DIR` to an empty folder and run a copy of the program under a name that no run has
+  had: the driver keeps a cache of its own by the program's file name, whatever the folder. Never clear
+  that one, other sessions live on it.

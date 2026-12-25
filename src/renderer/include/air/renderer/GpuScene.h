@@ -33,6 +33,12 @@ class SceneFramePasses
 {
 public:
     virtual ~SceneFramePasses() = default;
+    // Before AddFramePasses, every frame: has the pipelines created that build the scene's geometry, then waits for
+    // them (at the first frame; in two steps, so that all of a scene's are compiled side by side). False where the
+    // driver refused one: the frame goes on without AddFramePasses, and the TLAS stays the one the scene was loaded
+    // with. The GPU acts on what these pipelines write, and must not on what a refused one left unwritten.
+    virtual void AskForPipelines(const std::filesystem::path& shaderRoot) { (void)shaderRoot; }
+    virtual bool WaitForPipelines() { return true; }
     virtual void AddFramePasses(FrameContext& context, const std::filesystem::path& shaderRoot) = 0;
 };
 

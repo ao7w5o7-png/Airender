@@ -2,7 +2,6 @@
 
 #include "air/core/Assert.h"
 #include "air/core/Log.h"
-#include "air/renderer/ShaderLoader.h"
 
 #include <algorithm>
 #include <format>
@@ -29,42 +28,37 @@ ReSTIR::~ReSTIR()
     {
         Release(*history);
     }
-    for (const Pipelines& p : mPipelines)
+    for (Pipelines& p : mPipelines)
     {
-        for (rhi::PipelineHandle pipeline : {p.diInitial, p.diTemporal, p.diSpatial, p.giTemporal, p.giSpatial})
+        for (renderer::LazyComputePipeline* pipeline :
+             {&p.diInitial, &p.diTemporal, &p.diSpatial, &p.giTemporal, &p.giSpatial})
         {
-            if (pipeline.IsValid())
-            {
-                mDevice.DestroyPipeline(pipeline);
-            }
+            pipeline->Destroy(mDevice);
         }
     }
 }
 
-ReSTIR::Pipelines ReSTIR::LoadPipelines(bool coatModels)
+void ReSTIR::LoadPipelines(bool coatModels)
 {
-    auto load = [&](const char* stem, const char* name)
+    const char* suffix = coatModels ? "Layered" : "";
+    const auto load = [&](renderer::LazyComputePipeline& pipeline, const char* stem, const char* name)
     {
-        rhi::ComputePipelineDesc desc;
-        desc.shader =
-            renderer::LoadShader(mDevice, mShaderDir, std::string(stem) + (coatModels ? "Layered.cs" : ".cs"), "Main");
-        desc.pushConstantBytes = sizeof(gpu::ReSTIRConstants);
-        desc.debugName = coatModels ? std::string(name) + "Layered" : std::string(name);
-        return mDevice.CreateComputePipeline(desc);
+        pipeline.Load(mDevice, mShaderDir, std::format("{}{}.cs", stem, suffix), std::format("{}{}", name, suffix),
+                      sizeof(gpu::ReSTIRConstants));
     };
-    Pipelines p;
-    p.diInitial = load("ReSTIRDIInitial", "ReSTIRDI.Initial");
-    p.diTemporal = load("ReSTIRDITemporal", "ReSTIRDI.Temporal");
-    p.diSpatial = load("ReSTIRDISpatial", "ReSTIRDI.Spatial");
-    p.giTemporal = load("ReSTIRGITemporal", "ReSTIRGI.Temporal");
-    p.giSpatial = load("ReSTIRGISpatial", "ReSTIRGI.Spatial");
-    return p;
+    Pipelines& p = mPipelines[coatModels ? 1 : 0];
+    p.loaded = true;
+    load(p.diInitial, "ReSTIRDIInitial", "ReSTIRDI.Initial");
+    load(p.diTemporal, "ReSTIRDITemporal", "ReSTIRDI.Temporal");
+    load(p.diSpatial, "ReSTIRDISpatial", "ReSTIRDI.Spatial");
+    load(p.giTemporal, "ReSTIRGITemporal", "ReSTIRGI.Temporal");
+    load(p.giSpatial, "ReSTIRGISpatial", "ReSTIRGI.Spatial");
 }
 
 void ReSTIR::Initialize(const std::filesystem::path& shaderDir)
 {
     mShaderDir = shaderDir;
-    mPipelines[0] = LoadPipelines(false);
+    LoadPipelines(false);
     if (!IsDiAvailable() || !IsGiAvailable())
     {
         AIR_LOG(Warning, "Raytracer", "ReSTIR{}{} unavailable (shaders did not load)", IsDiAvailable() ? "" : " DI",
@@ -163,11 +157,12 @@ void ReSTIR::AddPasses(rdg::RenderGraph& graph, const ReSTIRSettings& settings, 
                        bool shadeDirect, bool shadeIndirect, bool coatModels, bool directToSignals)
 {
     AIR_CHECK(mHitsRef.IsValid(), "ReSTIR::AddPasses without BeginFrame()");
-    if (coatModels && !mPipelines[1].diInitial.IsValid())
+    if (coatModels && !mPipelines[1].loaded)
     {
-        mPipelines[1] = LoadPipelines(true);
+        LoadPipelines(true);
     }
-    const Pipelines& p = mPipelines[coatModels && mPipelines[1].diInitial.IsValid() ? 1 : 0];
+    const bool layered = coatModels && (!mDi || mPipelines[1].HasDi()) && (!mGi || mPipelines[1].HasGi());
+    Pipelines& p = mPipelines[layered ? 1 : 0];
     const u32 width = mWidth;
     const u32 height = mHeight;
     const u32 groupsX = (width + 7) / 8;
@@ -190,10 +185,12 @@ void ReSTIR::AddPasses(rdg::RenderGraph& graph, const ReSTIRSettings& settings, 
     // `shades`, and the denoiser signals too when `toSignals`), with `bind` filling the pass's own
     // buffer indices. The indirect light goes to the signals; the direct light only when the trace's
     // next event estimation does too (directToSignals, docs/architecture.md §8.14).
-    auto addPass = [&](const char* name, rhi::PipelineHandle pipeline, u32 flags,
+    auto addPass = [&](const char* name, renderer::LazyComputePipeline& kernel, u32 flags,
                        const std::vector<rdg::BufferRef>& reads, const std::vector<rdg::BufferRef>& writes, bool shades,
                        bool toSignals, auto bind)
     {
+        const rhi::PipelineHandle pipeline = kernel.Get(mDevice);
+        AIR_CHECK(pipeline.IsValid(), "{}: its shader is missing or did not compile (see the log)", name);
         gpu::ReSTIRConstants constants = base;
         const bool signals = shades && toSignals && diffuseSignal.IsValid();
         constants.flags = flags | (signals ? gpu::kReSTIRSignals : 0u);

@@ -5,8 +5,8 @@
 
 #include <bcrypt.h>
 
+#include <chrono>
 #include <cstring>
-#include <fstream>
 #include <limits>
 #include <type_traits>
 
@@ -16,9 +16,10 @@ namespace
 {
 
 using Digest = std::array<u8, 32>;
-constexpr u64 kFileVersion = 0x314F5350524941ULL; // AIRPSO1, bump for changes to fixed pipeline state
-constexpr size_t kMaxBytes = 128 * 1024 * 1024;
-constexpr size_t kMaxKeys = 1024;
+constexpr u32 kStateVersion = 2; // bump for changes to fixed pipeline state
+// Of every adapter, driver and build that used the folder: about five edits' worth of all the engine's pipelines.
+constexpr u64 kMaxStoreBytes = 512ull << 20;
+constexpr double kSlowSeconds = 1.0; // logged by name: whoever waits for the driver reads what for
 
 class Hash
 {
@@ -71,36 +72,6 @@ private:
     bool mGood = false;
 };
 
-std::wstring LibraryName(const Digest& key)
-{
-    constexpr wchar_t kHex[] = L"0123456789abcdef";
-    std::wstring name;
-    name.reserve(2 * key.size());
-    for (const u8 byte : key)
-    {
-        name.push_back(kHex[byte >> 4]);
-        name.push_back(kHex[byte & 15]);
-    }
-    return name;
-}
-
-struct Header
-{
-    u64 version;
-    u64 count;
-    Digest identity;
-    Digest checksum;
-};
-static_assert(sizeof(Header) == 80);
-
-Digest Checksum(u64 count, const std::vector<u8>& bytes)
-{
-    Hash hash;
-    hash.Add(count);
-    hash.Blob(bytes.data() + sizeof(Header), bytes.size() - sizeof(Header));
-    return hash.Finish();
-}
-
 std::wstring Environment(LPCWSTR name)
 {
     const DWORD size = GetEnvironmentVariableW(name, nullptr, 0);
@@ -112,6 +83,24 @@ std::wstring Environment(LPCWSTR name)
     }
     return value;
 }
+
+// How long a pipeline's part takes: the driver's, or reading its file.
+class Stopwatch
+{
+public:
+    double Seconds() const { return std::chrono::duration<double>(std::chrono::steady_clock::now() - mStart).count(); }
+    u64 Microseconds() const { return u64(Seconds() * 1e6); }
+    void LogSlow(std::string_view what, std::string_view name) const
+    {
+        if (const double seconds = Seconds(); seconds >= kSlowSeconds)
+        {
+            AIR_LOG(Info, "PSOCache", "{} took {:.1f} s for '{}'", what, seconds, name);
+        }
+    }
+
+private:
+    std::chrono::steady_clock::time_point mStart = std::chrono::steady_clock::now();
+};
 
 void NameObject(ID3D12Object& object, std::string_view name)
 {
@@ -131,10 +120,10 @@ D3D12PipelineCache::D3D12PipelineCache(ID3D12Device5& device, IDXGIAdapter1& ada
     DXGI_ADAPTER_DESC1 hardware{};
     LARGE_INTEGER driver{};
     if (FAILED(device.CheckFeatureSupport(D3D12_FEATURE_SHADER_CACHE, &support, sizeof(support))) ||
-        !(support.SupportFlags & D3D12_SHADER_CACHE_SUPPORT_LIBRARY) || FAILED(adapter.GetDesc1(&hardware)) ||
+        !(support.SupportFlags & D3D12_SHADER_CACHE_SUPPORT_SINGLE_PSO) || FAILED(adapter.GetDesc1(&hardware)) ||
         FAILED(adapter.CheckInterfaceSupport(__uuidof(IDXGIDevice), &driver)))
     {
-        AIR_LOG(Info, "PSOCache", "driver library unavailable, using device memory");
+        AIR_LOG(Info, "PSOCache", "the driver hands out no compiled pipelines, keeping them in memory only");
         return;
     }
 
@@ -149,6 +138,7 @@ D3D12PipelineCache::D3D12PipelineCache(ID3D12Device5& device, IDXGIAdapter1& ada
         folder /= L"Airender/PSO";
     }
     Hash hash;
+    hash.Add(kStateVersion);
     hash.Add(hardware.VendorId);
     hash.Add(hardware.DeviceId);
     hash.Add(hardware.SubSysId);
@@ -160,202 +150,35 @@ D3D12PipelineCache::D3D12PipelineCache(ID3D12Device5& device, IDXGIAdapter1& ada
     hash.Add(D3D12_SDK_VERSION);
 #endif
     hash.Blob(root.GetBufferPointer(), root.GetBufferSize());
-    mIdentity = hash.Finish();
-    if (mIdentity == Digest{})
+    const Digest identity = hash.Finish();
+    if (identity == Digest{})
     {
         return;
     }
-
-    // Stable filename across driver updates. The identity inside invalidates incompatible data.
-    mFile =
-        folder / std::format(L"{:04x}-{:04x}-{:08x}.airpso", hardware.VendorId, hardware.DeviceId, hardware.SubSysId);
-    if (!Load())
+    // A driver update or another build's runtime gets a folder of its own; the budget drops the old one in time.
+    std::string name = std::format("{:04x}-{:04x}-", hardware.VendorId, hardware.DeviceId);
+    for (size_t i = 0; i < 8; ++i)
     {
-        AIR_LOG(Warning, "PSOCache", "discarding incompatible or corrupt library");
+        name += std::format("{:02x}", identity[i]);
     }
-    AIR_LOG(Info, "PSOCache", "loaded={} bytes={}", mKeys.size(), mDiskBytes);
+    mStore = std::make_unique<PipelineStore>(folder, name);
+    const PipelineStore::Usage usage = mStore->GetUsage();
+    AIR_LOG(Info, "PSOCache", "{} pipelines on disk ({:.1f} MiB), {}", usage.files, double(usage.bytes) / 1048576.0,
+            name);
 }
 
 D3D12PipelineCache::~D3D12PipelineCache()
 {
-    if (!mFile.empty() && mMisses.load() && SUCCEEDED(mDevice.GetDeviceRemovedReason()))
+    if (mStore && mStored.load() != 0)
     {
-        Save();
+        mStore->Trim(kMaxStoreBytes, kMaxStoreBytes / 4 * 3);
     }
-    AIR_LOG(
-        Info, "PSOCache",
-        "memory_hits={} disk_hits={} misses={} dxr_hits={} dxr_creates={} stored={} rejected={} bytes={} enabled={}",
-        mMemoryHits.load(), mDiskHits.load(), mMisses.load(), mTraceHits.load(), mTraceCreates.load(), mStored,
-        mRejected.load(), mDiskBytes, int(mEnabled));
-}
-
-bool D3D12PipelineCache::Load()
-{
-    std::ifstream stream(mFile, std::ios::binary | std::ios::ate);
-    if (!stream)
-    {
-        return true; // first run or no access
-    }
-    const std::streamoff length = stream.tellg();
-    if (length <= std::streamoff(sizeof(Header)) || length > std::streamoff(kMaxBytes))
-    {
-        return false;
-    }
-    std::vector<u8> bytes(static_cast<size_t>(length));
-    stream.seekg(0);
-    if (!stream.read(reinterpret_cast<char*>(bytes.data()), length))
-    {
-        return false;
-    }
-
-    Header header{};
-    std::memcpy(&header, bytes.data(), sizeof(header));
-    if (header.version != kFileVersion || header.identity != mIdentity || !header.count || header.count > kMaxKeys ||
-        header.checksum == Digest{} || header.checksum != Checksum(header.count, bytes))
-    {
-        return false;
-    }
-    const size_t offset = sizeof(header) + size_t(header.count) * sizeof(Key);
-    if (offset >= bytes.size() ||
-        FAILED(mDevice.CreatePipelineLibrary(bytes.data() + offset, bytes.size() - offset, IID_PPV_ARGS(&mLibrary))))
-    {
-        return false;
-    }
-    mBacking = std::move(bytes);
-    mDiskBytes = mBacking.size();
-    for (size_t i = 0; i < header.count; ++i)
-    {
-        Key key;
-        std::memcpy(key.data(), mBacking.data() + sizeof(header) + i * sizeof(Key), sizeof(Key));
-        mKeys.insert(key);
-    }
-    return true;
-}
-
-void D3D12PipelineCache::Save()
-{
-    std::error_code error;
-    std::filesystem::create_directories(mFile.parent_path(), error);
-    if (error)
-    {
-        AIR_LOG(Warning, "PSOCache", "cache directory unavailable: {}", error.message());
-        return;
-    }
-
-    // Only the writer takes a lease. A simultaneous reader still sees the previous complete file.
-    struct Lease
-    {
-        HANDLE file;
-        ~Lease()
-        {
-            if (file != INVALID_HANDLE_VALUE)
-            {
-                CloseHandle(file);
-            }
-        }
-    };
-    const Lease lease{CreateFileW((mFile.wstring() + L".lock").c_str(), GENERIC_WRITE | DELETE, 0, nullptr, OPEN_ALWAYS,
-                                  FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr)};
-    if (lease.file == INVALID_HANDLE_VALUE)
-    {
-        AIR_LOG(Warning, "PSOCache", "cannot acquire write lease, keeping existing file");
-        return;
-    }
-
-    // Merge with any library written by another process while this device was running. Drop old hot-reload
-    // permutations on compaction. The device's set alone fits comfortably in the normal case.
-    mLibrary.Reset();
-    std::vector<u8>().swap(mBacking);
-    mKeys.clear();
-    mDiskBytes = 0;
-    if (!mRejected.load())
-    {
-        Load();
-    }
-    size_t missing = 0;
-    for (const auto& [key, entry] : mPipelines)
-    {
-        missing += entry->object && !mKeys.contains(key);
-    }
-    if (!missing)
-    {
-        return; // the other writer has already published every addition
-    }
-    if (!mLibrary || mKeys.size() + missing > kMaxKeys || mDiskBytes > kMaxBytes * 3 / 4)
-    {
-        mLibrary.Reset();
-        std::vector<u8>().swap(mBacking);
-        mKeys.clear();
-        if (FAILED(mDevice.CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(&mLibrary))))
-        {
-            AIR_LOG(Warning, "PSOCache", "driver declined pipeline library");
-            return;
-        }
-    }
-
-    u32 added = 0, failed = 0;
-    for (const auto& [key, entry] : mPipelines)
-    {
-        if (!entry->object || mKeys.contains(key))
-        {
-            continue;
-        }
-        if (SUCCEEDED(mLibrary->StorePipeline(LibraryName(key).c_str(), entry->object.Get())))
-        {
-            mKeys.insert(key);
-            ++added;
-        }
-        else
-        {
-            ++failed;
-        }
-    }
-    if (failed)
-    {
-        AIR_LOG(Warning, "PSOCache", "driver refused to store {} pipelines", failed);
-    }
-    if (!added)
-    {
-        return;
-    }
-
-    const size_t size = mLibrary->GetSerializedSize();
-    const size_t offset = sizeof(Header) + mKeys.size() * sizeof(Key);
-    if (!size || size > kMaxBytes - offset || mKeys.size() > kMaxKeys)
-    {
-        AIR_LOG(Warning, "PSOCache", "driver library size outside budget ({} bytes)", size);
-        return;
-    }
-    std::vector<u8> bytes(offset + size);
-    if (FAILED(mLibrary->Serialize(bytes.data() + offset, size)))
-    {
-        AIR_LOG(Warning, "PSOCache", "driver library serialization failed");
-        return;
-    }
-    size_t cursor = sizeof(Header);
-    for (const Key& key : mKeys)
-    {
-        std::memcpy(bytes.data() + cursor, key.data(), sizeof(key));
-        cursor += sizeof(key);
-    }
-    const Header header{kFileVersion, mKeys.size(), mIdentity, Checksum(mKeys.size(), bytes)};
-    if (header.checksum == Digest{})
-    {
-        return;
-    }
-    std::memcpy(bytes.data(), &header, sizeof(header));
-    const std::filesystem::path temp = mFile.wstring() + L".tmp";
-    std::ofstream file(temp, std::ios::binary | std::ios::trunc);
-    file.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
-    file.close();
-    if (!file || !MoveFileExW(temp.c_str(), mFile.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-    {
-        std::filesystem::remove(temp, error);
-        AIR_LOG(Warning, "PSOCache", "could not publish library, keeping existing file");
-        return;
-    }
-    mStored = added;
-    mDiskBytes = bytes.size();
+    AIR_LOG(Info, "PSOCache",
+            "memory_hits={} disk_hits={} misses={} dxr_hits={} dxr_creates={} stored={} rejected={} read_ms={} "
+            "load_ms={} compile_ms={} enabled={}",
+            mMemoryHits.load(), mDiskHits.load(), mMisses.load(), mTraceHits.load(), mTraceCreates.load(),
+            mStored.load(), mRejected.load(), mReadMicroseconds.load() / 1000, mLoadMicroseconds.load() / 1000,
+            mCompileMicroseconds.load() / 1000, int(mEnabled));
 }
 
 template <typename T>
@@ -466,42 +289,87 @@ HRESULT D3D12PipelineCache::Pipeline(const Key& key, std::string_view name,
         return S_OK;
     }
 
-    // Avoid speculative Load* calls: the debug layer diagnoses names absent from the library.
-    if (mLibrary && key != Key{} && mKeys.contains(key))
+    const bool stored = mStore && key != Key{};
+    HRESULT hr = E_FAIL;
+    const Stopwatch reading;
+    const std::vector<u8> file = stored ? mStore->Load(key) : std::vector<u8>{};
+    reading.LogSlow("reading the file", name);
+    mReadMicroseconds += reading.Microseconds();
+    const Stopwatch time;
+    if (!file.empty())
     {
-        const std::wstring label = LibraryName(key);
-        const HRESULT load = compute ? mLibrary->LoadComputePipeline(label.c_str(), compute, IID_PPV_ARGS(&out))
-                                     : mLibrary->LoadPipeline(label.c_str(), graphics, IID_PPV_ARGS(&out));
-        if (SUCCEEDED(load))
+        hr = Create(compute, graphics, file, out);
+        if (SUCCEEDED(hr))
         {
             ++mDiskHits;
-            NameObject(*out.Get(), name);
-            entry->object = out;
-            return load;
+            mLoadMicroseconds += time.Microseconds();
+            time.LogSlow("the driver", name);
         }
-        if (mRejected.fetch_add(1) == 0)
+        else if (mRejected.fetch_add(1) == 0)
         {
-            AIR_LOG(Warning, "PSOCache", "driver rejected '{}' on reload: {}", name, HResultToString(load));
+            AIR_LOG(Warning, "PSOCache", "the driver rejected its compiled '{}': {}", name, HResultToString(hr));
         }
-        out.Reset();
     }
-    ++mMisses;
-    const HRESULT hr = compute ? mDevice.CreateComputePipelineState(compute, IID_PPV_ARGS(&out))
-                               : mDevice.CreatePipelineState(graphics, IID_PPV_ARGS(&out));
-    if (SUCCEEDED(hr))
+    if (FAILED(hr))
     {
-        NameObject(*out.Get(), name);
-        entry->object = out;
+        ++mMisses;
+        hr = Create(compute, graphics, {}, out);
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+        mCompileMicroseconds += time.Microseconds();
+        time.LogSlow("the driver", name);
+        // Kept at once: what follows may crash, and other processes may want it now.
+        ComPtr<ID3DBlob> blob;
+        if (stored && SUCCEEDED(out->GetCachedBlob(&blob)) &&
+            mStore->Save(key, {static_cast<const u8*>(blob->GetBufferPointer()), blob->GetBufferSize()}))
+        {
+            ++mStored;
+        }
     }
+    NameObject(*out.Get(), name);
+    entry->object = out;
     return hr;
+}
+
+HRESULT D3D12PipelineCache::Create(const D3D12_COMPUTE_PIPELINE_STATE_DESC* compute,
+                                   const D3D12_PIPELINE_STATE_STREAM_DESC* graphics, std::span<const u8> blob,
+                                   ComPtr<ID3D12PipelineState>& out)
+{
+    out.Reset();
+    const D3D12_CACHED_PIPELINE_STATE cached{blob.data(), blob.size()};
+    if (compute)
+    {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC state = *compute;
+        state.CachedPSO = cached;
+        return mDevice.CreateComputePipelineState(&state, IID_PPV_ARGS(&out));
+    }
+    if (blob.empty())
+    {
+        return mDevice.CreatePipelineState(graphics, IID_PPV_ARGS(&out));
+    }
+    // The caller's stream and the blob as one more subobject: a type, then its value, aligned to a pointer.
+    struct alignas(void*) CachedSubobject
+    {
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO;
+        D3D12_CACHED_PIPELINE_STATE state;
+    };
+    static_assert(offsetof(CachedSubobject, state) == sizeof(void*));
+    const CachedSubobject subobject{.state = cached};
+    std::vector<u8> stream(graphics->SizeInBytes + sizeof(subobject));
+    std::memcpy(stream.data(), graphics->pPipelineStateSubobjectStream, graphics->SizeInBytes);
+    std::memcpy(stream.data() + graphics->SizeInBytes, &subobject, sizeof(subobject));
+    const D3D12_PIPELINE_STATE_STREAM_DESC desc{stream.size(), stream.data()};
+    return mDevice.CreatePipelineState(&desc, IID_PPV_ARGS(&out));
 }
 
 HRESULT D3D12PipelineCache::Trace(const RayTracingPipelineDesc& desc, const D3D12_STATE_OBJECT_DESC& native,
                                   D3D12_RAYTRACING_PIPELINE_FLAGS flags, D3D12_STATE_OBJECT_FLAGS stateFlags,
                                   ComPtr<ID3D12StateObject>& out)
 {
-    // Pipeline libraries store graphics and compute PSOs. DXR state objects belong to this device.
-    // Sharing the object across runner rebuilds leaves each handle's shader table independent.
+    // D3D12 hands out no compiled form of a state object: across launches only the driver's own cache helps. Within
+    // this device the object is shared, and each handle keeps a shader table of its own.
     Key key{};
     if (mEnabled)
     {
@@ -536,9 +404,11 @@ HRESULT D3D12PipelineCache::Trace(const RayTracingPipelineDesc& desc, const D3D1
         return S_OK;
     }
     ++mTraceCreates;
+    const Stopwatch time;
     const HRESULT hr = mDevice.CreateStateObject(&native, IID_PPV_ARGS(&out));
     if (SUCCEEDED(hr))
     {
+        time.LogSlow("the driver", desc.debugName);
         NameObject(*out.Get(), desc.debugName);
         entry->object = out;
     }

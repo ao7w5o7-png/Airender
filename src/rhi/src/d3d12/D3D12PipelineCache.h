@@ -1,17 +1,17 @@
 #pragma once
 
+#include "../PipelineStore.h"
 #include "D3D12Backend.h"
 
-#include <array>
 #include <map>
 #include <memory>
-#include <set>
 
 namespace air::rhi::d3d12
 {
 
 // Only used during pipeline creation. Bind and destruction still use ordinary generational handles.
-// The driver library is immutable while recording and flushed at device shutdown if a PSO was added.
+// Graphics and compute pipelines are kept on disk as the driver compiled them (PipelineStore), each written right
+// after its creation. Every member function may be called from any thread; pipelines are created side by side.
 class D3D12PipelineCache
 {
 public:
@@ -29,11 +29,11 @@ public:
                   ComPtr<ID3D12StateObject>& out);
 
 private:
-    using Key = std::array<u8, 32>;
+    using Key = PipelineStore::Key;
 
     template <typename T> struct Entry
     {
-        std::mutex mutex; // guards creation of just this PSO, including loads of the same name from the library
+        std::mutex mutex; // guards creation of just this PSO
         ComPtr<T> object;
         u64 lastUse = 0;
     };
@@ -42,23 +42,22 @@ private:
 
     HRESULT Pipeline(const Key& key, std::string_view name, const D3D12_COMPUTE_PIPELINE_STATE_DESC* compute,
                      const D3D12_PIPELINE_STATE_STREAM_DESC* graphics, ComPtr<ID3D12PipelineState>& out);
-    bool Load();
-    void Save();
+    // From the driver's own blob of it, or compiled where that is empty.
+    HRESULT Create(const D3D12_COMPUTE_PIPELINE_STATE_DESC* compute, const D3D12_PIPELINE_STATE_STREAM_DESC* graphics,
+                   std::span<const u8> blob, ComPtr<ID3D12PipelineState>& out);
 
     ID3D12Device5& mDevice;
     bool mEnabled = true;
-    Key mIdentity{};
-    std::filesystem::path mFile;
-    std::vector<u8> mBacking; // CreatePipelineLibrary borrows these bytes until the library is released
-    ComPtr<ID3D12PipelineLibrary1> mLibrary;
-    std::set<Key> mKeys;
-    std::mutex mMutex; // guards the two tables, last-use counters and eviction during cold creation
+    std::unique_ptr<PipelineStore> mStore; // none: pipelines are kept in memory only
+    std::mutex mMutex;                     // guards the two tables, last-use counters and eviction
     u64 mClock = 0;
     Table<ID3D12PipelineState> mPipelines;
     Table<ID3D12StateObject> mTraces;
     std::atomic<u32> mMemoryHits{0}, mDiskHits{0}, mMisses{0}, mTraceHits{0}, mTraceCreates{0}, mRejected{0};
-    u32 mStored = 0;
-    u64 mDiskBytes = 0;
+    std::atomic<u32> mStored{0};
+    // Reading the files, the driver's part of what they hold, and what it compiled: summed over the threads that
+    // waited.
+    std::atomic<u64> mReadMicroseconds{0}, mLoadMicroseconds{0}, mCompileMicroseconds{0};
 };
 
 } // namespace air::rhi::d3d12

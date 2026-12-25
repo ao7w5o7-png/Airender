@@ -57,7 +57,7 @@ public:
     Grass& operator=(const Grass&) = delete;
 
     void Initialize(const std::filesystem::path& shaderDir);
-    bool PrewarmGraphics() { return mBlades.Get(mDevice).IsValid() && mPlants.Get(mDevice).IsValid(); }
+    bool PrewarmGraphics() { return mBlades.Create(mDevice) && mPlants.Create(mDevice); }
     // The device has mesh shaders and inline ray tracing, and the shaders are there.
     bool IsAvailable() const;
     // Some material of the scene grows grass.

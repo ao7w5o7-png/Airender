@@ -71,7 +71,7 @@ public:
         mCoast.Load(context.device, context.shaderDir.parent_path() / "raytracing", "CoastComposite.cs",
                     "Coast.Composite", sizeof(gpu::CoastPush));
         // Only advertise a consumer when the layer can actually be restored.
-        return mPipeline.Get(*mDevice).IsValid();
+        return mPipeline.Create(*mDevice);
     }
 
     std::vector<std::string_view> ConsumedSlots() const override
@@ -87,7 +87,7 @@ public:
         if (coast.time < 0 || !depth || !context.scene.desc || context.scene.desc->coast.enabled <= 0.f)
             return;
         const auto pipeline = mCoast.Get(*mDevice);
-        if (!pipeline.IsValid())
+        if (!mCoast.IsAvailable())
             return;
         auto layer = context.blackboard.FindTexture(renderer::slots::kMirrorSea);
         const bool mirror = layer.has_value();

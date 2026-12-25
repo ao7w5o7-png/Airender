@@ -202,8 +202,10 @@ class Headless
 {
 public:
     explicit Headless(const std::vector<std::string>& features, air::u32 width = 64, air::u32 height = 32,
-                      bool captureGraph = true)
-        : device(air::rhi::CreateDevice({.backend = air::rhi::Backend::Null})), tasks(2)
+                      bool captureGraph = true, std::string refusedPipeline = {})
+        : device(air::rhi::CreateDevice(
+              {.backend = air::rhi::Backend::Null, .refusedPipeline = std::move(refusedPipeline)})),
+          tasks(2)
     {
         air::renderer::FeatureRegistry registry;
         air::renderer::RegisterBuiltinFeatures(registry);

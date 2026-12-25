@@ -28,6 +28,7 @@
 // A resident cluster's slot is its CLAS's geometry index: the path tracer reads its triangle from the
 // slot table and the geometry pool (InstanceData::flags & kInstanceClustered).
 
+#include "ScenePipelines.h"
 #include "TlasRefits.h"
 #include "air/core/RangeAllocator.h"
 #include "air/core/TaskSystem.h"
@@ -148,6 +149,8 @@ public:
         mOtherLodFill = fill;
     }
 
+    void AskForPipelines(const std::filesystem::path& shaderRoot) override;
+    bool WaitForPipelines() override;
     void AddFramePasses(FrameContext& context, const std::filesystem::path& shaderRoot) override;
 
     // A scene's dynamics (DynamicScene) trace the TLAS an earlier frame built before this frame's passes change what it
@@ -242,6 +245,7 @@ private:
     struct Pipelines
     {
         LazyComputePipeline clear, update, seed, traverse, hash, scan, fill, instances, tlasOps, drawList;
+        ScenePipelines needed; // for the geometry
         bool loaded = false;
     };
 

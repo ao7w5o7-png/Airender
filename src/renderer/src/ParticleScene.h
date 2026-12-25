@@ -84,13 +84,19 @@ public:
     // The bodies of one emitter, one for each of its slots (a slot without a living one: kBodyLost); none: not bodies'.
     std::vector<gpu::BodyState> ReadBodies(u32 emitter);
 
+    void AskForPipelines(const std::filesystem::path& shaderRoot) override;
+    // Always true: without its own there are no particles, without those of the scene's other passes the particles go
+    // on over the scene as it was loaded.
+    bool WaitForPipelines() override;
     void AddFramePasses(FrameContext& context, const std::filesystem::path& shaderRoot) override;
 
     // For the dynamics (DynamicScene), where there are bodies.
     BodyScene* Bodies() { return mBodies.get(); }
+    // The bodies are the GPU's to move; false: there are no pipelines for it, they lie where the scene placed them.
+    bool MovesBodies() const { return mAvailable; }
     // Starts the frame: the births are counted, the tables made. `ready`: the scene's ground is there, the bodies step
     // (else they wait). Called before AddBodyPasses, by AddFramePasses where nobody else did.
-    BodyActivity Begin(FrameContext& context, const std::filesystem::path& shaderRoot, bool ready);
+    BodyActivity Begin(FrameContext& context, bool ready);
     // The bodies' births and step, and what goes before the first frame (warmUp), sprites and all. A frame in which
     // nothing stirs them goes without.
     void AddBodyPasses(FrameContext& context, const BodyInput& input);
@@ -180,7 +186,10 @@ private:
     LazyComputePipeline mDepositPipeline;
     LazyComputePipeline mTransmitPipeline;
     bool mPipelinesLoaded = false;
-    bool mAvailable = false; // they are there
+    bool mPipelinesKnown = false; // whether the driver took what the emitters call for:
+    bool mAvailable = true;       // it did (or will: until then)
+    bool mNextBuilds = false;     // and what mNext needs
+    bool mCollides = false;       // there are sprites that meet the scene's surfaces
     Wind mWind;
     WindClock mClock;
     // For BodyActivity::scattered: the bodies born since it was last set, the seconds since births set it, and after

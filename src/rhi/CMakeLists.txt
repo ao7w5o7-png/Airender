@@ -4,6 +4,7 @@ add_library(air_rhi
     src/FileReads.cpp
     src/GpuMemoryAllocator.cpp
     src/PipelineRecipes.cpp
+    src/PipelineStore.cpp
     src/null/NullDevice.cpp
 )
 target_include_directories(air_rhi PUBLIC include)

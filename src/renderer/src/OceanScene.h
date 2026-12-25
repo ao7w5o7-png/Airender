@@ -36,6 +36,7 @@
 // AddOceanPasses after its steps), else this, which runs a terrain's passes first and then hands over to the clustered
 // meshes (ClusterScene) or builds the TLAS itself (SurfaceTlas).
 
+#include "ScenePipelines.h"
 #include "TemplateSurface.h"
 #include "air/rdg/RenderGraph.h"
 #include "air/renderer/ClusterSettings.h"
@@ -96,6 +97,8 @@ public:
     void SetSeabed(const TerrainScene* terrain);
 
     // SceneFramePasses: a terrain's passes, the sea's, then the clustered meshes' (which build the TLAS) or its build.
+    void AskForPipelines(const std::filesystem::path& shaderRoot) override;
+    bool WaitForPipelines() override;
     void AddFramePasses(FrameContext& context, const std::filesystem::path& shaderRoot) override;
     // What the passes share with the part that builds the TLAS after them (TerrainScene::Handover's).
     struct Handover
@@ -168,6 +171,7 @@ private:
         LazyComputePipeline vertices;
         LazyComputePipeline depth;
         LazyComputePipeline wake;
+        ScenePipelines needed; // for the geometry
         bool loaded = false;
     };
     void LoadPipelines(const std::filesystem::path& shaderRoot);

@@ -350,6 +350,8 @@ D3D12Device::D3D12Device(const DeviceDesc& desc) : mDesc(desc) {}
 D3D12Device::~D3D12Device()
 {
     RaiseIdleThreads(mRaisedThreads, THREAD_PRIORITY_NORMAL);
+    mPipelineTasks.Drop();
+    RaiseIdleThreads(mRaisedThreads, THREAD_PRIORITY_NORMAL); // once more: those the driver has begun meanwhile
     if (mDevice)
     {
         WaitIdle();

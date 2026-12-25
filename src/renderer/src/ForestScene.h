@@ -53,6 +53,7 @@
 // partitions only whose instances changed (rebuilding the partitions near the camera with the posed instances' rest
 // cost as much again). The plants stand where they grow, and the render origin with them (Scene::CanMoveOrigin).
 
+#include "ScenePipelines.h"
 #include "air/rdg/RenderGraph.h"
 #include "air/renderer/Forest.h"
 #include "air/renderer/ForestNear.h"
@@ -129,6 +130,8 @@ public:
     void SetWind(const Wind& wind) { mWind = wind; }
     void SetTimeStep(float seconds) { mStep = std::max(seconds, 0.0f); }
 
+    void AskForPipelines(const std::filesystem::path& shaderRoot) override;
+    bool WaitForPipelines() override;
     void AddFramePasses(FrameContext& context, const std::filesystem::path& shaderRoot) override;
     // As read back: the frame the counts describe is a few frames old (frame 0: none yet).
     const ForestStats& GetStats() const { return mStats; }
@@ -144,6 +147,7 @@ private:
         LazyComputePipeline allocate;
         LazyComputePipeline collect;
         LazyComputePipeline finish;
+        ScenePipelines needed; // for the geometry
         bool loaded = false;
     };
     void LoadPipelines(const std::filesystem::path& shaderRoot);

@@ -17,6 +17,9 @@ add_executable(air_tests
     ProfileReportTests.cpp
     ShaderHotReloadTests.cpp
     PipelineRecipesTests.cpp
+    PipelineStoreTests.cpp
+    RefusedPipelineTests.cpp
+    PipelineTasksTests.cpp
     SceneTests.cpp
     AnimationTests.cpp
     SceneFilesTests.cpp

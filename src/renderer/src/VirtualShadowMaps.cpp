@@ -245,7 +245,7 @@ void VirtualShadowMaps::Initialize(const std::filesystem::path& shaderDir)
 u32 VirtualShadowMaps::PrewarmGraphics()
 {
     const auto pipelines = GraphicsPipelines();
-    const auto prepare = [this](renderer::LazyGraphicsPipeline* p) { return p->Get(mDevice).IsValid(); };
+    const auto prepare = [this](renderer::LazyGraphicsPipeline* p) { return p->Create(mDevice); };
     return std::ranges::all_of(pipelines, prepare) ? u32(pipelines.size()) : 0;
 }
 
@@ -254,6 +254,13 @@ bool VirtualShadowMaps::IsAvailable() const
     return mDevice.GetCapabilities().meshShaders && mPages.IsAvailable() && mMark.IsAvailable() &&
            mMarkParticles.IsAvailable() && mChanges.IsAvailable() && mCull.IsAvailable() && mClear.IsAvailable() &&
            mDraw.IsAvailable() && mDrawCutout.IsAvailable();
+}
+
+bool VirtualShadowMaps::Create()
+{
+    // What the GPU goes by: the lists and arguments, and the counters, which the first group of mMark clears. The
+    // others only mark pages, or draw into them.
+    return IsAvailable() && renderer::CreatePipelines(mDevice, mPages, mMark, mCull);
 }
 
 void VirtualShadowDepths::Follow(double boxLo, double boxHi, bool begin)
@@ -1070,7 +1077,7 @@ VirtualShadowMaps::Output VirtualShadowMaps::AddPasses(rdg::RenderGraph& graph, 
     {
         const rhi::PipelineHandle clearPipeline = mClear.Get(mDevice);
         const rhi::PipelineHandle drawPipeline = mDraw.Get(mDevice);
-        const rhi::PipelineHandle cutoutPipeline = mDrawCutout.Get(mDevice);
+        const rhi::PipelineHandle cutoutPipeline = cutouts ? mDrawCutout.Get(mDevice) : rhi::PipelineHandle{};
         graph.AddPass(
             "VirtualShadow.Render", rdg::PassFlags::Raster,
             [&](rdg::PassBuilder& b)

@@ -55,6 +55,9 @@ public:
     u32 PrewarmGraphics();
     // The device rasterizes the scene: its meshes, and its clustered meshes, terrain and sea with mesh shaders.
     bool IsAvailable(const renderer::GpuScene& scene) const;
+    // The same, asked by a frame that is to rasterize it: what clusters are drawn by, indirectly, is there too
+    // (renderer::CreatePipelines).
+    bool Create(const renderer::GpuScene& scene);
     // The device rasterizes any scene's (IsAvailable for a scene with clustered meshes).
     bool IsAvailable() const;
 

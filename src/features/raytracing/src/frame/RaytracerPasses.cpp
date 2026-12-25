@@ -13,6 +13,19 @@ namespace air::pt
 
 using rhi::Access;
 
+namespace
+{
+
+// A pass's kernel, asked for by the first frame that has the pass.
+rhi::PipelineHandle Created(rhi::Device& device, renderer::LazyRayTracingPipeline& kernel)
+{
+    const rhi::PipelineHandle pipeline = kernel.Get(device);
+    AIR_CHECK(pipeline.IsValid(), "Raytracer: a trace kernel's library is missing (see the log)");
+    return pipeline;
+}
+
+} // namespace
+
 // The targets the first surface is written into: the guides, the lobes' signals, and what the passes after it read.
 void Raytracer::CreateTargets(Frame& frame)
 {
@@ -123,31 +136,31 @@ void Raytracer::CreateSignals(Frame& frame)
 
 // The kernel for paths without volumes, water and ReSTIR GI: the one that asks for the shadows of the scene's particles
 // while there are any. (Of the others those for volumes ask too, and PathTracerWater.hlsl.)
-rhi::PipelineHandle Raytracer::PathKernel(const Frame& frame)
+Raytracer::Kernel& Raytracer::PathKernel(const Frame& frame)
 {
-    if (frame.data.particleShade != air::gpu::kInvalidIndex && HasKernel(mTraceParticlesDesc))
+    if (frame.data.particleShade != air::gpu::kInvalidIndex && mTraceParticles.IsAvailable())
     {
-        return GetKernel(mTracePipelineParticles, mTraceParticlesDesc);
+        return mTraceParticles;
     }
-    return mUsedLayeredKernels ? mTracePipelineLayered : mTracePipeline;
+    return mUsedLayeredKernels ? mTraceLayered : mTrace;
 }
 
 // The kernel that traces this frame's paths. A frame of the hybrid's own traces none but the water's.
 void Raytracer::ChooseKernel(Frame& frame)
 {
     const FramePlan& plan = frame.plan;
-    const bool reorder = mSettings.shaderExecutionReordering && mTracePipelineSer.IsValid() && !mUsedLayeredKernels &&
+    const bool reorder = mSettings.shaderExecutionReordering && mTraceSer.IsAvailable() && !mUsedLayeredKernels &&
                          !mUsedWaterKernels && frame.data.particleShade == air::gpu::kInvalidIndex;
     if (!plan.hybridOwn)
     {
-        frame.pipeline = plan.panes      ? PathKernel(frame)
-                         : plan.restirGi ? (mUsedLayeredKernels ? mTracePipelineGiLayered : mTracePipelineGi)
-                         : plan.march    ? mTracePipelineVolumeShadows
-                         : plan.volume && mTracePipelineVolume.IsValid() ? mTracePipelineVolume
-                         : reorder                                       ? mTracePipelineSer
-                                                                         : PathKernel(frame);
+        frame.kernel = plan.panes      ? &PathKernel(frame)
+                       : plan.restirGi ? (mUsedLayeredKernels ? &mTraceGiLayered : &mTraceGi)
+                       : plan.march    ? &mTraceVolumeShadows
+                       : plan.volume && mTraceVolume.IsAvailable() ? &mTraceVolume
+                       : reorder                                   ? &mTraceSer
+                                                                   : &PathKernel(frame);
     }
-    mUsedReordering = reorder && frame.pipeline == mTracePipelineSer;
+    mUsedReordering = reorder && frame.kernel == &mTraceSer;
     if (!mUsedWaterKernels)
     {
         return;
@@ -155,17 +168,15 @@ void Raytracer::ChooseKernel(Frame& frame)
     // kFlagWaterPixels: the plain kernel first, for the pixels whose camera ray meets no water.
     if ((frame.data.flags & gpu::kFlagWaterPixels) != 0u && !plan.waterOnly)
     {
-        frame.plainPipeline = frame.pipeline;
+        frame.plainKernel = frame.kernel;
     }
     if (plan.deferWater)
     {
-        frame.pipeline = plan.restirGi ? GetKernel(mTracePipelineGiWaterDefer, mTraceGiWaterDeferDesc)
-                                       : GetKernel(mTracePipelineWaterDefer, mTraceWaterDeferDesc);
+        frame.kernel = plan.restirGi ? &mTraceGiWaterDefer : &mTraceWaterDefer;
     }
     else
     {
-        frame.pipeline = plan.restirGi ? GetKernel(mTracePipelineGiWater, mTraceGiWaterDesc)
-                                       : GetKernel(mTracePipelineWater, mTraceWaterDesc);
+        frame.kernel = plan.restirGi ? &mTraceGiWater : &mTraceWater;
     }
 }
 
@@ -263,8 +274,10 @@ void Raytracer::AddTracePass(Frame& frame)
     const rdg::BufferRef giReservoirs = frame.giReservoirs;
     const rdg::BufferRef waterCamera = frame.waterCamera;
     const rdg::BufferRef waterBranches = frame.waterBranches;
-    const rhi::PipelineHandle pipeline = frame.pipeline;
-    const rhi::PipelineHandle plainPipeline = frame.plainPipeline;
+    const rhi::PipelineHandle pipeline = Created(mDevice, *frame.kernel);
+    const rhi::PipelineHandle plainPipeline =
+        frame.plainKernel ? Created(mDevice, *frame.plainKernel) : rhi::PipelineHandle{};
+    mLastKernels = {frame.kernel, frame.plainKernel};
     // In a frame of the hybrid's own Hybrid.DirectLight writes it, every pixel (the water kernel's: from the
     // tables).
     const rdg::TextureRef kernelAirLight = frame.plan.hybridOwn ? rdg::TextureRef{} : frame.airLight;
@@ -474,7 +487,8 @@ void Raytracer::AddAuxView(Frame& frame)
     const rdg::TextureRef auxMotion = make(rhi::Format::RG16_FLOAT, "PathTracer.Aux.MotionVectors");
     gpu::TraceConstants auxConstants = frame.constants;
     auxConstants.frameSlot = auxSlot;
-    const rhi::PipelineHandle auxPipeline = PathKernel(frame);
+    Kernel& auxKernel = PathKernel(frame);
+    const rhi::PipelineHandle auxPipeline = Created(mDevice, auxKernel.IsAvailable() ? auxKernel : mTrace);
     frame.graph.AddPass(
         "PathTracer.AuxView", rdg::PassFlags::RayTracing,
         [&](rdg::PassBuilder& b)

@@ -481,6 +481,51 @@ void DynamicScene::UploadMovers(FrameContext& context, rdg::BufferRef descs, rdg
     mMoversDirty = false;
 }
 
+void DynamicScene::AskForPipelines(const std::filesystem::path& shaderRoot)
+{
+    if (!mPipelinesLoaded)
+    {
+        mPipelinesLoaded = true;
+        if (mSimulated)
+        {
+            const std::filesystem::path dir = shaderRoot / "renderer";
+            mBodiesPipeline.Load(mDevice, dir, "DynamicsBodies.cs", "Dynamics.Bodies", sizeof(gpu::DynamicsConstants));
+            mShiftPipeline.Load(mDevice, dir, "DynamicsShift.cs", "Dynamics.Shift",
+                                sizeof(gpu::DynamicsShiftConstants));
+            mBodiesPipeline.Get(mDevice);
+            mShiftPipeline.Get(mDevice);
+        }
+    }
+    if (mTerrain)
+    {
+        mTerrain->AskForPipelines(shaderRoot);
+    }
+    if (mOcean)
+    {
+        mOcean->AskForPipelines(shaderRoot);
+    }
+    if (mClusters)
+    {
+        mClusters->AskForPipelines(shaderRoot);
+    }
+}
+
+bool DynamicScene::WaitForPipelines()
+{
+    // The bodies' instances are the CPU's until a step moves them: without the steps the rest of the scene goes on.
+    if (mSimulated && !mPipelinesKnown && !CreatePipelines(mDevice, mBodiesPipeline, mShiftPipeline))
+    {
+        AIR_LOG(Warning, "Dynamics",
+                "the dynamics' shaders are missing (build the renderer's shaders) or refused by the driver: "
+                "nothing moves");
+        mSimulated = false;
+        mStats.simulated = false;
+    }
+    mPipelinesKnown = true;
+    return (!mTerrain || mTerrain->WaitForPipelines()) && (!mOcean || mOcean->WaitForPipelines()) &&
+           (!mClusters || mClusters->WaitForPipelines());
+}
+
 void DynamicScene::AddFramePasses(FrameContext& context, const std::filesystem::path& shaderRoot)
 {
     AIR_PROFILE_SCOPE("Dynamics.AddFramePasses");
@@ -489,22 +534,6 @@ void DynamicScene::AddFramePasses(FrameContext& context, const std::filesystem::
     if (!mReadbacks.empty())
     {
         ReadStats(frame);
-    }
-    if (mSimulated && !mPipelinesLoaded)
-    {
-        const std::filesystem::path dir = shaderRoot / "renderer";
-        mBodiesPipeline.Load(mDevice, dir, "DynamicsBodies.cs", "Dynamics.Bodies", sizeof(gpu::DynamicsConstants));
-        mShiftPipeline.Load(mDevice, dir, "DynamicsShift.cs", "Dynamics.Shift", sizeof(gpu::DynamicsShiftConstants));
-        mPipelinesLoaded = true;
-        if (!mBodiesPipeline.IsAvailable() || !mShiftPipeline.IsAvailable())
-        {
-            AIR_LOG(Warning, "Dynamics",
-                    "the dynamics' shaders are missing in {} (build the renderer's shaders): "
-                    "nothing moves",
-                    dir.string());
-            mSimulated = false;
-            mStats.simulated = false;
-        }
     }
 
     // A clustered scene's ground is there once its coarsest groups are: nothing steps before. Dropped leaves are put on
@@ -531,7 +560,7 @@ void DynamicScene::AddFramePasses(FrameContext& context, const std::filesystem::
     const u32 substeps = DynamicsSubsteps(frameSeconds);
     // The particles start their frame: what their bodies are about to do.
     const bool hasBodies = mParticles && mParticles->Bodies();
-    const BodyActivity bodies = hasBodies ? mParticles->Begin(context, shaderRoot, ready) : BodyActivity{};
+    const BodyActivity bodies = hasBodies ? mParticles->Begin(context, ready) : BodyActivity{};
     // Quiet: nothing awake as of the last readback and nothing to stir it (no wind, waves, feet or throw), so a frame's
     // steps would change nothing (and an accumulating render goes on accumulating).
     bool ballsAwake = false;

@@ -9,7 +9,6 @@
 #include "water/WaterRefract.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cstring>
 
 namespace air::pt
@@ -75,24 +74,6 @@ bool Raytracer::IsOn(u32 mode) const
     return mode == kReSTIRAlways || (mode == kReSTIRRealTime && !mSettings.accumulate);
 }
 
-bool Raytracer::HasKernel(const rhi::RayTracingPipelineDesc& desc) const
-{
-    return !desc.library.bytecode.empty() || mDevice.GetBackend() == rhi::Backend::Null;
-}
-
-rhi::PipelineHandle Raytracer::GetKernel(rhi::PipelineHandle& pipeline, const rhi::RayTracingPipelineDesc& desc)
-{
-    if (!pipeline.IsValid())
-    {
-        const auto start = std::chrono::steady_clock::now();
-        pipeline = mDevice.CreateRayTracingPipeline(desc);
-        AIR_CHECK(pipeline.IsValid(), "Raytracer: {} did not compile", desc.debugName);
-        AIR_LOG(Info, "Raytracer", "{} ready in {:.2f} s", desc.debugName,
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
-    }
-    return pipeline;
-}
-
 void Raytracer::PlanFrame(Frame& frame)
 {
     FramePlan& plan = frame.plan;
@@ -118,14 +99,15 @@ void Raytracer::PlanMedia(Frame& frame)
     FramePlan& plan = frame.plan;
     const renderer::GpuScene& scene = frame.scene;
     plan.gridVolumes = !scene.volumes.empty();
-    plan.march = plan.gridVolumes && IsOn(mSettings.volumeMarch.mode) && mVolumeMarcher->IsAvailable();
+    plan.march = plan.gridVolumes && IsOn(mSettings.volumeMarch.mode) && mVolumeMarcher->IsAvailable() &&
+                 mTraceVolumeShadows.IsAvailable();
     // The fog (docs/architecture.md §8.38): tracked by the volume kernel (accumulating, the reference; not beside the
     // real-time volumes' march, whose kernel does not track), else lit in froxels (over the guides' view depth).
     const u32 fogMode = mSettings.fog.mode;
     const bool fogScene = !scene.fog.empty() && fogMode != kFogOff;
     plan.fogTracked = fogScene && !plan.march &&
                       (fogMode == kFogTracked || (fogMode == kFogAuto && mSettings.accumulate)) &&
-                      !mTraceVolumeDesc.library.bytecode.empty();
+                      mTraceVolume.IsAvailable();
     mFogMode = !fogScene                      ? ""
                : plan.fogTracked              ? "tracked"
                : mSettings.furnace            ? "off: the white furnace"
@@ -135,16 +117,6 @@ void Raytracer::PlanMedia(Frame& frame)
                                               : "froxels";
     plan.fogFroxels = std::strcmp(mFogMode, "froxels") == 0 && plan.spp > 0;
     plan.volume = plan.gridVolumes || plan.fogTracked;
-    if (plan.march && !mTracePipelineVolumeShadows.IsValid())
-    {
-        mTracePipelineVolumeShadows = mDevice.CreateRayTracingPipeline(mTraceVolumeShadowsDesc);
-        AIR_CHECK(mTracePipelineVolumeShadows.IsValid(), "Raytracer: the real-time volumes' kernel did not compile");
-    }
-    if (plan.volume && !plan.march && !mTracePipelineVolume.IsValid() && !mTraceVolumeDesc.library.bytecode.empty())
-    {
-        mTracePipelineVolume = mDevice.CreateRayTracingPipeline(mTraceVolumeDesc);
-        AIR_CHECK(mTracePipelineVolume.IsValid(), "Raytracer: the volume kernel did not compile");
-    }
     // The real-time clouds: their maps instead of walks through them (not in the furnace, where the walks check that
     // the clouds conserve energy, nor with real-time volumes, whose shadow maps do not know the clouds).
     plan.cloudMarch = scene.clouds.enabled != 0 && IsOn(mSettings.cloudMarch.mode) && !mSettings.furnace &&
@@ -158,7 +130,8 @@ void Raytracer::PlanLight(Frame& frame)
     const renderer::GpuScene& scene = frame.scene;
     const u32 view = plan.view;
     const bool indirectView = IsIndirectView(view);
-    plan.raster = mSettings.raster.enabled && plan.spp > 0 && mRaster->IsAvailable(scene);
+    const bool rasterizes = mSettings.raster.enabled && mRaster->Create(scene);
+    plan.raster = rasterizes && plan.spp > 0;
     plan.layered = (scene.coatedMaterials || scene.subsurfaceMaterials) && !plan.volume;
     // The hybrid's GI and reflections (TracedIndirect.h): the kernel computes the first surface's emission and direct
     // light alone (as under another feature's GI), the passes add the rest; in the lit view and their own views. They
@@ -179,7 +152,9 @@ void Raytracer::PlanLight(Frame& frame)
     }
     // Water uses approximate coats. Hybrid surfaces still evaluate the full material models.
     // Missing water libraries leave the ordinary paths in place.
-    const bool waterWanted = scene.waterMaterials && !plan.volume && mSettings.water != 0;
+    // (Water.Camera starts the arguments of the reflection paths' dispatch.)
+    const bool waterWanted =
+        scene.waterMaterials && !plan.volume && mSettings.water != 0 && mWaterCamera.Create(mDevice);
     // The hybrid frame's direct light (docs/architecture.md §8.34): in real time over the rasterized first surface, in
     // the lit views and its own. In its views the kernel does not run for the first surface (a frame of the hybrid's
     // own: its passes write what the kernel's first vertex does).
@@ -191,7 +166,7 @@ void Raytracer::PlanLight(Frame& frame)
     // mode A: the kernel traces the first surface for both.
     const bool hybridIndirectFrame =
         plan.hybridIndirect && (view == gpu::kDebugNone || indirectView) &&
-        (!scene.waterMaterials || (waterWanted && mSettings.water == 1 && HasKernel(mTraceWaterDesc)));
+        (!scene.waterMaterials || (waterWanted && mSettings.water == 1 && mTraceWater.IsAvailable()));
     const bool hybridView =
         view == gpu::kDebugNone || view == gpu::kDebugDirect || hybridOwnView || hybridIndirectFrame;
     // Over the paths' frame it computes the sun's light alone: as the kernel's next event estimation, a sun outside
@@ -201,9 +176,8 @@ void Raytracer::PlanLight(Frame& frame)
     const char* hybridFallback = "";
     if (mSettings.hybrid.direct)
     {
-        hybridFallback = mSettings.accumulate ? "accumulating: the path tracer is the reference"
-                         : !mSettings.raster.enabled || !mRaster->IsAvailable(scene)
-                             ? "no rasterized first surface (raytracing.raster, D3D12)"
+        hybridFallback = mSettings.accumulate         ? "accumulating: the path tracer is the reference"
+                         : !rasterizes                ? "no rasterized first surface (raytracing.raster, D3D12)"
                          : !mHybrid->IsAvailable()    ? "its shaders are missing"
                          : plan.volume && !plan.march ? "volumes tracked by the paths (raytracing.volumeMarch=0)"
                          : !hybridView                ? "a debug view of the paths"
@@ -217,9 +191,11 @@ void Raytracer::PlanLight(Frame& frame)
                           scene.lightCount > 0 &&
                           (IsLightView(view) || (plan.hybridOwn && view == gpu::kDebugHybridDirect)) && !plan.volume &&
                           mReSTIR->IsDiAvailable();
+    // (of the kernels ChooseKernel would take)
+    const bool giLayered = plan.layered && !(waterWanted && mTraceGiWater.IsAvailable());
     const bool giWanted = IsOn(mSettings.restir.gi) && IsLightView(view) && !plan.volume && !plan.externalGi &&
                           !plan.hybridOwn && !plan.hybridIndirect && mReSTIR->IsGiAvailable() &&
-                          mTracePipelineGi.IsValid();
+                          (giLayered ? mTraceGiLayered : mTraceGi).IsAvailable();
     plan.restirDi = diWanted && plan.spp > 0;
     // Mode B's lit frame without ReSTIR DI: the emissive triangles' light sample is the indirect light's
     // (TracedIndirect::AddLightSamplePass), whose reflections share the emitters in smooth lobes with it by MIS (the
@@ -243,17 +219,9 @@ void Raytracer::PlanLight(Frame& frame)
         mUsedReSTIRGI = plan.restirGi;
         mUsedHybridIndirect = plan.hybridIndirect;
         mUsedVolumeMarch = plan.march;
-        mUsedWaterKernels = waterWanted && HasKernel(plan.restirGi ? mTraceGiWaterDesc : mTraceWaterDesc);
-        mUsedLayeredKernels = plan.layered && !mUsedWaterKernels;
-        if (mUsedLayeredKernels)
-        {
-            // The auxiliary view always traces without GI.
-            GetKernel(mTracePipelineLayered, mTraceLayeredDesc);
-            if (plan.restirGi)
-            {
-                GetKernel(mTracePipelineGiLayered, mTraceGiLayeredDesc);
-            }
-        }
+        mUsedWaterKernels = waterWanted && (plan.restirGi ? mTraceGiWater : mTraceWater).IsAvailable();
+        mUsedLayeredKernels =
+            plan.layered && !mUsedWaterKernels && (plan.restirGi ? mTraceGiLayered : mTraceLayered).IsAvailable();
         mHybridStatus.direct = plan.hybrid;
         mHybridStatus.ownFrame = plan.hybridOwn;
         mHybridStatus.lightSample = plan.hybridLightSample;
@@ -281,7 +249,7 @@ void Raytracer::PlanWater(Frame& frame)
     plan.waterSplit = IsOn(mSettings.waterSplit);
     plan.deferWater = mUsedWaterKernels && plan.spp == 1 && view == gpu::kDebugNone && plan.waterSplit &&
                       mSettings.waterBranchPass && mWaterBranch.IsAvailable() &&
-                      HasKernel(plan.restirGi ? mTraceGiWaterDeferDesc : mTraceWaterDeferDesc);
+                      (plan.restirGi ? mTraceGiWaterDefer : mTraceWaterDefer).IsAvailable();
     plan.waterRefract = plan.deferWater && mSettings.waterRefract && plan.hybridIndirect && HasClearWater(scene) &&
                         mSettings.waterShadows && mWaterRefract->IsAvailable();
     if (plan.spp > 0)
@@ -343,6 +311,10 @@ void Raytracer::PlanGlass(Frame& frame)
                              !plan.march && !plan.volume && scene.desc && mGlassLayer.IsAvailable() &&
                              std::ranges::any_of(scene.desc->materials, renderer::IsLayerPane);
     plan.glassPipeline = glassWanted ? mGlassLayer.Get(mDevice) : rhi::PipelineHandle{};
+    if (!mGlassLayer.IsAvailable())
+    {
+        plan.glassPipeline = {}; // refused: the panes stay in the first surface
+    }
 }
 
 } // namespace air::pt

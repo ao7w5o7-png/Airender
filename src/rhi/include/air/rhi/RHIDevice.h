@@ -205,6 +205,9 @@ struct DeviceDesc
     // leaves room for other applications, and shows how the memory kept for reuse follows the budget
     // on a GPU with room to spare (docs/architecture.md §4.5).
     u64 videoMemoryBudget = 0;
+    // Null: refuses the pipelines of this debugName, as a driver refuses a shader it cannot run (to test what a frame
+    // does without one).
+    std::string refusedPipeline;
 };
 
 // Whether the device was lost (D3D12: removed), why, and the crash dump it left.
@@ -401,6 +404,13 @@ public:
     virtual PipelineHandle CreateRayTracingPipeline(const RayTracingPipelineDesc& desc) = 0;
     virtual PipelineHandle CreateGraphicsPipeline(const GraphicsPipelineDesc& desc) = 0;
     virtual void DestroyPipeline(PipelineHandle pipeline) = 0;
+    // Of a pipeline created with `async`: whether the driver has refused it. False while it is being created.
+    virtual bool IsPipelineRefused(PipelineHandle) { return false; }
+    // Waits for this one, or creates it here where no task has begun: whether the driver took it. Any thread.
+    virtual bool WaitForPipeline(PipelineHandle pipeline) { return pipeline.IsValid(); }
+    // Waits for the pipelines that tasks still create, and takes part in it. Any thread.
+    virtual void WaitForPipelines() {}
+    virtual u32 GetPendingPipelineCount() const { return 0; } // for a loading screen
 
     // Presentation
     virtual std::unique_ptr<Swapchain> CreateSwapchain(const SwapchainDesc& desc) = 0;

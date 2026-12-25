@@ -256,6 +256,7 @@ void LazyComputePipeline::Load(const rhi::Device& device, const std::filesystem:
     mAvailable = device.GetBackend() == rhi::Backend::Null || !mDesc.shader.bytecode.empty();
     mDesc.pushConstantBytes = pushConstantBytes;
     mDesc.debugName = std::move(debugName);
+    mDesc.async = true;
 }
 
 bool LazyComputePipeline::Refresh(rhi::Device& device)
@@ -286,7 +287,9 @@ bool LazyComputePipeline::Refresh(rhi::Device& device)
     mDesc.shader.bytecode.swap(bytes);
     if (mPipeline.IsValid())
     {
-        const auto replacement = device.CreateComputePipeline(mDesc);
+        rhi::ComputePipelineDesc desc = mDesc;
+        desc.async = false; // the previous pipeline stays where the driver refuses the new one
+        const auto replacement = device.CreateComputePipeline(desc);
         if (!replacement.IsValid())
         {
             mDesc.shader.bytecode.swap(bytes);
@@ -313,7 +316,14 @@ rhi::PipelineHandle LazyComputePipeline::Get(rhi::Device& device)
             mDesc.shader.bytecode = std::vector<u8>{};
         }
     }
+    mAvailable = mAvailable && !device.IsPipelineRefused(mPipeline);
     return mPipeline;
+}
+
+bool LazyComputePipeline::Create(rhi::Device& device)
+{
+    mAvailable = device.WaitForPipeline(Get(device));
+    return mAvailable;
 }
 
 void LazyComputePipeline::Destroy(rhi::Device& device)
@@ -333,6 +343,7 @@ void LazyGraphicsPipeline::Load(const rhi::Device& device, const std::filesystem
                                 const std::string& pixelStem)
 {
     mDesc = std::move(desc);
+    mDesc.async = true;
     auto& first = vertexOrMeshStem.ends_with(".ms") ? mDesc.mesh : mDesc.vertex;
     first = LoadBlob(device, dir, vertexOrMeshStem, "Main", false);
     if (!pixelStem.empty())
@@ -353,10 +364,48 @@ rhi::PipelineHandle LazyGraphicsPipeline::Get(rhi::Device& device)
         mDesc.mesh.bytecode = {};
         mDesc.pixel.bytecode = {};
     }
+    mAvailable = mAvailable && !device.IsPipelineRefused(mPipeline);
     return mPipeline;
 }
 
+bool LazyGraphicsPipeline::Create(rhi::Device& device)
+{
+    mAvailable = device.WaitForPipeline(Get(device));
+    return mAvailable;
+}
+
 void LazyGraphicsPipeline::Destroy(rhi::Device& device)
+{
+    if (mPipeline.IsValid())
+    {
+        device.DestroyPipeline(mPipeline);
+    }
+    mPipeline = {};
+    mAvailable = false;
+}
+
+void LazyRayTracingPipeline::Load(const rhi::Device& device, const std::filesystem::path& dir,
+                                  rhi::RayTracingPipelineDesc desc, const std::string& stem)
+{
+    mDesc = std::move(desc);
+    mDesc.async = true;
+    mDesc.library = LoadBlob(device, dir, stem, "", true);
+    mAvailable = device.GetBackend() == rhi::Backend::Null || !mDesc.library.bytecode.empty();
+}
+
+rhi::PipelineHandle LazyRayTracingPipeline::Get(rhi::Device& device)
+{
+    if (!mPipeline.IsValid() && mAvailable)
+    {
+        mPipeline = device.CreateRayTracingPipeline(mDesc);
+        mAvailable = mPipeline.IsValid();
+        mDesc.library.bytecode = {};
+    }
+    mAvailable = mAvailable && !device.IsPipelineRefused(mPipeline);
+    return mPipeline;
+}
+
+void LazyRayTracingPipeline::Destroy(rhi::Device& device)
 {
     if (mPipeline.IsValid())
     {
