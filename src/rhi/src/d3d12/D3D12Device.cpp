@@ -168,13 +168,18 @@ void __stdcall InfoQueueCallback(D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEVERITY 
     }
 }
 
-// NVIDIA's D3D12 driver (nvwgf2umx.dll 32.0.16.2101) runs a worker at THREAD_PRIORITY_IDLE and, when the device is
-// destroyed, waits at most 10 s for it to stop before it frees what the worker reads. While every CPU is busy with
-// threads of normal priority a thread of idle priority may not run for a minute: the worker then reads freed memory
-// once it does, an access violation while the process exits. Raised to normal priority before the device goes, it
-// stops within those 10 s. The driver's threads cannot be told apart from others, so every thread of idle priority
-// is raised, and stays so; only the device's destruction does this.
-void LetIdleThreadsRun()
+// Raises every thread of this process that runs at THREAD_PRIORITY_IDLE, and those `raised` before, to `priority`.
+//
+// NVIDIA's D3D12 driver (nvwgf2umx.dll 32.0.16.2101) and the D3D12 runtime run their workers at that priority, and
+// while every CPU is busy with other programs' threads a thread of idle priority may not run for a minute. Two things
+// wait for such a worker:
+// - Whoever loads a DLL, once the device exists. A new thread first attaches itself to the process's DLLs under the
+//   loader's lock; one that gets no CPU keeps the lock, and the driver loads DLLs while it makes pipelines. Starts of
+//   the renderer beside other builds stood still for minutes until the device raised the workers.
+// - The device's destruction, which waits at most 10 s for the driver's worker to stop before it frees what the worker
+//   reads: an access violation while the process exits.
+// The workers cannot be told apart from other threads of idle priority, so those are raised as well.
+void RaiseIdleThreads(std::vector<DWORD>& raised, int priority)
 {
     const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (snapshot == INVALID_HANDLE_VALUE)
@@ -191,9 +196,11 @@ void LetIdleThreadsRun()
             entry.th32OwnerProcessID == process ? OpenThread(access, FALSE, entry.th32ThreadID) : nullptr;
         if (thread)
         {
-            if (GetThreadPriority(thread) == THREAD_PRIORITY_IDLE)
+            const bool before = std::ranges::find(raised, entry.th32ThreadID) != raised.end();
+            if ((before || GetThreadPriority(thread) == THREAD_PRIORITY_IDLE) && SetThreadPriority(thread, priority) &&
+                !before)
             {
-                SetThreadPriority(thread, THREAD_PRIORITY_NORMAL);
+                raised.push_back(entry.th32ThreadID);
             }
             CloseHandle(thread);
         }
@@ -342,7 +349,7 @@ D3D12Device::D3D12Device(const DeviceDesc& desc) : mDesc(desc) {}
 
 D3D12Device::~D3D12Device()
 {
-    LetIdleThreadsRun();
+    RaiseIdleThreads(mRaisedThreads, THREAD_PRIORITY_NORMAL);
     if (mDevice)
     {
         WaitIdle();
@@ -455,6 +462,8 @@ bool D3D12Device::Initialize()
                 mDesc.crashDumpDirectory.empty() ? std::string("%LOCALAPPDATA%\\CrashDumps")
                                                  : mDesc.crashDumpDirectory.string());
     }
+    // Below the frame's own threads, above the builds and batches of others.
+    RaiseIdleThreads(mRaisedThreads, THREAD_PRIORITY_BELOW_NORMAL);
     return true;
 }
 

@@ -698,6 +698,7 @@ private:
 #endif
     ComPtr<ID3D12InfoQueue1> mInfoQueue;
     DWORD mInfoQueueCookie = 0;
+    std::vector<DWORD> mRaisedThreads;      // the driver's, from idle priority (RaiseIdleThreads)
     ComPtr<ID3D12DeviceDumpFile> mDumpFile; // with DeviceDesc::crashDumps on, where the runtime has it
     CrashContext mCrashContext;
     std::atomic<bool> mLost{false}; // LogDeviceRemoved has reported the loss
