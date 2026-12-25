@@ -6,10 +6,46 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import building
+
+
+class Worktrees(unittest.TestCase):
+    def test_a_new_tree_takes_the_shared_folders_of_the_main_checkout(self):
+        """2026-12-25: a worktree built by `air.py build` alone fetched all downloads again, and compiled for minutes
+        the shaders that lay in the machine's store."""
+        with tempfile.TemporaryDirectory() as folder:
+            main, work = Path(folder) / "main", Path(folder) / "work"
+            main.mkdir()
+
+            def git(*arguments):
+                subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@example.invalid", *arguments], cwd=main,
+                               check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            git("init", "-q", "-b", "main")
+            git("commit", "-q", "--allow-empty", "-m", "one")
+            git("worktree", "add", "-q", str(work), "-b", "work")
+            self.assertEqual(building.shared_arguments(work, []), [], "the main checkout has no tree yet")
+            (main / "build").mkdir()
+            cache = ("// downloads\nAIR_DEPS_DIR:PATH=D:/deps\nAIR_SHADER_CACHE_DIR:STRING=D:/store\n"
+                     "AIR_SHADER_CACHE_JOBS:STRING=\nCMAKE_BUILD_TYPE:STRING=Debug\n")
+            (main / "build" / "CMakeCache.txt").write_text(cache, encoding="utf-8")
+            store = "-DAIR_SHADER_CACHE_DIR=D:/store"
+            self.assertEqual(building.shared_arguments(work, []), ["-DAIR_DEPS_DIR=D:/deps", store])
+            self.assertEqual(building.shared_arguments(work, ["-DAIR_DEPS_DIR:PATH=E:/own"]), [store])
+            (main / "build" / "CMakeCache.txt").write_text("AIR_SHADER_CACHE_DIR:PATH=\n", encoding="utf-8")
+            self.assertEqual(building.shared_arguments(work, []),
+                             [f"-DAIR_SHADER_CACHE_DIR={main.resolve().as_posix()}/build/shader-cache/v1"],
+                             "without a store of its own it keeps them in its tree")
+            (main / "build" / "CMakeCache.txt").write_text(cache, encoding="utf-8")
+            self.assertEqual(building.shared_arguments(main, []), [], "the main checkout goes by its own arguments")
+            self.assertIsNone(building.main_checkout(Path(folder)), "no repository")
+            with mock.patch.dict(os.environ, {"AIR_CMAKE_ARGS": "-DAIR_DEPS_DIR=E:/own"}):
+                arguments = building.configure_arguments(work / "build")[0]
+            self.assertEqual([one for one in arguments if one.startswith("-DAIR_")], [store, "-DAIR_DEPS_DIR=E:/own"])
 
 
 class Jobs(unittest.TestCase):
@@ -23,6 +59,17 @@ class Jobs(unittest.TestCase):
     def test_builds_share_the_cores(self):
         self.assertEqual(building.job_count(16, 64.0, 2), 8)
         self.assertEqual(building.job_count(16, 64.0, 100), 2)
+
+    def test_what_another_build_leaves_idle_is_used(self):
+        """2026-12-25: a build waited eight minutes for two shaders, and each that began beside it got half the cores."""
+        self.assertEqual(building.job_count(24, 64.0, 2, idle=20), 20)
+        self.assertEqual(building.job_count(24, 64.0, 2, idle=3), 12)
+        self.assertEqual(building.job_count(24, 9.0, 2, idle=20), 4, "the memory is shared all the same")
+
+    def test_idle_cores_are_counted(self):
+        idle = building.idle_cores(16, 0.2)
+        self.assertGreaterEqual(idle, 0)
+        self.assertLessEqual(idle, 16)
 
 
 class Configurations(unittest.TestCase):

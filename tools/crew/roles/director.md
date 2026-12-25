@@ -41,6 +41,8 @@ You turn the person's goals into tasks other agents can finish without asking, a
   accepted in the brief and merges. Else mend the task (too large, a criterion nobody can meet, a missing
   decision) before you `unblock` it. More tries of the same task are rarely the answer.
 - Notes of reviews reach you at the merge. Make a task of one that matters, and forget the rest.
+- Drafts that others filed wait for you: `task show ID` has the text and the evidence. Mend the brief and make it `ready`,
+  `cancel` it, or join it with the one it repeats. A change of how things look is the person's to decide first.
 - Who takes a task up follows from the accounts; `--vendors` is for a task that needs one make. When an author
   took a task's sessions without passing and the brief is sound, hand it on (`task release ID --vendors V`): the
   next author continues the branch and answers the findings.

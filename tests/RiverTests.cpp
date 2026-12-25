@@ -268,7 +268,8 @@ TEST(River_StandingWavesStandAndKeepTheirSlope)
         const int side = 160;
         for (int i = 0; i < side * side; ++i)
         {
-            const float2 p(0.13f * float(i % side), 0.13f * float(i / side));
+            const int row = i / side;
+            const float2 p(0.13f * float(i % side), 0.13f * float(row));
             float unresolved = 0.0f;
             const float2 s = FlowSlope(flow, p, {0.0f, 0.0f}, 3.0f, 0.0f, unresolved);
             sum += double(s.x) * s.x + double(s.y) * s.y;
@@ -300,7 +301,8 @@ TEST(River_FoamCoversItsShare)
         const int side = 200;
         for (int i = 0; i < side * side; ++i)
         {
-            near += FlowFoam(flow, {0.07f * float(i % side), 0.07f * float(i / side)}, 5.0f, 0.0f);
+            const int row = i / side;
+            near += FlowFoam(flow, {0.07f * float(i % side), 0.07f * float(row)}, 5.0f, 0.0f);
         }
         near /= side * side;
         const float far = FlowFoam(flow, {1.0f, 2.0f}, 5.0f, 10.0f);

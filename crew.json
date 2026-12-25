@@ -214,6 +214,30 @@
         ]
       },
       {
+        "name": "how the tools start a command",
+        "paths": [
+          "tools/crew/buildtools.py",
+          "tools/crew/cores.py",
+          "tools/crew/processes.py"
+        ],
+        "python": [
+          "tools/tests/test_crew_*.py",
+          "tools/tests/test_building.py",
+          "tools/tests/test_test_runner.py"
+        ]
+      },
+      {
+        "name": "the settings and the backlog, which the crew's tests read",
+        "paths": [
+          "crew.json",
+          "docs/crew/backlog.json"
+        ],
+        "python": [
+          "tools/tests/test_crew_gates.py",
+          "tools/tests/test_crew_repos.py"
+        ]
+      },
+      {
         "name": "crew tools",
         "paths": [
           "tools/crew/**",
@@ -278,7 +302,8 @@
           "tools/clouds/**"
         ],
         "python": [
-          "tools/tests/test_cloud*.py"
+          "tools/tests/test_cloud*.py",
+          "tools/tests/test_tool_shaders.py"
         ]
       },
       {
@@ -291,12 +316,15 @@
         ]
       },
       {
-        "name": "the command line of every tool",
+        "name": "the command line of every tool: two of the crew's tests start it",
         "paths": [
           "tools/air.py"
         ],
         "python": [
-          "tools/tests"
+          "tools/tests/test_[!c]*.py",
+          "tools/tests/test_c[!r]*.py",
+          "tools/tests/test_crew_build.py",
+          "tools/tests/test_crew_gpu.py"
         ]
       },
       {
@@ -327,6 +355,9 @@
           "src/**/*.hlsl",
           "src/**/*.hlsli"
         ],
+        "python": [
+          "tools/tests/test_tool_shaders.py"
+        ],
         "targets": [
           "aircli",
           "air_tests"
@@ -338,17 +369,59 @@
         ]
       },
       {
+        "name": "what every module stands on",
+        "paths": [
+          "src/core/**",
+          "cmake/**",
+          "CMakeLists.txt",
+          "tests/CMakeLists.txt",
+          "tests/TestMain.cpp",
+          "tests/TestFramework.h",
+          "tests/TestFolder.h",
+          "tests/Await.h"
+        ],
+        "targets": [
+          "air_tests",
+          "aircli",
+          "air_physics_tests",
+          "air_audio_tests",
+          "air_script_tests",
+          "air_gameplay_tests"
+        ],
+        "tests": [
+          [
+            "air_tests"
+          ],
+          [
+            "air_physics_tests"
+          ],
+          [
+            "air_audio_tests"
+          ],
+          [
+            "air_script_tests"
+          ],
+          [
+            "air_gameplay_tests"
+          ]
+        ]
+      },
+      {
         "name": "physics",
         "paths": [
           "src/physics/**",
           "tests/physics/**"
         ],
         "targets": [
-          "air_physics_tests"
+          "air_physics_tests",
+          "air_gameplay_tests"
         ],
         "tests": [
           [
             "air_physics_tests"
+          ],
+          [
+            "air_gameplay_tests"
           ]
         ]
       },
@@ -359,11 +432,15 @@
           "tests/audio/**"
         ],
         "targets": [
-          "air_audio_tests"
+          "air_audio_tests",
+          "air_gameplay_tests"
         ],
         "tests": [
           [
             "air_audio_tests"
+          ],
+          [
+            "air_gameplay_tests"
           ]
         ]
       },

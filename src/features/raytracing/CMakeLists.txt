@@ -35,3 +35,5 @@ air_add_feature(NAME raytracing
         tests/WaterRenderTests.cpp
         tests/WaterTests.cpp
 )
+air_optimize_debug(air_feature_raytracing src/reference/Bsdf.cpp src/reference/ReferenceRenderer.cpp
+                   src/reference/ReferenceScene.cpp src/reference/WaterBsdf.cpp)

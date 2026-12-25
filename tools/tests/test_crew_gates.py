@@ -159,7 +159,7 @@ class Affected(unittest.TestCase):
         return gates.affected(self.config["gates"]["affected"], list(files))
 
     def test_documents_build_nothing(self) -> None:
-        plan = self.plan("docs/architecture.md", "AGENTS.md", "crew.json")
+        plan = self.plan("docs/architecture.md", "AGENTS.md", "docs/crew/README.md")
         self.assertEqual(plan["rules"], ["documents"])
         self.assertEqual((plan["targets"], plan["tests"], plan["python"]), ([], [], []))
 
@@ -176,6 +176,9 @@ class Affected(unittest.TestCase):
         every = {file.stem for file in (TOOLS / "tests").glob("test_*.py")}
         crew = {name for name in every if name.startswith("test_crew_")}
         self.assertEqual(self.python("tools/crew/board.py"), crew)
+        self.assertEqual(self.python("tools/crew/processes.py"), crew | {"test_building", "test_test_runner"})
+        self.assertEqual(self.python("crew.json"), {"test_crew_gates", "test_crew_repos"})
+        self.assertEqual(self.python("docs/crew/README.md"), set())
         self.assertEqual(self.python("tools/tests/crewtest.py"), crew)
         self.assertEqual(self.python("tools/tests/test_crew_gates.py"), {"test_crew_gates"})
         self.assertEqual(self.python("tools/content/harness.py"), {"test_content", "test_crew_build"})
@@ -184,7 +187,9 @@ class Affected(unittest.TestCase):
         self.assertIn("test_shader_registry", self.python("tools/shader_cache.py"))
         self.assertFalse(self.python("tools/clouds/check_overlap.py") & crew)
         self.assertEqual(self.python("tools/something_new/run.py"), every - crew)
-        self.assertEqual(self.python("tools/air.py"), every, "what every tool shares runs them all")
+        starting = {name for name in crew if "air.py" in (TOOLS / "tests" / f"{name}.py").read_text(encoding="utf-8")}
+        self.assertEqual(self.python("tools/air.py"), every - crew | starting - {"test_crew_gates"},
+                         "2026-12-25: the crew's own took four minutes at every change of it, and hardly one starts it")
 
     def test_engine_code_builds_and_runs_the_unit_tests(self) -> None:
         plan = self.plan("src/renderer/src/Water.cpp", "docs/architecture.md")

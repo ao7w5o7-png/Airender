@@ -104,6 +104,12 @@ def acceptance_lines(task: dict) -> list[str]:
     return lines
 
 
+def evidence_lines(office: Office, task: dict) -> list[str]:
+    shown = board.evidence_of(office, task["id"])
+    return ["Evidence kept with the task (open the pictures): " + ", ".join(path.as_posix() for path in shown)] \
+        if shown else []
+
+
 def show_hint(office: Office, task: dict, entry: str) -> str:
     source, path = board.read_ref(office, task["repo"], entry)
     if source.name == task["repo"]:
@@ -148,6 +154,7 @@ def task_section(office: Office, agent: str, task: dict, action: str) -> list[st
     lines += changes_since(office, task)
     brief = board.brief_of(office, task["id"]).strip()
     lines += ["\n### Brief", brief or "(no brief text: the title and the acceptance criteria are the task)"]
+    lines += evidence_lines(office, task)
     lines += ["\n### Acceptance (a delivery answers each one)"] + acceptance_lines(task)
     # Whoever has the task answers them: its author, or the agent that takes it over (`task release`).
     findings = board.open_findings(office, task)
@@ -177,8 +184,8 @@ def task_section(office: Office, agent: str, task: dict, action: str) -> list[st
         f"(`--withdraw` takes it back).",
         f"- `{crew} block --need \"...\"` when you cannot go on: finish what does not depend on it first.",
         f"- `{crew} ask \"...\"` asks the director; `{crew} say --to NAME \"...\"` tells another agent.",
-        f"- `{crew} propose -h`: file what you meet outside your task (a bug with its reproduction, a follow-up) "
-        f"as a draft for the director, instead of fixing it here.",
+        f"- `{crew} propose -h`: file what you meet outside your task (a bug with its reproduction and its pictures, "
+        f"a follow-up) as a draft for the director, instead of fixing it here.",
         f"- `{crew} build --target NAME` builds in a machine slot and prints only errors; `{crew} gpu -- COMMAND` "
         f"runs anything that renders or is timed under the GPU lock.",
         "Stay on your branch. Never commit to, merge into or push a protected branch; never push at all.",
@@ -332,7 +339,8 @@ def review_section(office: Office, agent: str, task: dict) -> list[str]:
         lines.append("\nNo finding is open: it came back from its merge or from a person. The report says what "
                      "changed.")
     brief = board.brief_of(office, task["id"]).strip()
-    lines += ["\n### Brief", brief or "(none)", "\n### Acceptance"] + acceptance_lines(task)
+    lines += ["\n### Brief", brief or "(none)", *evidence_lines(office, task), "\n### Acceptance"]
+    lines += acceptance_lines(task)
     lines += ["\n### The author's report", clip(read_text(folder / "report.md", "(none)"), REPORT_LINES,
                                                   (folder / "report.md").as_posix())]
     lines += gate_section(office, crew, task)

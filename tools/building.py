@@ -3,10 +3,11 @@ the person at the machine. Used by `air.py build` and by all that builds first.
 
 - New build trees use Ninja, which looks at every file of every target at once: a build that has nothing to do ends in
   about a second, and one target never waits for another that it does not need. A tree made for Visual Studio stays one.
-- The compilers run below the priority of what a person works with, on the processor's fast cores (Windows keeps
-  low-priority work without a window on the slow ones otherwise). Whoever types or plays gets the core first.
+- The compilers run below the priority of what a person works with, on every core at full speed (Windows keeps
+  low-priority work without a window on the slow cores otherwise). Whoever types or plays gets the core first. What
+  starts the compilers keeps the normal priority: below it each start took seconds when the slow cores were full.
 - How many run at once follows the cores, the free memory, and the other builds of this machine: two sessions that
-  build share it instead of starting twice as many compilers.
+  build share it instead of starting twice as many compilers. What another build leaves idle is not kept for it.
 - A failed build prints its errors, each once, not the compiler's log.
 """
 
@@ -56,6 +57,27 @@ def free_gigabytes() -> float:
             line = next(l for l in Path("/proc/meminfo").read_text().splitlines() if l.startswith("MemAvailable"))
             return int(line.split()[1]) / 2**20
     return 1024.0
+
+
+def idle_cores(cores: int, seconds: float = 0.5) -> int:
+    """How many cores' worth of work the machine had room for in a moment just now."""
+    def times() -> tuple[int, int]:
+        """(idle, all) of every core together since the machine started"""
+        if os.name == "nt":
+            import ctypes
+
+            idle, kernel, user = (ctypes.c_ulonglong() for _ in range(3))
+            ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user))
+            return idle.value, kernel.value + user.value  # the kernel's time has the idle time in it
+        with contextlib.suppress(OSError, ValueError, IndexError):
+            fields = [int(value) for value in Path("/proc/stat").read_text().splitlines()[0].split()[1:9]]
+            return fields[3] + fields[4], sum(fields)
+        return 0, 0
+
+    before = times()
+    time.sleep(seconds)
+    after = times()
+    return round(cores * (after[0] - before[0]) / max(1, after[1] - before[1]))
 
 
 def alive(pid: int) -> bool:
@@ -139,9 +161,10 @@ def turn(build_dir: Path, note=lambda text: None):
         yield  # closing the file gives the turn back
 
 
-def job_count(cores: int, free: float, builds: int) -> int:
-    """Compilers at once: every core, less where the memory would not hold them or others build too."""
-    return max(2, min(cores, int((free - KEPT_FREE) / GIGABYTES_A_JOB)) // max(1, builds))
+def job_count(cores: int, free: float, builds: int, idle: int = 0) -> int:
+    """Compilers at once: every core, less where the memory would not hold them or others build too. One of those may
+    wait for a single long step, so the cores that are `idle` are this build's as well."""
+    return max(2, min(max(cores // builds, idle), int((free - KEPT_FREE) / GIGABYTES_A_JOB) // builds))
 
 
 def compiler_environment(build: Path) -> dict[str, str]:
@@ -172,10 +195,36 @@ def several_configurations(build: Path) -> bool:
     return "Multi-Config" in kind or "Visual Studio" in kind if kind else os.name == "nt"
 
 
+SHARED = ("AIR_DEPS_DIR", "AIR_SHADER_CACHE_DIR", "AIR_SHADER_CACHE_JOBS")
+
+
+def main_checkout(root: Path) -> Path | None:
+    """The checkout that `root` is a linked worktree of; None where it is that checkout, or no repository."""
+    found = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=root,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout.strip()
+    main = Path(found).parent if found.endswith("/.git") else None
+    return None if main is None or main.resolve() == root.resolve() else main
+
+
+def shared_arguments(root: Path, given: list[str]) -> list[str]:
+    """Where the main checkout's tree keeps downloads and compiled shaders: a worktree that did without fetched all of
+    them again, and compiled for minutes what lay there. What `given` says goes before it."""
+    main = main_checkout(root)
+    cache = main / "build" / "CMakeCache.txt" if main else None
+    if cache is None or not cache.is_file():
+        return []
+    values = dict(re.findall(r"^(\w+):\w+=(.*)$", cache.read_text(encoding="utf-8", errors="replace"), re.MULTILINE))
+    if values.get("AIR_SHADER_CACHE_DIR") == "":  # its own tree's
+        values["AIR_SHADER_CACHE_DIR"] = (main / "build" / "shader-cache" / "v1").as_posix()
+    return [f"-D{name}={values[name]}" for name in SHARED if values.get(name)
+            and not any(argument.startswith((f"-D{name}=", f"-D{name}:")) for argument in given)]
+
+
 def configure_arguments(build: Path) -> tuple[list[str], dict[str, str]]:
     """(the arguments of a new tree: its generator, CMake's own choice where there is no Ninja, and what this machine
-    adds, AIR_CMAKE_ARGS as a shell would split it; the environment)"""
+    adds, what the main checkout's tree shares and AIR_CMAKE_ARGS as a shell would split it; the environment)"""
     machine = shlex.split(os.environ.get("AIR_CMAKE_ARGS", ""))
+    machine = shared_arguments(build.parent, machine) + machine
     ninja = _crew()[0].find_ninja()
     if not ninja:
         return machine, {}
@@ -221,10 +270,14 @@ def build(build_dir: Path, targets: list[str], config: str | None, root: Path,
     cores.settle()  # this process and all it starts
     limit = os.environ.get("CMAKE_BUILD_PARALLEL_LEVEL")
     with turn(build_dir, note), one_of_the_builds(register()) as builds:
-        jobs = int(limit) if limit and limit.isdigit() else job_count(cores.count(), free_gigabytes(), builds)
+        count = cores.count()
+        jobs = int(limit) if limit and limit.isdigit() else \
+            job_count(count, free_gigabytes(), builds, idle_cores(count) if builds > 1 else 0)
         note(f"{jobs} jobs" + (f", {builds} builds on this machine" if builds > 1 else ""))
         command, extra = command_and_environment(build_dir, targets, config, jobs)
-        code, output = run(command, root, {**os.environ, **extra}, note)
+        # The linkers' server is this build's own: one that another build has started ends when that is stopped.
+        environment = {"_MSPDBSRV_ENDPOINT_": f"air-{os.getpid():x}", **os.environ, **extra}
+        code, output = run(command, root, environment, note)
     with contextlib.suppress(OSError):
         (build_dir / LOG).write_text(output, encoding="utf-8")
     compiled, linked = len(COMPILED.findall(output)), len(LINKED.findall(output))
@@ -238,8 +291,8 @@ def run(command: list[str], root: Path, environment: dict[str, str], note) -> tu
     """(the exit code, the output). A long build says where it is now and then, and the first error at once: whoever
     waits can start on it while the rest compiles."""
     lines, said, failed = [], time.monotonic(), False
-    with subprocess.Popen(command, cwd=root, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          text=True, encoding="utf-8", errors="replace") as process:
+    with _crew()[0].Command(command, bound=True, cwd=root, env=environment, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace") as process:
         for line in process.stdout:
             lines.append(line)
             if not failed and ERROR.search(line):

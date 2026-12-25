@@ -300,17 +300,18 @@ briefs or deliveries. The session has the whole in view, may cut it anew at any 
 The crew lends it tools:
 
 - **A worktree each.** The session's branch starts at `main` and has a worktree outside the person's checkout; every
-  helper that writes code gets one of its own from that branch (`git worktree add DIR -b NAME BRANCH`). `crew
-  configure --generator "Ninja Multi-Config"`, once in each, points it at this machine's libraries and shader cache;
-  `air.py build` and `air.py test` then work as anywhere. The first builds of `aircli` and `air_tests` take some eight
-  minutes and 3 GB, the later ones seconds: a piece should be worth that. Scenes made of files are found with
-  `AIR_SCENE_ASSETS` set to the checkout's `.deps/scenes`. What was made for the work goes when it has landed.
+  helper that writes code gets one of its own from that branch (`git worktree add DIR -b NAME BRANCH`). `air.py build`
+  and `air.py test` work there as anywhere: a new tree takes the libraries and the compiled shaders of the person's
+  checkout. The first build of `aircli` and `air_tests` takes a minute and 4 GB, the later ones seconds. Scenes made of
+  files are found with `AIR_SCENE_ASSETS` set to the checkout's `.deps/scenes`. What was made for the work goes when it
+  has landed.
 - **Pieces that do not meet.** Each helper hears which files are its own. What the pieces share (a public header, an
   interface) the session settles first, so that they can start from it side by side.
 - **A helper's task fits a page:** the goal, its worktree by its full path (its shell may start in the person's
   checkout at every command), its files, what must not change, how the result is shown. It returns a commit that
   builds, with its test. The session reads it and merges it into its branch before anything builds on it.
-- **One GPU.** Every render and every timing goes through `crew gpu -- COMMAND`.
+- **One GPU.** Every render and every timing goes through `crew gpu -- COMMAND`, one call for each: a script of many
+  keeps the card from all the others (section 8).
 - **Before it lands, the whole is judged** in the session's worktree. `air.py check` comes first. `crew probe` compares
   frame time, memory and picture with the integration branch, which has to stand on `main` for that (`git merge
   --ff-only main` in its worktree); `--all` for high risk: the GPU's own validation too. A time that moved counts when
@@ -451,9 +452,14 @@ growth beyond that is a leak.
   release` returns it, and whoever continues finds the branch as it was left. `crew task release ID --vendors
   V` hands a task its author could not finish to an agent of another vendor: it continues the branch, answers
   the last review's findings and has as many sessions as a new task.
-- **Nobody fixes what is not theirs.** An agent that meets a bug or missing work outside its task files it
-  (`crew propose`): a draft with a reproduction and a criterion, which the director reads, corrects and
-  makes ready for the role that owns the code.
+- **Nobody fixes what is not theirs, and nothing found is lost.** Whoever meets a bug or missing work outside its task,
+  an agent or a person's own session, files it (`crew propose`): a draft with a reproduction and a criterion. The
+  pictures, logs or the script that show it go with it (`--evidence`) and lie with the task as long as it does, while
+  worktrees go and output folders are cleared. The answer names open tasks that may be the same. The board's page
+  (`office/board.html`, written anew by every command that files or decides a task) shows drafts first, with their text
+  and pictures: a person or the director decides by it. `crew task ready ID` gives a draft to the role that owns the
+  code, `crew task cancel ID` drops it, and what a person's session did itself is closed with `crew task done ID --commit
+  SHA`, once the integration branch has the commit.
 
 ## 8. Builds that do not slow agents down
 
@@ -471,12 +477,13 @@ growth beyond that is a leak.
   tests read the tree they were built in, and the gate has run them.
 - **Builds take turns.** `crew build` runs in one of the machine's build slots with a share of its cores,
   writes the whole log to a file and prints only the errors, each once, as `file:line: message`.
-- **The crew works on the fast cores.** A hybrid processor has fast and efficient ones, and the system keeps what
-  has no window in front to the efficient ones: with several sessions at work those are full while the fast
-  ones idle (on the crew's machine a test of 12 seconds took 94, and one start of git up to two minutes). So
-  a crew command and all it starts, sessions, builds and tests, runs on the fast cores, below the priority of
-  a person's own programs, which never wait for it. What runs under the GPU lock is timed, and gets the whole
-  machine. `crew machine --cores all` leaves everything to the system.
+- **The crew's work gets every core at full speed.** The system holds back what it takes for background work: half the
+  speed, and the efficient cores alone where a processor has such. With several sessions at work those are full while
+  the fast ones idle (on the crew's machine a test of 12 seconds took 94, and one start of git up to two minutes). So
+  whatever a crew command, a build or a test run starts is told to run at full speed on all cores. Compilers and the
+  engine's tests do so below the priority of a person's own programs, which never wait for them; what starts them
+  does not (docs/architecture.md §10). What runs under the GPU lock is timed: the same, at the normal priority.
+  `crew machine --cores all` leaves everything but that to the system.
 - **Gates build little.** Only what the changed files affect; a merge of documents or data builds nothing.
 - **No session waits for a build it could find done.** Before a session starts, the launcher builds what
   the task's paths call for (the `affected` rules' targets), outside the session: a new worktree's first
@@ -489,10 +496,15 @@ growth beyond that is a leak.
 - **Sandboxes are slower builders.** Where a sandbox keeps build nodes from reaching each other, `crew
   build` notices the first failure, builds that tree on one node from then on and lets the compiler use the
   slot's cores. `crew machine` shows and changes the slots, the generator and each repository's arguments.
-- **One GPU.** Everything that renders or is timed runs as `crew gpu -- COMMAND`. A sandboxed session is
-  given the lock's folder (`--add-dir {gpulock}` in the vendor's template), wherever the machine keeps it,
-  and the team's shared caches (`--add-dir {cache}`, the team folder's `cache`): a fresh worktree's first
-  configure takes the shared shader store's publish lock there.
+- **One GPU.** Everything that renders or is timed runs as `crew gpu -- COMMAND`, which waits for its turn. Who came
+  first goes first, but a minute at the card in the last half hour counts like coming a minute later, for a
+  session in all its checkouts together: a picture does not wait for a series of films. So a script takes the
+  card for each of its renders, not once around all; one that is started under the lock itself may ask again.
+  `crew gpu --show` says who has the card and who waits, by their checkouts (`--as NAME` for another name). A
+  command ends with the `crew gpu` that started it, also where that is killed.
+- A sandboxed session is given the lock's folder (`--add-dir {gpulock}` in the vendor's template), wherever the machine
+  keeps it, and the team's shared caches (`--add-dir {cache}`, the team folder's `cache`): a fresh worktree's
+  first configure takes the shared shader store's publish lock there.
 
 ### What the work leaves behind
 
@@ -503,8 +515,8 @@ holds the numbers; 0 switches a rule off):
 
 | What | Goes when |
 | --- | --- |
-| `tmp/<agent>/` scratch of sessions and builds | a day after it was last written, while no session of the agent runs |
-| `out/<agent>/` logs, reports, captures | a file is two weeks old and the agent holds no task or review |
+| `tmp/<agent>/` scratch of sessions and builds | a day after it was last written, while no session of the agent runs and no open task's brief names it |
+| `out/<agent>/` logs, reports, captures | a file is two weeks old, the agent holds no task or review, and no open task's brief names it or its folder |
 | `office/log/<agent>/` session logs | after a month |
 | `kits/<repository>/` | all but the newest five; never one a lock file names or a build tree is configured against |
 | `src/<repository>/<commit>/` | no kit, no build tree and no integration head stands on that commit |
@@ -586,7 +598,10 @@ crew task new --repo R --role R --title T --paths P... --accept A... [--deps] [-
               [--difficulty easy|medium|hard] [--bulk]     which model it needs, and that it reads much
               [--effort medium|high|xhigh|...]             how hard it is thought about (default: by difficulty)
               [--vendors V...]                             whose agents may take it up
-crew task edit ID [--accept A...] [--brief-file F] [--risk R] [--effort E] [--strict ...] [--priority P]
+              [--evidence FILE...]                         pictures, logs, a script: kept with the task
+crew task edit ID [--accept A...] [--brief-file F] [--risk R] [--effort E] [--strict ...] [--priority P] [--evidence FILE...]
+crew task ready | draft | cancel ID       the director: let a draft start, hold it back, drop it
+crew task done ID --commit SHA            a person's session did it, and the integration branch has it
 crew task release ID [--vendors V...]     take a task back; with vendors, hand it to another make of agent
 crew plan apply FILE                      a graph of tasks from one JSON document
 crew status | board | events | doctor     the board in text, as a page, the log, the machine
@@ -599,14 +614,16 @@ crew next | brief | ack | heartbeat       an agent: take work, read the brief ag
 crew gate [--static] | deliver --report F [--now] | excursion PATH --why W | block --need N
 crew probe [NAME...] [--all] [--list]     measure your tree against the integration branch (section 6)
 crew ask TEXT | say --to AGENT TEXT | inbox                mail: questions to the director, notices, reading it
-crew propose --kind bug --role R --title T --paths P --accept A --brief-file F     file a bug or a follow-up
+crew propose --kind bug --role R --title T --paths P --accept A --brief-file F [--evidence FILE...]     file a bug or a
+                                          follow-up: a draft
 crew review ID --verdict approve|changes --file F          a reviewer
 crew verdict ID A2 --accept|--reject      a person's judgement of a `human` criterion
 crew unblock ID --note ANSWER             the director: the answer a blocked task waits for
 crew decide ID TEXT                       the director: answer a question in the task's brief
 crew settle ID --note WHY                 the director: take a reviewed delivery as it stands
 crew merge [ID...] | snapshot ID          the integrator
-crew build --target T | configure | gpu -- COMMAND | kit publish|list|path|pin|prune
+crew build --target T | configure | kit publish|list|path|pin|prune
+crew gpu [--as NAME] -- COMMAND | gpu --show               what renders or is timed, one after another; who waits
 crew clean [--dry-run] [--kind K...] [--usage]             remove what the work left behind (section 8)
 crew launch AGENT [--dry-run] | dispatch  start sessions: one, or one round of them
 crew run [--task ID...] [--only A...] [--also A...] [--sessions N] [--hours H] [--tokens M] [--dry-run] | stop

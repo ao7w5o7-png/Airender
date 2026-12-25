@@ -6,7 +6,6 @@ import argparse
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -19,9 +18,9 @@ import shader_cache as cache
 from shader_registry import Registration, shader_id, target
 sys.path.pop(0)
 
-MANIFEST = TOOLS.parent / "build/shaders/manifest.json"
-DXC = os.environ.get("AIR_TEST_DXC") or (
-    json.loads(MANIFEST.read_bytes())["compiler"] if MANIFEST.exists() else shutil.which("dxc"))
+# The compiler of a build of this checkout: another one that lies in the PATH may be too old for the profiles below.
+MANIFESTS = sorted(TOOLS.parent.glob("build*/shaders/manifest.json"))
+DXC = os.environ.get("AIR_TEST_DXC") or (json.loads(MANIFESTS[0].read_bytes())["compiler"] if MANIFESTS else None)
 COMPUTE = """RWStructuredBuffer<uint> image : register(u0);
 [numthreads(1, 1, 1)] void Main(uint3 id : SV_DispatchThreadID) { image[id.x] = 7u; }
 """
@@ -157,7 +156,8 @@ class LiveRegistryTests(RegistryFixture):
         added.write_text(COMPUTE)
         with patch.object(cache, "invoke", wraps=cache.invoke) as dxc:
             self.assertEqual(self.build()["hits"], 1)
-            self.assertEqual({call.args[0]["source"] for call in dxc.call_args_list}, {added.as_posix()})
+            read = {Path(call.args[0]["source"]) for call in dxc.call_args_list}
+            self.assertEqual({path for path in read if path.name != "expanded.hlsl"}, {added})  # that is its own text
         added.unlink()
         with patch.object(cache, "invoke", side_effect=AssertionError("unwanted DXC")):
             self.assertEqual(self.build()["hits"], 1)

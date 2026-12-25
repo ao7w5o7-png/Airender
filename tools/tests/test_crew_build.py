@@ -14,6 +14,7 @@ from unittest import mock
 
 from crewtest import CrewCase, git
 
+import building  # noqa: E402
 from content import harness as content_harness  # noqa: E402
 from crew import buildtools, gitops, kit, locks, processes, scaffold, store  # noqa: E402
 from crew.store import CrewError, FileLock  # noqa: E402
@@ -117,15 +118,42 @@ class StoppingCommands(unittest.TestCase):
 
     def test_what_a_command_leaves_behind_when_it_ends_stays(self) -> None:
         """A compiler's server, say: nobody asked for its end."""
-        marker = self.folder / "server.txt"
-        server = f"import time, pathlib; time.sleep(2); pathlib.Path(r'{marker}').write_text('alive')"
-        script = f"import subprocess, sys\nsubprocess.Popen([sys.executable, '-c', {server!r}])\nsys.exit(124)\n"
-        code, _, _ = self.run_script(script, timeout=60)
-        self.assertEqual(code, buildtools.TIMED_OUT, "its own word, not the clock's")
-        deadline = time.monotonic() + 30
-        while not marker.exists() and time.monotonic() < deadline:
-            time.sleep(0.1)
-        self.assertTrue(marker.exists())
+        for bound in (False, True):
+            marker = self.folder / f"server-{bound}.txt"
+            server = f"import time, pathlib; time.sleep(2); pathlib.Path(r'{marker}').write_text('alive')"
+            script = f"import subprocess, sys\nsubprocess.Popen([sys.executable, '-c', {server!r}])\nsys.exit(124)\n"
+            if bound:
+                with processes.Command([sys.executable, "-c", script], bound=True) as command:
+                    code = command.wait()
+                del command
+            else:
+                code, _, _ = self.run_script(script, timeout=60)
+            self.assertEqual(code, buildtools.TIMED_OUT, "its own word, not the clock's")
+            deadline = time.monotonic() + 30
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            self.assertTrue(marker.exists())
+
+    @unittest.skipUnless(os.name == "nt", "elsewhere a command outlives a caller that was killed")
+    def test_a_command_ends_with_its_caller_however_that_ends(self) -> None:
+        """A render went on without the lock it had been started under when `crew gpu` was killed, and a compiler
+        would in a slot that is free again."""
+        log = self.folder / "run.log"
+        caller = ("import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from crew import buildtools\n"
+                  "sleeper = 'import os, time; print(os.getpid(), flush=True); time.sleep(60)'\n"
+                  "buildtools.run_logged([sys.executable, '-c', sleeper], Path(sys.argv[2]), Path.cwd())")
+        with subprocess.Popen([sys.executable, "-c", caller, str(Path(__file__).resolve().parents[1]), str(log)]) as process:
+            started, deadline = None, time.monotonic() + 30
+            while started is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+                lines = log.read_text().splitlines() if log.exists() else []
+                started = next((int(line) for line in lines if line.isdigit()), None)
+            self.assertTrue(started and building.alive(started))
+            process.kill()
+        deadline = time.monotonic() + 10
+        while building.alive(started) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(building.alive(started))
 
     @unittest.skipUnless(os.name == "nt", "Windows alone has jobs")
     def test_a_command_may_start_a_program_outside_its_job(self) -> None:
@@ -200,7 +228,7 @@ class Machine(CrewCase):
         holder = locks.gpu_dir(office) / "gpu.holder"
         code = locks.run_on_gpu(office, "eng", [sys.executable, "-c", program, str(marker), str(holder)])
         self.assertEqual(code, 0)
-        self.assertTrue(marker.read_text().startswith("eng since "))
+        self.assertTrue(marker.read_text().startswith(f"eng ({os.getpid()}."))
         self.assertEqual(locks.gpu_holder(office), "free")
         self.assertIn("eng waited 0s", (locks.gpu_dir(office) / "gpu.log").read_text())
         self.assertEqual(self.crew("gpu", "--agent", "eng", "--", sys.executable, "-c", "raise SystemExit(3)")[0], 3)

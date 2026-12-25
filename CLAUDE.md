@@ -7,8 +7,8 @@ messages, PR descriptions) is in English. Full standards: docs/coding-standards.
 docs/architecture.md. Do not name or reference other game engines anywhere in the repository.
 
 ## Iteration loop (run this first)
-- Gate before pushing: `python3 tools/air.py check` (format + layering + layout + build + all tests). Add
-  `--full` (clang-tidy + TSAN) after touching concurrent code.
+- Gate before pushing: `python3 tools/air.py check` (format + layering + layout + build + the tests the change calls
+  for, which `test --changed` runs alone). Add `--full` (all tests, clang-tidy + TSAN) after touching concurrent code.
 - Run a subset of tests: `python3 tools/air.py test <name substring>`; one suite, building only what it needs:
   `test --suite physics|audio|script|gameplay|engine|tools [substring]`.
 - Build only what you run: `python3 tools/air.py build air_tests` (or `aircli`, `aireditor`). It is incremental, uses

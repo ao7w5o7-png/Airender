@@ -897,8 +897,9 @@ right and, if not, what is wrong, without a GPU and without looking at a screen.
 
 | Tool | Command | Output |
 |---|---|---|
-| Gate | `python3 tools/air.py check [--full]` | `ok/FAIL` per step, the tail of the output on failure, `--json` summary, exit code |
-| Unit tests | `python3 tools/air.py test [filter]` | Tests for core / rhi / rdg / renderer / every feature, all on the Null backend, and of physics, audio, scripts and gameplay; spread over processes, so that a crash costs one test its result and no other |
+| Gate | `python3 tools/air.py check [--full]` | `ok/FAIL` per step, the tail of the output on failure, `--json` summary, exit code. It runs the tests that the change calls for, as `test --changed` does; with `--full` all |
+| A change's tests | `python3 tools/air.py test --changed` | What changed since the local `main` (on `main`: since what was pushed) names the suites by `crew.json`'s rules. The suite of a changed module (`src/audio`) runs whole. Of the engine's 840 tests, and of the suites of what stands on the module, run all that take under a second, those whose own lines changed, and of the slow ones, for each file that changed, those that speak most of its lines (`tools/related.py`): 194 of 202 mistakes in a trial. CI runs every test after a push |
+| Unit tests | `python3 tools/air.py test [filter]` | Tests for core / rhi / rdg / renderer / every feature, all on the Null backend, and of physics, audio, scripts and gameplay; spread over processes, so that a crash costs one test its result and no other. A test that uses no processor time for two minutes is stopped and named. `out/test-times` of the main checkout holds what each takes, for all worktrees |
 | One suite | `python3 tools/air.py test --suite physics\|audio\|script\|gameplay\|engine\|tools [filter]` | The same, building that suite's program only; `tools`: the Python tests of the tools |
 | A game's loop | `python tools/project.py check \| try \| play \| run` in its repository | Design data against its schemas, the scripts' types and tests, plays (input as data and what must come of it), what another number would change ([roles.md](roles.md)); seconds, for nothing is compiled |
 | A game's scripts | `aircli script check \| test \| play \| bench \| types \| pack` | What the line above is made of, on any folder of scripts (§12.5, [playbook](playbooks/scripting.md)) |
@@ -8181,10 +8182,19 @@ The compiler-only fallback uses CMake discovery at build time and a fixed list a
   roots use root-relative names; preprocessor `#line` filenames are normalized before hashing.
   Unknown external paths remain distinct, as do ordinary strings expanded from `__FILE__`.
   On an input miss, a second lookup checks the expanded HLSL before running the optimizer.
+  A third asks DXC's front end, which takes about a second, and compares the part of its code
+  that the program is made of (`lean` in `tools/shader_cache.py`): a comment, or a function
+  and a constant that only other shaders use, compile nothing. That code is silent about who
+  may read and write a ray payload's fields, so the text of those structs counts as well, and
+  about wave sizes and root signatures: a shader with an attribute that is not in `SHOWN` is
+  compiled after every edit, as are SPIR-V and embedded debug information. Add an attribute
+  there only with a test that its edit gives another key.
   Reverting to an earlier input can restore bytecode directly. Up to eight input records
   per recipe are retained. Checksums detect damaged objects. Bytecode and its PDB are one
   checksummed, compressed artifact, replaced atomically. Process locks guard each recipe,
-  and each object's read/replace (including across different trees on Windows).
+  and each object from before its compile to its replacement: another tree that needs the
+  same object waits for it and takes it. What took longest last time (`seconds.json` in the
+  store) starts first, so that a batch does not end with one long compile alone.
   Publication rechecks inputs under a separate lock and replaces only changed files.
   Objects outlive index eviction because other trees may reference them. Remove an unused
   store while no builds or editors are using it to reclaim its space. The artifact schema
@@ -8259,7 +8269,8 @@ The content cache restores this PDB on a hit, including when only the PDB has be
 A cross-checkout hit retains the producing checkout's source paths and embedded source snapshots
 in its PDB. Debugging therefore shows the sources that produced the cached shader; those paths
 can name another or removed checkout. Use the embedded sources rather than newer files at those
-paths. A forced compile records the current checkout's paths. Debug information and container
+paths. So does a hit after an edit that left the program as it was: its lines are those from before the
+edit. A forced compile records the current checkout's paths. Debug information and container
 checksums can differ between such compiles without changing the executable shader instructions.
 `embed` (`-Zi -Qembed_debug`) puts the debug information in the DXIL instead: the driver's DXIL
 verifier then prints, at every pipeline creation, the scopes DXC misplaces for loops in inlined
@@ -8390,7 +8401,7 @@ JSON, Markdown) and `DxDmpMcp.exe` serves the same as MCP tools.
 ## 10. Building
 
 ```bash
-python3 tools/air.py check                     # configure + build + every check
+python3 tools/air.py check                     # configure + build + every check + the change's tests
 python3 tools/air.py run -- render --frames 2 --dump-commands
 python3 tools/air.py build air_tests           # these targets alone, and only what changed
 python3 tools/air.py build --preset release aircli   # Release, beside Debug in the same tree (Windows)
@@ -8404,12 +8415,27 @@ times an hour, often beside a person at the same machine and beside other agents
 - *Only what changed.* New trees use Ninja where there is one (Visual Studio brings it; its compiler's environment is
   looked up once and kept in the tree), with Debug and Release side by side in folders, as Visual Studio has them. A
   tree made for Visual Studio stays one. `AIR_CMAKE_ARGS` holds arguments of this machine for new trees, a game's too:
-  `-DAIR_DEPS_DIR=...` for one copy of the downloads, `-DAIR_SHADER_CACHE_DIR=...` for shaders compiled once.
-- *Every free core.* As many compilers as fast cores, fewer where the memory would not hold them, and the builds of
-  one machine share them (each notes itself in `%LOCALAPPDATA%/airender-builds`). `CMAKE_BUILD_PARALLEL_LEVEL` sets the
-  number by hand. Two builds of one tree take turns: they would write the same objects.
-- *Not in the way.* Compilers run below normal priority, held on the fast cores (Windows puts low-priority work without
-  a window on the slow ones otherwise): whoever works at the machine gets a core first.
+  `-DAIR_DEPS_DIR=...` for one copy of the downloads, `-DAIR_SHADER_CACHE_DIR=...` for shaders compiled once. The tree
+  of a worktree takes these two from the main checkout's by itself.
+- *Every free core.* As many compilers as cores, fewer where the memory would not hold them, and the builds of one
+  machine share them (each notes itself in `%LOCALAPPDATA%/airender-builds`; cores that the others leave idle when it
+  starts are its own too). `CMAKE_BUILD_PARALLEL_LEVEL` sets the number by hand. Two builds of one tree take turns:
+  they would write the same objects.
+- *Not in the way, and not held back.* Compilers run below normal priority: whoever works at the machine gets a core
+  first. Each is told to run at full speed: Windows holds back what it takes for background work, and keeps it to the
+  slow cores (`tools/crew/cores.py`). What starts them keeps the normal priority. With ninja below it, whenever the
+  slow cores were full, a build stood for up to five seconds at each start of a process while the fast ones idled: 0
+  steps in 13 s, and 139 with the compilers alone below it.
+- *What the tests wait for is optimized in Debug too.* A few sources of arithmetic took most of the tests' time: one
+  table in `Bsdf.cpp`, made anew by every process that renders, took ten seconds of each. `air_optimize_debug(TARGET
+  SOURCE...)` (`cmake/AirCompileOptions.cmake`) optimizes such a source, with all checks on; `-DAIR_OPTIMIZE_DEBUG=OFF`
+  leaves it out, to step through one. The engine's 840 tests are 1300 s of work with it instead of 3700, and a build of
+  `air_tests` and `aircli` from nothing takes 51 s instead of 42.
+- *The standard library is read once.* With Ninja and Visual C++ its headers are precompiled for all targets of the
+  engine (`air_std` in `cmake/AirCompileOptions.cmake`): 60 of its sources took 113.6 s of compiling instead of
+  200.0 s in Release, and 43.8 s instead of 111.8 s in Debug. The file takes 170 MB a configuration. Headers of ours
+  stay out of it, or an edit of one would compile everything. A source still includes what it uses: the CI's builds
+  have no precompiled header, nor has `-DAIR_PRECOMPILE_STD=OFF`.
 - *Nothing waits for what it does not read.* Programs wait for the shaders when they link; no source does, so an edit
   of a header that C++ and HLSL share compiles both at once. Static libraries do not wait for each other. With Ninja
   debug information goes into the objects, or the compilers of a target would queue for its one PDB.
@@ -8444,6 +8470,7 @@ of seven and eight runs, headers measured once):
 | `AIR_WITH_DLSS` | ON with D3D12 | `dlss` feature; the SDK is downloaded or taken from `AIR_DLSS_SDK_DIR` |
 | `AIR_D3D12_PREVIEW` | ON with D3D12 | Preview Agility SDK, for DXR clustered geometry (§8.22); off: the retail SDK, without it |
 | `AIR_BUILD_TESTS` | ON | Unit tests |
+| `AIR_PRECOMPILE_STD` | ON with Ninja and Visual C++ | The standard library's headers precompiled once for all targets |
 | `AIR_ENABLE_ASAN` / `AIR_ENABLE_TSAN` | OFF | Address / thread sanitizers |
 
 Shaders are compiled by CMake with DXC when a GPU backend is enabled and copied next to the

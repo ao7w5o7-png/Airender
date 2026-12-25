@@ -8,6 +8,7 @@ Output is for an agent to read: short, plain, the next command where one follows
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -18,11 +19,13 @@ from pathlib import Path
 from . import (PROTOCOL, board, brief, buildtools, cores, dashboard, gates, gitops, housekeeping, kit, launch, limits,
                locks, loop, mail, models, probes, reading, scaffold, work)
 from .office import INTEGRATOR, REPO_DEFAULTS, Office, git, repo_root
+from .processes import Command
 from .store import CrewError, read_json, read_text, stamp, write_json
 
 REMIND_MINUTES = 25  # a session is told of its end by every command from here on
 HERE = Path(__file__).resolve().parent
 LOCAL_COMMANDS = {"init", "install"}  # these make the office's copy: they run from the checkout
+SESSION_COMMANDS = {"run", "launch", "dispatch"}  # what these start goes on when whoever called them is gone
 MANAGERS = ("director", INTEGRATOR)
 
 
@@ -373,7 +376,8 @@ def cmd_task_new(args) -> int:
                               accept=args.accept, brief=text, deps=args.deps, reads=args.reads,
                               priority=args.priority, risk=args.risk, kind=args.kind, vendors=args.vendors,
                               ready=not args.draft, force=args.force, strict=args.strict, effort=args.effort,
-                              difficulty=args.difficulty, bulk=args.bulk, readers=args.readers)
+                              difficulty=args.difficulty, bulk=args.bulk, readers=args.readers,
+                              evidence=args.evidence)
         hit = board.collision(office, task, board.all_tasks(office))
     say(f"{task['id']} {task['status']} in {repo.name}: {task['title']}")
     tell_heavy(office, [task["id"]])
@@ -404,11 +408,14 @@ def cmd_propose(args) -> int:
                               accept=args.accept, brief=text, deps=args.deps, reads=args.reads,
                               priority=args.priority, risk=args.risk, kind=args.kind, vendors=args.vendors,
                               ready=False, strict=args.strict, effort=args.effort, difficulty=args.difficulty,
-                              bulk=args.bulk, readers=args.readers)
+                              bulk=args.bulk, readers=args.readers, evidence=args.evidence)
+        same = board.alike(office, task)
         mail.send(office, by, "director", f"proposed {task['id']} ({args.kind}, {repo.name}, for {args.role}): "
                                           f"{task['title']}. `task show {task['id']}`, then `task ready` or "
                                           f"`task cancel`.", task=task["id"])
     say(f"{task['id']} proposed in {repo.name} (a draft until the director makes it ready): {task['title']}")
+    for other in same[:3]:
+        say(f"note: {other['id']} ({other['status']}) may be the same: {other['title']}")
     return 0
 
 
@@ -446,6 +453,11 @@ def cmd_task_show(args) -> int:
         say("keeps as it is: " + ", ".join(task["strict"]))
     if task["note"]:
         say("note: " + task["note"])
+    if task["status"] == "merged":
+        say(f"merged: {task['merged'][:10]} at {task['mergedAt'][:16]}")
+    shown = board.evidence_of(office, args.id)
+    if shown:
+        say("evidence: " + ", ".join(path.as_posix() for path in shown))
     cost = task.get("cost")
     if cost or task.get("sessions"):
         cost = cost or {}
@@ -474,6 +486,9 @@ def cmd_task_move(args) -> int:
         if args.move == "release":
             previous = board.load(office, args.id)["assignee"]
             task = board.release(office, by, args.id, args.note or "", getattr(args, "vendors", None))
+        elif args.move == "done":
+            previous = None
+            task = board.done(office, by, args.id, args.commit, args.note or "")
         else:
             previous = None
             task = board.set_status(office, by, args.id, {"cancel": "cancelled"}.get(args.move, args.move),
@@ -515,7 +530,8 @@ def cmd_task_edit(args) -> int:
             raise CrewError(f"{args.id} is {task['status']}: what it asks for (`--accept`, `--brief-file`, `--risk`, "
                             f"`--effort`, `--difficulty`, `--readers`, `--title`) changes between two sessions of its "
                             f"agent, where it works (`--paths`, `--deps`, `--reads`) only before it starts; "
-                            f"`--strict` and `--priority` at any time")
+                            f"`--strict`, `--priority` and `--evidence` until it is closed")
+        shown = board.check_evidence(args.evidence, board.evidence_of(office, args.id))
         if args.vendors is not None:
             task["vendors"] = board.check_vendors(office, args.vendors)
         if args.title:
@@ -551,6 +567,11 @@ def cmd_task_edit(args) -> int:
             if started and task["assignee"] and task["strict"] != kept:
                 now = ", ".join(task["strict"]) or "nothing by its gate: a flagged value is the reviewers' to answer"
                 mail.send(office, by, task["assignee"], f"what this task keeps as it is changed: {now}", task["id"])
+        if shown:
+            board.keep_evidence(office, args.id, shown)
+            if started and task["assignee"]:
+                names = ", ".join((board.evidence_dir(office, args.id) / path.name).as_posix() for path in shown)
+                mail.send(office, by, task["assignee"], f"new evidence for this task: {names}", task["id"])
         board.save(office, task)
         kept = board.rewrite_brief(office, args.id, file_text(args.brief_file)) if args.brief_file else 0
         office.event("task.edit", task=args.id, by=by)
@@ -1014,12 +1035,17 @@ def cmd_items(args) -> int:
 # --------------------------------------------------------------------------------------- the machine
 def cmd_gpu(args) -> int:
     office = Office.find()
+    if args.show:
+        say(locks.gpu_line(office))
+        return 0
     command = args.command_line[1:] if args.command_line[:1] == ["--"] else args.command_line
     try:
         name = actor(office, args)
-    except CrewError:
-        name = os.environ.get("USERNAME") or os.environ.get("USER") or "someone"
-    return locks.run_on_gpu(office, name, command, wait=args.wait)
+    except CrewError:  # a session of a person's: its checkout's name, or its own word, and what tells it from others
+        name = args.name or (office.checkout or Path.cwd()).name
+        session = os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CODEX_THREAD_ID")
+        name += "@" + (session[:8] if session else os.environ.get("USERNAME") or os.environ.get("USER") or "someone")
+    return locks.run_on_gpu(office, re.sub(r"[^\w.@-]+", "-", name), command, wait=args.wait)
 
 
 def standing_checkout(office: Office, args) -> tuple[str, str, Path]:
@@ -1235,6 +1261,8 @@ def task_arguments(p) -> None:
                    help="criteria: 'text', 'auto: COMMAND :: what it proves', 'human: what a person judges'")
     p.add_argument("--brief")
     p.add_argument("--brief-file")
+    p.add_argument("--evidence", nargs="+", metavar="FILE",
+                   help="pictures, logs, a script that shows it: copied to the task, where they stay as long as it does")
     p.add_argument("--deps", nargs="*", default=[])
     p.add_argument("--reads", nargs="*", default=[],
                    help="files to read first (REPOSITORY:path for another repository's); the agent hears when "
@@ -1372,11 +1400,13 @@ def build_parser() -> argparse.ArgumentParser:
     p = leaf(task_sub, "show", cmd_task_show, identity=False)
     p.add_argument("id")
     p.add_argument("--json", action="store_true")
-    for move in ("ready", "draft", "cancel", "release"):
+    for move in ("ready", "draft", "cancel", "done", "release"):
         p = leaf(task_sub, move, cmd_task_move)
         p.set_defaults(move=move)
         p.add_argument("id")
         p.add_argument("--note")
+        if move == "done":
+            p.add_argument("--commit", required=True, help="what did it, outside the crew; in the integration branch")
         if move == "release":
             p.add_argument("--vendors", nargs="+", help="hand the task to an agent of these vendors: it continues "
                                                          "the branch with as many sessions as a new task")
@@ -1396,6 +1426,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--strict", nargs="*", choices=board.STRICT)
     p.add_argument("--vendors", nargs="*", help="whose agents may take it up (none: any); before it starts")
     p.add_argument("--brief-file")
+    p.add_argument("--evidence", nargs="+", metavar="FILE", help="more to keep with the task, at any time")
     p.add_argument("--force", action="store_true")
     plan = add("plan", None, "create a graph of tasks from one JSON document", identity=False)
     plan_sub = plan.add_subparsers(dest="plan_command", required=True)
@@ -1486,6 +1517,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = add("gpu", cmd_gpu, "run a command while holding the machine's GPU lock: crew gpu -- COMMAND ...")
     p.add_argument("--wait", type=float, default=3600.0)
+    p.add_argument("--as", dest="name", help="the name others see (default: the checkout's)")
+    p.add_argument("--show", action="store_true", help="who has it and who waits")
     p.add_argument("command_line", nargs=argparse.REMAINDER)
     p = add("configure", cmd_configure, "configure this checkout's build with the machine's arguments")
     p.add_argument("--generator", help='for example "Ninja Multi-Config"')
@@ -1548,7 +1581,11 @@ def redirect(argv: list[str]) -> int | None:
     installed = office.dir / "bin" / "crew.py"
     if not installed.is_file() or installed.parent.resolve() == HERE.parent.resolve():
         return None
-    return subprocess.call([sys.executable, str(installed), *argv])
+    command = [sys.executable, str(installed), *argv]
+    if argv[0] in SESSION_COMMANDS:
+        return subprocess.call(command)
+    with Command(command, bound=True) as process:  # a build or the GPU's lock ends with the call that asked for it
+        return process.wait()
 
 
 def remind(command: str) -> None:
@@ -1576,6 +1613,9 @@ def main(argv: list[str] | None = None, installed: bool = False) -> int:
             office.require_protocol()
             cores.settle(office.machine().get("cores") or cores.FAST)
         code = int(args.handler(args) or 0)
+        if args.command in ("task", "plan", "propose", "verdict", "unblock"):
+            with contextlib.suppress(OSError):  # the page is held by another program: the next command writes it
+                dashboard.refresh_board(office)
         remind(args.command)
         return code
     except CrewError as error:

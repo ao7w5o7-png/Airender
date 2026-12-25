@@ -67,7 +67,8 @@ DIR` from `tools/crew/templates/game`. Design, content and rules of a game never
   that fails; `aircli script play scripts PLAY --report FILE` writes every value once a second beside it.
 - In the engine: a test that fails before the fix. Pictures are compared by `aircli compare` against `aircli reference`,
   flicker by `aircli flicker`, never by eye alone.
-- `air.py test` runs the suites side by side, names a test that crashes and goes on with the others.
+- `air.py test` runs the suites side by side, names a test that crashes and goes on with the others. `--changed` runs
+  the tests that a change calls for: enough while working and before landing, for CI runs all of them after a push.
 
 ## Production
 

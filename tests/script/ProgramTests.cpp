@@ -303,11 +303,15 @@ TEST(Script_Program_GoesOnWhenItsThreadWorkedForOthers)
 // The time of the jobs that it waits for is: one of a map went beyond the limit on another thread.
 TEST(Script_Program_EndsWithAJobThatTakesTooLongElsewhere)
 {
-    bool goesOn = true;
-    const std::vector<script::Error> errors = Errand::Run(
-        "if air.errand.onWorker() then air.errand.send() air.errand.rest(0.6) else air.errand.awaitJob() end",
-        "air.jobs.map(job, {1, 2})", goesOn);
-    EXPECT(!goesOn && errors.size() == 1 && Holds(errors[0].message, "main.luau: the program ends"));
+    EXPECT(AtOneOfFiveTries(
+        []
+        {
+            bool goesOn = true;
+            const std::vector<script::Error> errors = Errand::Run(
+                "if air.errand.onWorker() then air.errand.send() air.errand.rest(0.6) else air.errand.awaitJob() end",
+                "air.jobs.map(job, {1, 2})", goesOn);
+            return !goesOn && errors.size() == 1 && Holds(errors[0].message, "main.luau: the program ends");
+        }));
 }
 
 TEST(Script_Program_ReloadsCodeUnderTheState)

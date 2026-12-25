@@ -177,11 +177,16 @@ def find_clang_tidy(build: Path) -> str | None:
     return None
 
 
+# What CMake adds for a precompiled header: a path with spaces is quoted, with its option or by itself.
+PRECOMPILED = re.compile(r'\s(?:"[/-](?:Yu|Fp|FI)[^"]*cmake_pch[^"]*"|[/-](?:Yu|Fp|FI)(?:"[^"]*cmake_pch[^"]*"|\S*cmake_pch\S*))')
+
+
 def tidy_arguments(build: Path, worktree: Path, files: list[str], config: str) -> dict[str, list[str]]:
     """Arguments after the source name: a compile database, or CMake's VS configuration's includes/defines.
 
     Only sources actually listed by the configured build are returned. Unresolved MSBuild properties are
     not compiler arguments; external includes in AdditionalOptions are needed by CMake's system libraries.
+    A precompiled header is the compiler's own: without it a source is read as it stands.
     """
     wanted = {(worktree / name).resolve(): name for name in files}
     database = build / "compile_commands.json"
@@ -189,9 +194,9 @@ def tidy_arguments(build: Path, worktree: Path, files: list[str], config: str) -
         entries = json.loads(database.read_text(encoding="utf-8"))
         # A tree of several configurations lists a source once for each, and clang-tidy analyses every entry.
         chosen = [entry for entry in entries if config in Path(entry.get("output", "")).parts]
-        if 0 < len(chosen) < len(entries):
-            entries, build = chosen, build / "clang-tidy" / config
-            write_json(build / "compile_commands.json", entries)
+        entries = [{**entry, "command": PRECOMPILED.sub("", entry.get("command", ""))} for entry in chosen or entries]
+        build = build / "clang-tidy" / config
+        write_json(build / "compile_commands.json", entries)
         present = {(Path(entry["directory"]) / entry["file"]).resolve() for entry in entries}
         return {name: ["-p", str(build)] for path, name in wanted.items() if path in present}
     ns = {"m": "http://schemas.microsoft.com/developer/msbuild/2003"}
@@ -296,14 +301,17 @@ def run_logged(command: list[str], log: Path, cwd: Path, env: dict | None = None
                given: Path | None = None) -> tuple[int, float, str]:
     """Runs a command with its output in `log`, and the file `given` as its input. Returns (exit code, seconds,
     the output). A command that runs longer than `timeout` seconds, or writes nothing for `stall` seconds, is
-    stopped with what it started: exit code TIMED_OUT or STALLED."""
+    stopped with what it started: exit code TIMED_OUT or STALLED. It ends with this process, too: a build must not go on
+    when its slot is free again."""
     began = time.monotonic()
     code = None
     try:
         with open(log, "wb") as stream, open(given or os.devnull, "rb") as source:
             stream.write((f"$ {' '.join(command)}\n").encode())
             stream.flush()
-            process = Command(command, cwd=cwd, env=env, stdin=source, stdout=stream, stderr=subprocess.STDOUT)
+            # Elsewhere than on Windows a bound one could not be stopped with all it started.
+            process = Command(command, bound=os.name == "nt", cwd=cwd, env=env, stdin=source, stdout=stream,
+                              stderr=subprocess.STDOUT)
             size, quiet_since, ended = log.stat().st_size, began, False
             try:
                 while code is None:

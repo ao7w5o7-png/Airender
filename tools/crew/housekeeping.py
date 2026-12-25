@@ -4,7 +4,8 @@ Each kind of leftover has one rule that says when nobody can need it any more:
 
     tmp/<agent>/           scratch of sessions and builds: a day after it was last written, while no session
                            of the agent runs
-    out/<agent>/           logs, reports and captures: files two weeks old, once the agent holds no task
+    out/<agent>/           logs, reports and captures: files two weeks old, once the agent holds no task and no
+                           open task's brief names them
     office/log/<agent>/    session logs: after a month
     kits/<repository>/     all but the newest few; never one a lock file names or a build tree is configured
                            against
@@ -26,6 +27,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import time
 from dataclasses import dataclass, field
@@ -229,7 +231,36 @@ def at_work(tasks: list[dict]) -> set[str]:
         {agent for task in tasks for agent in task.get("reviewLeases") or {}}
 
 
-def scratch(office: Office, rules: dict) -> list[Leftover]:
+class Named:
+    """What the briefs of open tasks name in the team folder: evidence that somebody will want to read, however old it
+    is. An agent's whole folder is no evidence."""
+
+    def __init__(self, office: Office, tasks: list[dict]) -> None:
+        briefs = (board.brief_of(office, task["id"]) for task in tasks if task["status"] not in board.CLOSED)
+        self.text = "\n".join(briefs).replace("\\", "/").casefold()
+        self.root = office.root
+        self.folders: dict[Path, bool] = {}
+
+    def name(self, path: Path) -> str:
+        return path.relative_to(self.root).as_posix().casefold()
+
+    def has(self, path: Path) -> bool:
+        """It is named, or something in it."""
+        return self.name(path) in self.text
+
+    def folder(self, path: Path) -> bool:
+        """It is named itself, not only something in it."""
+        if path not in self.folders:
+            self.folders[path] = bool(re.search(re.escape(self.name(path)) + r"(?!/?[\w-]|\.\w)", self.text))
+        return self.folders[path]
+
+    def keeps(self, file: Path, agents: Path) -> bool:
+        """The file is named, or a folder around it in the folder that is an agent's."""
+        around = (path for path in file.parents if path != agents and path.is_relative_to(agents))
+        return self.has(file) or any(self.folder(path) for path in around)
+
+
+def scratch(office: Office, rules: dict, named: Named) -> list[Leftover]:
     if rules["tmpHours"] <= 0:
         return []
     found = []
@@ -239,14 +270,15 @@ def scratch(office: Office, rules: dict) -> list[Leftover]:
             continue
         for entry in children(folder):
             size, changed = measure(entry)
-            if changed < cutoff:
+            if changed < cutoff and not named.has(entry):
                 found.append(Leftover("tmp", shown(office, entry), f"scratch, not written for {rules['tmpHours']} h",
                                       remover(office, [entry], folder.name), None, size))
     return found
 
 
-def old_files(office: Office, kind: str, parent: Path, days: int, what: str, skip: set[str]) -> list[Leftover]:
-    """The files of each agent's folder below `parent` that were last written `days` ago."""
+def old_files(office: Office, kind: str, parent: Path, days: int, what: str, skip: set[str],
+              named: Named) -> list[Leftover]:
+    """The files of each agent's folder below `parent` that were last written `days` ago, but for what is named."""
     if days <= 0:
         return []
     found = []
@@ -254,7 +286,8 @@ def old_files(office: Office, kind: str, parent: Path, days: int, what: str, ski
     for folder in agent_folders(office, parent):
         if folder.name in skip or session_runs(office, folder.name):
             continue
-        old = sorted((path, status.st_size) for path, status in scan(folder) if status.st_mtime < cutoff)
+        old = sorted((path, status.st_size) for path, status in scan(folder)
+                     if status.st_mtime < cutoff and not named.keeps(path, folder))
         if old:
             found.append(Leftover(kind, f"{shown(office, folder)} ({len(old)} file(s))", f"{what}, {days} days old",
                                   remover(office, [path for path, _ in old], folder.name, folder), None,
@@ -400,10 +433,12 @@ def find(office: Office, kinds: list[str] | None = None) -> list[Leftover]:
     tasks = board.all_tasks(office)
     kinds = list(kinds or KINDS)
     in_use = configured(office) if {"kit", "source"} & set(kinds) else ""
-    finders = {"tmp": lambda: scratch(office, rules),
+    named = Named(office, tasks)
+    finders = {"tmp": lambda: scratch(office, rules, named),
                "out": lambda: old_files(office, "out", office.root / "out", rules["outDays"], "output",
-                                        at_work(tasks)),
-               "log": lambda: old_files(office, "log", office.dir / "log", rules["logDays"], "session logs", set()),
+                                        at_work(tasks), named),
+               "log": lambda: old_files(office, "log", office.dir / "log", rules["logDays"], "session logs", set(),
+                                        named),
                "kit": lambda: kits(office, rules, in_use), "source": lambda: sources(office, in_use),
                "delivery": lambda: deliveries(office, tasks),
                "worktree": lambda: worktrees(office, rules, tasks), "branch": lambda: branches(office, tasks),

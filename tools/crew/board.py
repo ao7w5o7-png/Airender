@@ -1,6 +1,6 @@
 """The board: tasks, who holds them, and the only ways their state may change.
 
-    draft -> ready -> doing -> delivered -> approved -> merged
+    draft -> ready -> doing -> delivered -> approved -> merged     (draft or ready -> merged: done outside the crew)
                         |          |            |
                         v          v            v
                      blocked    changes <-------+        (changes -> doing when its author takes it up again)
@@ -21,10 +21,11 @@ Functions that change the office are called with its lock held (`with office.cha
 from __future__ import annotations
 
 import re
+import shutil
 from pathlib import Path
 
 from . import globs
-from .office import Office
+from .office import Office, run
 from .store import CrewError, expired, later, parse_stamp, read_json, read_text, stamp, write_json, write_text
 
 STATUSES = ("draft", "ready", "doing", "delivered", "changes", "approved", "merged", "blocked", "cancelled")
@@ -39,6 +40,10 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")
 DIFFICULTIES = ("easy", "medium", "hard")  # which model a task needs (models.py)
 READERS = (1, 2)  # how many reviewers read a task's whole change
 MANY_CRITERIA, LONG_BRIEF = 6, 6000  # beyond these a new task is told to be heavy
+EVIDENCE_BYTES = 64 << 20  # what a task's folder takes of evidence
+COMMON_WORDS = frozenset("about after again also before does down each from have into keep keeps like made make makes more "
+                         "most must need needs never only other over same some still than that them then there they this "
+                         "under until what when where which while with without".split())
 
 
 def sort_key(task_id: str):
@@ -68,6 +73,56 @@ def all_tasks(office: Office) -> list[dict]:
 
 def brief_of(office: Office, task_id: str) -> str:
     return read_text(office.task_dir(task_id) / "brief.md", "")
+
+
+# --------------------------------------------------------------------------------------- evidence
+def evidence_dir(office: Office, task_id: str) -> Path:
+    """Pictures, logs and scripts that show what a task is about. They lie with the task: worktrees go and output
+    folders are cleared, often long before somebody takes a draft up."""
+    return office.task_dir(task_id) / "evidence"
+
+
+def evidence_of(office: Office, task_id: str) -> list[Path]:
+    folder = evidence_dir(office, task_id)
+    return sorted(path for path in folder.iterdir() if path.is_file()) if folder.is_dir() else []
+
+
+def check_evidence(files: list[str] | None, kept: list[Path] | None = None) -> list[Path]:
+    """The files to keep with a task, beside those it has; one of the same name takes the place of the old."""
+    paths = [Path(name) for name in files or []]
+    for path in paths:
+        if not path.is_file():
+            raise CrewError(f"{path}: no such file (evidence is files: a picture, a log, a script that shows it)")
+    names = [path.name.casefold() for path in paths]
+    twice = next((path.name for path in paths if names.count(path.name.casefold()) > 1), None)
+    if twice:
+        raise CrewError(f"two files of evidence are called {twice}: give each its own name")
+    size = sum(path.stat().st_size for path in [*paths, *(p for p in kept or [] if p.name.casefold() not in names)])
+    if paths and size > EVIDENCE_BYTES:
+        raise CrewError(f"{size / 1048576:.0f} MiB of evidence: a task keeps {EVIDENCE_BYTES >> 20}. Choose what shows it, "
+                        f"and say in the brief how to make the rest")
+    return paths
+
+
+def keep_evidence(office: Office, task_id: str, paths: list[Path]) -> None:
+    for path in paths:
+        target = evidence_dir(office, task_id) / path.name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not (target.exists() and target.samefile(path)):  # not where it lies already
+            shutil.copyfile(path, target)
+
+
+def alike(office: Office, task: dict) -> list[dict]:
+    """Open tasks of its repository whose titles share two words that matter, the most alike first: it may be on the
+    board already."""
+
+    def words(title: str) -> set[str]:
+        return set(re.findall(r"\w{4,}", title.casefold())) - COMMON_WORDS
+
+    mine = words(task["title"])
+    shared = [(len(mine & words(other["title"])), other) for other in all_tasks(office)
+              if other["id"] != task["id"] and other["repo"] == task["repo"] and other["status"] not in CLOSED]
+    return [other for count, other in sorted(shared, key=lambda pair: -pair[0]) if count > 1]
 
 
 # --------------------------------------------------------------------------------------- creation
@@ -164,7 +219,7 @@ def new_task(office: Office, by: str, role: str, title: str, *, repo: str, paths
              risk: str = "normal", kind: str = "feature", vendors: list[str] | None = None,
              ready: bool = True, force: bool = False, task_id: str | None = None,
              strict: list[str] | None = None, effort: str | None = None, difficulty: str | None = None,
-             bulk: bool = False, readers: int | None = None) -> dict:
+             bulk: bool = False, readers: int | None = None, evidence: list[str] | None = None) -> dict:
     if kind not in KINDS or risk not in RISKS or not 0 <= priority <= 3:
         raise CrewError(f"kind is one of {KINDS}, risk one of {RISKS}, priority 0 (first) to 3")
     strict = check_strict(strict)
@@ -185,6 +240,7 @@ def new_task(office: Office, by: str, role: str, title: str, *, repo: str, paths
         if dep not in known:
             raise CrewError(f"dependency {dep} is no task")
     check_vendors(office, vendors)
+    shown = check_evidence(evidence)
     task_id = task_id or office.next_id(office.role(role)["prefix"])
     if task_id in known:
         raise CrewError(f"{task_id} exists")
@@ -200,6 +256,7 @@ def new_task(office: Office, by: str, role: str, title: str, *, repo: str, paths
     }
     save(office, task)
     write_text(office.task_dir(task_id) / "brief.md", brief.strip() + "\n" if brief.strip() else "")
+    keep_evidence(office, task_id, shown)
     office.event("task.new", task=task_id, by=by, repo=repo, role=role, title=task["title"])
     return task
 
@@ -694,6 +751,29 @@ def set_status(office: Office, by: str, task_id: str, status: str, note: str = "
         task["lease"] = None
     save(office, task)
     office.event(f"task.{status}", task=task_id, by=by, note=note.strip())
+    return task
+
+
+def done(office: Office, by: str, task_id: str, commit: str, note: str = "") -> dict:
+    """Someone outside the crew did what an open task asks for: a person's own session. It counts as merged, so its
+    commit has to be where merged work is: whatever waits for this task starts from there."""
+    task = load(office, task_id)
+    if task["status"] not in ("draft", "ready"):
+        raise CrewError(f"{task_id} is {task['status']}: only a draft or a ready task can be done outside the crew")
+    if not re.fullmatch(r"[0-9a-fA-F]{7,40}", commit):
+        raise CrewError(f"--commit {commit}: give the commit's id (`git rev-parse {commit}` in your worktree tells it): "
+                        f"a name may mean another commit elsewhere")
+    repo = office.repo(task["repo"])
+    found = run(["git", "rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}"], cwd=repo.worktree,
+                check=False).stdout.strip()
+    if not found:
+        raise CrewError(f"{commit}: no commit of {repo.name}")
+    if run(["git", "merge-base", "--is-ancestor", found, repo.integration], cwd=repo.worktree, check=False).returncode:
+        raise CrewError(f"{found[:10]} is not in {repo.integration} yet: bring it there first (`git merge --ff-only "
+                        f"BRANCH` in {repo.worktree.as_posix()}), then close {task_id}")
+    task.update(status="merged", merged=found, mergedAt=stamp(), lease=None, note=note.strip())
+    save(office, task)
+    office.event("task.done", task=task_id, by=by, commit=found, note=note.strip())
     return task
 
 

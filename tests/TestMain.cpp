@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
+#include <exception>
+#include <stdexcept>
 #include <string_view>
 
 namespace
@@ -122,6 +124,27 @@ bool Matches(std::string_view name, const RunOptions& options)
     return false;
 }
 
+// Whether the test passed. One that throws fails alone: the tests after it still run.
+bool Run(const airtest::TestCase& test)
+{
+    const int before = airtest::FailureCount();
+    try
+    {
+        test.fn();
+    }
+    catch (const std::exception& thrown)
+    {
+        std::fprintf(stderr, "  %s threw: %s\n", test.name.c_str(), thrown.what());
+        ++airtest::FailureCount();
+    }
+    catch (...)
+    {
+        std::fprintf(stderr, "  %s threw what is no std::exception\n", test.name.c_str());
+        ++airtest::FailureCount();
+    }
+    return airtest::FailureCount() == before;
+}
+
 } // namespace
 
 TEST(TestRunner_ParsesCombinedOptions)
@@ -202,6 +225,17 @@ TEST(TestRunner_FiltersIntersectAndShardsAreStable)
     }
 }
 
+TEST(TestRunner_ATestThatThrowsFailsAlone)
+{
+    const int before = airtest::FailureCount();
+    const bool passed = Run({"TestRunner_Throws (as it should)", [] { throw std::runtime_error("a file is held"); }}) ||
+                        Run({"TestRunner_ThrowsANumber (as it should)", [] { throw 7; }});
+    const int failures = airtest::FailureCount() - before;
+    airtest::FailureCount() = before; // these failures were meant
+    EXPECT(!passed && failures == 2);
+    EXPECT(Run({"TestRunner_Passes", [] {}}));
+}
+
 int main(int argc, char** argv)
 {
     air::SetMinLogLevel(air::LogLevel::Warning);
@@ -227,13 +261,11 @@ int main(int argc, char** argv)
             std::printf("%s\n", test.name.c_str());
             continue;
         }
-        const int before = airtest::FailureCount();
         // Flushed: failed expectations print to stderr at once, and through a pipe (a CI log) stdout
         // is buffered, which would put them before their test's name.
         std::printf("[ RUN  ] %s\n", test.name.c_str());
         std::fflush(stdout);
-        test.fn();
-        const bool ok = airtest::FailureCount() == before;
+        const bool ok = Run(test);
         std::printf("[ %s ] %s\n", ok ? " OK " : "FAIL", test.name.c_str());
         std::fflush(stdout);
         failedTests += ok ? 0 : 1;

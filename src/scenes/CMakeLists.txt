@@ -18,3 +18,4 @@ add_library(air_scenes
 target_include_directories(air_scenes PUBLIC include)
 target_link_libraries(air_scenes PUBLIC air_renderer)
 air_target_defaults(air_scenes)
+air_optimize_debug(air_scenes src/PropWorld.cpp)

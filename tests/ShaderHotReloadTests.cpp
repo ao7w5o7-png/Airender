@@ -1,22 +1,19 @@
 // Shader hot reload with the build's real compiler (skipped when the build has no dxc), plus the
 // JSON parser and process runner it is built on.
 
+#include "TestFolder.h"
 #include "TestHelpers.h"
 
 #include "air/core/Json.h"
 #include "air/core/Process.h"
 #include "air/renderer/ShaderHotReload.h"
 
-#include <format>
 #include <fstream>
 #include <iterator>
 #include <thread>
 
 #if defined(_WIN32)
-#include <process.h>
 #include <windows.h>
-#else
-#include <unistd.h>
 #endif
 
 using namespace air;
@@ -27,17 +24,6 @@ namespace
 
 // A deadline for a hung worker, not a performance limit on a shared build machine.
 constexpr auto kCompileTimeout = std::chrono::minutes(5);
-
-fs::path TemporaryRoot(const char* name)
-{
-#if defined(_WIN32)
-    const auto process = _getpid();
-#else
-    const auto process = getpid();
-#endif
-    return fs::temp_directory_path() /
-           std::format("{} {} {}", name, process, std::chrono::steady_clock::now().time_since_epoch().count());
-}
 
 bool ReloadMatches(const renderer::ShaderHotReload& reload, const std::optional<renderer::ShaderCompileResult>& result,
                    bool matches)
@@ -86,7 +72,8 @@ void WriteSource(const fs::path& path, const std::string& text,
         if ((error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION) ||
             std::chrono::steady_clock::now() >= deadline)
         {
-            fs::remove(temporary);
+            std::error_code ignored;
+            fs::remove(temporary, ignored);
             throw fs::filesystem_error("cannot publish test source", path,
                                        std::error_code(static_cast<int>(error), std::system_category()));
         }
@@ -95,6 +82,18 @@ void WriteSource(const fs::path& path, const std::string& text,
 #else
     fs::rename(temporary, path);
 #endif
+}
+
+void RemoveSource(const fs::path& path)
+{
+    // As above: a watcher may briefly hold it.
+    const auto deadline = std::chrono::steady_clock::now() + kCompileTimeout;
+    std::error_code error;
+    while (!fs::remove(path, error) && error && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    EXPECT(!error);
 }
 
 // The compiler the build itself uses, from its manifest; empty when shaders are not compiled.
@@ -168,7 +167,8 @@ TEST(Process_RunsProgramsAndCapturesOutput)
 
 TEST(ShaderHotReload_UnavailableWithoutManifest)
 {
-    renderer::ShaderHotReload reload(TemporaryRoot("air_no_such_shader_root"));
+    const TestFolder folder("no shaders");
+    renderer::ShaderHotReload reload(folder.path / "nothing");
     EXPECT(!reload.IsAvailable() && !reload.GetUnavailableReason().empty());
     EXPECT(!reload.Poll());
 }
@@ -185,8 +185,8 @@ static void CheckHotReload(bool cached)
     {
         return;
     }
-    const fs::path root = TemporaryRoot(cached ? "air hot cache test" : "air_hot_reload_test");
-    fs::remove_all(root);
+    const TestFolder folder(cached ? "air hot cache test" : "air_hot_reload_test");
+    const fs::path& root = folder.path;
     fs::create_directories(root / "src");
     const fs::path source = root / "src" / "Fill.hlsl";
     const fs::path header = root / "src" / "FillShared.h";
@@ -287,7 +287,6 @@ static void CheckHotReload(bool cached)
         result = WaitForCompile(reload);
         EXPECT(ReloadMatches(reload, result, result && result->success && result->shaders.size() == 1));
     }
-    fs::remove_all(root);
 }
 
 TEST(ShaderHotReload_RecompilesChangesAndKeepsOutputsOnError)
@@ -307,9 +306,9 @@ TEST(ShaderHotReload_DiscoversNewEntriesAndRetiresOutputs)
     {
         return;
     }
-    const auto sandbox = TemporaryRoot("air discovery");
-    const auto root = sandbox / "shaders";
-    const auto sources = sandbox / "src";
+    const TestFolder sandbox("air discovery");
+    const auto root = sandbox.path / "shaders";
+    const auto sources = sandbox.path / "src";
     fs::create_directories(root);
     fs::create_directories(sources);
     json::Value group;
@@ -377,13 +376,12 @@ TEST(ShaderHotReload_DiscoversNewEntriesAndRetiresOutputs)
                              result && result->success && result->compiled == 0 && reload.GetShaderCount() == 2));
         EXPECT(ReloadMatches(reload, result,
                              result && result->shaders.size() == 1 && result->shaders[0] == "test/Second.cs.dxil"));
-        fs::remove(source);
-        fs::remove(nested);
+        RemoveSource(source);
+        RemoveSource(nested);
         result = WaitForCompile(reload);
         EXPECT(ReloadMatches(reload, result,
                              result && result->success && result->removed.size() == 2 && result->shaders.empty()));
         EXPECT(reload.IsAvailable() && !reload.GetShaderCount());
         EXPECT(!fs::exists(root / "test" / "First.ps.dxil") && !fs::exists(root / "test" / "Second.cs.dxil"));
     }
-    fs::remove_all(sandbox);
 }

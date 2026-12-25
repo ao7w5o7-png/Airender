@@ -168,7 +168,7 @@ Additional rules:
 
 ## 10. Commits
 
-- Run `python3 tools/air.py check` before pushing (CI runs the same checks, plus TSAN and the
-  Windows build).
+- Run `python3 tools/air.py check` before pushing. It runs the tests that the change calls for; CI runs all of them
+  after the push, plus TSAN and the Windows build.
 - One pull request does one thing; the first line of a commit message is an imperative English
   summary of the change. At most a few short points follow, and no trailers (co-authors, sessions, tasks).

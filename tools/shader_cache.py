@@ -3,6 +3,8 @@
 
 The fast path hashes inputs, including the compiler and its libraries. After an edit,
 DXC's preprocessor supplies the exact conditional include graph and the content key.
+Where that is new, DXC's front end tells whether the edit is one this shader uses: of
+877 compiles of the largest shaders in a week, 379 made the program there was already.
 Only a missing or damaged object needs code generation. A batch publishes together.
 """
 
@@ -111,15 +113,20 @@ class Snapshot:
     """Hash each shared input once per validation, even for a full rebuild."""
 
     def __init__(self):
-        self.file = lru_cache(maxsize=None)(self._file)
+        self.read = lru_cache(maxsize=None)(self._read)
         self.inventory = lru_cache(maxsize=None)(self._inventory)
 
     @staticmethod
-    def _file(path: str):
+    def _read(path: str):
+        """(digest, time of the last write before it was read), or two times None"""
         try:
-            return digest(Path(path).read_bytes())
+            written = os.stat(path).st_mtime_ns
+            return digest(Path(path).read_bytes()), written
         except FileNotFoundError:
-            return None
+            return None, None
+
+    def file(self, path: str):
+        return self.read(path)[0]
 
     @staticmethod
     def _inventory(directory: str):
@@ -165,6 +172,10 @@ class Snapshot:
 
     def inputs(self, paths):
         return digest(encode([(path, self.file(path)) for path in paths]))
+
+    def times(self, paths):
+        """An edit that was taken back, which DXC may have read in between, shows here alone."""
+        return [self.read(path)[1] for path in paths]
 
 
 def portable_path(shader, path):
@@ -220,11 +231,15 @@ def read_index(path):
 
 
 def load_object(cache, key):
+    # Windows readers can deny replacement of an open file. Whoever compiles an object holds
+    # its lock until it is there: another tree that needs the same one waits for it.
+    with exclusive(cache / (key + ".object.lock")):
+        return read_object(cache, key)
+
+
+def read_object(cache, key):
     try:
-        # Windows readers can deny replacement of an open file. The object lock
-        # guards just the read/replace, independently of each tree's recipe lock.
-        with exclusive(cache / (key + ".object.lock")):
-            blob = (cache / (key + ".z")).read_bytes()
+        blob = (cache / (key + ".z")).read_bytes()
         stream = zlib.decompressobj()
         data = stream.decompress(blob[32:], 128 * 1024 * 1024)
         if (data and stream.eof and not stream.unused_data and
@@ -276,7 +291,109 @@ def preprocess(shader, scratch):
     return expanded
 
 
+FUNCTION = re.compile(r"^define .*?^\}$", re.MULTILINE | re.DOTALL)
+MENTION = re.compile(r'[@%!]"[^"]+"|[@%!][\w.$-]+')
+NOTE = re.compile(r"!\d+")
+GROUP = re.compile(r" #\d+\b")
+ANNOTATION = re.compile(r'([@%]"[^"]+"|[@%][\w.$-]+)(?: undef)?, (!\d+)')
+
+
+def lean(code):
+    """The part of the front end's code that the program is made of: what its entry points mention, and what that mentions.
+    A library's code has every function of its headers beside it, and each shader's every constant. What DXC writes
+    in an order that changes from run to run, or numbers by its order, is sorted and numbered anew."""
+    parts, roots, attributes, annotated = {}, [], {}, []
+
+    def define(match):
+        lines = [line for line in match[0].split("\n") if line and not line.startswith(";")]
+        name = MENTION.search(lines[0], lines[0].index("@"))[0]
+        parts[name] = "\n".join(lines)
+        if not lines[0].startswith("define internal "):
+            roots.append(name)
+        return ""
+
+    for line in FUNCTION.sub(define, code).split("\n"):
+        name, _, value = line.partition(" = ")
+        if line.startswith("declare "):
+            parts[MENTION.search(line, line.index("@"))[0]] = line
+        elif line.startswith("attributes "):
+            attributes[name[len("attributes"):]] = " " + value
+        elif line.startswith("!dx.typeAnnotations"):
+            annotated = NOTE.findall(value)
+        elif line.startswith(("%", "@", "!")):
+            parts[name] = value
+            if not NOTE.fullmatch(name) and not value.startswith(("type ", "internal ", "external ")):
+                roots.append(name)
+    for note in annotated:  # what DXC knows of all types, of all functions: it counts where they do
+        found = ANNOTATION.findall(parts[note])
+        if len(found) != len(NOTE.findall(parts[note])):  # not of the form known here: all of it counts
+            parts["!all " + note] = note
+            roots.append("!all " + note)
+        for name, about in found:
+            if name in parts:
+                parts[name] += "\n" + about
+    used = set()
+    while roots:
+        name = roots.pop()
+        if name in parts and name not in used:
+            used.add(name)
+            roots.extend(MENTION.findall(parts[name]))
+    text, order, numbers = [], [], {}
+
+    def number(match):
+        if match[0] not in numbers:
+            numbers[match[0]] = f"!{len(order)}"
+            order.append(match[0])
+        return numbers[match[0]]
+
+    for name in sorted(name for name in used if not NOTE.fullmatch(name)):
+        value = GROUP.sub(lambda group: attributes.get(group[0], group[0]), parts[name])
+        if name.startswith("!"):  # a list: a library's shaders, say
+            value = " ".join(sorted(NOTE.findall(value), key=lambda note: NOTE.sub("!", parts.get(note, ""))))
+        text.append(name + " = " + NOTE.sub(number, value))
+    for note in order:  # grows: a note names others
+        text.append(NOTE.sub(number, parts.get(note, "")))
+    return "\n".join(text)
+
+
+# Attributes the front end's code shows, and those for SPIR-V alone (`vk`). About others it may be silent, as about a
+# wave size and a root signature. `SILENT` also has those of statements, which may stand where an index could.
+SHOWN = {b"numthreads", b"outputtopology", b"shader", b"raypayload", b"unroll", b"loop", b"branch", b"flatten", b"vk"}
+SILENT = re.compile(rb"\b(?:WaveSize|RootSignature|fastopt|allow_uav_condition|forcecase)\b")
+ATTRIBUTES = re.compile(rb"(?:^|[;{}:>]|\b(?:else|do|struct|class)\b)\s*((?:\[(?:[^][]|\[[^][]*\])*\]\s*)+)", re.MULTILINE)
+# It is silent about who may read and write the fields of a ray's payload, too: these are their declarations.
+QUALIFIED = re.compile(rb"(?<![^;{}])[^;{}]*:\s*(?:read|write)\s*\([^;{}]*")
+
+
+def told(expanded):
+    """Whether the front end's code of this text tells all of its program but what `QUALIFIED` finds in the text."""
+    names = {name for some in ATTRIBUTES.findall(expanded) for name in re.findall(rb"\[\s*(\w+)", some)}
+    return names <= SHOWN and not SILENT.search(expanded)
+
+
+def program_key(shader, snapshot, expanded, scratch):
+    """The key of what DXC's front end makes of a shader's expanded text. That takes a second, the whole compile up to
+    minutes, and an edit this shader does not use leaves it as it was: a comment, a function for others. None where the
+    front end does not tell all of the program, or the source has an error, which the compile reports."""
+    args = shader["args"]
+    if shader["format"] != "dxil" or "-Qembed_debug" in args or not told(expanded):
+        return None
+    # Without the macros: the text has them already, and one that it had taken back would come again.
+    kept = [arg for before, arg in zip(["", *args], args)
+            if before not in ("-D", "-Fd") and not arg.startswith(("-D", "-Fd", "-Zi", "-Qstrip_debug"))]
+    source, path = scratch / "expanded.hlsl", scratch / "front.ll"
+    try:
+        source.write_bytes(expanded)  # not the files: they may have changed since
+        invoke(dict(shader, args=kept, source=str(source)), ["-fcgl", "-fdisable-loc-tracking", "-Fc", str(path)])
+        code = path.read_bytes()
+    except (OSError, RuntimeError):
+        return None
+    return digest(b"\0".join([snapshot.content_recipe(shader).encode(), *QUALIFIED.findall(expanded),
+                              lean(code.decode("utf-8", "surrogateescape")).encode("utf-8", "surrogateescape")]))
+
+
 def prepare(shader, snapshot, layout, recipe, scratch, tracked):
+    """The record of a shader's inputs with the key of its object, and its expanded text."""
     # Capture candidate inputs before DXC reads them. A save racing preprocessing
     # must not associate the old expanded text with the new file's fingerprint.
     source = str(Path(shader["source"]))
@@ -299,7 +416,51 @@ def prepare(shader, snapshot, layout, recipe, scratch, tracked):
     if discovered and preprocess(shader, scratch) != expanded:
         raise RuntimeError(f"{source}: input changed during preprocessing, retry")
     return {"files": files, "inputs": inputs, "layout": layout,
-            "key": digest(snapshot.content_recipe(shader).encode() + portable_expansion(shader, expanded))}
+            "key": digest(snapshot.content_recipe(shader).encode() + portable_expansion(shader, expanded))}, expanded
+
+
+def same_program(cache, program):
+    """The key of an object that was compiled from the same code, whatever the text around it was."""
+    try:
+        key = (cache / (program + ".same")).read_text(encoding="ascii")
+    except (OSError, ValueError):
+        return None
+    return key if re.fullmatch(r"[0-9a-f]{64}", key) else None
+
+
+def compile_object(shader, cache, key, scratch, force, validate):
+    """Compiles and stores the object of `key`, or takes it when another tree did so in the meantime. Gives the
+    object, whether it was compiled here, and DXC's words."""
+    with exclusive(cache / (key + ".object.lock")):
+        data = None if force else read_object(cache, key)
+        if data:
+            validate()
+            return data, False, ""
+        args = shader["args"]
+        compile_shader = shader
+        symbols = {}
+        if "-Fd" in args:
+            # Capture exactly this compilation's PDBs, never another job's symbols.
+            pdb = scratch / "pdb"
+            pdb.mkdir()
+            args = list(args)
+            args[args.index("-Fd") + 1] = str(pdb) + os.sep
+            compile_shader = dict(shader, args=args)
+        output = scratch / Path(shader["output"]).name
+        began = time.monotonic()
+        log = invoke(compile_shader, ["-Fo", str(output)])
+        shader["seconds"] = round(time.monotonic() - began, 1)
+        data = output.read_bytes()
+        if not data:
+            raise RuntimeError(f"{shader['source']}: DXC produced empty bytecode")
+        if "-Fd" in args:
+            symbols = {p.name: p.read_bytes() for p in pdb.glob("*.pdb")}
+            if not symbols:
+                raise RuntimeError(f"{shader['source']}: DXC produced no PDB")
+        data = artifact(data, symbols)
+        validate()
+        atomic_write(cache / (key + ".z"), hashlib.sha256(key.encode() + data).digest() + zlib.compress(data, 3))
+        return data, True, log
 
 
 def compile_one(shader, snapshot, cache, force, tracked=None):
@@ -324,43 +485,34 @@ def compile_one(shader, snapshot, cache, force, tracked=None):
         if data:
             return shader, recipe, match, restore_artifact(shader, data), False, ""
         scratch = stack.enter_context(scratch_folder(cache))
-        record = match or prepare(shader, snapshot, layout, recipe, scratch, tracked)
-        key = record["key"]
-        data = None if force or match else load_object(cache, key)
-        compiled = data is None
-        log = ""
-        if compiled:
-            args = shader["args"]
-            compile_shader = shader
-            symbols = {}
-            if "-Fd" in args:
-                # Capture exactly this compilation's PDBs, never another job's symbols.
-                pdb = scratch / "pdb"
-                pdb.mkdir()
-                args = list(args)
-                args[args.index("-Fd") + 1] = str(pdb) + os.sep
-                compile_shader = dict(shader, args=args)
-            output = scratch / Path(shader["output"]).name
-            log = invoke(compile_shader, ["-Fo", str(output)])
-            data = output.read_bytes()
-            if not data:
-                raise RuntimeError(f"{shader['source']}: DXC produced empty bytecode")
-            if "-Fd" in args:
-                symbols = {p.name: p.read_bytes() for p in pdb.glob("*.pdb")}
-                if not symbols:
-                    raise RuntimeError(f"{shader['source']}: DXC produced no PDB")
-            data = artifact(data, symbols)
-        # Never store a mismatched entry. This validation also covers cache hits
-        # found by preprocessing after an edit of a disabled code path.
-        current = Snapshot()
-        if current.inputs(record["files"]) != record["inputs"] or current.recipe(shader) != (recipe, layout):
-            raise RuntimeError(f"{shader['source']}: input changed during compilation, retry")
-        if compiled:
-            payload = hashlib.sha256(key.encode() + data).digest() + zlib.compress(data, 3)
-            with exclusive(cache / (key + ".object.lock")):
-                atomic_write(cache / (key + ".z"), payload)
-        if match is None:
-            recent = [record, *history[:7]]
+        # Also where a match's object is gone, or is not wanted: its key may be another text's (`same_program`).
+        record, expanded = prepare(shader, snapshot, layout, recipe, scratch, tracked)
+        data = None if force else load_object(cache, record["key"])
+        program = None
+        if data is None and not force:
+            program = program_key(shader, snapshot, expanded, scratch)
+            same = program and same_program(cache, program)
+            data = load_object(cache, same) if same else None
+            if data:
+                record["key"] = same
+
+        def validate():
+            # Never store a mismatched entry. This validation also covers cache hits
+            # found by preprocessing after an edit of a disabled code path.
+            current, files = Snapshot(), record["files"]
+            if (current.inputs(files) != record["inputs"] or current.times(files) != snapshot.times(files) or
+                    current.recipe(shader) != (recipe, layout)):
+                raise RuntimeError(f"{shader['source']}: input changed during compilation, retry")
+
+        compiled, log = False, ""
+        if data is None:
+            data, compiled, log = compile_object(shader, cache, record["key"], scratch, force, validate)
+            if program:
+                atomic_write(cache / (program + ".same"), record["key"].encode())
+        else:
+            validate()
+        if match != record:
+            recent = [record, *(r for r in history if r is not match)][:8]
             atomic_write(index, encode({"records": recent, "checksum": digest(encode(recent))}))
             # Objects can be referenced by another tree's index; never retire them here.
         return shader, recipe, record, restore_artifact(shader, data), compiled, log
@@ -434,6 +586,22 @@ def configure(manifest, config, cache):
             atomic_write(manifest, encode(table))
 
 
+SECONDS = "seconds.json"  # in the cache: how long each shader's last compile took
+
+
+def known_seconds(cache):
+    try:
+        return json.loads((cache / SECONDS).read_bytes())
+    except (OSError, ValueError):
+        return {}
+
+
+def in_order(shaders, seconds):
+    """The longest compiles first, so that the short ones fill the gaps and none is left over at the end. A library
+    nobody has compiled yet counts as long."""
+    return sorted(shaders, key=lambda s: seconds.get(s["id"], 1e9 if ".lib." in s["id"] else 0.0), reverse=True)
+
+
 def build(args, report):
     manifest = args.manifest.resolve()
     config = json.loads((args.configure or manifest).read_bytes())
@@ -465,13 +633,8 @@ def build(args, report):
                               **{k: table[k] for k in ("sourceRoot", "depsRoot") if k in table})
     if (not selected and not registration) or requested - selected.keys():
         raise RuntimeError(f"no matching shaders for {args.feature or sorted(requested - selected.keys())}")
-    # Schedule the largest libraries first so the shorter kernels can fill the gaps.
-    def priority(shader):
-        path = Path(shader["output"])
-        return (".lib." in shader["id"], path.stat().st_size if path.exists() else 0)
-
     snapshot = Snapshot()
-    shaders = sorted(selected.values(), key=priority, reverse=True)
+    shaders = in_order(selected.values(), known_seconds(cache))
     tracked = [set() for _ in shaders]
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
         jobs = [pool.submit(compile_one, shader, snapshot, cache, args.force, files)
@@ -491,6 +654,10 @@ def build(args, report):
                 extra.add(str(Path(shader["source"])))
         extra.update(files - {str(Path(path)) for path in shader.get("watch", [])})
     report["watch"] = sorted(extra)
+    taken = {shader["id"]: shader["seconds"] for shader in shaders if "seconds" in shader}
+    if taken:
+        with exclusive(cache / "seconds.lock"):  # other features' builds add theirs
+            atomic_write(cache / SECONDS, encode({**known_seconds(cache), **taken}))
     batch = [job.result() for job in jobs if not job.cancelled()]
     report["compiled"] = sum(item[4] for item in batch)
     report["hits"] = len(batch) - report["compiled"]

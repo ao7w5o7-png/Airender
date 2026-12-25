@@ -177,7 +177,19 @@ class Tidy(unittest.TestCase):
             {"directory": str(self.tree), "file": self.cpp[0], "command": "c++ -c A.cpp"}
         ]).encode())
         result = buildtools.tidy_arguments(self.build, self.tree, self.cpp, "Release")
-        self.assertEqual(result, {self.cpp[0]: ["-p", str(self.build)]})
+        self.assertEqual(result, {self.cpp[0]: ["-p", str(self.build / "clang-tidy" / "Release")]})
+
+    def test_a_precompiled_header_is_left_out(self) -> None:
+        """clang-tidy cannot read the compiler's own, and fails on a source that is told to use it."""
+        for used in ("/Yu{0}.hxx /Fp{0}.cxx.pch /FI{0}.hxx", '"/Yu{0}.hxx" "/Fp{0}.cxx.pch" "/FI{0}.hxx"',
+                     '/Yu"{0}.hxx" /Fp"{0}.cxx.pch" /FI"{0}.hxx"'):
+            header = "F:/{0}/CMakeFiles/air_std.dir/Release/cmake_pch".format("My Builds" if '"' in used else "Builds")
+            (self.build / "compile_commands.json").write_bytes(json.dumps([
+                {"directory": str(self.tree), "file": self.cpp[0],
+                 "command": f'cl.exe /W4 {used.format(header)} /I"F:/My Builds/include" /c A.cpp'}]).encode())
+            folder = Path(buildtools.tidy_arguments(self.build, self.tree, self.cpp, "Release")[self.cpp[0]][1])
+            entry, = json.loads((folder / "compile_commands.json").read_bytes())
+            self.assertEqual(entry["command"], 'cl.exe /W4 /I"F:/My Builds/include" /c A.cpp')
 
     def test_a_tree_of_several_configurations_is_analysed_once(self) -> None:
         entries = [{"directory": str(self.build), "file": str(self.tree / name), "command": "cl.exe",

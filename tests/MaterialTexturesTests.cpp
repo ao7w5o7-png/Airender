@@ -118,8 +118,9 @@ TEST(MaterialTextures_StreamStonesAreAsLightAsStone)
         u32 light = 0;
         for (u32 i = 0; i < kSize * kSize; ++i)
         {
+            const u32 row = i / kSize;
             const float u = (float(i % kSize) + 0.5f) / float(kSize);
-            const float v = (float(i / kSize) + 0.5f) / float(kSize);
+            const float v = (float(row) + 0.5f) / float(kSize);
             const float green = renderer::SampleTexture2DWrapRGBA8(set.color.data(), kSize, kSize, true, u, v).y;
             sum += green;
             dark += green < 0.15f;
@@ -142,8 +143,9 @@ TEST(MaterialTextures_DampEarthIsDarkerThanItsStones)
         u32 over = 0;
         for (u32 i = 0; i < kSize * kSize; ++i)
         {
+            const u32 row = i / kSize;
             const float u = (float(i % kSize) + 0.5f) / float(kSize);
-            const float v = (float(i / kSize) + 0.5f) / float(kSize);
+            const float v = (float(row) + 0.5f) / float(kSize);
             const hlsl::float4 c = renderer::SampleTexture2DWrapRGBA8(set.color.data(), kSize, kSize, true, u, v);
             mean = mean + hlsl::float3(c.x, c.y, c.z) * (1.0f / float(kSize * kSize));
             over += c.y > 0.15f;

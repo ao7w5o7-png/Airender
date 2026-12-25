@@ -143,6 +143,27 @@ class Output(CrewCase):
         self.assertFalse(sheet.parent.exists(), "a folder left empty goes too")
         self.assertTrue(fresh.exists(), "what is new stays, in a folder that has old files too")
 
+    def test_what_an_open_tasks_brief_names_stays_until_it_is_closed(self) -> None:
+        """2026-12-24: drafts named reports, pictures and a script that shows a bug in an agent's output folder. They
+        would have been gone two weeks later, with nobody yet at work on the drafts."""
+        out = self.root / "out/des"
+        folder = (out / "TOOL-17/frozen").as_posix()
+        kept = [age(self.write(name, "x", out), 30) for name in ("TOOL-17/report.md", "TOOL-17/frozen/bin/a.dll", "repro.py",
+                                                                 "a run/shot (2).png")]
+        scratch = [age(self.write(name, "x", self.root / "tmp/des").parent, 30) for name in ("case/a.py", "other/a.py")]
+        gone = [age(self.write(name, "x", out), 30) for name in ("TOOL-17/report.md.old", "TOOL-17/frozen2.txt", "x.log")]
+        brief = (f"The report: {kept[0].as_posix()}:12.\nIts build: `{folder}/`, and\n    py -3 "
+                 f"{str(kept[2]).upper() if os.name == 'nt' else kept[2]} --all\nIt draws {kept[3].as_posix()} from "
+                 f"tmp/des/case/a.py.\nWrite yours into {out.as_posix()}/ as always.\n")
+        draft = self.new_task(title="Shadows leave rings", brief=brief, draft=True)
+        self.assertIn("out/des (3 file(s))", self.ok("clean", "--dry-run", "--kind", "out"))
+        self.ok("clean")
+        self.assertEqual([path.exists() for path in kept + gone], [True] * 4 + [False] * 3)
+        self.assertEqual([path.exists() for path in scratch], [True, False])
+        self.ok("task", "cancel", draft)
+        self.ok("clean")
+        self.assertFalse(any(path.exists() for path in kept + scratch))
+
     def test_session_logs_go_after_a_month(self) -> None:
         old = age(self.write("20260101-000000.log", "an old session", self.root / "office/log/des"), 40)
         new = self.write("20261201-000000.log", "a session of this month", self.root / "office/log/des")

@@ -18,6 +18,14 @@ committed here. What a game needs from the engine arrives as the general mechani
 - Read the large documents by section, never whole: `docs/architecture.md` has thousands of lines. List a
   document's headings (`rg -n "^#" FILE`), then read the lines of the section you need. What a session has
   read it carries, and pays for, at every later step.
+- The machine is shared by several sessions. What renders or is timed runs as `python3 tools/air.py crew gpu -- COMMAND`,
+  one call for each render: a script of many that is called so once keeps the card from everybody until its end,
+  also while it loads and compares (nine tenths of the hours the card was held on 2026-12-25, at a load of 1 %).
+- Do not stand in line. Where the GPU, a build or a test run keeps you waiting, start it in the background and go on
+  with work that does not need its result; gather what is to be rendered, timed or tested and judge it at the end, all
+  together. `crew gpu --show` says who has the card and who waits.
+- Run the tests that a change calls for, not all: `python3 tools/air.py test --changed`, which `air.py check` includes.
+  CI runs every test after a push.
 - Evidence over adjectives: a failing test with its output, a skipped step as skipped, timings from the same
   machine and scene before and after. For anything on a frame's path, speed is part of correctness.
 - A public header is a contract: games pin a kit and build against it. Removing or moving something in one adds a line
@@ -68,3 +76,8 @@ also where nobody names the crew, by size and risk and not by kind:
   down, the person hears of, with the reason.
 - Helpers run on what their work needs, as the crew's sessions do: `crew limits` names the model for easy, medium and
   hard work, on the account that has room. Searching and reading are easy.
+- **What it meets beside its work** and does not mend (an old bug, missing work, a look that is off) it files on the crew's
+  board, at once and without asking: `python3 tools/air.py crew propose --kind bug ... --brief-file F --evidence PICTURE...`.
+  The brief has the commit, the exact command, what was expected and what happened; a cause that was only read from the
+  code is called a guess. It becomes a draft: nothing starts before somebody makes it ready. Helpers tell the session,
+  which files it, and the report to the person names the task. Who mends one closes it: `crew task done ID --commit SHA`.

@@ -59,6 +59,9 @@ target_compile_definitions(air_tests PRIVATE AIR_SOURCE_DIR="${PROJECT_SOURCE_DI
                                              AIR_BUILD_SHADER_DIR="${AIR_SHADER_OUTPUT_DIR}")
 target_link_libraries(air_tests PRIVATE air_builtin_features air_scenes air_stage)
 air_target_defaults(air_tests)
+air_optimize_debug(air_tests CloudTests.cpp ClusterLeafCardTests.cpp ClusterTests.cpp ForestTests.cpp VolumeTests.cpp
+                   ${PROJECT_SOURCE_DIR}/src/features/raytracing/tests/SubsurfaceTests.cpp
+                   ${PROJECT_SOURCE_DIR}/src/features/raytracing/tests/VolumeMarchTests.cpp)
 air_use_engine_allocator(air_tests)
 air_target_d3d12_runtime(air_tests)
 add_test(NAME air_tests COMMAND air_tests)

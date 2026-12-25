@@ -620,9 +620,10 @@ void MakeSage(PlantBuilder& b, float height, float3 color)
         }
         for (u32 k = 0; k < 8; ++k)
         {
-            const float t = 0.5f * (float(k / 2) + 0.4f) / 4.0f;
+            const u32 pair = k / 2;
+            const float t = 0.5f * (float(pair) + 0.4f) / 4.0f;
             const float3 d = Off(normalize(At(c.directions, t)), r.Between(0.8f, 1.2f),
-                                 kPi * float(k % 2) + 1.57f * float((k / 2) % 2) + r.Between(-0.2f, 0.2f));
+                                 kPi * float(k % 2) + 1.57f * float(pair % 2) + r.Between(-0.2f, 0.2f));
             const float3 across = normalize(cross(d, float3(0.0f, 1.0f, 0.0f)) + float3(1e-5f, 0.0f, 0.0f));
             b.Leaf(Mixed(r), At(c.points, t), d * (0.055f * s * r.Between(0.7f, 1.15f)), across, 0.0095f * s, 0.4f,
                    {Vary(r, b.green * 0.85f, 0.4f, 0.2f), 0.5f, 0.85f}, {0.0f, 1.0f, 0.0f});
@@ -796,7 +797,8 @@ void MakeSpray(PlantBuilder& b, float height, float3 color)
             for (u32 j = 0; j < 44; ++j)
             {
                 // Four heads to a branch, close by it, eleven flowers in each.
-                const float3 middle = lerp(end, from, 0.24f * float(j / 11));
+                const u32 head = j / 11;
+                const float3 middle = lerp(end, from, 0.24f * float(head));
                 const float3 off = Off({0.0f, 1.0f, 0.0f}, r.Between(0.0f, 2.2f), r.Between(0.0f, 2.0f * kPi));
                 const float3 at = middle + off * (0.019f * r.Between(0.3f, 1.0f));
                 const float3 up = normalize(off + float3(0.0f, r.Between(0.4f, 1.6f), 0.0f));

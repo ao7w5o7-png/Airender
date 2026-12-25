@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import html
 import json
+import os
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from crewtest import CrewCase, git
+from crewtest import CrewCase, git, remove_tree
 
-from crew import board, store  # noqa: E402
+from crew import board, dashboard, store  # noqa: E402
 
 
 class Deliveries(unittest.TestCase):
@@ -683,6 +686,15 @@ class Queues(CrewCase):
         self.assertIn("<!DOCTYPE html>", page)
 
 
+class Pages(unittest.TestCase):
+    def test_a_brief_flows_and_its_commands_stay_as_they_are(self) -> None:
+        brief = ("## Why\n\nThe shadow of a thing\nthat moves\nleaves rings.\n- an item that\n  goes on\n- another\n"
+                 "1. a step\n\n    aircli render \\\n      --frames 3\nafter it\n```\nas\nit is\n```\nand\nthe end")
+        self.assertEqual(dashboard.flowing(brief),
+                         "## Why\n\nThe shadow of a thing that moves leaves rings.\n- an item that goes on\n- another\n"
+                         "1. a step\n\n    aircli render \\\n      --frames 3\nafter it\n```\nas\nit is\n```\nand the end")
+
+
 class Proposals(CrewCase):
     def test_an_agent_files_a_bug_and_the_director_decides(self) -> None:
         self.assertIn("needs its reproduction", self.refused(
@@ -699,6 +711,97 @@ class Proposals(CrewCase):
         self.assertIn("this needs director or integrator", self.refused("task", "ready", "DES-1", "--agent", "eng"))
         self.ok("task", "ready", "DES-1")
         self.assertIn('## Now: DES-1 "The note contradicts itself" (new)', self.ok("next", "--agent", "des"))
+
+    def propose(self, title: str, *more, refused: bool = False) -> str:
+        """What a person's own session files, from its checkout."""
+        return (self.refused if refused else self.ok)(
+            "propose", "--kind", "bug", "--role", "design", "--title", title, "--paths", "docs/design/note.md",
+            "--accept", "the shadow has one edge", "--brief", "At main: `show note` draws rings, one edge expected.", *more)
+
+    def test_evidence_lies_with_the_task_and_whoever_reads_it_is_told(self) -> None:
+        picture = self.write("shots/rings.png", "a picture", self.base / "worktree")
+        log = self.write("run.log", "what it said", self.base / "worktree")
+        self.propose("Shadows leave rings", "--evidence", str(picture), str(log))
+        kept = self.root / "office/tasks/DES-1/evidence"
+        remove_tree(self.base / "worktree")  # the place it was found in goes long before anybody takes it up
+        self.assertEqual((kept / "rings.png").read_text(), "a picture")
+        named = f"{(kept / 'rings.png').as_posix()}, {(kept / 'run.log').as_posix()}"
+        self.assertIn(f"evidence: {named}", self.ok("task", "show", "DES-1"))
+        self.ok("task", "ready", "DES-1")
+        self.assertIn(f"Evidence kept with the task (open the pictures): {named}", self.ok("next", "--agent", "des"))
+        # More of it, at any time: the newer file of a name takes the place of the older one.
+        newer = self.write("RINGS.png" if os.name == "nt" else "rings.png", "a sharper picture", self.base / "other")
+        self.ok("task", "edit", "DES-1", "--evidence", str(newer))
+        self.assertEqual((kept / "rings.png").read_text(), "a sharper picture")
+        self.ok("task", "edit", "DES-1", "--evidence", str(kept / "run.log"))  # it is there already
+        self.assertEqual(len(list(kept.iterdir())), 2)
+        self.assertEqual((kept / "run.log").read_text(), "what it said")
+        self.assertIn("new evidence for this task", self.ok("inbox", "--agent", "des"))
+        self.write("docs/design/note.md", "# Note\n\nOne edge.\n", self.worktree("des"))
+        self.deliver("des", "DES-1")
+        self.assertIn(f"Evidence kept with the task (open the pictures): {named}", self.ok("next", "--agent", "rev"))
+        self.review("rev", "DES-1")
+        self.ok("merge", "DES-1")
+        self.assertIn("DES-1 is merged", self.refused("task", "edit", "DES-1", "--evidence", str(newer)))
+
+    def test_evidence_that_cannot_be_kept_files_nothing(self) -> None:
+        one, two = (self.write("shot.png", "x", self.base / folder) for folder in ("a", "b"))
+        self.assertIn("no such file", self.propose("Rings", "--evidence", str(self.base / "gone.png"), refused=True))
+        self.assertIn("no such file", self.propose("Rings", "--evidence", str(one.parent), refused=True))
+        self.assertIn("two files of evidence are called shot.png",
+                      self.propose("Rings", "--evidence", str(one), str(two), refused=True))
+        with mock.patch.object(board, "EVIDENCE_BYTES", 1 << 20):
+            large = self.write("film.bin", "x" * (3 << 20), self.base)
+            self.assertIn("3 MiB of evidence: a task keeps 1", self.propose("Rings", "--evidence", str(large), refused=True))
+        self.assertEqual(board.all_tasks(self.office), [])
+
+    def test_what_may_be_filed_already_is_named(self) -> None:
+        self.assertNotIn("may be the same", self.propose("Shadows leave rings on the floor"))
+        self.assertNotIn("may be the same", self.propose("The floor is too dark when it rains"))
+        text = self.propose("Rings where shadows moved")
+        self.assertIn("note: DES-1 (draft) may be the same: Shadows leave rings on the floor", text)
+        self.assertNotIn("DES-2", text)
+        text = self.propose("Shadows leave rings where they moved")
+        self.assertLess(text.index("DES-1 (draft)"), text.index("DES-3 (draft)"), "the most alike first")
+        self.ok("task", "cancel", "DES-1")
+        self.assertNotIn("DES-1", self.propose("Shadows and their rings again"))
+
+    def test_a_person_sees_drafts_on_the_page_with_what_shows_them(self) -> None:
+        picture = self.write("rings <1>.png" if os.name != "nt" else "rings & 1.png", "a picture", self.base)
+        self.propose("Shadows leave <rings>", "--evidence", str(picture))
+        written = self.root / "office/board.html"
+        page = written.read_text(encoding="utf-8")  # without anybody asking for it
+        kept = self.root / "office/tasks/DES-1/evidence" / picture.name
+        self.assertIn("<h2>draft · 1</h2>", page)
+        self.assertIn("Shadows leave &lt;rings&gt;", page)
+        self.assertIn("`show note` draws rings, one edge expected.", page)
+        self.assertIn("A1 [review] the shadow has one edge", page)
+        self.assertIn(f"<img src='{html.escape(kept.as_uri())}'", page)
+        self.ok("task", "ready", "DES-1")
+        self.assertIn("<h2>ready · 1</h2>", written.read_text(encoding="utf-8"))
+        self.assertEqual(Path(self.ok("board").strip()), written)
+
+    def test_a_session_outside_the_crew_did_it(self) -> None:
+        self.propose("Shadows leave rings")
+        waits = self.new_task(title="Another", paths=("docs/design/other.md",), deps=["DES-1"])
+        self.write("docs/design/note.md", "# Note\n\nOne edge.\n")
+        git("add", "-A", cwd=self.repo)
+        git("commit", "-q", "-m", "Give shadows one edge", cwd=self.repo)
+        commit = git("rev-parse", "main", cwd=self.repo)
+        self.assertIn("nothing", self.ok("next", "--agent", "des").lower(), "it waits for the draft")
+        self.assertIn("no commit of engine", self.refused("task", "done", "DES-1", "--commit", "0123abcd"))
+        self.assertIn("give the commit's id", self.refused("task", "done", "DES-1", "--commit", "HEAD"))
+        text = self.refused("task", "done", "DES-1", "--commit", commit[:10])
+        self.assertIn(f"{commit[:10]} is not in crew/main yet", text)
+        self.assertEqual(self.task("DES-1")["status"], "draft")
+        git("merge", "-q", "--ff-only", "main", cwd=self.office.repo("engine").worktree)
+        self.assertIn("DES-1 is merged", self.ok("task", "done", "DES-1", "--commit", commit, "--note", "a session's"))
+        self.assertEqual((self.task("DES-1")["merged"], self.task("DES-1")["note"]), (commit, "a session's"))
+        self.assertIn(f"merged: {commit[:10]}", self.ok("task", "show", "DES-1"))
+        self.assertIn(f"Now: {waits} ", self.ok("next", "--agent", "des"))
+        self.assertIn("only a draft or a ready task", self.refused("task", "done", waits, "--commit", commit))
+        self.assertIn("this needs director or integrator",
+                      self.refused("task", "done", waits, "--commit", commit, "--agent", "des"))
 
 
 if __name__ == "__main__":

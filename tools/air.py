@@ -5,9 +5,10 @@ Designed so that a human or an AI agent can iterate with a single command and ge
 unambiguous answer (every step prints `ok` / `FAIL`, the exit code is non-zero on failure, and
 `--json` prints a machine readable summary).
 
-    python3 tools/air.py check              # format + layering + layout + build + all tests (the pre-push gate)
-    python3 tools/air.py check --full       # + clang-tidy + ThreadSanitizer run
+    python3 tools/air.py check              # format + layering + layout + build + the tests the change calls for
+    python3 tools/air.py check --full       # with all tests, + clang-tidy + ThreadSanitizer run
     python3 tools/air.py test [filter]      # build and run the C++ tests, side by side (substring filter)
+    python3 tools/air.py test --changed     # only the tests the change calls for
     python3 tools/air.py test --suite physics|script|engine|tools|... [filter]  # one suite; tools: the Python tests
     python3 tools/air.py shaders [filter]   # compile every HLSL shader with the build's dxc commands
     python3 tools/air.py run -- render --features raytracing --frames 2 --report out/report.json
@@ -26,6 +27,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import functools
+import importlib
 import json
 import os
 import re
@@ -92,6 +95,11 @@ def scratch_folder():
         shutil.rmtree(path, ignore_errors=True)
 
 
+def crew(name: str):
+    """A module of the crew's tools, which all the others share."""
+    return importlib.import_module(f".crew.{name}" if __package__ else f"crew.{name}", __package__)
+
+
 def log(message: str) -> None:
     print(f"[air] {message}", flush=True)
 
@@ -99,14 +107,15 @@ def log(message: str) -> None:
 def run_step(name: str, cmd: list[str], env: dict | None = None, cwd: Path = ROOT, tail: int = 60) -> bool:
     """Runs a command, prints `ok`/`FAIL` and on failure the last `tail` lines of its output."""
     start = time.monotonic()
-    proc = subprocess.run(cmd, cwd=cwd, env={**os.environ, **(env or {})}, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, text=True, errors="replace")
+    with crew("processes").Command(cmd, bound=True, cwd=cwd, env={**os.environ, **(env or {})}, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, text=True, errors="replace") as process:
+        output = process.communicate()[0]
     elapsed = time.monotonic() - start
-    ok = proc.returncode == 0
-    RESULTS.append({"step": name, "ok": ok, "seconds": round(elapsed, 2), "exitCode": proc.returncode})
+    ok = process.returncode == 0
+    RESULTS.append({"step": name, "ok": ok, "seconds": round(elapsed, 2), "exitCode": process.returncode})
     log(f"{name}: {'ok' if ok else 'FAIL'} ({elapsed:.1f}s)")
     if not ok:
-        lines = proc.stdout.splitlines()
+        lines = output.splitlines()
         print("\n".join(lines[-tail:]))
         annotate(name, lines)
     return ok
@@ -231,15 +240,16 @@ def test_runner():
 
 
 def tests_done(name: str, ran: int, failed: dict[str, list[str]], seconds: float, unit: str = "",
-               slowest: str = "") -> bool:
-    """Prints a suite's failures with their output and records it. `unit`: what failed, where that is not a test."""
+               slowest: str = "", of: str = "") -> bool:
+    """Prints a suite's failures with their output and records it. `unit`: what failed, where that is not a test; `of`:
+    out of how many tests those that ran were chosen."""
     for title, output in failed.items():
         print(f"[ FAIL ] {title}")
         print("\n".join(output[-SHOWN_LINES:]))
     lines = [line for title, output in failed.items() for line in [f"[ FAIL ] {title}", *output]]
     ok = not failed
     RESULTS.append({"step": name, "ok": ok, "seconds": round(seconds, 2), "tests": ran, "failed": list(failed)})
-    log(f"{name}: {'ok' if ok else 'FAIL'} ({ran} tests, {len(failed)} {unit}failed, {seconds:.1f}s{slowest})")
+    log(f"{name}: {'ok' if ok else 'FAIL'} ({ran}{of} tests, {len(failed)} {unit}failed, {seconds:.1f}s{slowest})")
     if not ok:
         annotate(name, lines)
     return ok
@@ -252,36 +262,110 @@ def test(preset: str, test_filter: str | None, env: dict | None = None, suite: s
         return test_tools(test_filter, jobs)
     if not build(preset, [SUITES[suite]] if suite else None):
         return False
-    runner = test_runner()
-    # TSAN needs ASLR off on newer kernels.
-    prefix = ["setarch", "-R"] if preset == "tsan" and sys.platform.startswith("linux") and find_tool("setarch") else []
     ok, ran = True, 0
     for name in [suite] if suite else SUITES:
-        start = time.monotonic()
-        step = f"test[{preset}] {name}" + (f"({test_filter})" if test_filter else "")
-        run = runner.run_program(exe(build_dir(preset) / "tests" / SUITES[name], CONFIGS[preset]), test_filter,
-                                 jobs or runner.default_jobs(), scratch_folder, ROOT, env, prefix,
-                                 lambda text, step=step: log(f"{step}: {text}"))
-        if isinstance(run, str):
-            ok = record(step, False, run)
-            continue
-        passed = [test_name for test_name in run.passed if test_name not in run.failed]
-        ran += len(passed) + len(run.failed)
-        if not passed and not run.failed:
-            continue  # the filter names tests of another suite
-        slow = max([*passed, *run.failed], key=lambda test_name: run.seconds[test_name])
-        slowest = f", slowest {slow} {run.seconds[slow]:.0f}s" if run.seconds[slow] >= runner.LONG_SECONDS else ""
-        seconds = time.monotonic() - start
-        ok = tests_done(step, len(passed) + len(run.failed), run.failed, seconds, slowest=slowest) and ok
+        passed, count = run_suite(preset, name, test_filter, env, jobs)
+        ok, ran = passed and ok, ran + count
     if not ran and ok:
         return record(f"test[{preset}]", False, f"no test's name holds '{test_filter}'")
     return ok
 
 
-def test_tools(test_filter: str | None = None, jobs: int | None = None) -> bool:
-    """The Python tests of the tools: the files whose name holds the filter, else the tests whose name does."""
+def run_suite(preset: str, name: str, test_filter: str | None = None, env: dict | None = None, jobs: int | None = None,
+              choose=None) -> tuple[bool, int]:
+    """Runs a suite's tests that match, or those that `choose(names, seconds)` picks. Returns whether all of them
+    passed, and how many ran."""
     runner = test_runner()
-    files = sorted((ROOT / "tools" / "tests").glob("test_*.py"))
+    # TSAN needs ASLR off on newer kernels.
+    prefix = ["setarch", "-R"] if preset == "tsan" and sys.platform.startswith("linux") and find_tool("setarch") else []
+    start = time.monotonic()
+    step = f"test[{preset}] {name}" + (f"({test_filter})" if test_filter else "")
+    # How long each test takes is one file for all worktrees: a new one knows it from its first run on.
+    times = (building_tools().main_checkout(ROOT) or ROOT) / "out" / "test-times" / f"{SUITES[name]}-{preset}.json"
+    run = runner.run_program(exe(build_dir(preset) / "tests" / SUITES[name], CONFIGS[preset]), test_filter,
+                             jobs or runner.default_jobs(), scratch_folder, ROOT, env, prefix,
+                             lambda text: log(f"{step}: {text}"), choose, times)
+    if isinstance(run, str):
+        return record(step, False, run), 0
+    passed = [test_name for test_name in run.passed if test_name not in run.failed]
+    ran = len(passed) + len(run.failed)
+    if not ran:
+        if choose:
+            log(f"{step}: the change calls for none of its {run.listed} tests")
+        return True, 0  # or the filter names tests of another suite
+    slow = max([*passed, *run.failed], key=lambda test_name: run.seconds[test_name])
+    slowest = f", slowest {slow} {run.seconds[slow]:.0f}s" if run.seconds[slow] >= runner.LONG_SECONDS else ""
+    of = f" of {run.listed}" if ran < run.listed else ""
+    return tests_done(step, ran, run.failed, time.monotonic() - start, slowest=slowest, of=of), ran
+
+
+def test_changed(preset: str, files: list[str] | None, jobs: int | None = None, everything: bool = False) -> bool:
+    """Runs the tests that a change of these files calls for (None: it is not known what changed, and all run). Builds
+    what they need, or `everything` that a change of sources may break."""
+    if files is None:
+        ok = test_tools(jobs=jobs)
+        return test(preset, None, jobs=jobs) and ok
+    ok = True
+    if tools := python_tests(calls_for(files)):
+        ok = test_tools(jobs=jobs, files=tools)
+    else:
+        log("test tools: skipped, the change calls for none of them (test --suite tools runs them)")
+    wanted = suites_for(files)
+    if not wanted:
+        log(f"test[{preset}]: skipped, the change touches nothing that is compiled")
+        return ok
+    if not build(preset, None if everything else [SUITES[suite] for suite in wanted]):
+        return False
+    for suite, choose in wanted.items():
+        ok = run_suite(preset, suite, jobs=jobs, choose=choose)[0] and ok
+    return ok
+
+
+def suites_for(files: list[str]) -> dict:
+    """The suites that a change of these files calls for, by the rules of the crew's gate (crew.json), each with what
+    picks its tests out of (names, seconds): all where the suite's own module changed (src/audio, tests/audio), else
+    those that speak of the change (tools/related.py). The engine's render without compiled shaders: one that no C++
+    source includes is seen only by the few that load some."""
+    related, includes = related_tests(), impact_tools().Includes(ROOT)
+    # Nothing to compare with, as in a checkout of one commit: what is not committed.
+    change, tests = related.changed(ROOT, changed_from() or "HEAD"), related.tests_of(ROOT)
+    shaders = [file for file in files if Path(file).suffix in HLSL_SUFFIXES]
+    unseen = {file for file in shaders if not includes.compiled([file])[0]}
+    loading = {name for name, test in tests.items() if shaders and "AIR_BUILD_SHADER_DIR" in test.text}
+    calls: dict[str, list[tuple[str, list[str]]]] = {"air_tests": []} if unseen else {}
+    for file in files:
+        for entry in [] if file in unseen else calls_for([file])["tests"]:
+            program, *parts = entry["command"]
+            calls.setdefault(program, []).append((file, parts))
+
+    def picks(suite: str, called: list[tuple[str, list[str]]]):
+        def pick(names: list[str], seconds: dict[str, float]) -> list[str]:
+            if any(Path(file).parts[1] == suite for file, _ in called):
+                return names
+            asked = [file for file, parts in called if not parts]
+            chosen = set(related.choose(names, seconds, change.of(asked), tests)) if asked else set()
+            wanted = [part for _, parts in called for part in parts]
+            return [name for name in names if name in chosen or name.split(".")[0] in loading
+                    or any(part in name for part in wanted)]
+        return pick
+
+    return {suite: picks(suite, calls[program]) for suite, program in SUITES.items() if program in calls}
+
+
+def related_tests():
+    if __package__:
+        from . import related
+    else:
+        import related
+    return related
+
+
+def test_tools(test_filter: str | None = None, jobs: int | None = None, files: list[Path] | None = None) -> bool:
+    """The Python tests of the tools, all or those of `files`: the files whose name holds the filter, else the tests
+    whose name does."""
+    runner = test_runner()
+    crew("cores").settle()  # nothing was built before them that would have done it
+    files = files or sorted((ROOT / "tools" / "tests").glob("test_*.py"))
     if named := [file for file in files if test_filter and test_filter in file.stem]:
         files, test_filter = named, None
     start = time.monotonic()
@@ -294,18 +378,39 @@ def test_tools(test_filter: str | None = None, jobs: int | None = None) -> bool:
     return tests_done("test tools", count, failed, time.monotonic() - start, unit="files ")
 
 
-def tools_changed() -> bool:
-    """Whether what would be pushed, or lies in the working tree, touches what the tools' tests read."""
-    paths = ["tools", "crew.json", "docs/crew", "cmake"]
-    base = subprocess.run(["git", "merge-base", "HEAD", "origin/main"], cwd=ROOT, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, text=True).stdout.strip()
-    if not base:
-        return True
-    changed = subprocess.run(["git", "diff", "--name-only", base, "--", *paths], cwd=ROOT, stdout=subprocess.PIPE,
-                             text=True).stdout
-    new = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "--", *paths], cwd=ROOT,
-                         stdout=subprocess.PIPE, text=True).stdout
-    return bool(changed.strip() or new.strip())
+def git(*arguments: str) -> str:
+    return subprocess.run(["git", "-c", "core.quotepath=off", *arguments], cwd=ROOT, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace").stdout.strip()
+
+
+def changed_from() -> str | None:
+    """The commit this work began at: where it left the local `main` it will go onto, and for `main` itself what was
+    pushed. None where there is neither."""
+    onto = ["origin/main"] if git("branch", "--show-current") == "main" else ["main", "origin/main"]
+    return next(filter(None, (git("merge-base", "HEAD", branch) for branch in onto)), None)
+
+
+def changed_files() -> list[str] | None:
+    """What this work changes, in commits or not yet. None where it is not known what it began at."""
+    base = changed_from()
+    if base is None:
+        return None
+    return [*git("diff", "--name-only", "--no-renames", base).splitlines(),
+            *git("ls-files", "--others", "--exclude-standard").splitlines()]
+
+
+@functools.cache
+def gate_rules() -> list[dict]:
+    return json.loads((ROOT / "crew.json").read_text(encoding="utf-8"))["gates"]["affected"]
+
+
+def calls_for(files: list[str]) -> dict:
+    """What a change of these files calls for, by the rules the crew's gate has (crew.json): see `gates.affected`."""
+    return crew("gates").affected(gate_rules(), files)
+
+
+def python_tests(called: dict) -> list[Path]:
+    return [file for tests in crew("gates").python_tests(ROOT, called["python"]).values() for file in tests]
 
 
 HLSL_SUFFIXES = {".hlsl", ".hlsli"}
@@ -334,9 +439,14 @@ def hlsl_brace_lines(lines: list[str]) -> list[str]:
     return out
 
 
-def format_hlsl(check: bool) -> bool:
+def among(paths: list[Path], files: list[str] | None) -> list[Path]:
+    """Those of the paths that are among these files of the repository (None: all)."""
+    return paths if files is None else [path for path in paths if path.relative_to(ROOT).as_posix() in set(files)]
+
+
+def format_hlsl(check: bool, files: list[str] | None = None) -> bool:
     problems = []
-    for path in hlsl_files():
+    for path in among(hlsl_files(), files):
         lines = path.read_text(encoding="utf-8").split("\n")
         fixed = hlsl_brace_lines(lines)
         if fixed == lines:
@@ -351,7 +461,11 @@ def format_hlsl(check: bool) -> bool:
     return record("format hlsl" + (" --check" if check else ""), not problems, f"{len(problems)} files" if problems else "")
 
 
-def format_sources(check: bool) -> bool:
+def format_sources(check: bool, files: list[str] | None = None) -> bool:
+    """Formats the sources, or checks them: all, or those among `files`."""
+    sources = among(source_files(), files)
+    if not sources:
+        return format_hlsl(check, files)
     clang_format = find_tool("clang-format", "clang-format-18", "clang-format-17")
     if not clang_format:
         return record("format", False, "clang-format not found")
@@ -359,12 +473,12 @@ def format_sources(check: bool) -> bool:
     # (in a checkout with a longer path than a few letters).
     with scratch_folder() as folder:
         listing = Path(folder) / "sources.txt"
-        listing.write_text("\n".join(str(p) for p in source_files()), encoding="utf-8")
+        listing.write_text("\n".join(str(p) for p in sources), encoding="utf-8")
         if check:
             ok = run_step("format --check", [clang_format, "--dry-run", "--Werror", f"--files={listing}"], tail=40)
         else:
             ok = run_step("format", [clang_format, "-i", f"--files={listing}"])
-    return format_hlsl(check) and ok
+    return format_hlsl(check, files) and ok
 
 
 def tidy(preset: str, paths: list[str]) -> bool:
@@ -1015,15 +1129,12 @@ def dxdmp(dump: str | None, full: bool) -> bool:
 
 
 def check(full: bool) -> bool:
-    ok = format_sources(check=True)
+    changed = None if full else changed_files()
+    ok = format_sources(True, changed)
     ok = check_layers() and ok
     ok = check_layout() and ok
     ok = check_impact() and ok
-    if full or tools_changed():
-        ok = test_tools() and ok
-    else:
-        log("test tools: skipped, nothing they cover differs from origin/main (test --suite tools runs them)")
-    ok = test("debug", None) and ok
+    ok = test_changed("debug", changed, everything=True) and ok
     if full:
         ok = tidy("debug", []) and ok
         ok = test("tsan", None) and ok
@@ -1066,6 +1177,8 @@ def main() -> int:
     p = with_preset(sub.add_parser("test", help="build and run tests, side by side"))
     p.add_argument("filter", nargs="?", help="only tests whose name holds this")
     p.add_argument("--suite", choices=[*SUITES, TOOL_TESTS], help="one suite, and build only what it needs")
+    p.add_argument("--changed", action="store_true",
+                   help="only the tests that what changed since `main` calls for (tools/related.py), of every suite")
     p.add_argument("--jobs", type=int, help="test processes at once (each may hold a gigabyte)")
     p = with_preset(sub.add_parser("shaders", help="compile every shader from the build manifest"))
     p.add_argument("filter", nargs="?")
@@ -1105,6 +1218,10 @@ def main() -> int:
         ok = build(args.preset, args.targets)
     elif args.command == "impact":
         ok = impact(args.files, args.top)
+    elif args.command == "test" and args.changed:
+        if args.filter or args.suite:
+            parser.error("--changed chooses the suites and the tests itself")
+        ok = test_changed(args.preset, changed_files(), args.jobs)
     elif args.command == "test":
         ok = test(args.preset, args.filter, suite=args.suite, jobs=args.jobs)
     elif args.command == "shaders":

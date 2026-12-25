@@ -125,7 +125,7 @@ $aircli compare out/ref.pfm out/gpu.pfm --max-rmse 0.01 --max-differing 1 --diff
 
 ```bash
 python3 tools/air.py test Clouds_             # the tests whose name holds this
-python3 tools/air.py check                    # before pushing: format, layers, layout, build, all tests
+python3 tools/air.py check                    # before pushing: format, layers, layout, build, the tests of what changed
 python3 tools/air.py new-feature my_effect    # a new technique: code, shader and test that build and run at once
 ```
 

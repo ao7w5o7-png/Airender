@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import io
 import json
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
@@ -96,6 +98,7 @@ class CrewCase(unittest.TestCase):
     COPIED = ("crew",)  # what of tools/ the test engine starts with
     RULES = None  # the test engine's crew.json as text (the fixture's own where None)
     FILES: dict[str, str] = {}  # more files of the test engine's first commit
+    prepared: dict[tuple, Path] = {}  # by its settings: a crew as `prepare` leaves it, for this process's later tests
 
     def setUp(self) -> None:
         self.base = store.new_folder("crewtest-").resolve()
@@ -115,6 +118,27 @@ class CrewCase(unittest.TestCase):
             else:
                 os.environ[key] = value
 
+        # No test asks the vendors' own programs: they take seconds, and what they say changes from day to day.
+        silent = mock.patch.dict(limits.ASK, {vendor: lambda office, now: [] for vendor in limits.ASK})
+        silent.start()
+        self.addCleanup(silent.stop)
+
+        # Preparing a crew starts some twenty programs, on a busy machine for longer than most tests take. So the first
+        # test of a process that needs one prepares it and the others get a copy, in the same place: git and the office
+        # write down where they are.
+        settings = (self.base, self.AGENTS, self.COPIED, self.RULES, tuple(sorted(self.FILES.items())))
+        if settings in self.prepared:
+            shutil.copytree(self.prepared[settings], self.base, dirs_exist_ok=True)
+            os.chdir(self.repo)
+        else:
+            self.prepare()
+            kept = store.new_folder("crewkept-")
+            atexit.register(remove_tree, kept)
+            shutil.copytree(self.base, kept, dirs_exist_ok=True)
+            self.prepared[settings] = kept
+        limits.keep(self.office, {})  # nothing is known of the accounts, as of now
+
+    def prepare(self) -> None:
         for name in self.COPIED:
             if (TOOLS / name).is_dir():
                 shutil.copytree(TOOLS / name, self.repo / "tools" / name, ignore=shutil.ignore_patterns("__pycache__"))
@@ -133,7 +157,6 @@ class CrewCase(unittest.TestCase):
         start_repository(self.repo, files)
         os.chdir(self.repo)
         self.ok("init", "--root", str(self.root), "--director-vendor", "mock")
-        limits.keep(self.office, {})  # nothing is known of the accounts: no test asks the vendors' programs
         for name, role, vendor in self.AGENTS:
             self.ok("agent", "add", name, "--role", role, "--vendor", vendor)
 

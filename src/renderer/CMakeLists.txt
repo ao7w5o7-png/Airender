@@ -87,6 +87,10 @@ endif()
 # Where `tools/air.py fetch-scenes` puts the assets of the file scenes (AIR_SCENE_ASSETS overrides it).
 target_compile_definitions(air_renderer PRIVATE AIR_SCENE_ASSETS_DIR="${PROJECT_SOURCE_DIR}/.deps/scenes")
 air_target_defaults(air_renderer)
+air_optimize_debug(air_renderer src/ClusterGeometry.cpp src/ClusterLeafCards.cpp src/Clouds.cpp src/ForestScatter.cpp
+                   src/LightTree.cpp src/MaterialTextures.cpp src/Ocean.cpp src/OceanSurface.cpp src/Sky.cpp
+                   src/Terrain.cpp src/TerrainErosion.cpp src/TerrainGenerate.cpp src/TerrainLayers.cpp
+                   src/TextureSampling.cpp src/Transfer.cpp)
 # The profile report page (ProfileReport.h), compiled in so reports need no files next to the binary.
 air_embed_text(TARGET air_renderer SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/report/ProfileReport.html
                NAME ProfileReportHtml)

@@ -463,8 +463,9 @@ public:
         EachCell(
             [&](size_t c)
             {
+                const size_t row = c / w;
                 const float x = float(c % w);
-                const float z = float(c / w);
+                const float z = float(row);
                 mU1[c] = mV1[c] = mCu[c] = mCv[c] = 0.0f;
                 if (mHu[c] > 0.0f)
                 {
@@ -949,9 +950,10 @@ RiverFlow SolveRiver(const RiverDesc& desc)
             {
                 continue;
             }
+            const size_t row = c / w;
             const float x =
                 std::clamp(float(c % w) - foamStep / desc.bed.cell * flow.velocity[c].x, 0.0f, float(w) - 1.001f);
-            const float z = std::clamp(float(c / w) - foamStep / desc.bed.cell * flow.velocity[c].y, 0.0f,
+            const float z = std::clamp(float(row) - foamStep / desc.bed.cell * flow.velocity[c].y, 0.0f,
                                        float(desc.bed.height) - 1.001f);
             const size_t o = desc.bed.Index(u32(x), u32(z));
             const float fx = x - std::floor(x);

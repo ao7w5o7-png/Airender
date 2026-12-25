@@ -55,6 +55,7 @@ AIR_CONST float kGrassRecordMoved = 0.08f; // metres of `moved` per metre of dis
 
 uint GrassUnorm(float v, uint bits)
 {
+    // NOLINTNEXTLINE(bugprone-incorrect-roundings): never negative, and HLSL has no lround
     return uint(saturate(v) * float((1u << bits) - 1u) + 0.5f);
 }
 

@@ -269,7 +269,7 @@ private:
 };
 
 // A stream's pebble: grey, brown, sandy, dark or white.
-constexpr auto PebbleTone = [](const auto& random)
+constexpr auto kPebbleTone = [](const auto& random)
 {
     struct Kind
     {
@@ -468,7 +468,7 @@ MaterialTextures MakeGravelTextures(u32 size)
                                    0.0025f * (Fbm(u, v, 256, 2, 607u) - 0.5f);
                           return kGrit * (0.55f + 0.9f * Fbm(u, v, 64, 3, 613u));
                       });
-    ground.Lay({.count = 9000, .smallest = 0.011f, .largest = 0.1f, .falloff = 1.15f, .seed = 617u}, PebbleTone);
+    ground.Lay({.count = 9000, .smallest = 0.011f, .largest = 0.1f, .falloff = 1.15f, .seed = 617u}, kPebbleTone);
     ground.Settle(0.009f);
     return Build("Gravel", size,
                  [&](float u, float v)
@@ -502,7 +502,7 @@ MaterialTextures MakeSoilTextures(u32 size)
                           float3(0.95f + 0.12f * random(8), 1.0f, 0.9f + 0.15f * random(9));
                });
     ground.Lay({.count = 420, .smallest = 0.008f, .largest = 0.045f, .falloff = 1.3f, .kind = 2, .seed = 659u},
-               [](const auto& random) { return PebbleTone(random) * 0.6f; });
+               [](const auto& random) { return kPebbleTone(random) * 0.6f; });
     ground.Lay({.count = 90,
                 .smallest = 0.02f,
                 .largest = 0.055f,

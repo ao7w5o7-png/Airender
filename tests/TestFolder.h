@@ -11,6 +11,7 @@
 #include <fstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 
 struct TestFolder
 {
@@ -18,12 +19,13 @@ struct TestFolder
     {
         static const air::u64 run = air::u64(std::chrono::steady_clock::now().time_since_epoch().count());
         path = std::filesystem::temp_directory_path() / "airender-tests" / std::format("{}_{:x}", name, run);
-        std::filesystem::remove_all(path);
+        std::error_code error;
+        std::filesystem::remove_all(path, error);
         std::filesystem::create_directories(path);
     }
     ~TestFolder()
     {
-        std::error_code error;
+        std::error_code error; // a virus scanner may hold a file for a moment: no reason to fail
         std::filesystem::remove_all(path, error);
     }
     TestFolder(const TestFolder&) = delete;

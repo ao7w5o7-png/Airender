@@ -68,9 +68,11 @@ AIR_INLINE uint PackShares(float3 shares)
     }
     float exponent = clamp(floor(log2(most)) + 1.0f, -26.0f, 1.0f);
     float3 steps = c * pow(2.0f, 9.0f - exponent);
+    // NOLINTBEGIN(bugprone-incorrect-roundings): never negative, and HLSL has no lround
     uint x = min(uint(steps.x + 0.5f), 511u);
     uint y = min(uint(steps.y + 0.5f), 511u);
     uint z = min(uint(steps.z + 0.5f), 511u);
+    // NOLINTEND(bugprone-incorrect-roundings)
     return x | (y << 9) | (z << 18) | (uint(exponent + 26.0f) << 27);
 }
 
