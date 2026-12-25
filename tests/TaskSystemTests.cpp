@@ -272,18 +272,20 @@ TEST(TaskSystem_TellsHowLongAThreadHelped)
     // Runs on the worker, sends `errand` and ends once the thread that waits for it has taken that up.
     const auto sendAndWait = [&](auto errand)
     {
-        std::atomic<bool> taken{false};
+        std::atomic<bool> sent{false}, taken{false};
         const auto send = [&]
         {
             tasks.Launch("Errand", [&] { taken = true, errand(); });
+            sent = true;
             while (!taken)
             {
                 std::this_thread::yield();
             }
         };
-        std::atomic<bool> begun{false};
-        const TaskHandle awaited = tasks.Launch("Awaited", [&] { begun = true, send(); });
-        while (!begun)
+        const TaskHandle awaited = tasks.Launch("Awaited", send);
+        // Not before the errand is there: a thread that finds nothing to help with sleeps until what it waits for is
+        // done, and that waits here for the errand to be taken.
+        while (!sent)
         {
             std::this_thread::yield();
         }
