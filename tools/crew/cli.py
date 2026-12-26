@@ -1328,9 +1328,9 @@ def build_parser() -> argparse.ArgumentParser:
     machine_options(p)
     p = add("machine", cmd_machine, "this machine's settings: show them, or change build slots and arguments")
     p.add_argument("--build-slots", type=int, help="how many builds run side by side")
-    p.add_argument("--cores", choices=cores.CHOICES, help="where the crew's work runs on a hybrid processor: the fast "
-                                                          "cores, below a person's programs (default), or as the "
-                                                          "system places it")
+    p.add_argument("--cores", choices=cores.CHOICES, help="where the crew's work runs on a hybrid processor: at full "
+                                                          "speed on all cores, started from the fast ones "
+                                                          "(default), or as the system places it")
     p.add_argument("--generator", help="the CMake generator of new build trees ('' is CMake's default)")
     p.add_argument("--gpu-lock-dir")
     p.add_argument("--env", action="append", metavar="KEY=VALUE")

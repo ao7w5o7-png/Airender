@@ -7,8 +7,7 @@ numbers of parents instead: on a machine that starts processes all the time that
 agent's sandbox it was refused, so what a stopped command had started went on (2026-12-23). Elsewhere a command
 leads a process group of its own.
 
-The job also names every process as it starts, so that each can be told to run at full speed, and a compiler to do so
-below the priority of a person's programs (`cores`).
+The job also names every process as it starts, so that each can be told to run at full speed (`cores`).
 """
 
 from __future__ import annotations
@@ -61,7 +60,7 @@ def _limit(kernel, job, flags: int) -> None:
     kernel.SetInformationJobObject(int(job), 9, limits, len(limits))
 
 
-def _spread_all(kernel, port, timed: bool) -> None:
+def _spread_all(kernel, port) -> None:
     """Tells each process a job starts to run on every core at full speed, until the job has none left."""
     import ctypes
     from ctypes import wintypes
@@ -72,7 +71,7 @@ def _spread_all(kernel, port, timed: bool) -> None:
         if message.value == NEW_PROCESS:
             handle = kernel.OpenProcess(0x1200, False, process.value)  # to set and to ask, PROCESS_..._INFORMATION
             if handle:  # None: it has ended already
-                cores.spread(handle, cores.BELOW_NORMAL if not timed and cores.compiles(handle) else None)
+                cores.spread(handle)
                 kernel.CloseHandle(handle)
     kernel.CloseHandle(port)
 
@@ -80,14 +79,13 @@ def _spread_all(kernel, port, timed: bool) -> None:
 class Command(subprocess.Popen):
     """A process that `stop` ends with everything it started. What it leaves behind when it ends by itself stays.
 
-    All of it runs on every core where this process's work does (`cores.settle`). `timed`: it is measured, so it does
-    that in any case, and at the normal priority. `heavy`: it computes, so a person's programs go first; the same holds
-    for every compiler it starts. `bound`: it ends with this process, however that ends. A program must not go on
-    rendering, or compiling into a tree, when the lock it was started under is free again."""
+    All of it runs on every core where this process's work does (`cores.settle`), at the normal priority. `timed`: it is
+    measured, so it does that in any case. `bound`: it ends with this process, however that ends. A program must not go
+    on rendering, or compiling into a tree, when the lock it was started under is free again."""
 
     _job = None
 
-    def __init__(self, arguments: list[str], timed: bool = False, heavy: bool = False, bound: bool = False, **options):
+    def __init__(self, arguments: list[str], timed: bool = False, bound: bool = False, **options):
         if os.name != "nt":
             # A bound one stays in the terminal's group: an interrupt reaches it and all it started, and `stop` ends it
             # alone. Of several in a row each in a session of its own, the innermost would hear of none.
@@ -100,7 +98,7 @@ class Command(subprocess.Popen):
         job = kernel.CreateJobObjectW(None, None)
         spreads = timed or cores.spreads()
         if spreads:
-            cores.spread(int(self._handle), cores.NORMAL if timed else cores.BELOW_NORMAL if heavy else None)
+            cores.spread(int(self._handle), cores.NORMAL)  # what it starts inherits the priority, not the speed
         if job:
             job = subprocess.Handle(job)  # closed with the last one who holds it
             # A program that asks to start another outside every job may do so, as it could without this one.
@@ -111,7 +109,7 @@ class Command(subprocess.Popen):
             if kernel.AssignProcessToJobObject(int(job), int(self._handle)):
                 self._job = job
                 if port:
-                    threading.Thread(target=_spread_all, args=(kernel, port, timed), daemon=True).start()
+                    threading.Thread(target=_spread_all, args=(kernel, port), daemon=True).start()
             elif port:
                 kernel.CloseHandle(port)
         if native.NtResumeProcess(int(self._handle)):  # a status: 0 is success

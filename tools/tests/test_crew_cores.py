@@ -26,16 +26,15 @@ print(cores.masks()[0], kernel.GetPriorityClass(kernel.GetCurrentProcess()), "fu
 if sys.argv[3:]:
     subprocess.run([sys.executable, "-c", sys.argv[2], *sys.argv[1:3]])
 """
-# A crew command on a machine whose first processor alone is fast: what it starts, and what it times.
+# A crew command below the normal priority, on a machine whose first processor alone is fast: what it starts, and what
+# it times.
 COMMAND = """import sys
 sys.path.insert(0, sys.argv[1])
 from crew import cores, locks, processes
 cores.table = lambda: [(0, 0, 1)] + [(0, index, 0) for index in range(1, 8)]
 print(cores.settle(sys.argv[2]), cores.count(), flush=True)
+cores._kernel().SetPriorityClass(cores._kernel().GetCurrentProcess(), 0x4000)
 look = [sys.executable, "-c", sys.argv[3], sys.argv[1], sys.argv[3], "and one more"]
-processes.Command(look).wait()
-processes.Command(look, heavy=True).wait()
-cores.COMPILERS = {"python"}
 processes.Command(look).wait()
 locks.run_free(look, None, 60)
 """
@@ -80,21 +79,20 @@ class Applied(CrewCase):
     @unittest.skipUnless(os.name == "nt" and cores.masks()[1].bit_count() > 1, "Windows, and several processors")
     def test_its_work_runs_on_every_core_at_full_speed(self) -> None:
         """2026-12-22: the efficient cores were full, the fast ones idle, and a test of 12 s took 94. 2026-12-25: on
-        all cores 24 programs did 1.6 times as much as on the fast ones, where each was told to run at full speed; and
-        with ninja itself below the normal priority a build took seconds to start each of its compilers."""
+        all cores 24 programs did 1.6 times as much as on the fast ones, where each was told to run at full speed.
+        2026-12-26: below the normal priority a program took 13 s to start, so nothing is left there."""
         tools = str(Path(__file__).resolve().parents[1])
-        every, below, normal = cores.masks()[1], cores.BELOW_NORMAL, cores.NORMAL
+        every = cores.masks()[1]
 
         def lines(choice: str) -> list[str]:
             done = subprocess.run([sys.executable, "-c", COMMAND, tools, choice, LOOK], capture_output=True, text=True)
             self.assertEqual(done.returncode, 0, done.stderr)
             return done.stdout.splitlines()
 
-        starter, computes, timed = ([f"{every} {priority} full"] * 2 for priority in (normal, below, normal))
-        self.assertEqual(lines(cores.FAST),
-                         [f"True {every.bit_count()}", *starter, *computes, *computes, *timed])
+        full = [f"{every} {cores.NORMAL} full"] * 2  # what is started, and what that starts
+        self.assertEqual(lines(cores.FAST), [f"True {every.bit_count()}", *full, *full])
         left = lines(cores.ALL)
-        self.assertEqual((left[0].split()[0], left[-2:]), ("False", timed))
+        self.assertEqual((left[0].split()[0], left[-2:]), ("False", full))
 
     @unittest.skipUnless(os.name == "nt" and cores.masks()[1].bit_count() > 1, "Windows, and several processors")
     def test_it_does_so_also_after_a_command_inside_it_has_ended(self) -> None:

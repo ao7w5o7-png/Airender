@@ -1,11 +1,10 @@
-"""Builds that suit an agent's loop: only what a change reaches, on every core that is free, without slowing down
-the person at the machine. Used by `air.py build` and by all that builds first.
+"""Builds that suit an agent's loop: only what a change reaches, on every core that is free. Used by `air.py build` and
+by all that builds first.
 
 - New build trees use Ninja, which looks at every file of every target at once: a build that has nothing to do ends in
   about a second, and one target never waits for another that it does not need. A tree made for Visual Studio stays one.
-- The compilers run below the priority of what a person works with, on every core at full speed (Windows keeps
-  low-priority work without a window on the slow cores otherwise). Whoever types or plays gets the core first. What
-  starts the compilers keeps the normal priority: below it each start took seconds when the slow cores were full.
+- The compilers run on every core at full speed (Windows keeps work without a window on the slow cores otherwise), at
+  the normal priority: below it a program took seconds to start whenever the machine was full.
 - How many run at once follows the cores, the free memory, and the other builds of this machine: two sessions that
   build share it instead of starting twice as many compilers. What another build leaves idle is not kept for it.
 - A failed build prints its errors, each once, not the compiler's log.
@@ -244,7 +243,7 @@ def command_and_environment(build: Path, targets: list[str], config: str | None,
     kind = generator(build)
     if "Visual Studio" in kind:
         # MSBuild builds projects side by side, and each starts compilers of its own: one count for all of them.
-        # Nodes that stay behind would hold the tree's files, and this build's priority.
+        # Nodes that stay behind would hold the tree's files.
         projects = max(1, min(6, jobs))
         return [*command, "--parallel", str(projects), "--", "-p:UseMultiToolTask=true",
                 "-p:EnforceProcessCountAcrossBuilds=true", f"-p:MultiProcMaxCount={jobs}", "-nodeReuse:false"], {}

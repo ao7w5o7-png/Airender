@@ -8703,11 +8703,11 @@ times an hour, often beside a person at the same machine and beside other agents
   machine share them (each notes itself in `%LOCALAPPDATA%/airender-builds`; cores that the others leave idle when it
   starts are its own too). `CMAKE_BUILD_PARALLEL_LEVEL` sets the number by hand. Two builds of one tree take turns:
   they would write the same objects.
-- *Not in the way, and not held back.* Compilers run below normal priority: whoever works at the machine gets a core
-  first. Each is told to run at full speed: Windows holds back what it takes for background work, and keeps it to the
-  slow cores (`tools/crew/cores.py`). What starts them keeps the normal priority. With ninja below it, whenever the
-  slow cores were full, a build stood for up to five seconds at each start of a process while the fast ones idled: 0
-  steps in 13 s, and 139 with the compilers alone below it.
+- *Not held back.* Compilers and tests are told to run at full speed: Windows holds back what it takes for background
+  work, and keeps it to the slow cores (`tools/crew/cores.py`). They run at the normal priority. Below it, so that
+  whoever works at the machine gets a core first, a program hardly got to start on a full machine: 13 s in the median
+  instead of 0.2 to 0.6, one compilation of 66 stood for 78 s (at the normal priority none of 133 for more than 3),
+  and a test of 17 s that starts compilers did not end in 330.
 - *What the tests wait for is optimized in Debug too.* A few sources of arithmetic took most of the tests' time: one
   table in `Bsdf.cpp`, made anew by every process that renders, took ten seconds of each. `air_optimize_debug(TARGET
   SOURCE...)` (`cmake/AirCompileOptions.cmake`) optimizes such a source, with all checks on; `-DAIR_OPTIMIZE_DEBUG=OFF`

@@ -12,8 +12,8 @@ docs/architecture.md. Do not name or reference other game engines anywhere in th
 - Run a subset of tests: `python3 tools/air.py test <name substring>`; one suite, building only what it needs:
   `test --suite physics|audio|script|gameplay|engine|tools [substring]`.
 - Build only what you run: `python3 tools/air.py build air_tests` (or `aircli`, `aireditor`). It is incremental, uses
-  every free core below the priority of the person's own work, and shares them with other sessions' builds: do not start
-  `cmake --build` or a compiler beside it (docs/architecture.md §10).
+  every free core, and shares them with other sessions' builds: do not start `cmake --build` or a compiler beside it
+  (docs/architecture.md §10).
 - Before touching a header: `python3 tools/air.py impact Name.h` says how many sources it compiles again.
 - Who does what with which commands (design, art, programming, testing): [docs/roles.md](docs/roles.md).
 

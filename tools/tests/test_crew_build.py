@@ -96,15 +96,18 @@ class StoppingCommands(unittest.TestCase):
 
     def test_a_command_that_goes_quiet_is_stopped_with_what_it_started(self) -> None:
         marker = self.folder / "child.txt"
-        last = f"import time, pathlib; time.sleep(6); pathlib.Path(r'{marker}').write_text('alive')"
+        began = time.monotonic()
+        subprocess.run([sys.executable, "-c", ""], check=True)
+        quiet = 2 + 4 * (time.monotonic() - began)  # it is no quiet command that a full machine has yet to start
+        last = f"import time, pathlib; time.sleep({quiet + 4}); pathlib.Path(r'{marker}').write_text('alive')"
         child = f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {last!r}])"  # and ends before it
         script = ("import subprocess, sys, time\nprint('[ RUN  ] Slow_Test', flush=True)\n"
                   f"subprocess.Popen([sys.executable, '-c', {child!r}])\ntime.sleep(60)\n")
-        code, seconds, output = self.run_script(script, stall=2)
+        code, seconds, output = self.run_script(script, stall=quiet)
         self.assertEqual(code, buildtools.STALLED)
-        self.assertLess(seconds, 30)
+        self.assertLess(seconds, 58)
         self.assertEqual(buildtools.last_test(output), "Slow_Test")
-        time.sleep(7)
+        time.sleep(quiet + 5)
         self.assertFalse(marker.exists(), "what the command had started was stopped with it, to the last")
 
     def test_a_command_is_stopped_where_it_was_interrupted(self) -> None:

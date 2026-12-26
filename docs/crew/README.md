@@ -480,10 +480,9 @@ growth beyond that is a leak.
 - **The crew's work gets every core at full speed.** The system holds back what it takes for background work: half the
   speed, and the efficient cores alone where a processor has such. With several sessions at work those are full while
   the fast ones idle (on the crew's machine a test of 12 seconds took 94, and one start of git up to two minutes). So
-  whatever a crew command, a build or a test run starts is told to run at full speed on all cores. Compilers and the
-  engine's tests do so below the priority of a person's own programs, which never wait for them; what starts them
-  does not (docs/architecture.md §10). What runs under the GPU lock is timed: the same, at the normal priority.
-  `crew machine --cores all` leaves everything but that to the system.
+  whatever a crew command, a build or a test run starts is told to run at full speed on all cores, at the normal
+  priority: below it a program hardly gets to start on a full machine (docs/architecture.md §10).
+  `crew machine --cores all` leaves everything but what runs under the GPU lock, and is timed, to the system.
 - **Gates build little.** Only what the changed files affect; a merge of documents or data builds nothing.
 - **No session waits for a build it could find done.** Before a session starts, the launcher builds what
   the task's paths call for (the `affected` rules' targets), outside the session: a new worktree's first

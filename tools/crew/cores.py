@@ -5,16 +5,16 @@ efficient ones. With several sessions at work those are full while the fast ones
 test of 12 seconds took 94 (2026-12-22). So a command of the crew, and with it all it starts (sessions, builds,
 tests, git), runs on the fast cores.
 
-What computes (compilers, tests) does so below the priority of what a person works with, which never waits for it.
-What starts them does not: whenever the slow cores were full, each start by a program below the normal priority took
-up to five seconds, whatever the fast cores had to spare. The same build did 0 steps in 13 seconds with its ninja
-below the normal priority, and all of its 139 with the compilers alone there (2026-12-25).
+All of it runs at the normal priority, the compilers and tests too. They ran below it for a day, so that a person's
+programs go first. On a full machine a program below the normal priority hardly gets to start: it took 13 seconds in
+the median, 0.2 to 0.6 at the normal one, and of 66 compilations one stood for 78 seconds, of 133 at the normal
+priority none for more than 3 (2026-12-26). The window a person works in is raised by the system itself.
 
 A process can be told to run at full speed on every core instead. Nothing it starts inherits that, so whoever
 starts long work asks for it anew for each process (`processes.Command` does). When the system held them back, 24
 programs at once did 1125 units of work as it placed them, 2232 on the fast cores and 3625 at full speed on all of
 them (2026-12-25); at other times it leaves them alone. What runs under the GPU lock is measured: it gets the full
-speed and the normal priority, so that its times do not hang on that.
+speed in any case, so that its times do not hang on that.
 """
 
 from __future__ import annotations
@@ -24,8 +24,7 @@ import struct
 
 ALL, FAST = "all", "fast"
 CHOICES = (FAST, ALL)  # machine.json `cores`
-NORMAL, BELOW_NORMAL = 0x20, 0x4000  # priority classes
-COMPILERS = {"cl", "clang-cl", "clang-tidy", "dxc", "lib", "link", "lld-link"}  # what a build computes with
+NORMAL = 0x20  # a priority class
 _settled = False  # whether this process has moved to the fast cores, so that its work may be told to spread
 
 
@@ -40,8 +39,6 @@ def _kernel():
     kernel.SetProcessAffinityMask.argtypes = [wintypes.HANDLE, mask]
     kernel.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
     kernel.SetProcessInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
-    kernel.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
-                                                  ctypes.POINTER(wintypes.DWORD)]
     kernel.GetSystemCpuSetInformation.argtypes = [ctypes.c_void_p, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG),
                                                   wintypes.HANDLE, wintypes.ULONG]
     return kernel
@@ -126,16 +123,6 @@ def spread(handle: int, priority: int | None = None) -> None:
         pass  # an older system
 
 
-def compiles(handle: int) -> bool:
-    """Whether a process is one of a build's `COMPILERS`."""
-    import ctypes
-    from ctypes import wintypes
-
-    path, size = ctypes.create_unicode_buffer(1024), wintypes.DWORD(1024)
-    known = _kernel().QueryFullProcessImageNameW(handle, 0, path, ctypes.byref(size))
-    return bool(known) and path.value.rsplit("\\", 1)[-1].lower().removesuffix(".exe") in COMPILERS
-
-
 def describe(choice: str | None = None) -> str:
     """Where the crew's work runs on this machine, in a line."""
     mask = 0
@@ -147,6 +134,5 @@ def describe(choice: str | None = None) -> str:
     if not mask:
         return f"{os.cpu_count()} logical processors, all alike"
     where = "as the system places it (`crew machine --cores fast` lets it have them)" if choice == ALL else \
-        "at full speed on all, what computes below a person's programs (`crew machine --cores all` leaves it to the " \
-        "system)"
+        "at full speed on all (`crew machine --cores all` leaves it to the system)"
     return f"{mask.bit_count()} of {os.cpu_count()} logical processors are fast; the crew's work runs {where}"

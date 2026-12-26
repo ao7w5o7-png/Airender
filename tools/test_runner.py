@@ -152,7 +152,7 @@ def race(output: list[str]) -> list[str] | None:
 
 def run_batch(program: list[str], names: list[str], run: Run, env: dict, cwd: Path) -> list[str]:
     """Runs the named tests in one process and records each. Returns those that a crash kept from running."""
-    process = Command([*program, "--exact", *names], heavy=True, bound=True, cwd=cwd, env=env, stdout=subprocess.PIPE,
+    process = Command([*program, "--exact", *names], bound=True, cwd=cwd, env=env, stdout=subprocess.PIPE,
                       stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
     run.under_way.add(process)
     current, output, begun, done, raced = None, [], time.monotonic(), set(), False
