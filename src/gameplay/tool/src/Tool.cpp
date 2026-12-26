@@ -299,7 +299,8 @@ int Types(const Request& request)
     const script::Source& library = request.api.GetLibrary();
     for (const script::SourceFile& file : library.List())
     {
-        code = std::max(code, WriteFile(folder / file.name.substr(1), *library.Read(file.name))); // "@air/world.luau"
+        const std::optional<std::string> text = library.Read(file.name); // "@air/world.luau"
+        code = std::max(code, text ? WriteFile(folder / file.name.substr(1), *text) : kExitFailed);
     }
     Print(code == kExitOk
               ? std::format("ok ({} in {})\n", Count(library.List().size() + 1, "file"), folder.generic_string())

@@ -1141,13 +1141,14 @@ LeafKinds LoadLeafTemplates(SceneDesc& desc, const std::string& directory, std::
         const std::string meshName = "LeafTemplate_" + name;
         const u32 mesh = FindOrAddMesh(desc, meshName, [&]
                                        { return BakeLeafTemplate(models.meshes[in.mesh], in.transform, meshName); });
-        if (!materials[in.material])
+        std::optional<u32>& material = materials[in.material];
+        if (!material)
         {
             const Material& source = models.materials[in.material];
             const auto found = std::ranges::find(desc.materials, source.name, &Material::name);
             if (found != desc.materials.end())
             {
-                materials[in.material] = u32(found - desc.materials.begin());
+                material = u32(found - desc.materials.begin());
             }
             else
             {
@@ -1157,7 +1158,7 @@ LeafKinds LoadLeafTemplates(SceneDesc& desc, const std::string& directory, std::
                     desc.textureSets.push_back(models.textureSets[copy.textures]);
                     copy.textures = u32(desc.textureSets.size() - 1);
                 }
-                materials[in.material] = detail::AddMaterial(desc, copy);
+                material = detail::AddMaterial(desc, copy);
             }
         }
         const gpu::LeafShape shape = LeafShapeOf(desc.meshes[mesh]);
@@ -1166,7 +1167,7 @@ LeafKinds LoadLeafTemplates(SceneDesc& desc, const std::string& directory, std::
             continue; // not a leaf lying in the x-z plane
         }
         kinds.meshes.push_back(mesh);
-        kinds.materials.push_back(*materials[in.material]);
+        kinds.materials.push_back(*material);
     }
     if (kinds.meshes.empty() && error)
     {

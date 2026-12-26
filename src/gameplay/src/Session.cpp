@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <optional>
 
 // The files of library/ (src/gameplay/CMakeLists.txt).
 namespace air::embedded
@@ -127,7 +128,7 @@ bool Session::Start()
     Stop();
     const std::optional<StageSetup> scene = ReadSetup();
     const std::optional<Controls> controls = scene ? ReadControls() : std::nullopt;
-    if (!controls)
+    if (!scene || !controls)
     {
         return false;
     }
@@ -233,7 +234,8 @@ void Session::Advance(double seconds, const Actions& actions)
     // Also when nothing runs: the mixer has yet to hear that the sounds ended.
     const Stage& stage = mServices.GetStage();
     const Vec3 eye = stage.GetEye().value_or(Vec3{});
-    mServices.GetSounds().Update(eye, stage.GetTarget() ? Normalize(*stage.GetTarget() - eye) : physics::kForward);
+    const std::optional<Vec3> target = stage.GetTarget();
+    mServices.GetSounds().Update(eye, target ? Normalize(*target - eye) : physics::kForward);
     Poll(); // last: the actions were made for the controls that were there before
     mStats.totalMs = Milliseconds(start, Clock::now());
 }

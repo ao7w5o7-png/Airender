@@ -1020,7 +1020,7 @@ struct Additions
         }
         if (const auto found = Named(scene.materials, name))
         {
-            return *found;
+            return found;
         }
         if (const auto found = Named(materials, name))
         {

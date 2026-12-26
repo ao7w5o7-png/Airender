@@ -98,12 +98,13 @@ SceneDesc MakeGallery(const char* name)
     u32 instances = 0;
     for (size_t i = 0; i < chosen.size(); ++i)
     {
-        if (!models[i])
+        const std::optional<PlantModel>& read = models[i];
+        if (!read)
         {
             AIR_LOG(Warning, "Scene", "{}: {}", name, errors[i]);
             continue;
         }
-        const PlantModel& model = *models[i];
+        const PlantModel& model = *read;
         PlantMeshes meshes;
         if (!AddPlantMeshes(scene, model, chosen[i]->file.parent_path(), textures, 2048, meshes, &problem, true,
                             pack->leaves))

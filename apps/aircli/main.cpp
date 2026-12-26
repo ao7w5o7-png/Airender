@@ -922,7 +922,7 @@ struct SceneOptions
             // Stagger copies after choosing the clip. The first figure stays at the exact requested time.
             if (index > 0 && index < figureCount.value_or(1) && f.clip != renderer::kNoClip)
             {
-                f.time += scene.clips[f.clip].duration * (float(index) / float(*figureCount));
+                f.time += scene.clips[f.clip].duration * (float(index) / float(figureCount.value_or(1)));
                 f.loop = true;
             }
             if (animationStep.value_or(0) > 0)
@@ -2598,8 +2598,10 @@ int CommandOceanCheck(Args& args)
         return kExitUsage;
     }
     device->SetCrashContext("commandLine", gCommandLine);
-    const renderer::OceanCheckResult r = renderer::CheckOcean(*device, TaskSystem::Global(), shaderRoot,
-                                                              *scenes::MakeBuiltinScene("ocean"), frames, shelter);
+    const std::optional<renderer::SceneDesc> ocean = scenes::MakeBuiltinScene("ocean");
+    AIR_CHECK(ocean.has_value(), "the scene 'ocean' is built in");
+    const renderer::OceanCheckResult r =
+        renderer::CheckOcean(*device, TaskSystem::Global(), shaderRoot, *ocean, frames, shelter);
     json::Value report = json::Value::MakeObject();
     report["adapter"] = device->GetCapabilities().adapterName;
     report["ran"] = r.ran;
