@@ -405,8 +405,10 @@ class Acceptance(CrewCase):
         task = self.new_task(role="tools", title="A tool", paths=("tools/**",))
         self.ok("next", "--agent", "tool")
         tree = self.worktree("tool")
+        # 11, not another single digit: Python runs what it compiled before for as long as a source has the same length
+        # and was written in the same second, and a quick machine writes both versions within one.
         self.write("tools/tests/test_sums.py", "import unittest\n\n\nclass Sums(unittest.TestCase):\n"
-                   "    def test_sum(self):\n        self.assertEqual(1 + 1, 3)\n", tree)
+                   "    def test_sum(self):\n        self.assertEqual(1 + 1, 11)\n", tree)
         code, text = self.crew("deliver", "--agent", "tool", "--report", self.report("tool", task))
         self.assertEqual(code, 1)
         self.assertIn("FAIL python tests tools/tests (1 files)", text)
