@@ -213,16 +213,19 @@ MemorySource::MemorySource(std::map<std::string, std::string> files)
 
 void MemorySource::Set(const std::string& name, std::string text)
 {
+    const std::scoped_lock lock(mMutex);
     mFiles[name] = {std::move(text), ++mStamps};
 }
 
 void MemorySource::Remove(const std::string& name)
 {
+    const std::scoped_lock lock(mMutex);
     mFiles.erase(name);
 }
 
 std::vector<SourceFile> MemorySource::List() const
 {
+    const std::scoped_lock lock(mMutex);
     std::vector<SourceFile> files;
     files.reserve(mFiles.size());
     for (const auto& [name, file] : mFiles)
@@ -234,6 +237,7 @@ std::vector<SourceFile> MemorySource::List() const
 
 std::optional<std::string> MemorySource::Read(const std::string& name) const
 {
+    const std::scoped_lock lock(mMutex);
     const auto file = mFiles.find(name);
     return file == mFiles.end() ? std::nullopt : std::optional(file->second.text);
 }

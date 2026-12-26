@@ -275,7 +275,7 @@ TEST(Mixer_SixtyFourVoicesBudget)
                 micros[micros.size() * 99 / 100], micros.back());
     std::printf("  CPU us/block %.2f, worst 200-block group %.2f\n", charged / micros.size(), worst);
     EXPECT(Energy(block) > .0001f);
-#ifdef NDEBUG
+#if defined(NDEBUG) && !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__) // they take their own time
     // One millisecond of one core per block. Wall time includes OS preemption and must also meet
     // the device's quantum at p95.
     EXPECT(charged > 0 && worst < 1000.);

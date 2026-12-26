@@ -108,7 +108,30 @@ class Programs(unittest.TestCase):
         text = PROGRAM.replace("os._exit(77)", f"print({chr(10).join(report)!r}, flush=True)")
         run = self.run_program("s", text=text.replace("sys.exit(1 if bad else 0)", "sys.exit(66)"))
         self.assertEqual((sorted(run.passed), sorted(run.failed)), (["a_passes", "d_passes"], ["b_fails", "c_crashes"]))
-        self.assertEqual(run.failed["c_crashes"], [report[-1], *report])
+        self.assertEqual(run.failed["c_crashes"], [report[-1], *report[1:-1]])
+
+    def test_each_race_of_a_test_is_told_once_and_without_what_nobody_reads(self) -> None:
+        """2026-12-26: a test met two races, and CI showed one of them, half of it addresses."""
+        def report(where: str, *frames: str) -> list[str]:
+            return ["==================", "WARNING: ThreadSanitizer: data race (pid=7)", "  Read of size 8 at 0x72 by thread T1:",
+                    *frames, "", "  Thread T1 (tid=9, running) created by main thread at:", "    #0 pthread_create x.cpp:1", "",
+                    f"SUMMARY: ThreadSanitizer: data race /home/runner/work/a/a/src/{where}", "=================="]
+
+        first = report("Pipe.cpp:12 in Pipe::Run()",
+                       "    #0 std::vector<int>::size() const /usr/include/c++/13/bits/stl_vector.h:993 (air_tests+0x1)",
+                       "    #1 Pipe::Run() /home/runner/work/a/a/src/Pipe.cpp:12 (air_tests+0x86a8b2) (BuildId: 92eb)")
+        second = report("Jobs.cpp:3 in Drop", *[f"    #{at} Drop /home/x/src/Jobs.cpp:{at} (air_tests+0x2)" for at in range(20)])
+        told = test_runner.race([*first, "a line of the test", *second, *first])
+        self.assertEqual(told[:3], ["SUMMARY: ThreadSanitizer: data race src/Pipe.cpp:12 in Pipe::Run()",
+                                    "  Read of size 8 at 0x72 by thread T1:", "    #1 Pipe::Run() src/Pipe.cpp:12"])
+        self.assertEqual(told[3:6], ["SUMMARY: ThreadSanitizer: data race src/Jobs.cpp:3 in Drop",
+                                     "  Read of size 8 at 0x72 by thread T1:", "    #0 Drop src/Jobs.cpp:0"])
+        self.assertEqual(len(told), 5 + test_runner.RACE_FRAMES)
+        self.assertEqual(test_runner.race(first[1:5]), [first[1], *told[1:3]], "the program ended within the report")
+        locks = ["WARNING: ThreadSanitizer: lock-order-inversion (pid=7)", "  Mutex M1 acquired here while holding mutex M0:",
+                 "    #0 A() /home/x/src/A.cpp:1 (air_tests+0x2)", "  Mutex M0 (0x72) created at:", "    #0 B() b.cpp:1"]
+        self.assertEqual(test_runner.race(locks), [*locks[:2], "    #0 A() src/A.cpp:1"])
+        self.assertIsNone(test_runner.race(["a line of the test"]))
 
     def test_a_test_that_hangs_is_stopped_and_named(self) -> None:
         run = self.instead_of_crashing("time.sleep(60)", STOP_AFTER_SECONDS=2.0)
@@ -194,6 +217,17 @@ class Annotations(unittest.TestCase):
             air.annotate("test tools", lines)
         for line in ("FAIL: test_open", "AssertionError: 1 != 0 : no identity", "ERROR: test_shut", "JSONDecodeError"):
             self.assertIn(line, said.getvalue())
+
+    def test_a_race_that_many_tests_met_is_told_in_full_once(self) -> None:
+        race = ["SUMMARY: ThreadSanitizer: data race src/a.cpp:1 in A()", *[f"    #{at} A() src/a.cpp:{at}" for at in range(24)]]
+        said = io.StringIO()
+        with mock.patch.dict(os.environ, GITHUB_ACTIONS="true"), contextlib.redirect_stdout(said):
+            air.annotate("test engine", [*["[ FAIL ] one", *race] * 3, *["the end"] * 20])
+        self.assertEqual([said.getvalue().count(line) for line in (race[0], race[1], race[-5])], [3, 1, 1])
+        self.assertEqual(said.getvalue().count("::error title="), 1)
+        with mock.patch.dict(os.environ, GITHUB_ACTIONS="true"), contextlib.redirect_stdout(said):
+            air.annotate("test engine", [f"a.cpp:{at}: EXPECT failed: {'x' * 90}" for at in range(300)])
+        self.assertEqual(said.getvalue().count("::error title="), 1 + air.ANNOTATIONS)
 
 
 class PythonFiles(unittest.TestCase):

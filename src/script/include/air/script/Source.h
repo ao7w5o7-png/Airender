@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -52,7 +53,8 @@ public:
 std::shared_ptr<const Source> OpenFolder(const std::filesystem::path& folder,
                                          const std::map<std::string, std::filesystem::path>& aliases = {});
 
-// Files in memory, for tests and tools. They may be changed between calls of the machine's thread.
+// Files in memory, for tests and tools. They may be changed at any time: a program that watches its files lists and
+// reads them on another thread.
 class MemorySource final : public Source
 {
 public:
@@ -69,6 +71,7 @@ private:
         std::string text;
         u64 stamp = 0;
     };
+    mutable std::mutex mMutex; // guards both below
     std::map<std::string, File> mFiles;
     u64 mStamps = 0;
 };

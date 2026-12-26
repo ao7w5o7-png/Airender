@@ -49,6 +49,7 @@ kit saved: cook them again). Replays recorded with 2 may not match where they ha
 `renderer::Validate` refuses an instance that is squeezed flat, which ended the program when its scene was made; the
 importers leave such parts out. `ClusterSceneMeshes` takes no movers, and does not ask `pick` about them. The first
 instance of a figure takes the others and what it carries along, also when it is placed or hidden.
+`script::MemorySource` cannot be copied since 2026-12-26: it guards its files, which may be changed at any time.
 
 ## Analytic coast migration (ENG-4)
 

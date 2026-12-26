@@ -607,6 +607,9 @@ function(air_add_jolt joltDir)
         endif()
         if(AIR_ENABLE_TSAN)
             target_compile_options(Jolt PRIVATE -fsanitize=thread)
+            # With it, its reference counts do without fences, which ThreadSanitizer does not see. Its headers find out by
+            # themselves, but not after GCC 13's <memory>, which then defines __has_feature as 0.
+            target_compile_definitions(Jolt PUBLIC JPH_TSAN_ENABLED=)
         endif()
     endif()
 endfunction()

@@ -9,6 +9,15 @@
 #include <stdexcept>
 #include <string_view>
 
+#ifdef __SANITIZE_THREAD__
+// GCC's runtime guards its table of the code that script machines compile with atomics of its own. ThreadSanitizer does
+// not see them, for that library is built without it, and would call every two machines made at once a race.
+extern "C" const char* __tsan_default_suppressions()
+{
+    return "called_from_lib:libgcc_s.so\n";
+}
+#endif
+
 namespace
 {
 

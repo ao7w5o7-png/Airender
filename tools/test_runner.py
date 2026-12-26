@@ -42,6 +42,9 @@ SAY_EVERY = 60.0  # seconds between two words about a long run
 STARTED = re.compile(r"^\[ RUN  \] (\S+)")
 ENDED = re.compile(r"^\[ ( OK |FAIL) \] (\S+)")
 RACE, RACE_SUMMARY = "WARNING: ThreadSanitizer: ", "SUMMARY: ThreadSanitizer: "
+RACE_FRAMES = 9  # of each side: what a test's own functions call lies below the standard library and the allocator
+FRAME = re.compile(r"^\s+#\d+ ")
+FRAME_EXTRA = re.compile(r" \(\S+\+0x[0-9a-f]+\)| \(BuildId: \w+\)|(?<= )/\S*?/(?=(?:src|apps|tests|\.deps)/)")
 RACED = 66  # a process ends with it in which ThreadSanitizer reported something
 
 
@@ -123,11 +126,28 @@ class Run:
 
 
 def race(output: list[str]) -> list[str] | None:
-    """What ThreadSanitizer reported in a test's output: where each race is, then the first report's beginning."""
-    begins = next((at for at, line in enumerate(output) if line.startswith(RACE)), None)
-    if begins is None:
-        return None
-    return [*dict.fromkeys(line for line in output if line.startswith(RACE_SUMMARY)), *output[begins:begins + 36]]
+    """What ThreadSanitizer reported in a test's output: each race once, where it is and what met there. CI shows a few
+    kilobytes to whoever does not sign in, so frames of the standard library and the addresses of the others are left out,
+    and where threads and locks were made."""
+    found: dict[str, list[str]] = {}
+    report, frames, told = None, 0, False
+    for line in output:
+        if line.startswith(RACE):
+            report, told = [], True
+            found.setdefault(line, report)  # it stays under this name when the program ends within the report
+        elif line.startswith(RACE_SUMMARY) and report is not None:
+            found = {name: lines for name, lines in found.items() if lines is not report}
+            found.setdefault(FRAME_EXTRA.sub("", line), report)
+            report = None
+        elif report is None or not line.strip():
+            continue
+        elif not FRAME.match(line):
+            frames, told = 0, " created " not in line
+            report += [FRAME_EXTRA.sub("", line)] if told else []
+        elif told and frames < RACE_FRAMES and "/usr/include/" not in line:
+            frames += 1
+            report.append(FRAME_EXTRA.sub("", line))
+    return [line for name, lines in found.items() for line in (name, *lines)] or None
 
 
 def run_batch(program: list[str], names: list[str], run: Run, env: dict, cwd: Path) -> list[str]:

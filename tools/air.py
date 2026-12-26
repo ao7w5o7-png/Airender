@@ -37,6 +37,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -121,36 +122,42 @@ def run_step(name: str, cmd: list[str], env: dict | None = None, cwd: Path = ROO
     return ok
 
 
-# Lines that explain a failure: failed expectations and checks, compiler and linker errors,
-# sanitizer reports, and of a Python test its name and the exception. The log's own "[error][...]" lines are not: tests of error handling print them.
+# Lines that explain a failure: failed expectations and checks, compiler and linker errors, sanitizer reports, and of a
+# Python test its name and the exception. The log's own "[error][...]" lines are not: tests of error handling print them.
 FAILURE_RE = re.compile(r"EXPECT failed|\[ FAIL \]|check failed|error:|FAILED:|undefined reference|Sanitizer|"
                         r"runtime error|Segmentation fault|Aborted|^(FAIL|ERROR): |^[\w.]+(Error|Exception): ")
-ANNOTATION_CHARS = 4000  # GitHub keeps about the first 4 KB of an annotation
+ANNOTATION_CHARS, ANNOTATIONS = 4000, 2  # GitHub keeps about the first 4 KB of one, and ten a step
 
 
 def annotate(name: str, lines: list[str]) -> None:
-    """On GitHub Actions, a failed step's diagnostics become an error annotation, which the pull
-    request's checks show without the job log: each failure line with the two before it and the
-    next few (a sanitizer's whole stack), then the last lines of the output."""
+    """On GitHub Actions, a failed step's diagnostics become error annotations, which the pull request's checks show
+    without the job log: each failure line with the two before it and the next few (a sanitizer's whole stack, the first
+    time), then the last lines of the output."""
     if not os.environ.get("GITHUB_ACTIONS"):
         return
     picked: list[str] = []
+    seen: set[str] = set()
     end = 0
     for i, line in enumerate(lines):
         if i < end or line.startswith("[error][") or not FAILURE_RE.search(line):
             continue
-        after = 16 if "Sanitizer" in line else 3
-        picked += [*lines[max(i - 2, end):i + after], "..."]
-        end = i + after
-    picked += lines[-8:]
-    message = "\n".join(picked)[:ANNOTATION_CHARS].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        after = 3 if "Sanitizer" not in line else 1 if line in seen else 32
+        seen.add(line)
+        begin = max(i - 2, end)
+        end = next((at for at in range(i + 1, min(i + after, len(lines))) if "Sanitizer" in lines[at]), i + after)
+        picked += [*lines[begin:end], "..."]
+    message = "\n".join([*picked, *lines[-8:]])
     title = f"air {name} failed".replace("%", "%25").replace(":", "%3A").replace(",", "%2C")
-    print(f"::error title={title}::{message}", flush=True)
+    for begin in range(0, min(len(message), ANNOTATIONS * ANNOTATION_CHARS), ANNOTATION_CHARS):
+        part = message[begin:begin + ANNOTATION_CHARS].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        print(f"::error title={title}::{part}", flush=True)
 
 
 def record(name: str, ok: bool, detail: str = "") -> bool:
     RESULTS.append({"step": name, "ok": ok, "detail": detail})
     log(f"{name}: {'ok' if ok else 'FAIL'}{' - ' + detail if detail else ''}")
+    if not ok:
+        annotate(name, [detail])
     return ok
 
 
@@ -1264,4 +1271,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception:
+        annotate("itself", traceback.format_exc().splitlines())
+        raise
