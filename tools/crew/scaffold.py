@@ -61,12 +61,11 @@ def new_repository(office: Office, name: str, path: Path, template: str, title: 
             (path / name_).parent.mkdir(parents=True, exist_ok=True)
             (path / name_).write_bytes(text.replace("\r\n", "\n").encode("utf-8"))
     git("init", "-q", "-b", "main", cwd=path)
-    # The identity the tools' repository commits with, where this machine has no global one.
-    identity = []
+    # The identity the tools' repository commits with, where this machine has no global one: agents commit here too.
     for key in ("user.name", "user.email"):
         value = git("config", "--get", key, cwd=engine.worktree, check=False)
-        if value:
-            identity += ["-c", f"{key}={value}"]
+        if value and not git("config", "--get", key, cwd=path, check=False):
+            git("config", key, value, cwd=path)
     git("add", "-A", cwd=path)
-    run(["git", *identity, "commit", "-q", "-m", f"Start {title} from the crew's {template} template"], cwd=path)
+    run(["git", "commit", "-q", "-m", f"Start {title} from the crew's {template} template"], cwd=path)
     return settings

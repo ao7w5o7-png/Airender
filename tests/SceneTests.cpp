@@ -68,10 +68,11 @@ TEST(Scene_TestScenesContainWhatTheyTest)
     EXPECT(EmissiveInstances(hall) >= 360);
     for (const char* name : {"sunset", "cumulus"})
     {
-        const renderer::Sky sky = scenes::MakeBuiltinScene(name)->sky;
-        EXPECT(sky.physical && sky.sunElevation > 0.0f); // daylight from the physical sky
+        const renderer::SceneDesc day = *scenes::MakeBuiltinScene(name);
+        EXPECT(day.sky.physical && day.sky.sunElevation > 0.0f); // daylight from the physical sky
     }
-    EXPECT(scenes::MakeBuiltinScene("cumulus")->clouds.enabled);
+    const renderer::SceneDesc cumulus = *scenes::MakeBuiltinScene("cumulus");
+    EXPECT(cumulus.clouds.enabled);
     const auto golden = *scenes::MakeBuiltinScene("cumulus_golden");
     EXPECT(golden.sky.physical && golden.clouds.enabled && golden.clouds.towering > 0.0f);
     EXPECT(golden.camera.position.y < golden.clouds.bottom);

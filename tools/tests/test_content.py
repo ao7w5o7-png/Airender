@@ -267,7 +267,9 @@ class Batches(Case):
             records, _ = harness.build(batch, self.cache, None, 8, False)
             self.assertEqual({r["status"] for r in records.values()}, {"ok"}, spec.name)
             for name, record in records.items():
-                self.assertEqual(record["measured"], committed["items"][name]["measured"], f"{spec.name} {name}")
+                unseen = {} if PILLOW else {"pixels": {}}  # what images hold is measured with Pillow alone
+                self.assertEqual({**record["measured"], **unseen}, {**committed["items"][name]["measured"], **unseen},
+                                 f"{spec.name} {name}")
                 self.assertEqual(sorted(record["outputs"]), sorted(committed["items"][name]["outputs"]))
 
     @unittest.skipUnless(PILLOW, "review sheets need Pillow")

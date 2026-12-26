@@ -67,8 +67,15 @@ class Applied(CrewCase):
     def test_the_machine_says_where_the_work_runs(self) -> None:
         self.ok("machine", "--cores", "all")
         self.assertEqual(self.office.machine()["cores"], "all")
-        self.assertIn("as the system places it", cores.describe("all"))
         self.refused("machine", "--cores", "all", "--agent", "des")
+
+    @unittest.skipUnless(os.name == "nt", "the kinds of cores are asked of Windows")
+    def test_cores_of_two_kinds_are_told_from_cores_that_are_all_alike(self) -> None:
+        with mock.patch.object(cores, "fast_mask", return_value=0b0011):
+            self.assertIn("as the system places it", cores.describe("all"))
+            self.assertIn("at full speed on all", cores.describe())
+        with mock.patch.object(cores, "fast_mask", return_value=0):
+            self.assertIn("all alike", cores.describe("all"))
 
     @unittest.skipUnless(os.name == "nt" and cores.masks()[1].bit_count() > 1, "Windows, and several processors")
     def test_its_work_runs_on_every_core_at_full_speed(self) -> None:

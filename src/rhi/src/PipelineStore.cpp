@@ -6,6 +6,7 @@
 #include <cstring>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <random>
 #include <string>
 #include <system_error>

@@ -439,6 +439,12 @@ class MachineSettings(CrewCase):
         self.assertIn("this needs director or integrator", self.refused("machine", "--build-slots", "9", "--agent", "eng"))
 
 
+def access(folder: Path) -> list[str]:
+    """Who may do what in a folder. A folder made for its owner alone is not as open as a plain one beside it."""
+    listing = subprocess.run(["icacls", str(folder)], capture_output=True, text=True, check=True).stdout
+    return [line.strip() for line in listing.replace(str(folder), "").splitlines()[:-2] if line.strip()]
+
+
 class Installed(CrewCase):
     @unittest.skipUnless(os.name == "nt", "access control lists")
     def test_the_tools_can_be_read_by_whoever_reads_the_office(self) -> None:
@@ -447,8 +453,9 @@ class Installed(CrewCase):
         self.ok("install")
         folder = self.office.dir / "bin"
         self.assertTrue((folder / "crew.py").is_file())
-        listing = subprocess.run(["icacls", str(folder)], capture_output=True, text=True).stdout
-        self.assertIn("(I)", listing, "the folder inherits its parent's permissions")
+        plain = self.office.dir / "plain"
+        plain.mkdir()
+        self.assertEqual(access(folder), access(plain), "the folder has its parent's permissions")
 
     def test_the_office_is_never_without_tools(self) -> None:
         """2026-12-22: Windows refused once to rename the folder that had just been written, as it does while a
@@ -492,12 +499,12 @@ class Files(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "access control lists")
     def test_a_temporary_folder_is_open_to_whoever_its_parent_is_open_to(self) -> None:
+        plain = self.folder.with_name(self.folder.name + "-plain")
+        plain.mkdir()
+        self.addCleanup(shutil.rmtree, plain, True)
         for folder in (self.folder, content_harness.new_folder("contenttest-files-")):
             self.addCleanup(shutil.rmtree, folder, True)
-            listing = subprocess.run(["icacls", str(folder)], capture_output=True, text=True).stdout
-            self.assertIn("(I)", listing, "the folder inherits its parent's permissions")
-            self.assertEqual([line for line in listing.splitlines()[:-2] if "(I)" not in line and line.strip()], [],
-                             "and has none of its own")
+            self.assertEqual(access(folder), access(plain), "the folder has its parent's permissions")
         (self.folder / "inner").mkdir()
 
 

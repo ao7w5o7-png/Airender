@@ -46,7 +46,7 @@ def texture(dx=0, dy=0, size=96):
     return 0.5 + edge + detail + 0.07 * np.exp(-((x - 62) ** 2 + (y - 28) ** 2) / 80)
 
 
-TINT = np.array([0.94, 0.98, 1.0])
+TINT = None if np is None else np.array([0.94, 0.98, 1.0])
 
 
 def faint(dx=0, dy=0, size=96):

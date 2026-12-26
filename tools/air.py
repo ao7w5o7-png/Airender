@@ -122,9 +122,9 @@ def run_step(name: str, cmd: list[str], env: dict | None = None, cwd: Path = ROO
 
 
 # Lines that explain a failure: failed expectations and checks, compiler and linker errors,
-# sanitizer reports. The log's own "[error][...]" lines are not: tests of error handling print them.
+# sanitizer reports, and of a Python test its name and the exception. The log's own "[error][...]" lines are not: tests of error handling print them.
 FAILURE_RE = re.compile(r"EXPECT failed|\[ FAIL \]|check failed|error:|FAILED:|undefined reference|Sanitizer|"
-                        r"runtime error|Segmentation fault|Aborted")
+                        r"runtime error|Segmentation fault|Aborted|^(FAIL|ERROR): |^[\w.]+(Error|Exception): ")
 ANNOTATION_CHARS = 4000  # GitHub keeps about the first 4 KB of an annotation
 
 

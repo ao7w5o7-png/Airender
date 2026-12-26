@@ -148,7 +148,11 @@ TestMesh MakeLitteredGround(u32 n, u32 leaves, u32 posts)
     };
     for (u32 i = 0; i < leaves; ++i)
     {
-        const float3 c(random() * 1.8f - 0.9f, 0.13f, random() * 1.8f - 0.9f); // above the bumps
+        // One after the other: which argument of a call is worked out first is the compiler's choice, and so was the
+        // mesh.
+        const float z = random() * 1.8f - 0.9f;
+        const float x = random() * 1.8f - 0.9f;
+        const float3 c(x, 0.13f, z); // above the bumps
         const float angle = random() * 6.2832f;
         const float3 u(std::cos(angle) * 0.02f, 0.0f, std::sin(angle) * 0.02f);
         const float3 v(-u.z * 0.5f, 0.004f, u.x * 0.5f);
@@ -158,7 +162,9 @@ TestMesh MakeLitteredGround(u32 n, u32 leaves, u32 posts)
     }
     for (u32 i = 0; i < posts; ++i)
     {
-        const float3 c(random() * 1.6f - 0.8f, 0.0f, random() * 1.6f - 0.8f);
+        const float z = random() * 1.6f - 0.8f;
+        const float x = random() * 1.6f - 0.8f;
+        const float3 c(x, 0.0f, z);
         const float w = 0.006f;
         const u32 b = u32(mesh.positions.size());
         for (float y : {0.0f, 0.6f})

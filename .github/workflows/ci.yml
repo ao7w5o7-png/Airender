@@ -20,6 +20,7 @@ jobs:
   linux:
     runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false # what fails with one compiler says nothing about the other
       matrix:
         compiler: [g++, clang++]
     steps:

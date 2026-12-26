@@ -3,6 +3,9 @@ of Python: no build needed."""
 
 from __future__ import annotations
 
+import contextlib
+import io
+import os
 import sys
 import time
 import unittest
@@ -98,6 +101,15 @@ class Programs(unittest.TestCase):
         with mock.patch.multiple(test_runner, LOOK_EVERY=0.1, idle_cores=lambda cores: idle, **limits):
             return self.run_program("s", '{"c_crashes": 0.05}', PROGRAM.replace("os._exit(77)", what))
 
+    def test_a_race_is_a_failure_of_the_test_that_met_it(self) -> None:
+        """ThreadSanitizer reports it and goes on. 2026-12-23: the batch's last test was named, and the report lost."""
+        report = ["WARNING: ThreadSanitizer: data race (pid=1)", "  Write of size 8 at 0x1 by thread T2:",
+                  "    #0 Pipe::Run() Pipe.cpp:12", "SUMMARY: ThreadSanitizer: data race Pipe.cpp:12 in Pipe::Run()"]
+        text = PROGRAM.replace("os._exit(77)", f"print({chr(10).join(report)!r}, flush=True)")
+        run = self.run_program("s", text=text.replace("sys.exit(1 if bad else 0)", "sys.exit(66)"))
+        self.assertEqual((sorted(run.passed), sorted(run.failed)), (["a_passes", "d_passes"], ["b_fails", "c_crashes"]))
+        self.assertEqual(run.failed["c_crashes"], [report[-1], *report])
+
     def test_a_test_that_hangs_is_stopped_and_named(self) -> None:
         run = self.instead_of_crashing("time.sleep(60)", STOP_AFTER_SECONDS=2.0)
         self.assertRegex(run.failed["c_crashes"][-1], r"^stopped after \d s$")
@@ -168,6 +180,20 @@ class Programs(unittest.TestCase):
             found = test_runner.run_program(program, None, 1, air.scratch_folder, Path(folder),
                                             prefix=[sys.executable])
         self.assertIn("ended with 3: no such library", found)
+
+
+class Annotations(unittest.TestCase):
+    def test_a_python_test_is_named_with_the_reason_it_failed_for(self) -> None:
+        """Whoever cannot sign in where CI runs sees the annotation alone."""
+        lines = ["[ FAIL ] test_x.py", "F.E", "=" * 70, "FAIL: test_open (test_x.Files.test_open)", "-" * 70,
+                 "Traceback (most recent call last):", *["  a frame"] * 30, "AssertionError: 1 != 0 : no identity", "",
+                 "=" * 70, "ERROR: test_shut (test_x.Files.test_shut)", "-" * 70, "Traceback (most recent call last):",
+                 *["  a frame"] * 30, "json.decoder.JSONDecodeError: Expecting value", "", *["the end"] * 20]
+        said = io.StringIO()
+        with mock.patch.dict(os.environ, GITHUB_ACTIONS="true"), contextlib.redirect_stdout(said):
+            air.annotate("test tools", lines)
+        for line in ("FAIL: test_open", "AssertionError: 1 != 0 : no identity", "ERROR: test_shut", "JSONDecodeError"):
+            self.assertIn(line, said.getvalue())
 
 
 class PythonFiles(unittest.TestCase):

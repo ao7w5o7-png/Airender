@@ -41,6 +41,8 @@ SAY_EVERY = 60.0  # seconds between two words about a long run
 
 STARTED = re.compile(r"^\[ RUN  \] (\S+)")
 ENDED = re.compile(r"^\[ ( OK |FAIL) \] (\S+)")
+RACE, RACE_SUMMARY = "WARNING: ThreadSanitizer: ", "SUMMARY: ThreadSanitizer: "
+RACED = 66  # a process ends with it in which ThreadSanitizer reported something
 
 
 def default_jobs() -> int:
@@ -120,12 +122,20 @@ class Run:
                 self.failed[name] = output
 
 
+def race(output: list[str]) -> list[str] | None:
+    """What ThreadSanitizer reported in a test's output: where each race is, then the first report's beginning."""
+    begins = next((at for at, line in enumerate(output) if line.startswith(RACE)), None)
+    if begins is None:
+        return None
+    return [*dict.fromkeys(line for line in output if line.startswith(RACE_SUMMARY)), *output[begins:begins + 36]]
+
+
 def run_batch(program: list[str], names: list[str], run: Run, env: dict, cwd: Path) -> list[str]:
     """Runs the named tests in one process and records each. Returns those that a crash kept from running."""
     process = Command([*program, "--exact", *names], heavy=True, bound=True, cwd=cwd, env=env, stdout=subprocess.PIPE,
                       stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
     run.under_way.add(process)
-    current, output, begun, done = None, [], time.monotonic(), set()
+    current, output, begun, done, raced = None, [], time.monotonic(), set(), False
     stopped, over = [], threading.Event()
 
     def watch() -> None:
@@ -152,7 +162,9 @@ def run_batch(program: list[str], names: list[str], run: Run, env: dict, cwd: Pa
             current, output, begun = started[1], [], time.monotonic()
             run.started(current)
         elif (ended := ENDED.match(line)) and ended[2] == current:
-            run.result(current, output if ended[1] == "FAIL" else None, time.monotonic() - begun)
+            report = race(output)  # it lets the test go on, and pass
+            raced = raced or report is not None
+            run.result(current, output if ended[1] == "FAIL" else report, time.monotonic() - begun)
             done.add(current)
             current, begun = None, time.monotonic()
         else:
@@ -162,7 +174,7 @@ def run_batch(program: list[str], names: list[str], run: Run, env: dict, cwd: Pa
     run.under_way.processes.discard(process)
     over.set()
     left = [name for name in names if name not in done]
-    if not left and not stopped and code in (0, 1):  # 1: a test failed, and is recorded
+    if not left and not stopped and (code in (0, 1) or raced and code == RACED):  # 1: a test failed, and is recorded
         return []
     why = stopped[0] if stopped else f"the process ended with {code} (0x{code & 0xFFFFFFFF:08x})"
     # Without a test under way it ended before the first or after the last one.
